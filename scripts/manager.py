@@ -324,6 +324,7 @@ WantedBy=multi-user.target
                 os.fsync(f.fileno())
             os.replace(part, dest / 'latest.jwbackup')
         finally:
+            part.unlink(missing_ok=True)
             if paused:
                 self.compose('up', '-d', *paused)
         return {'ok': True, 'path': str(dest / 'latest.jwbackup'), 'retention': 1, 'encryption': 'AES-256-CBC + encrypt-then-HMAC-SHA256', 'key': str(key)}
@@ -357,7 +358,7 @@ WantedBy=multi-user.target
             if restore_env:
                 write(self.envfile, (temp / 'instance.env').read_text())
             with (temp / 'database.dump').open('rb') as f:
-                self.compose('exec', '-T', 'database', 'pg_restore', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
+                self.compose('exec', '-T', 'database', 'pg_restore', '--single-transaction', '--exit-on-error', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
             for name in ('data', 'emby', 'qbittorrent', 'caddy'):
                 if (temp / name).exists():
                     shutil.copytree(temp / name, self.runtime / name, dirs_exist_ok=True)
