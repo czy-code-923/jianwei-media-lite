@@ -383,6 +383,7 @@ WantedBy=multi-user.target
             target = child(self.runtime, self.runtime / 'caddy')
             shutil.rmtree(target)
             target.mkdir()
+            os.chown(target,10004,10004)
         return {'ok': True}
 
     def status(self):

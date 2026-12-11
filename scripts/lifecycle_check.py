@@ -139,7 +139,11 @@ asyncio.run(main())
         manager.compose('exec','-T','collector','python','-c',chromium)
         REPORT['checks']['sandbox_browser_local_document']=True
         ui=(SOURCE/'scripts/ui_check.py').read_text()
-        result=manager.compose('exec','-T','collector','python','-c',ui,input=json.dumps({'password':password}),capture_output=True,text=True)
+        try:
+            result=manager.compose('exec','-T','collector','python','-c',ui,input=json.dumps({'password':password}),capture_output=True,text=True)
+        except subprocess.CalledProcessError as error:
+            print('UI_CHECK_FAILED',error.stderr[-8000:])
+            raise RuntimeError('UI workflow failed; see UI_CHECK_FAILED diagnostics') from None
         assert 'UI_RESPONSIVE_AND_REQUEST_FLOW_OK' in result.stdout
         for width in (360,768,1440):
             cid=manager.compose('ps','-q','collector',capture_output=True,text=True).stdout.strip()
