@@ -45,7 +45,7 @@ def test_no_external_control_or_message_routes(household):
 
 def test_member_cannot_read_or_mutate_admin_resources(household):
     client, _ = member_client(household, 'alice')
-    for path in ('connectors', 'resources', 'settings', 'audit', 'lite/users', 'system/status'):
+    for path in ('connectors', 'resources', 'settings', 'audit', 'lite/users', 'lite/storage', 'system/status'):
         assert client.get('/api/' + path).status_code == 401
     assert client.put('/api/settings', json={'system': {'paused': False}}).status_code == 401
 

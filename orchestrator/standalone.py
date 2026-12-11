@@ -61,6 +61,11 @@ class Recover(BaseModel):
     new_password: str = Field(min_length=12, max_length=200)
 
 
+class StorageBudget(BaseModel):
+    metadata_budget_mib:int=Field(default=1536,ge=64,le=8192)
+    image_cache_mib:int=Field(default=128,ge=16,le=1024)
+
+
 class Require(BaseModel):
     title: str = Field(min_length=1, max_length=250)
     source: str = Field(default='tmdb', pattern=r'^(tmdb|tvdb)$')
@@ -232,6 +237,17 @@ def install(app, admin):
         return {'version': config.VERSION, 'worker_seen': db.setting('worker_seen', 0), 'disk': disk(),
             'worker': 'single persistent serial lane', 'database': 'PostgreSQL',
             'target_hardware_verified': False, 'source': 'https://github.com/czy-code-923/jianwei-media-lite'}
+
+    @app.get('/api/lite/storage',dependencies=[Depends(admin)])
+    def storage_budget():return StorageBudget().model_dump()|db.setting('lite_storage',{})
+
+    @app.put('/api/lite/storage',dependencies=[Depends(admin)])
+    def storage_budget_save(body:StorageBudget):
+        db.save_setting('lite_storage',body.model_dump())
+        from .lite_storage import _usage
+        _usage['at']=0
+        db.audit('storage_budget','SSD元数据与可再生图片缓存预算已保存；既有元数据不自动删除')
+        return {'ok':True}
 
     from . import lite_emby
     lite_emby.install(app, admin)
