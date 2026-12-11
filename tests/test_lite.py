@@ -1,0 +1,155 @@
+import uuid
+import httpx
+import pytest
+from concurrent.futures import ThreadPoolExecutor
+from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+from orchestrator import db, standalone, tracking, workflow, config
+from orchestrator.security import password_hash, seal
+from test_workflow import isolated
+
+
+@pytest.fixture(autouse=True)
+def household(isolated):
+    standalone.bootstrap()
+    with db.tx() as c:
+        c.execute('TRUNCATE lite_sessions,lite_users CASCADE')
+    db.save_setting('admin_hash', password_hash('admin-test-long-password'))
+    from orchestrator.api import app
+    client = TestClient(app)
+    client.headers['X-JW-Intent'] = 'admin'
+    assert client.post('/api/lite/login', json={'username': 'admin', 'password': 'admin-test-long-password'}).status_code == 200
+    yield client
+
+
+def member_client(admin, name):
+    created = admin.put('/api/lite/users', json={'username': name, 'password': 'member-long-password'})
+    assert created.status_code == 200
+    from orchestrator.api import app
+    client = TestClient(app)
+    client.headers['X-JW-Intent'] = 'admin'
+    assert client.post('/api/lite/login', json={'username': name, 'password': 'member-long-password'}).status_code == 200
+    return client, created.json()['recovery_code']
+
+
+def body(**kw):
+    return {'title': '测试作品', 'media_type': 'movie', 'media_id': 123, 'idempotency_key': str(uuid.uuid4())} | kw
+
+
+def test_no_external_control_or_message_routes(household):
+    from orchestrator.api import app
+    routes = [r.path for r in app.routes]
+    assert not any(x in p for p in routes for x in ('/sync/', '/notifications', '/miniapp', '/bot/'))
+    assert household.get('/api/lite/me').json()['role'] == 'admin'
+
+
+def test_member_cannot_read_or_mutate_admin_resources(household):
+    client, _ = member_client(household, 'alice')
+    for path in ('connectors', 'resources', 'settings', 'audit', 'lite/users', 'system/status'):
+        assert client.get('/api/' + path).status_code == 401
+    assert client.put('/api/settings', json={'system': {'paused': False}}).status_code == 401
+
+
+def test_submit_is_idempotent_and_payload_bound(household):
+    client, _ = member_client(household, 'alice')
+    data = body()
+    first = client.post('/api/lite/requests', json=data)
+    second = client.post('/api/lite/requests', json=data)
+    assert first.status_code == second.status_code == 200
+    assert first.json()['job_id'] == second.json()['job_id']
+    assert second.json()['duplicate']
+    assert client.post('/api/lite/requests', json=data | {'media_id': 124}).status_code == 409
+
+
+def test_request_owner_and_shared_job_cancellation(household):
+    a, _ = member_client(household, 'alice')
+    b, _ = member_client(household, 'bob')
+    ra = a.post('/api/lite/requests', json=body()).json()
+    rb = b.post('/api/lite/requests', json=body()).json()
+    assert ra['job_id'] == rb['job_id']
+    assert b.post('/api/lite/requests/' + ra['key'] + '/cancel').status_code == 404
+    assert len(b.get('/api/lite/requests').json()['items']) == 1
+    assert a.post('/api/lite/requests/' + ra['key'] + '/cancel').status_code == 200
+    with db.tx() as c:
+        assert not c.execute('SELECT cancel_requested FROM jobs WHERE id=%s', (ra['job_id'],)).fetchone()['cancel_requested']
+    b.post('/api/lite/requests/' + rb['key'] + '/cancel')
+    with db.tx() as c:
+        assert c.execute('SELECT cancel_requested FROM jobs WHERE id=%s', (ra['job_id'],)).fetchone()['cancel_requested']
+
+
+@pytest.mark.parametrize('changes', [{'media_type': 'tv'}, {'media_type': 'movie', 'season': 1},
+    {'media_type': 'tv', 'season': 1, 'episode': 2, 'episode_start': 1, 'episode_end': 3},
+    {'media_type': 'tv', 'season': 1, 'episode_start': 10, 'episode_end': 3}, {'media_id': -1}])
+def test_ambiguous_or_invalid_identity_is_rejected(household, changes):
+    assert household.post('/api/lite/requests', json=body(**changes)).status_code in (400, 422)
+
+
+def test_quota_is_transactional_under_parallel_submit(household):
+    db.save_setting('system', {'user_active_quota': 1})
+    def create(n):
+        try:
+            standalone.create_request(standalone.Require(**body(media_id=100+n)), 'parallel')
+            return True
+        except Exception:
+            return False
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(create, range(4))) == 1
+
+
+def test_local_outbox_survives_worker_restart(household):
+    r = household.post('/api/lite/requests', json=body()).json()
+    with db.tx() as c:
+        job = c.execute('SELECT * FROM jobs WHERE id=%s', (r['job_id'],)).fetchone()
+        workflow.emit(c, job, 'downloading', 20, '下载中')
+        workflow.emit(c, job, 'completed', 100, '已核验入库')
+    db.close()
+    while tracking.dispatch_one():
+        pass
+    assert household.get('/api/lite/requests').json()['items'][0]['status'] == 'completed'
+    with db.tx() as c:
+        assert c.execute('SELECT count(*) AS n FROM outbox WHERE sent_at IS NULL').fetchone()['n'] == 0
+
+
+def test_recovery_rotates_code_and_revokes_sessions(household):
+    client, code = member_client(household, 'alice')
+    data = {'username': 'alice', 'recovery_code': code, 'new_password': 'new-member-password-long'}
+    assert client.post('/api/lite/recover', json=data).status_code == 200
+    assert client.get('/api/lite/me').status_code == 401
+    assert client.post('/api/lite/recover', json=data).status_code == 400
+
+
+def test_csrf_and_untrusted_origin_are_rejected(household):
+    household.headers.pop('X-JW-Intent')
+    assert household.post('/api/lite/requests', json=body()).status_code == 403
+    household.headers['X-JW-Intent'] = 'admin'
+    assert household.post('/api/lite/requests', json=body(), headers={'Origin': 'https://attacker.invalid'}).status_code == 403
+
+
+def test_member_login_rate_limit(household):
+    client, _ = member_client(household, 'alice')
+    for _ in range(10):
+        client.post('/api/lite/login', json={'username': 'alice', 'password': 'wrong'})
+    assert client.post('/api/lite/login', json={'username': 'alice', 'password': 'wrong'}).status_code == 429
+
+
+def test_standalone_playback_auth_and_version_membership(household, monkeypatch):
+    from orchestrator import lite_emby, gateway
+    row = {'id': uuid.uuid4(), 'kind': 'emby', 'config': {'url': 'http://emby:8096'}}
+    monkeypatch.setattr(lite_emby, 'connection', lambda: row)
+    real_client = httpx.AsyncClient
+    def upstream(req):
+        if req.headers.get('x-emby-token') != 'good':
+            return httpx.Response(401)
+        if req.url.path.endswith('/Me'):
+            return httpx.Response(200, json={'Id': 'u1', 'Policy': {}})
+        return httpx.Response(200, json={'Id': 'item', 'MediaSources': [{'Id': 'version1'}]})
+    monkeypatch.setattr(lite_emby.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(upstream)))
+    assert household.get('/emby/Videos/item/stream').status_code == 401
+    assert household.get('/emby/Videos/item/stream?api_key=bad').status_code == 401
+    assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=other').status_code == 403
+    assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=version1').status_code == 409
+
+
+def test_released_source_preserves_unavailable_authorization_error():
+    from orchestrator.adapters import CloudAuthorizationExpired
+    assert '授权' in CloudAuthorizationExpired().safe_message or '登录' in CloudAuthorizationExpired().safe_message

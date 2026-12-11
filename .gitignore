@@ -1,0 +1,13 @@
+runtime/
+.venv/
+.env
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+*.key
+*.pem
+.test-data/
+*.egg-info/
+.test-collection.log

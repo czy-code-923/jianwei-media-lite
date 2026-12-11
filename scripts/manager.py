@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Offline release manager. Operates only its own root and Docker Compose project."""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socketserver
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+SOURCE = Path(__file__).resolve().parents[1]
+PROJECT = 'jianwei-lite'
+REPO = 'czy-code-923/jianwei-media-lite'
+
+
+def run(args, **kwargs):
+    return subprocess.run([str(x) for x in args], check=True, **kwargs)
+
+
+def write(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + '.new')
+    temp.write_text(text, encoding='utf-8')
+    temp.chmod(mode)
+    os.replace(temp, path)
+
+
+def child(root, path):
+    root = root.resolve()
+    path = path.absolute()
+    if path.is_symlink() or not path.resolve().is_relative_to(root) or path.resolve() == root:
+        raise ValueError('路径不在本实例目录内')
+    return path
+
+
+def unpack(archive, target):
+    target.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, 'r:*') as tar:
+        for member in tar.getmembers():
+            p = target / member.name
+            child(target, p)
+            if not member.isfile() and not member.isdir():
+                raise ValueError('发布包不允许符号链接、硬链接或设备')
+        tar.extractall(target, filter='data')
+
+
+def verify_assets(assets):
+    manifest = json.loads((assets / 'release.json').read_text())
+    if manifest.get('repository') != REPO or not re.fullmatch(r'\d+\.\d+\.\d+', manifest.get('version', '')):
+        raise ValueError('发布清单不属于 Lite 或版本无效')
+    sums = {}
+    for line in (assets / 'SHA256SUMS').read_text().splitlines():
+        value, name = line.split(None, 1)
+        name = name.lstrip('* ')
+        if Path(name).name != name or not re.fullmatch(r'[0-9a-f]{64}', value):
+            raise ValueError('校验清单格式无效')
+        sums[name] = value
+    # A checksum is required for the manifest and every consumed archive.
+    names = ['release.json', manifest['source']]
+    for value in manifest['images'].values():
+        if (assets / value['archive']).exists():
+            names.append(value['archive'])
+    for name in names:
+        if Path(name).name != name or name not in sums:
+            raise ValueError('发布资产缺少校验项')
+        h = hashlib.sha256()
+        with (assets / name).open('rb') as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                h.update(chunk)
+        if h.hexdigest() != sums[name]:
+            raise ValueError('发布资产校验失败：' + name)
+    return manifest
+
+
+class Manager:
+    def __init__(self, root):
+        self.root = Path(root).absolute()
+        if self.root == Path('/') or self.root.is_symlink():
+            raise ValueError('实例目录无效')
+        self.runtime = self.root / 'runtime'
+        self.envfile = self.runtime / 'instance.env'
+
+    def env(self):
+        return dict(line.split('=', 1) for line in self.envfile.read_text().splitlines() if line and not line.startswith('#'))
+
+    def save_env(self, values):
+        if any('\n' in str(v) or '\r' in str(v) for v in values.values()):
+            raise ValueError('配置值不允许换行')
+        write(self.envfile, ''.join(k + '=' + str(v) + '\n' for k, v in sorted(values.items())))
+
+    def compose(self, *args, **kwargs):
+        return run(['docker', 'compose', '-p', PROJECT, '--project-directory', self.root,
+                    '--env-file', self.envfile, '-f', self.root / 'current/compose.yaml', *args], **kwargs)
+
+    def health(self):
+        for _ in range(60):
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:13200/health', timeout=2) as r:
+                    if json.load(r)['ok']:
+                        return
+            except Exception:
+                pass
+            time.sleep(2)
+        raise RuntimeError('新版本健康检查失败')
+
+    def activate(self, path):
+        link = self.root / 'current.new'
+        link.unlink(missing_ok=True)
+        link.symlink_to(path)
+        os.replace(link, self.root / 'current')
+
+    def install(self, assets, profiles='emby', upgrade=False, systemd=True):
+        assets = Path(assets).resolve()
+        manifest = verify_assets(assets)
+        profiles = [v for v in profiles.split(',') if v]
+        if not set(profiles) <= {'emby', 'cloud', 'pt', 'dian'}:
+            raise ValueError('未知组件')
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.runtime.mkdir(exist_ok=True, mode=0o700)
+        if shutil.disk_usage(self.root).free < 5 * 1024**3:
+            raise ValueError('安装或升级需要至少5GiB空闲空间')
+        # Verify first, then load exactly the selected offline images.
+        required = {'lite', 'database'} | set(profiles)
+        keys = {'emby': 'emby', 'cloud': 'openlist', 'pt': 'downloader', 'dian': 'collector'}
+        required = {'lite', 'database'} | {keys[k] for k in profiles}
+        envkeys = {'lite': 'JW_IMAGE', 'database': 'POSTGRES_IMAGE', 'emby': 'EMBY_IMAGE', 'openlist': 'OPENLIST_IMAGE', 'downloader': 'QBIT_IMAGE', 'collector': 'COLLECTOR_IMAGE', 'tls': 'CADDY_IMAGE'}
+        if (assets / manifest['images']['tls']['archive']).exists():
+            required.add('tls')
+        loaded = {}
+        for name in sorted(required):
+            image = manifest['images'][name]
+            run(['docker', 'load', '-i', assets / image['archive']], stdout=subprocess.DEVNULL)
+            actual = run(['docker', 'image', 'inspect', image['id'], '--format', '{{.Id}}'], capture_output=True, text=True).stdout.strip()
+            if actual != image['id']:
+                raise ValueError('导入镜像身份与清单不符')
+            loaded[envkeys[name]] = actual
+        previous = (self.root / 'current').resolve() if (self.root / 'current').exists() else None
+        if previous and not upgrade:
+            raise ValueError('已有实例，请使用 upgrade')
+        oldenv = self.env() if self.envfile.exists() else None
+        if previous:
+            self.backup()
+        target = self.root / 'releases' / manifest['version']
+        if target.exists():
+            raise ValueError('该版本目录已存在；不覆盖已安装源码')
+        unpack(assets / manifest['source'], target)
+        for name in ('data', 'data/library', 'data/metadata', 'data/downloads', 'data/staging', 'openlist-transfer', 'emby', 'qbittorrent', 'caddy'):
+            p = self.runtime / name
+            p.mkdir(parents=True, exist_ok=True)
+            os.chown(p, 10004, 10004)
+        values = oldenv or {'POSTGRES_PASSWORD': secrets.token_hex(32), 'OPENLIST_ADMIN_PASSWORD': secrets.token_urlsafe(36),
+            'JW_BROWSER_TOKEN': secrets.token_urlsafe(40), 'COMPOSE_PROFILES': ','.join(profiles),
+            'JW_ORIGINS': 'http://127.0.0.1:13200,http://localhost:13200'}
+        self.save_env(values | loaded)
+        self.activate(target)
+        try:
+            self.compose('up', '-d', '--remove-orphans')
+            self.health()
+        except Exception:
+            if previous:
+                self.activate(previous)
+                self.save_env(oldenv)
+                self.restore(self.runtime / 'backups/latest.tar.gz', restart=False)
+                self.compose('up', '-d')
+                self.health()
+            raise
+        write(self.runtime / 'version.json', json.dumps({'version': manifest['version'], 'previous': str(previous) if previous else None}))
+        if systemd:
+            self.services()
+        return {'ok': True, 'version': manifest['version'], 'url': 'http://127.0.0.1:13200', 'initial_password_file': str(self.runtime / 'data/initial-admin.txt')}
+
+    def services(self):
+        socketdir = Path('/run/jianwei-lite')
+        socketdir.mkdir(mode=0o750, exist_ok=True)
+        os.chown(socketdir, 0, 10004)
+        if not (socketdir / 'control.key').exists():
+            write(socketdir / 'control.key', secrets.token_urlsafe(48) + '\n', 0o640)
+        os.chown(socketdir / 'control.key', 0, 10004)
+        script = self.root / 'current/scripts/manager.py'
+        write(Path('/etc/systemd/system/jianwei-lite-control.service'), f'''[Unit]
+Description=Jianwei Lite local manager
+After=docker.service
+Requires=docker.service
+[Service]
+ExecStart=/usr/bin/python3 {script} serve --root {self.root}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+''', 0o644)
+        # Recreates ephemeral /run key after boot and starts only this Compose project.
+        write(Path('/etc/systemd/system/jianwei-lite.service'), f'''[Unit]
+Description=Jianwei Lite boot recovery
+After=docker.service network-online.target
+Requires=docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 {script} boot --root {self.root}
+[Install]
+WantedBy=multi-user.target
+''', 0o644)
+        run(['systemctl', 'daemon-reload'])
+        run(['systemctl', 'enable', 'jianwei-lite.service', 'jianwei-lite-control.service'])
+        run(['systemctl', 'restart', 'jianwei-lite-control.service'])
+
+    def backup(self):
+        dest = self.runtime / 'backups'
+        dest.mkdir(exist_ok=True, mode=0o700)
+        # Data includes encrypted provider credentials. The backup is private (0600),
+        # local only, and intentionally excludes video payload and regenerable caches.
+        part = dest / 'latest.tar.gz.part'
+        running = self.compose('ps', '--services', '--status', 'running', capture_output=True, text=True).stdout.split()
+        paused = [x for x in running if x != 'database' and x != 'tls']
+        if paused:
+            self.compose('stop', *paused)
+        try:
+            with tempfile.TemporaryDirectory(dir=dest) as temp:
+                dump = Path(temp) / 'database.dump'
+                with dump.open('wb') as f:
+                    self.compose('exec', '-T', 'database', 'pg_dump', '-U', 'jianwei', '-Fc', 'jianwei', stdout=f)
+                with tarfile.open(part, 'w:gz') as tar:
+                    tar.add(dump, arcname='database.dump')
+                    for name in ('data', 'emby', 'instance.env', 'version.json'):
+                        p = self.runtime / name
+                        if not p.exists():
+                            continue
+                        def keep(info):
+                            parts = Path(info.name).parts
+                            if info.issym() or info.islnk() or any(x in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for x in parts):
+                                return None
+                            return info
+                        tar.add(p, arcname=name, filter=keep)
+            part.chmod(0o600)
+            os.replace(part, dest / 'latest.tar.gz')
+        finally:
+            if paused:
+                self.compose('up', '-d', *paused)
+        return {'ok': True, 'path': str(dest / 'latest.tar.gz'), 'retention': 1}
+
+    def restore(self, archive, restart=True):
+        archive = child(self.runtime / 'backups', Path(archive))
+        if shutil.disk_usage(self.root).free < archive.stat().st_size * 3 + 1024**3:
+            raise ValueError('恢复空间不足')
+        with tempfile.TemporaryDirectory(dir=self.runtime) as temp:
+            temp = Path(temp)
+            unpack(archive, temp)
+            self.compose('stop', 'lite')
+            with (temp / 'database.dump').open('rb') as f:
+                self.compose('exec', '-T', 'database', 'pg_restore', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
+            for name in ('data', 'emby'):
+                if (temp / name).exists():
+                    shutil.copytree(temp / name, self.runtime / name, dirs_exist_ok=True)
+            for p in (self.runtime / 'data').rglob('*'):
+                if not p.is_symlink():
+                    os.chown(p, 10004, 10004)
+        if restart:
+            self.compose('up', '-d', 'lite')
+            self.health()
+        return {'ok': True}
+
+    def domain(self, domain, email):
+        if not re.fullmatch(r'(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', domain) or not re.fullmatch(r'[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}', email):
+            raise ValueError('域名或邮箱格式无效')
+        if not self.env().get('CADDY_IMAGE'):
+            raise ValueError('请先导入本版本的TLS离线镜像')
+        values = self.env()
+        values['JW_ORIGINS'] = 'http://127.0.0.1:13200,http://localhost:13200,https://' + domain
+        values['COMPOSE_PROFILES'] = ','.join(sorted(set(values.get('COMPOSE_PROFILES', '').split(',')) | {'tls'})).strip(',')
+        self.save_env(values)
+        write(self.runtime / 'Caddyfile', '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n', 0o644)
+        self.compose('up', '-d', 'lite', 'tls')
+        write(self.runtime / 'domain.json', json.dumps({'domain': domain, 'enabled': True, 'renewal': 'Caddy automatic ACME'}))
+        return {'ok': True, 'message': 'TLS申请已提交，证书签发前管理页面不会通过HTTP开放'}
+
+    def domain_disable(self, delete=False):
+        self.compose('--profile', 'tls', 'stop', 'tls')
+        values = self.env()
+        values['COMPOSE_PROFILES'] = ','.join(x for x in values.get('COMPOSE_PROFILES', '').split(',') if x != 'tls')
+        values['JW_ORIGINS'] = 'http://127.0.0.1:13200,http://localhost:13200'
+        self.save_env(values)
+        write(self.runtime / 'domain.json', json.dumps({'enabled': False}))
+        if delete:
+            target = child(self.runtime, self.runtime / 'caddy')
+            shutil.rmtree(target)
+            target.mkdir()
+        return {'ok': True}
+
+    def status(self):
+        certs = []
+        for p in (self.runtime / 'caddy').rglob('*.crt'):
+            try:
+                cert = ssl._ssl._test_decode_cert(str(p))
+                certs.append({'domain': p.stem, 'expires': cert['notAfter']})
+            except Exception:
+                pass
+        return {'version': json.loads((self.runtime / 'version.json').read_text()),
+                'domain': json.loads((self.runtime / 'domain.json').read_text()) if (self.runtime / 'domain.json').exists() else {'enabled': False},
+                'certificates': certs, 'renewal': 'Caddy 自动检查并续期', 'backup_exists': (self.runtime / 'backups/latest.tar.gz').exists()}
+
+    def action(self, action, body):
+        if action == 'status':
+            return self.status()
+        if action == 'backup':
+            return self.backup()
+        if action == 'domain_apply':
+            return self.domain(body.get('domain', '').lower(), body.get('email', ''))
+        if action in ('domain_disable', 'certificate_delete'):
+            return self.domain_disable(action == 'certificate_delete')
+        if action == 'certificate_renew':
+            self.compose('--profile', 'tls', 'restart', 'tls')
+            return {'ok': True, 'message': '已触发Caddy重新检查；实际签发结果请看证书到期时间'}
+        if action == 'check':
+            with urllib.request.urlopen(urllib.request.Request('https://api.github.com/repos/' + REPO + '/releases/latest', headers={'User-Agent': PROJECT}), timeout=15) as r:
+                release = json.load(r)
+            return {'ok': True, 'latest': release['tag_name'], 'url': release['html_url'], 'message': '请下载该版本离线包并使用本机upgrade；不会执行远程脚本'}
+        raise ValueError('主机操作未开放；升级/回滚/恢复请使用本机命令')
+
+
+def serve(manager):
+    path = Path('/run/jianwei-lite/control.sock')
+    path.unlink(missing_ok=True)
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            key = Path('/run/jianwei-lite/control.key').read_text().strip()
+            if self.path != '/action' or not secrets.compare_digest(self.headers.get('X-Control-Key', ''), key):
+                self.send_error(403)
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 16384:
+                    raise ValueError('请求过大')
+                body = json.loads(self.rfile.read(length))
+                with (manager.runtime / 'manager.lock').open('a') as lock:
+                    if body['action'] != 'status':
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = manager.action(body['action'], body.get('body') or {})
+                raw = json.dumps(result, ensure_ascii=False).encode()
+                self.send_response(200)
+            except Exception as error:
+                raw = json.dumps({'error': str(error) if isinstance(error, ValueError) else type(error).__name__}).encode()
+                self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def log_message(self, *args):
+            pass
+    with socketserver.UnixStreamServer(str(path), Handler) as server:
+        path.chmod(0o660)
+        os.chown(path, 0, 10004)
+        server.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description='见微 Lite 离线安装、升级、备份恢复')
+    parser.add_argument('command', choices=['install', 'upgrade', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
+    parser.add_argument('--root', default='/opt/jianwei-lite')
+    parser.add_argument('--assets', default=str(SOURCE))
+    parser.add_argument('--profiles', default='emby')
+    parser.add_argument('--no-systemd', action='store_true')
+    parser.add_argument('--domain')
+    parser.add_argument('--email')
+    args = parser.parse_args()
+    manager = Manager(args.root)
+    if args.command == 'serve':
+        serve(manager)
+        return
+    if args.command in ('install', 'upgrade'):
+        result = manager.install(args.assets, args.profiles, args.command == 'upgrade', not args.no_systemd)
+    elif args.command == 'backup':
+        result = manager.backup()
+    elif args.command == 'restore':
+        result = manager.restore(manager.runtime / 'backups/latest.tar.gz')
+    elif args.command == 'rollback':
+        version = json.loads((manager.runtime / 'version.json').read_text())
+        previous = Path(version.get('previous') or '')
+        if not previous.is_relative_to(manager.root / 'releases') or not previous.is_dir():
+            raise ValueError('没有可回滚版本')
+        manager.compose('stop', 'lite')
+        manager.activate(previous)
+        # image IDs and secrets in the backup belong to the pre-upgrade version.
+        with tarfile.open(manager.runtime / 'backups/latest.tar.gz') as tar:
+            data = tar.extractfile('instance.env').read().decode()
+        write(manager.envfile, data)
+        manager.restore(manager.runtime / 'backups/latest.tar.gz')
+        result = {'ok': True, 'rolled_back': previous.name}
+    elif args.command == 'uninstall':
+        manager.compose('down', '--remove-orphans')
+        for service in ('jianwei-lite.service', 'jianwei-lite-control.service'):
+            run(['systemctl', 'disable', '--now', service], check=False) if False else subprocess.run(['systemctl', 'disable', '--now', service], capture_output=True)
+        result = {'ok': True, 'retained_data': str(manager.runtime)}
+    elif args.command == 'domain':
+        result = manager.domain(args.domain or '', args.email or '')
+    elif args.command == 'domain-disable':
+        result = manager.domain_disable()
+    elif args.command == 'reset-admin':
+        code = 'import secrets;from orchestrator import db;from orchestrator.security import password_hash;p=secrets.token_urlsafe(24);db.save_setting("admin_hash",password_hash(p));db.save_setting("admin_totp","");db.save_setting("admin_username","admin");c=db.pool().connection();\nwith db.tx() as c:c.execute("DELETE FROM sessions")\nprint(p)'
+        secret = manager.compose('exec', '-T', 'lite', 'python', '-c', code, capture_output=True, text=True).stdout.strip()
+        write(manager.runtime / 'admin-reset.txt', secret + '\n')
+        result = {'ok': True, 'password_file': str(manager.runtime / 'admin-reset.txt')}
+    elif args.command == 'boot':
+        manager.services()
+        manager.compose('up', '-d')
+        result = {'ok': True}
+    else:
+        result = manager.status()
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

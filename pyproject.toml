@@ -1,0 +1,21 @@
+[project]
+name = "jianwei-media-lite"
+version = "0.1.0"
+description = "见微媒体管家：持久化求片、追新、整理与多盘调度"
+requires-python = ">=3.12"
+dependencies = [
+ "fastapi==0.165.0", "uvicorn==0.55.0", "httpx==0.28.1",
+ "psycopg[binary,pool]==3.3.9", "cryptography==50.0.2", "qrcode==8.2", "Pillow==13.0.0", "opencc-python-reimplemented==0.1.7", "p115cipher==0.0.6"
+]
+[project.optional-dependencies]
+test = ["pytest==9.0.2", "playwright==1.64.1"]
+browser = ["playwright==1.64.1"]
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools.package-data]
+orchestrator = ["schema.sql", "*.json", "static/*"]
+[tool.setuptools.packages.find]
+include = ["orchestrator*"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,216 @@
+"""Independent household accounts and requests, separate from Emby's own accounts."""
+import secrets
+import time
+import uuid
+from fastapi import Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from psycopg.types.json import Jsonb
+from . import db, config, workflow, tracking
+from .security import digest, password_hash, password_check, seal
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS lite_users(
+ username text PRIMARY KEY, password_hash text NOT NULL, enabled boolean NOT NULL DEFAULT true,
+ recovery_hash text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS lite_sessions(
+ token_hash text PRIMARY KEY,username text NOT NULL REFERENCES lite_users(username) ON DELETE CASCADE,
+ expires_at timestamptz NOT NULL);
+"""
+
+
+def bootstrap():
+    with db.tx() as c:
+        c.execute(SCHEMA)
+    if not db.setting('gateway_secret'):
+        db.save_setting('gateway_secret', seal({'token': secrets.token_urlsafe(48)}))
+    db.save_setting('sync_worker_stages', ['waiting', 'cancelled'])
+
+
+def rate(key, limit=10):
+    with db.tx() as c:
+        r = c.execute("INSERT INTO rate_limits VALUES(%s,1,now()+interval '10 minutes') ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limits.reset_at<now() THEN 1 ELSE rate_limits.count+1 END,reset_at=CASE WHEN rate_limits.reset_at<now() THEN excluded.reset_at ELSE rate_limits.reset_at END RETURNING count", (key,)).fetchone()
+    if r['count'] > limit:
+        raise HTTPException(429, '操作过于频繁，请十分钟后重试')
+
+
+def member(request: Request):
+    with db.tx() as c:
+        row = c.execute('SELECT u.username FROM lite_sessions s JOIN lite_users u USING(username) WHERE s.token_hash=%s AND s.expires_at>now() AND u.enabled', (digest(request.cookies.get('jw_member', '')),)).fetchone()
+    if not row:
+        raise HTTPException(401, '请登录')
+    return row['username']
+
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_.@-]+$')
+    password: str = Field(min_length=1, max_length=200)
+    otp: str = Field(default='', max_length=10)
+
+
+class User(Credentials):
+    password: str = Field(min_length=12, max_length=200)
+    enabled: bool = True
+
+
+class Recover(BaseModel):
+    username: str = Field(max_length=64)
+    recovery_code: str = Field(max_length=200)
+    new_password: str = Field(min_length=12, max_length=200)
+
+
+class Require(BaseModel):
+    title: str = Field(min_length=1, max_length=250)
+    source: str = Field(default='tmdb', pattern=r'^(tmdb|tvdb)$')
+    media_id: int = Field(gt=0, le=2147483647)
+    media_type: str = Field(default='movie', pattern=r'^(movie|tv)$')
+    season: int | None = Field(default=None, ge=1, le=999)
+    episode: int | None = Field(default=None, ge=1, le=10000)
+    episode_start: int | None = Field(default=None, ge=1, le=10000)
+    episode_end: int | None = Field(default=None, ge=1, le=10000)
+    year: int | None = Field(default=None, ge=1888, le=2200)
+    idempotency_key: uuid.UUID
+
+
+def create_request(body, username):
+    ident = body.model_dump(exclude={'title', 'idempotency_key'}, exclude_none=True)
+    if body.media_type == 'tv' and not body.season:
+        raise HTTPException(400, '剧集需确认季数')
+    if body.episode and (body.episode_start or body.episode_end):
+        raise HTTPException(400, '单集和合集范围只能选择一种')
+    if body.media_type == 'movie' and any((body.season, body.episode, body.episode_start, body.episode_end)):
+        raise HTTPException(400, '电影不能填写季集')
+    key = str(uuid.uuid5(uuid.NAMESPACE_URL, username + ':' + str(body.idempotency_key)))
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', ('lite-request:' + username,))
+        old = c.execute('SELECT * FROM requests WHERE require_key=%s', (key,)).fetchone()
+        if old:
+            previous = old['payload'].get('identity')
+            if previous != ident or old['payload'].get('title') != body.title:
+                raise HTTPException(409, '同一提交编号已用于其他内容，请刷新后重新提交')
+            return {'ok': True, 'key': key, 'job_id': old['job_id'], 'duplicate': True}
+        active = c.execute("SELECT count(*) AS n FROM requests WHERE requester=%s AND status IN ('accepted','downloading')", (username,)).fetchone()['n']
+        if active >= db.system()['user_active_quota']:
+            raise HTTPException(409, '活动求片已达配额，请等待前序任务结束')
+        dispatch = tracking.dispatch_policy()
+        try:
+            job = workflow.create_job(body.title, ident, {'_request_origin': True, 'execution_mode': 'auto',
+                **{k: dispatch[k] for k in ('source_mode', 'site_ids')}}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual')
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        state = 'completed' if job['state'] == 'completed' else 'accepted'
+        c.execute('INSERT INTO requests(require_key,job_id,requester,status,payload) VALUES(%s,%s,%s,%s,%s)',
+                  (key, job['id'], username, state, Jsonb({'title': body.title, 'identity': ident})))
+        workflow.emit(c, job, job['state'] if job['state'] != 'blocked' else 'searching', job['progress'], '求片已接收，先查现库，等待管理员确认执行' if dispatch['mode'] == 'manual' else '求片已接收，先查现库')
+        db.audit('request', '已提交独立求片', key, {'username': username}, conn=c)
+    return {'ok': True, 'key': key, 'job_id': job['id']}
+
+
+def install(app, admin):
+    @app.post('/api/lite/login')
+    def login(body: Credentials, request: Request, response: Response):
+        from .admin_accounts import credential
+        if credential(body.username):
+            from .api import login as admin_login, Login
+            result = admin_login(Login(**body.model_dump()), request, response)
+            response.delete_cookie('jw_member')
+            return result | {'role': 'admin'}
+        rate('lite-login:' + request.client.host)
+        with db.tx() as c:
+            user = c.execute('SELECT * FROM lite_users WHERE username=%s AND enabled', (body.username,)).fetchone()
+        # Missing user still pays the password hashing cost.
+        encoded = user['password_hash'] if user else password_hash('unavailable-account')
+        if not password_check(body.password, encoded) or not user:
+            raise HTTPException(401, '账号或密码不正确')
+        token = secrets.token_urlsafe(40)
+        with db.tx() as c:
+            c.execute("INSERT INTO lite_sessions VALUES(%s,%s,now()+interval '8 hours')", (digest(token), body.username))
+        response.delete_cookie('jw_admin')
+        response.set_cookie('jw_member', token, httponly=True, secure=request.url.scheme == 'https', samesite='strict', max_age=28800)
+        return {'ok': True, 'role': 'member'}
+
+    @app.get('/api/lite/me')
+    def me(request: Request):
+        try:
+            admin(request)
+            from .admin_accounts import current_name
+            return {'role': 'admin', 'username': current_name(request), 'version': config.VERSION}
+        except HTTPException as error:
+            if error.status_code != 401:
+                raise
+        return {'role': 'member', 'username': member(request), 'version': config.VERSION}
+
+    @app.post('/api/lite/logout')
+    def logout(request: Request, response: Response):
+        with db.tx() as c:
+            c.execute('DELETE FROM lite_sessions WHERE token_hash=%s', (digest(request.cookies.get('jw_member', '')),))
+            c.execute('DELETE FROM sessions WHERE token_hash=%s', (digest(request.cookies.get('jw_admin', '')),))
+        response.delete_cookie('jw_admin')
+        response.delete_cookie('jw_member')
+        return {'ok': True}
+
+    @app.get('/api/lite/users', dependencies=[Depends(admin)])
+    def users():
+        with db.tx() as c:
+            return {'items': c.execute('SELECT username,enabled,created_at FROM lite_users ORDER BY username').fetchall()}
+
+    @app.put('/api/lite/users', dependencies=[Depends(admin)])
+    def save_user(body: User):
+        from .admin_accounts import credential
+        if credential(body.username):
+            raise HTTPException(409, '与管理员账号重名')
+        recovery = secrets.token_urlsafe(32)
+        with db.tx() as c:
+            c.execute('INSERT INTO lite_users(username,password_hash,enabled,recovery_hash) VALUES(%s,%s,%s,%s) ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash,enabled=excluded.enabled,recovery_hash=excluded.recovery_hash',
+                      (body.username, password_hash(body.password), body.enabled, digest(recovery)))
+            c.execute('DELETE FROM lite_sessions WHERE username=%s', (body.username,))
+        return {'ok': True, 'recovery_code': recovery, 'message': '恢复码仅显示本次，请交给账号本人保管'}
+
+    @app.post('/api/lite/recover')
+    def recover(body: Recover, request: Request):
+        rate('lite-recover:' + request.client.host, 5)
+        with db.tx() as c:
+            user = c.execute('SELECT * FROM lite_users WHERE username=%s FOR UPDATE', (body.username,)).fetchone()
+            if not user or not secrets.compare_digest(user['recovery_hash'], digest(body.recovery_code)):
+                raise HTTPException(400, '账号或恢复码不正确')
+            new_code = secrets.token_urlsafe(32)
+            c.execute('UPDATE lite_users SET password_hash=%s,recovery_hash=%s WHERE username=%s', (password_hash(body.new_password), digest(new_code), body.username))
+            c.execute('DELETE FROM lite_sessions WHERE username=%s', (body.username,))
+        return {'ok': True, 'recovery_code': new_code}
+
+    def requester(request):
+        info = me(request)
+        return info['username']
+
+    @app.post('/api/lite/requests')
+    def require(body: Require, request: Request):
+        return create_request(body, requester(request))
+
+    @app.get('/api/lite/requests')
+    def requests(request: Request, page: int = 1, q: str = ''):
+        info = me(request)
+        with db.tx() as c:
+            items = c.execute("SELECT r.require_key,r.requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
+                (info['role'] == 'admin', info['username'], '%' + q[:100] + '%', (max(1, min(10000, page)) - 1) * 30)).fetchall()
+        return {'items': items}
+
+    @app.post('/api/lite/requests/{key}/cancel')
+    def cancel(key: uuid.UUID, request: Request):
+        info = me(request)
+        with db.tx() as c:
+            row = c.execute('SELECT * FROM requests WHERE require_key=%s FOR UPDATE', (str(key),)).fetchone()
+            if not row or info['role'] != 'admin' and row['requester'] != info['username']:
+                raise HTTPException(404, '求片不存在')
+            c.execute("UPDATE requests SET status='cancelled',updated_at=now() WHERE require_key=%s", (str(key),))
+            if row['job_id']:
+                c.execute("UPDATE jobs SET cancel_requested=true WHERE id=%s AND policy->>'_request_origin'='true' AND NOT(policy ? '_subscription_id') AND state NOT IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM requests WHERE job_id=%s AND status IN ('accepted','downloading'))", (row['job_id'], row['job_id']))
+        return {'ok': True}
+
+    @app.get('/api/lite/status', dependencies=[Depends(admin)])
+    def status():
+        from .capacity import status as disk
+        return {'version': config.VERSION, 'worker_seen': db.setting('worker_seen', 0), 'disk': disk(),
+            'worker': 'single persistent serial lane', 'database': 'PostgreSQL',
+            'target_hardware_verified': False, 'source': 'https://github.com/czy-code-923/jianwei-media-lite'}
+
+    from . import lite_emby
+    lite_emby.install(app, admin)

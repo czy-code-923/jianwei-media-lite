@@ -1,0 +1,28 @@
+name: Lite isolation checks
+on:
+  push:
+    branches: [main, 'codex/**']
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: {POSTGRES_USER: jwtest, POSTGRES_PASSWORD: ci_disposable_only, POSTGRES_DB: jwtest}
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U jwtest -d jwtest" --health-interval 5s --health-retries 12
+    env:
+      JW_DATABASE_URL: postgresql://jwtest:ci_disposable_only@127.0.0.1:5432/jwtest
+      JW_TEST_MODE: disposable
+      JW_LITE_WORKER: '0'
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with: {python-version: '3.13'}
+      - run: pip install '.[test]'
+      - run: python -m pytest -q --junitxml=results.xml tests
+      - run: node --check orchestrator/static/lite.js
+      - run: python -m compileall -q orchestrator scripts && sh -n install.sh uninstall.sh

@@ -1,0 +1,105 @@
+name: jianwei-lite
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 3m, max-file: '2'}
+x-safe: &safe
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  pids_limit: 96
+  logging: *logging
+services:
+  database:
+    <<: *safe
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    image: ${POSTGRES_IMAGE:?Use a verified release manifest}
+    mem_limit: 160m
+    cpus: 0.35
+    environment: {POSTGRES_USER: jianwei, POSTGRES_DB: jianwei, POSTGRES_PASSWORD: '${POSTGRES_PASSWORD}'}
+    command: [postgres, -c, shared_buffers=24MB, -c, max_connections=24, -c, work_mem=1MB, -c, maintenance_work_mem=16MB, -c, max_wal_size=128MB, -c, min_wal_size=32MB]
+    volumes: [./runtime/postgres:/var/lib/postgresql/data]
+    healthcheck: {test: [CMD-SHELL, pg_isready -U jianwei -d jianwei], interval: 5s, timeout: 3s, retries: 30}
+  lite:
+    <<: *safe
+    image: ${JW_IMAGE:?Use a verified release manifest}
+    user: '10004:10004'
+    read_only: true
+    tmpfs: [/tmp:size=33554432,mode=1777]
+    mem_limit: 320m
+    cpus: 0.6
+    stop_grace_period: 100s
+    environment:
+      JW_DATABASE_URL: postgresql://jianwei:${POSTGRES_PASSWORD}@database:5432/jianwei
+      JW_DATA: /data
+      JW_DB_POOL_MAX: '6'
+      JW_ORIGINS: ${JW_ORIGINS:-http://127.0.0.1:13200,http://localhost:13200}
+      JW_BROWSER_TOKEN: ${JW_BROWSER_TOKEN}
+      TZ: Asia/Shanghai
+    ports: [127.0.0.1:13200:8080]
+    volumes: [./runtime/data:/data, /run/jianwei-lite:/run/jianwei-lite:ro]
+    depends_on: {database: {condition: service_healthy}}
+    healthcheck: {test: [CMD, python, -c, "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=3)"], interval: 10s, timeout: 5s, retries: 15}
+  emby:
+    <<: *safe
+    profiles: [emby]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    image: ${EMBY_IMAGE:-emby/embyserver:4.9.1.90}
+    mem_limit: 800m
+    cpus: 0.7
+    environment: {UID: '10004', GID: '10004', GIDLIST: '10004', TZ: Asia/Shanghai}
+    ports: [127.0.0.1:13296:8096]
+    volumes: [./runtime/emby:/config, ./runtime/data/library:/media/jianwei:ro]
+  openlist:
+    <<: *safe
+    profiles: [cloud]
+    image: ${OPENLIST_IMAGE:-openlistteam/openlist:v4.2.10}
+    user: '10004:10004'
+    mem_limit: 192m
+    cpus: 0.3
+    environment:
+      OPENLIST_ADMIN_PASSWORD: ${OPENLIST_ADMIN_PASSWORD}
+      TEMP_DIR: /opt/openlist-transfer
+      MIN_FREE_MEMORY: '-1'
+      MAX_BLOCK_LIMIT: '2'
+      MAX_CONCURRENCY: '1'
+      TASKS_UPLOAD_WORKERS: '1'
+      TASKS_COPY_WORKERS: '1'
+      GOMEMLIMIT: 96MiB
+      GOMAXPROCS: '1'
+    tmpfs: [/opt/openlist/data:size=33554432,uid=10004,gid=10004,mode=0700]
+    volumes: [./runtime/openlist-transfer:/opt/openlist-transfer]
+    ports: [127.0.0.1:13202:5244]
+  downloader:
+    <<: *safe
+    profiles: [pt]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    image: ${QBIT_IMAGE:-lscr.io/linuxserver/qbittorrent:5.1.4}
+    mem_limit: 192m
+    cpus: 0.35
+    pids_limit: 128
+    environment: {PUID: '10004', PGID: '10004', TZ: Asia/Shanghai, WEBUI_PORT: '8080'}
+    ports: [127.0.0.1:13201:8080]
+    volumes: [./runtime/qbittorrent:/config, ./runtime/data/downloads:/data/downloads]
+  collector:
+    <<: *safe
+    profiles: [dian]
+    image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.0}
+    user: '10004:10004'
+    mem_limit: 448m
+    cpus: 0.4
+    pids_limit: 192
+    init: true
+    read_only: true
+    environment: {JW_BROWSER_TOKEN: '${JW_BROWSER_TOKEN}', TZ: Asia/Shanghai}
+    tmpfs: [/tmp:size=100663296,mode=1777]
+    security_opt: [no-new-privileges:true, 'seccomp:./current/deploy/chromium-seccomp.json']
+    volumes: []
+  tls:
+    <<: *safe
+    profiles: [tls]
+    image: ${CADDY_IMAGE:-caddy:2.10.2-alpine}
+    cap_add: [NET_BIND_SERVICE]
+    mem_limit: 64m
+    cpus: 0.1
+    ports: ['80:80', '443:443']
+    volumes: [./runtime/Caddyfile:/etc/caddy/Caddyfile:ro, ./runtime/caddy:/data]
