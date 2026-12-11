@@ -16,7 +16,7 @@
 
 必需服务是 **Lite 应用 + 低配额 PostgreSQL**。应用内仅一个持久化串行工作器；API、队列和媒体解析入口共用进程。没有 Redis、商业用户服务或另一个调度器。选择保留 PostgreSQL 的事务与原租约模型，避免把数百项既有事务逻辑仓促改写为 SQLite；不声称 PostgreSQL 比 SQLite 实测更省。
 
-Emby 可使用本机可选组件或用户自行配置的现有独立服务。OpenList、qBittorrent、癫影浏览器采集器、Caddy TLS 都按功能选择。采集器服务只保留小型控制进程，Chromium 每次操作启动并在 finally 中关闭；没有浏览器池。
+Emby 可使用本机可选组件或用户自行配置的现有独立服务。OpenList、qBittorrent、癫影浏览器采集器、Caddy TLS 都按功能选择。OpenList复用已发布的4.2.10-jw.1依赖修订镜像，按固定SHA256加载，并随本版附完整后端/前端对应源码；其剩余上游告警边界见vendor-patches目录，不宣称零漏洞。采集器服务只保留小型控制进程，Chromium 每次操作启动并在 finally 中关闭；没有浏览器池。
 
 ## 一次安装
 

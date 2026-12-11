@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -22,6 +23,11 @@ def hashfile(path):
 def checksums(folder=DIST):
     (folder/'SHA256SUMS').write_text(''.join(hashfile(p)+'  '+p.name+'\n' for p in sorted(folder.iterdir()) if p.is_file() and p.name!='SHA256SUMS'))
 
+def download_verified(url,path,expected):
+    with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'jianwei-lite-source'}),timeout=90) as response,path.open('wb') as output:
+        while part:=response.read(1048576):output.write(part)
+    if hashfile(path)!=expected:raise ValueError('pinned component checksum mismatch')
+
 def main():
     DIST.mkdir(exist_ok=True)
     version=(ROOT/'VERSION').read_text().strip()
@@ -33,11 +39,20 @@ def main():
     manifest['python_base']=base
     for name,dockerfile in [('lite','Dockerfile'),('collector','Dockerfile.collector')]:
         run(['docker','build','--build-arg','PYTHON_IMAGE='+base,'-f',dockerfile,'-t','jianwei-lite-'+name+':'+version,'.'])
+    component='https://github.com/czy-code-923/jianwei-media-orchestrator/releases/download/openlist-v4.2.10-jw.1/'
+    patched='sha256:4049bb784d9bbb33837850626e5354cc971e2ef804fbfe977d5b006205157ba0'
+    with tempfile.TemporaryDirectory() as temporary:
+        image=Path(temporary)/'openlist-image.tar.gz'
+        download_verified(component+'openlist-4.2.10-jw.1-image.tar.gz',image,'c23224d1d304681d170be0fd6a364cd401d2e575f1990110df1fb81e042ce62b')
+        run(['docker','load','-i',str(image)])
+    source_name='OpenList-4.2.10-jw.1-complete-source.tar.gz'
+    download_verified(component+'openlist-4.2.10-jw.1-source.tar.gz',DIST/source_name,'87f7853425f793cadd1aac14a1d2dc5d2e74212e3c8c04f77314ddb8a06b94ec')
+    manifest['openlist_component']={'version':'4.2.10-jw.1','source':source_name,'provenance':component+'provenance.json'}
     refs={'lite':'jianwei-lite-lite:'+version,'database':'postgres:17-alpine',
-          'emby':'emby/embyserver:4.10.3.0','openlist':'openlistteam/openlist:v4.2.10',
+          'emby':'emby/embyserver:4.10.3.0','openlist':patched,
           'downloader':'lscr.io/linuxserver/qbittorrent:5.1.4','collector':'jianwei-lite-collector:'+version,'tls':'caddy:2.10.2-alpine'}
     for name,ref in refs.items():
-        if name not in ('lite','collector'):run(['docker','pull',ref])
+        if name not in ('lite','collector','openlist'):run(['docker','pull',ref])
         info=json.loads(run(['docker','image','inspect',ref],capture_output=True,text=True).stdout)[0]
         archive='image-'+name+'-'+version+'.tar.gz'
         with gzip.open(DIST/archive,'wb',compresslevel=1) as output:
@@ -59,7 +74,6 @@ def main():
     # Corresponding upstream sources for optional redistributed GPL/AGPL images.
     manifest['upstream_sources']={}
     for name,url in {
-        'OpenList-v4.2.10-source.tar.gz':'https://api.github.com/repos/OpenListTeam/OpenList/tarball/v4.2.10',
         'qBittorrent-release-5.1.4-source.tar.gz':'https://api.github.com/repos/qbittorrent/qBittorrent/tarball/release-5.1.4',
         'Caddy-v2.10.2-source.tar.gz':'https://api.github.com/repos/caddyserver/caddy/tarball/v2.10.2',
     }.items():
