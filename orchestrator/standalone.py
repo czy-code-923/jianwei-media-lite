@@ -194,11 +194,12 @@ def install(app, admin):
         return create_request(body, requester(request))
 
     @app.get('/api/lite/requests')
-    def requests(request: Request, page: int = 1, q: str = ''):
+    def requests(request: Request, page: int = 1, q: str = '', status: str = ''):
         info = me(request)
+        if status not in ('','accepted','downloading','completed','failed','cancelled'):raise HTTPException(400,'未知求片状态')
         with db.tx() as c:
-            items = c.execute("SELECT r.require_key,r.requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
-                (info['role'] == 'admin', info['username'], '%' + q[:100] + '%', (max(1, min(10000, page)) - 1) * 30)).fetchall()
+            items = c.execute("SELECT r.require_key,r.requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s) ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
+                (info['role'] == 'admin', info['username'], '%' + q[:100] + '%', status,status,(max(1, min(10000, page)) - 1) * 30)).fetchall()
         return {'items': items}
 
     @app.get('/api/lite/metadata-search')
