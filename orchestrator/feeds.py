@@ -393,6 +393,8 @@ def transfer_entry(entry):
             def intent():
                 with db.tx() as c:c.execute("UPDATE feed_entries SET state='transferring',transfer_started_at=now() WHERE id=%s",(entry['id'],))
             if mounted:
+                from .lite_storage import reserve_transfer
+                reserve_transfer('feed:'+str(entry['id']),entry['size'])
                 source=next((x for x in db.connectors('openlist') if str(x['id'])==secret['source_account']),None)
                 if not source:raise UpstreamError('来源挂载尚未启用',retry_after=3600)
                 # fs/copy 需要同一 OpenList 实例和凭据，拒绝跨服务隐式授权。
@@ -409,6 +411,7 @@ def transfer_entry(entry):
                 provider.receive({k:secret[k] for k in ('share_code','receive_code')},secret['fid'],cid,before_send=intent)
         return True
     if int(info.get('size',-1))!=entry['size']:raise UpstreamError('分享转存后大小不一致，未触发刮削入库',permanent=True)
+    with db.tx() as c:c.execute('DELETE FROM lite_disk_reservations WHERE key=%s',('feed:'+str(entry['id']),))
     identity=entry['identity']
     job=None
     if identity.get('media_id') and cfg.get('auto_import'):

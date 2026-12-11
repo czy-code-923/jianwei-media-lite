@@ -97,7 +97,9 @@ def enqueue(source_id,target_id,retention_days=0,dynamic=False,purpose='manual')
 
 def update(task,state,context,wait=3):
     if wait==3 and context.get('method') in ('cloud115','share115'):wait=0
-    with db.tx() as c:c.execute("UPDATE replica_tasks SET state=%s,context=%s,error='',updated_at=now(),next_run=now()+%s*interval '1 second' WHERE id=%s",(state,Jsonb(context),wait,task['id']))
+    with db.tx() as c:
+        c.execute("UPDATE replica_tasks SET state=%s,context=%s,error='',updated_at=now(),next_run=now()+%s*interval '1 second' WHERE id=%s",(state,Jsonb(context),wait,task['id']))
+        if state=='completed':c.execute('DELETE FROM lite_disk_reservations WHERE key=%s',('replica:'+str(task['id']),))
 
 @contextmanager
 def download_slot(row):
@@ -175,6 +177,9 @@ def step(task):
         from . import cloud_mirrors
         cloud_mirrors.step(task,source,source_account,target_account);return
     path=config.ROOT/'staging'/'replicas'/str(task['id'])/'payload.part'
+    from .lite_storage import reserve_transfer
+    occupied=path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+    reserve_transfer('replica:'+str(task['id']),source['size'],occupied)
     target=OpenList(target_account)
     from .mirror_directories import folder as owned_folder
     folder=owned_folder(task,target_account)

@@ -173,3 +173,28 @@ def test_local_media_requires_explicit_opt_in_and_shares_bounded_relay(household
     db.save_setting('stream_proxy',{'local_enabled':True,'max_transfers':1,'limit_kib':1024})
     assert household.get(path).content==b'test'
     with db.tx() as c:assert c.execute('SELECT count(*) AS n FROM proxy_transfers').fetchone()['n']==0
+
+
+def test_copy_and_torrent_share_real_disk_admission(household,monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator import capacity,lite_storage
+    from orchestrator.adapters import Deferred
+    monkeypatch.setattr(capacity,'status',lambda:{'usable':20*1024**3})
+    lite_storage.reserve_transfer('copy-one',4*1024**3)
+    # Idempotent continuation does not reserve twice.
+    lite_storage.reserve_transfer('copy-one',4*1024**3)
+    with pytest.raises(Deferred):lite_storage.reserve_transfer('copy-two',4*1024**3)
+    job=workflow.create_job('torrent',{'source':'tmdb','media_id':321,'media_type':'movie'}, {'mode':'upload_then_delete'})
+    with pytest.raises(Deferred):capacity.admit(job,4*1024**3)
+
+
+def test_metadata_budget_pauses_growth_without_deleting_existing_files(household,tmp_path):
+    from orchestrator import media,lite_storage
+    db.save_setting('lite_storage',{'metadata_budget_mib':64})
+    folder=config.ROOT/'metadata';folder.mkdir(exist_ok=True)
+    existing=folder/'existing.dat'
+    with existing.open('wb') as f:f.truncate(65*1024**2)
+    lite_storage._usage['at']=0
+    from orchestrator.adapters import Deferred
+    with pytest.raises(Deferred):media.atomic_write(folder/'new.json',b'{}')
+    assert existing.exists() and not (folder/'new.json').exists()

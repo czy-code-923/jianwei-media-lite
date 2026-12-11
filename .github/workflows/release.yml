@@ -5,7 +5,10 @@ on:
   workflow_dispatch:
 permissions: {contents: read}
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
   build:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions: {contents: write}

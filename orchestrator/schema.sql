@@ -1,4 +1,5 @@
 CREATE TABLE IF NOT EXISTS schema_version(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS lite_disk_reservations(key text PRIMARY KEY,bytes bigint NOT NULL CHECK(bytes>=0),expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS administrators(username text PRIMARY KEY,password_hash text NOT NULL,totp text NOT NULL DEFAULT '',enabled boolean NOT NULL DEFAULT true,created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS connectors(

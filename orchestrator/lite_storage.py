@@ -42,4 +42,21 @@ def maintain():
         c.execute('DELETE FROM lite_sessions WHERE expires_at<now()')
         c.execute("DELETE FROM audit WHERE created_at<now()-interval '30 days'")
         c.execute("DELETE FROM outbox WHERE sent_at<now()-interval '7 days'")
+        c.execute('DELETE FROM lite_disk_reservations WHERE expires_at<now()')
     return True
+
+
+def reserve_transfer(key,expected,occupied=0):
+    from .capacity import status,usage
+    from .adapters import Deferred
+    limit=float((config.DEFAULT_POLICY|db.setting('policy',{})).get('local_max_file_gb',4))*1024**3
+    if expected<=0 or expected>limit:raise Deferred('服务器复制超过本地单文件预算；请使用云端转存或调整预算',retry_after=600)
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(67922119)')
+        reserved=c.execute('SELECT coalesce(sum(bytes),0) AS n FROM lite_disk_reservations WHERE key<>%s AND expires_at>now()',(key,)).fetchone()['n']
+        for job in c.execute("SELECT j.id,r.bytes FROM disk_reservations r JOIN jobs j ON j.id=r.job_id WHERE j.state IN ('downloading','uploading','verifying','importing')").fetchall():
+            used=sum(usage(config.ROOT/name/str(job['id'])) for name in ('downloads','staging'))
+            reserved+=max(0,job['bytes']-used)
+        cost=max(0,int(expected)*3-int(occupied))
+        if cost+reserved>status()['usable']:raise Deferred('服务器复制需要源文件、暂存及磁盘保底空间，请等待或改用云端转存',retry_after=600)
+        c.execute("INSERT INTO lite_disk_reservations VALUES(%s,%s,now()+interval '2 hours') ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes,expires_at=excluded.expires_at",(key,cost))

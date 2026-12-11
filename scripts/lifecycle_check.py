@@ -146,8 +146,9 @@ asyncio.run(main())
             raise RuntimeError('UI workflow failed; see UI_CHECK_FAILED diagnostics') from None
         assert 'UI_RESPONSIVE_AND_REQUEST_FLOW_OK' in result.stdout
         for width in (360,768,1440):
-            cid=manager.compose('ps','-q','collector',capture_output=True,text=True).stdout.strip()
-            run(['docker','cp',cid+':/tmp/lite-requests-'+str(width)+'.png',str(ASSETS/('lite-requests-'+str(width)+'.png'))])
+            # Docker cp does not expose tmpfs contents on every daemon.
+            raw=manager.compose('exec','-T','collector','python','-c',"import sys;from pathlib import Path;sys.stdout.buffer.write(Path('/tmp/lite-requests-"+str(width)+".png').read_bytes())",capture_output=True).stdout
+            (ASSETS/('lite-requests-'+str(width)+'.png')).write_bytes(raw)
         REPORT['checks']['responsive_ui_and_request_journey']=True
         # Database and worker process restart with durable request state.
         manager.compose('restart','database','lite')

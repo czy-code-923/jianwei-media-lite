@@ -22,7 +22,7 @@ def status():
 def admit(job,expected):
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922119)')
-        disk=status();reserved=0
+        disk=status();reserved=c.execute('SELECT coalesce(sum(bytes),0) AS n FROM lite_disk_reservations WHERE expires_at>now()').fetchone()['n']
         rows=c.execute("SELECT j.id,j.policy,r.bytes FROM jobs j JOIN disk_reservations r ON r.job_id=j.id WHERE j.id<>%s AND j.state IN ('downloading','uploading','verifying','importing')",(job['id'],)).fetchall()
         for row in rows:
             used=sum(usage(config.ROOT/name/str(row['id'])) for name in ('downloads','staging'))
