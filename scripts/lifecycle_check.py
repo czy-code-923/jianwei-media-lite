@@ -31,8 +31,15 @@ def api(path,body=None,cookie='',method=None):
         data=json.dumps(body).encode() if body is not None else None,
         method=method or ('POST' if body is not None else 'GET'),
         headers={'Content-Type':'application/json','X-JW-Intent':'admin','Cookie':cookie})
-    with urllib.request.urlopen(req,timeout=30) as response:
-        return json.load(response),response.headers
+    try:
+        with urllib.request.urlopen(req,timeout=30) as response:
+            return json.load(response),response.headers
+    except urllib.error.HTTPError as error:
+        try:
+            detail=json.load(error).get('detail','')
+            if isinstance(detail,str):print('API_FAILURE',path,error.code,detail[:250])
+        except Exception:pass
+        raise
 
 
 def sample(stop):
@@ -106,6 +113,9 @@ def main():
         manager.health('0.1.0')
         monitor.start()
         REPORT['checks']['install']=True
+        time.sleep(8)
+        raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
+        REPORT['idle_snapshot']=[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]
         password=(manager.runtime/'data/initial-admin.txt').read_text().strip()
         _,headers=api('lite/login',{'username':'admin','password':password})
         cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_admin='))
