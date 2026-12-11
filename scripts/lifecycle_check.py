@@ -220,6 +220,19 @@ else:raise RuntimeError('disk guard failed')
 """
         assert 'DISK_BACKPRESSURE_OK' in manager.compose('exec','-T','lite','python','-c',check,capture_output=True,text=True).stdout
         REPORT['checks']['disk_preflight_30g']=True
+        frame="""import subprocess
+from pathlib import Path
+from orchestrator.artwork import _first_frame
+p=Path('/data/staging/isolated-frame.mp4');out=p.with_suffix('.jpg')
+try:
+ subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=320x240:r=1','-frames:v','2','-threads','1','-c:v','mpeg4',str(p)],check=True,timeout=20)
+ assert _first_frame({'path':str(p)},out) and out.stat().st_size>100
+ print('BOUNDED_FRAME_FIXTURE_OK')
+finally:
+ p.unlink(missing_ok=True);out.unlink(missing_ok=True)
+"""
+        assert 'BOUNDED_FRAME_FIXTURE_OK' in manager.compose('exec','-T','lite','python','-c',frame,capture_output=True,text=True).stdout
+        REPORT['checks']['bounded_local_frame_fixture']=True
         manager.backup()
         assert not (manager.runtime/'backups/latest.jwbackup').read_bytes().startswith(b'\x1f\x8b')
         manager.restore(manager.runtime/'backups/latest.jwbackup')

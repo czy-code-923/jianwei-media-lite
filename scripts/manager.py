@@ -334,7 +334,7 @@ WantedBy=multi-user.target
                 plain = Path(temp) / 'snapshot.tar.gz'
                 with tarfile.open(plain, 'w:gz') as tar:
                     tar.add(dump, arcname='database.dump')
-                    for name in ('data', 'emby', 'qbittorrent', 'caddy', 'Caddyfile', 'domain.json', 'instance.env', 'version.json', 'image-resolution.json'):
+                    for name in ('data', 'emby', 'qbittorrent', 'caddy', 'Caddyfile', 'domain.json', 'instance.env', 'version.json', 'image-resolution.json', 'downloader-password.txt'):
                         p = self.runtime / name
                         if not p.exists():
                             continue
@@ -393,7 +393,7 @@ WantedBy=multi-user.target
                     shutil.copytree(temp / name, self.runtime / name, dirs_exist_ok=True)
                     for p in (self.runtime/name).rglob('*'):
                         if not p.is_symlink():os.chown(p,10004,10004)
-            for name in ('Caddyfile','domain.json','image-resolution.json'):
+            for name in ('Caddyfile','domain.json','image-resolution.json','downloader-password.txt'):
                 if (temp/name).exists():write(self.runtime/name,(temp/name).read_text(),0o644 if name=='Caddyfile' else 0o600)
             if (temp / 'version.json').exists():
                 write(self.runtime / 'version.json', (temp / 'version.json').read_text())
