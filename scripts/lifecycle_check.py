@@ -247,6 +247,7 @@ else:raise RuntimeError('disk guard failed')
         checksums()
         try:manager.compose('logs','--tail','30')
         except Exception:pass
+        subprocess.run(['journalctl','-u','jianwei-lite-control.service','--no-pager','-n','25'])
         try:manager.compose('down','--remove-orphans')
         except Exception:pass
         for service in ('jianwei-lite.service','jianwei-lite-control.service'):

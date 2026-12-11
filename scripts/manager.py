@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import shutil
 import socketserver
 import ssl
@@ -268,6 +269,14 @@ WantedBy=multi-user.target
         run(['systemctl', 'daemon-reload'])
         run(['systemctl', 'enable', 'jianwei-lite.service', 'jianwei-lite-control.service'])
         run(['systemctl', 'restart', 'jianwei-lite-control.service'])
+        for _ in range(30):
+            try:
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
+                    probe.settimeout(1)
+                    probe.connect(str(socketdir/'control.sock'))
+                return
+            except OSError:time.sleep(.2)
+        raise RuntimeError('本机控制服务未就绪，请查看journalctl -u jianwei-lite-control.service')
 
     def backup(self):
         dest = self.runtime / 'backups'
