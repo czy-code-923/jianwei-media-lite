@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import urllib.parse
 import uuid
 from manager import Manager, run
 from build_release import checksums, hashfile
@@ -141,7 +142,14 @@ def main():
         assert drivers['code']==200 and len(drivers['data'])>=94
         REPORT['checks']['openlist_login_and_driver_catalog']=len(drivers['data'])
         with urllib.request.urlopen('http://127.0.0.1:13201',timeout=20) as response:assert response.status==200
-        REPORT['checks']['downloader_webui_boot']=True
+        qbitbase='http://127.0.0.1:13201'
+        login=urllib.request.Request(qbitbase+'/api/v2/auth/login',data=urllib.parse.urlencode({'username':'admin','password':(manager.runtime/'downloader-password.txt').read_text().strip()}).encode(),headers={'Referer':qbitbase})
+        with urllib.request.urlopen(login,timeout=10) as response:
+            assert response.read()==b'Ok.'
+            qcookie=response.headers['Set-Cookie'].split(';')[0]
+        with urllib.request.urlopen(urllib.request.Request(qbitbase+'/api/v2/app/version',headers={'Cookie':qcookie,'Referer':qbitbase}),timeout=10) as response:
+            assert response.read().decode().startswith('v5.1.4')
+        REPORT['checks']['downloader_webui_and_authenticated_api']=True
         # Real Emby binary health, not a vendor mock.
         for _ in range(45):
             try:
@@ -255,7 +263,9 @@ else:raise RuntimeError('disk guard failed')
         if monitor.is_alive():monitor.join(10)
         (ASSETS/'verification.json').write_text(json.dumps(REPORT,ensure_ascii=False,indent=2))
         checksums()
-        try:manager.compose('logs','--tail','30')
+        try:
+            logs=manager.compose('logs','--tail','30',capture_output=True,text=True).stdout
+            print('\n'.join(line for line in logs.splitlines() if 'password' not in line.lower()))
         except Exception:pass
         subprocess.run(['journalctl','-u','jianwei-lite-control.service','--no-pager','-n','25'])
         try:manager.compose('down','--remove-orphans')

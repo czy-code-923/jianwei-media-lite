@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline release manager. Operates only its own root and Docker Compose project."""
 import argparse
+import base64
 import contextlib
 import datetime
 import fcntl
@@ -163,6 +164,24 @@ class Manager:
             return 'jianwei-lite-collector'
         return 'unconfined'  # No AppArmor LSM exists on this host; seccomp and Chromium sandbox stay enabled.
 
+    def prepare_downloader(self):
+        config=self.runtime/'qbittorrent/qBittorrent/qBittorrent.conf'
+        if config.exists():return
+        password=secrets.token_urlsafe(32)
+        salt=secrets.token_bytes(16)
+        digest=hashlib.pbkdf2_hmac('sha512',password.encode(),salt,100000,64)
+        encoded=base64.b64encode(salt).decode()+':'+base64.b64encode(digest).decode()
+        # qBittorrent 5.1.4's native PBKDF2/QSettings format. Keep CSRF,
+        # host checks and localhost authentication enabled.
+        write(config,'[Preferences]\n'+r'WebUI\Password_PBKDF2="@ByteArray('+encoded+')"\n'+
+              '\n'.join([r'WebUI\Username=admin',r'WebUI\Port=13201',
+              r'WebUI\HostHeaderValidation=true',r'WebUI\ServerDomains=localhost;127.0.0.1;downloader',
+              r'WebUI\CSRFProtection=true',r'WebUI\LocalHostAuth=true',
+              r'WebUI\UseUPnP=false',r'Downloads\SavePath=/data/downloads'])+'\n')
+        os.chown(config.parent,10004,10004)
+        os.chown(config,10004,10004)
+        write(self.runtime/'downloader-password.txt',password+'\n')
+
     def install(self, assets, profiles='emby', upgrade=False, systemd=True):
         assets = Path(assets).resolve()
         manifest = verify_assets(assets)
@@ -210,6 +229,7 @@ class Manager:
             p = self.runtime / name
             p.mkdir(parents=True, exist_ok=True)
             os.chown(p, 10004, 10004)
+        if 'pt' in profiles:self.prepare_downloader()
         values = oldenv or {'POSTGRES_PASSWORD': secrets.token_hex(32), 'OPENLIST_ADMIN_PASSWORD': secrets.token_urlsafe(36),
             'JW_BROWSER_TOKEN': secrets.token_urlsafe(40), 'COMPOSE_PROFILES': ','.join(profiles),
             'JW_CLOUD_ENABLED': '1' if 'cloud' in profiles else '0',
@@ -414,6 +434,7 @@ WantedBy=multi-user.target
         values['COMPOSE_PROFILES']=','.join(sorted(profiles|(old&{'tls'})))
         values['JW_CLOUD_ENABLED']='1' if 'cloud' in profiles else '0'
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(self.root/'current')
+        if 'pt' in profiles:self.prepare_downloader()
         self.save_env(values)
         self.compose('up','-d')
         self.health()
