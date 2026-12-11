@@ -192,7 +192,7 @@ def install(app, admin):
     def requests(request: Request, page: int = 1, q: str = ''):
         info = me(request)
         with db.tx() as c:
-            items = c.execute("SELECT r.require_key,r.requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
+            items = c.execute("SELECT r.require_key,r.requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
                 (info['role'] == 'admin', info['username'], '%' + q[:100] + '%', (max(1, min(10000, page)) - 1) * 30)).fetchall()
         return {'items': items}
 
@@ -215,6 +215,16 @@ def install(app, admin):
             if row['job_id']:
                 c.execute("UPDATE jobs SET cancel_requested=true WHERE id=%s AND policy->>'_request_origin'='true' AND NOT(policy ? '_subscription_id') AND state NOT IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM requests WHERE job_id=%s AND status IN ('accepted','downloading'))", (row['job_id'], row['job_id']))
         return {'ok': True}
+
+    @app.post('/api/lite/requests/{key}/archive')
+    def archive(key:uuid.UUID,request:Request):
+        info=me(request)
+        with db.tx() as c:
+            row=c.execute('SELECT * FROM requests WHERE require_key=%s FOR UPDATE',(str(key),)).fetchone()
+            if not row or info['role']!='admin' and row['requester']!=info['username']:raise HTTPException(404,'求片不存在')
+            if row['status'] not in ('completed','failed','cancelled'):raise HTTPException(409,'只能归档已结束求片')
+            c.execute('UPDATE requests SET archived_at=now() WHERE require_key=%s',(str(key),))
+        return {'ok':True}
 
     @app.get('/api/lite/status', dependencies=[Depends(admin)])
     def status():

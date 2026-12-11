@@ -1,4 +1,5 @@
 Jianwei Media Lite
+The inherited collector AppArmor profile is renamed to jianwei-lite-collector; upstream service profiles are not overwritten.
 Copyright (C) 2026 czy-code-923 contributors
 License: GNU AGPL version 3 or later.
 Derived from Jianwei Media Orchestrator v0.17.52

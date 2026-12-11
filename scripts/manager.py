@@ -136,6 +136,14 @@ class Manager:
         link.symlink_to(path)
         os.replace(link, self.root / 'current')
 
+    def browser_profile(self,path):
+        enabled=Path('/sys/module/apparmor/parameters/enabled')
+        if enabled.exists() and enabled.read_text().strip().lower()=='y':
+            if not shutil.which('apparmor_parser'):raise ValueError('AppArmor已启用，请先安装apparmor管理工具；不会关闭浏览器沙箱')
+            run(['apparmor_parser','-r',path/'deploy/chromium.apparmor'])
+            return 'jianwei-lite-collector'
+        return 'unconfined'  # No AppArmor LSM exists on this host; seccomp and Chromium sandbox stay enabled.
+
     def install(self, assets, profiles='emby', upgrade=False, systemd=True):
         assets = Path(assets).resolve()
         manifest = verify_assets(assets)
@@ -184,6 +192,7 @@ class Manager:
             'JW_BROWSER_TOKEN': secrets.token_urlsafe(40), 'COMPOSE_PROFILES': ','.join(profiles),
             'JW_CLOUD_ENABLED': '1' if 'cloud' in profiles else '0',
             'JW_ORIGINS': 'http://127.0.0.1:13200,http://localhost:13200'}
+        if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(target)
         self.save_env(values | loaded)
         self.activate(target)
         try:
@@ -357,6 +366,7 @@ WantedBy=multi-user.target
             self.compose('--profile',name,'stop',mapping[name][0])
         values['COMPOSE_PROFILES']=','.join(sorted(profiles|(old&{'tls'})))
         values['JW_CLOUD_ENABLED']='1' if 'cloud' in profiles else '0'
+        if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(self.root/'current')
         self.save_env(values)
         self.compose('up','-d')
         self.health()
