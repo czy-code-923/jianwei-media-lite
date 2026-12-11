@@ -242,14 +242,27 @@ finally:
         manager.install(good,'emby,cloud,pt,dian',upgrade=True,systemd=False)
         assert api('lite/me',cookie=member)[0]['version']=='0.1.1'
         REPORT['checks']['successful_upgrade']=True
-        bad=variant('0.1.2',True)
+        run([sys.executable,str(SOURCE/'scripts/manager.py'),'rollback','--root',str(ROOT)])
+        manager.health('0.1.0')
+        assert len(api('lite/requests',cookie=member)[0]['items'])==1
+        REPORT['checks']['manual_rollback_restores_code_and_db']=True
+        good=variant('0.1.3')
+        manager.install(good,'emby,cloud,pt,dian',upgrade=True,systemd=False)
+        manager.health('0.1.3')
+        bad=variant('0.1.4',True)
         try:manager.install(bad,'emby,cloud,pt,dian',upgrade=True,systemd=False)
         except RuntimeError:pass
         else:raise AssertionError('broken version accepted')
-        manager.health('0.1.1')
+        manager.health('0.1.3')
         marker=manager.compose('exec','-T','lite','python','-c',"from orchestrator import db;assert not db.setting('failed_upgrade_marker');print('RESTORED')",capture_output=True,text=True).stdout
         assert 'RESTORED' in marker
         REPORT['checks']['failed_upgrade_restores_code_and_db']=True
+        current=(ROOT/'current').resolve()
+        refused=subprocess.run([sys.executable,str(SOURCE/'scripts/manager.py'),'rollback','--root',str(ROOT)],capture_output=True,text=True)
+        assert refused.returncode!=0 and '备份版本与目标代码不一致' in refused.stderr
+        assert (ROOT/'current').resolve()==current
+        manager.health('0.1.3')
+        REPORT['checks']['incompatible_rollback_preserves_running_instance']=True
         # Install/uninstall must leave an unrelated container running.
         unrelated='jianwei-lite-unrelated-ci'
         run(['docker','run','-d','--name',unrelated,'--entrypoint','/bin/sleep',manager.env()['POSTGRES_IMAGE'],'600'],stdout=subprocess.DEVNULL)
@@ -258,7 +271,7 @@ finally:
         run(['docker','rm','-f',unrelated],stdout=subprocess.DEVNULL)
         assert (manager.runtime/'data/master.key').exists()
         manager.install(good,'emby,cloud,pt,dian',systemd=False)
-        manager.health('0.1.1')
+        manager.health('0.1.3')
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['uninstall_keep_data_and_reinstall']=True
         REPORT['data_disk_bytes']=shutil.disk_usage(ROOT)._asdict()
