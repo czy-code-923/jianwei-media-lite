@@ -57,7 +57,7 @@ def variant(version,broken=False):
             member.size=len(data)
             new.addfile(member,io.BytesIO(data))
     dockerfile=dest/'Dockerfile.candidate'
-    content='FROM '+original['images']['lite']['id']+'\nUSER root\n'
+    content='FROM '+original['images']['lite']['ref']+'\nUSER root\n'
     content+=f'''RUN sed -i "s/VERSION = '{original['version']}'/VERSION = '{version}'/" /app/orchestrator/config.py
 USER 10004:10004
 '''
@@ -72,7 +72,7 @@ USER 10004:10004
         proc=subprocess.Popen(['docker','save',tag],stdout=subprocess.PIPE)
         shutil.copyfileobj(proc.stdout,f)
         assert proc.wait()==0
-    manifest['images']['lite'].update(id=image['Id'],archive=archive)
+    manifest['images']['lite'].update(id=image['Id'],archive=archive,ref=tag)
     for key,value in original['images'].items():
         if key!='lite':os.link(ASSETS/value['archive'],dest/value['archive'])
     (dest/'release.json').write_text(json.dumps(manifest))

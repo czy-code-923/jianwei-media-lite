@@ -32,7 +32,7 @@ sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads 
 
 已安装后切换可选组件可用 `manager.py components --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud`；只加载当前版本选中的镜像并停止取消选择的本项目组件。
 
-只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选组件离线镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256 和载入后的镜像 ID。正式安装不需要在线 pip、npm 或 apt。
+只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选组件离线镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256，再将已核验归档导入后的本地不可变镜像 ID 写入实例配置。Docker旧镜像库与containerd镜像库可能显示不同ID，来源ID与本地ID的映射保存到runtime/image-resolution.json；不会退回在线拉取。正式安装不需要在线 pip、npm 或 apt。
 
 默认总控为 `http://127.0.0.1:13200`。首次随机管理员密码在 `/opt/jianwei-lite/runtime/data/initial-admin.txt`（0600）；用户名 `admin`。通过 SSH 端口转发访问并立即更改密码。没有通用默认口令。
 

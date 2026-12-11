@@ -70,6 +70,22 @@ def backup_mac(path, key, limit=None):
     return mac.digest()
 
 
+def load_verified_image(archive):
+    """Call only after the entire archive's SHA256 is verified.
+
+    Docker's legacy and containerd stores may expose different immutable IDs
+    for the same imported archive. Resolve the tag emitted by docker load,
+    then deploy its immutable local ID; never pull an unverified fallback.
+    """
+    result=run(['docker','load','-i',archive],capture_output=True,text=True)
+    refs=re.findall(r'^Loaded image(?: ID)?:\s*(\S+)\s*$',result.stdout,re.M)
+    refs=list(dict.fromkeys(refs))
+    if len(refs)!=1 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:@-]{1,250}',refs[0]):raise ValueError('离线镜像必须包含且只包含一个可识别镜像')
+    actual=run(['docker','image','inspect',refs[0],'--format','{{.Id}}'],capture_output=True,text=True).stdout.strip()
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}',actual):raise ValueError('导入镜像没有不可变本地身份')
+    return actual,refs[0]
+
+
 def verify_assets(assets):
     manifest = json.loads((assets / 'release.json').read_text())
     if manifest.get('repository') != REPO or not re.fullmatch(r'\d+\.\d+\.\d+', manifest.get('version', '')):
@@ -164,18 +180,21 @@ class Manager:
         if (assets / manifest['images']['tls']['archive']).exists():
             required.add('tls')
         loaded = {}
+        resolved={}
+        previous_resolution=json.loads((self.runtime/'image-resolution.json').read_text()) if (self.runtime/'image-resolution.json').exists() else {}
         for name in sorted(required):
             image = manifest['images'][name]
-            run(['docker', 'load', '-i', assets / image['archive']], stdout=subprocess.DEVNULL)
-            actual = run(['docker', 'image', 'inspect', image['id'], '--format', '{{.Id}}'], capture_output=True, text=True).stdout.strip()
-            if actual != image['id']:
-                raise ValueError('导入镜像身份与清单不符')
+            actual,ref=load_verified_image(assets/image['archive'])
             loaded[envkeys[name]] = actual
+            resolved[name]={'source_id':image['id'],'local_id':actual,'ref':ref}
         previous = (self.root / 'current').resolve() if (self.root / 'current').exists() else None
         oldenv = self.env() if self.envfile.exists() else None
         if previous and not upgrade:
-            if previous.name != manifest['version'] or (oldenv or {}).get('JW_IMAGE') != loaded['JW_IMAGE']:
+            matches=(oldenv or {}).get('JW_IMAGE')==loaded['JW_IMAGE'] or previous_resolution.get('lite',{}).get('source_id')==manifest['images']['lite']['id']
+            if previous.name != manifest['version'] or not matches:
                 raise ValueError('已有不同版本实例，请使用 upgrade')
+            self.save_env(oldenv|loaded)
+            write(self.runtime/'image-resolution.json',json.dumps(resolved))
             self.compose('up','-d')
             self.health(manifest['version'])
             if systemd:self.services()
@@ -196,6 +215,7 @@ class Manager:
             'JW_ORIGINS': 'http://127.0.0.1:13200,http://localhost:13200'}
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(target)
         self.save_env(values | loaded)
+        write(self.runtime/'image-resolution.json',json.dumps(resolved))
         self.activate(target)
         try:
             self.compose('up', '-d', '--remove-orphans')
@@ -377,8 +397,8 @@ WantedBy=multi-user.target
         old=set(filter(None,values.get('COMPOSE_PROFILES','').split(',')))
         for name in profiles:
             service,key=mapping[name];image=manifest['images'][service]
-            run(['docker','load','-i',Path(assets)/image['archive']],stdout=subprocess.DEVNULL)
-            values[key]=image['id']
+            actual,ref=load_verified_image(Path(assets)/image['archive'])
+            values[key]=actual
         for name in old-profiles-{'tls'}:
             self.compose('--profile',name,'stop',mapping[name][0])
         values['COMPOSE_PROFILES']=','.join(sorted(profiles|(old&{'tls'})))

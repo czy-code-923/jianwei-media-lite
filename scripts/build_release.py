@@ -40,7 +40,7 @@ def main():
     for name,dockerfile in [('lite','Dockerfile'),('collector','Dockerfile.collector')]:
         run(['docker','build','--build-arg','PYTHON_IMAGE='+base,'-f',dockerfile,'-t','jianwei-lite-'+name+':'+version,'.'])
     component='https://github.com/czy-code-923/jianwei-media-orchestrator/releases/download/openlist-v4.2.10-jw.1/'
-    patched='sha256:4049bb784d9bbb33837850626e5354cc971e2ef804fbfe977d5b006205157ba0'
+    patched='jianwei-openlist:4.2.10-jw.1'
     with tempfile.TemporaryDirectory() as temporary:
         image=Path(temporary)/'openlist-image.tar.gz'
         download_verified(component+'openlist-4.2.10-jw.1-image.tar.gz',image,'c23224d1d304681d170be0fd6a364cd401d2e575f1990110df1fb81e042ce62b')
