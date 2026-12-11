@@ -140,7 +140,9 @@ class Manager:
         enabled=Path('/sys/module/apparmor/parameters/enabled')
         if enabled.exists() and enabled.read_text().strip().lower()=='y':
             if not shutil.which('apparmor_parser'):raise ValueError('AppArmor已启用，请先安装apparmor管理工具；不会关闭浏览器沙箱')
-            run(['apparmor_parser','-r',path/'deploy/chromium.apparmor'])
+            profile=Path('/etc/apparmor.d/jianwei-lite-collector')
+            write(profile,(path/'deploy/chromium.apparmor').read_text(),0o644)
+            run(['apparmor_parser','-r',profile])
             return 'jianwei-lite-collector'
         return 'unconfined'  # No AppArmor LSM exists on this host; seccomp and Chromium sandbox stay enabled.
 
@@ -234,7 +236,7 @@ WantedBy=multi-user.target
         # Recreates ephemeral /run key after boot and starts only this Compose project.
         write(Path('/etc/systemd/system/jianwei-lite.service'), f'''[Unit]
 Description=Jianwei Lite boot recovery
-After=docker.service network-online.target
+After=docker.service network-online.target apparmor.service
 Requires=docker.service
 [Service]
 Type=oneshot
@@ -511,6 +513,7 @@ def main():
         write(manager.runtime / 'admin-reset.txt', secret + '\n')
         result = {'ok': True, 'password_file': str(manager.runtime / 'admin-reset.txt')}
     elif args.command == 'boot':
+        if 'dian' in manager.env().get('COMPOSE_PROFILES','').split(','):manager.browser_profile(manager.root/'current')
         manager.services()
         manager.compose('up', '-d')
         result = {'ok': True}

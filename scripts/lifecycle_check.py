@@ -108,6 +108,12 @@ def main():
         password=(manager.runtime/'data/initial-admin.txt').read_text().strip()
         _,headers=api('lite/login',{'username':'admin','password':password})
         cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_admin='))
+        manager.services()
+        assert api('system/status',cookie=cookie)[0]['version']['version']=='0.1.0'
+        assert run(['systemctl','is-enabled','jianwei-lite.service'],capture_output=True,text=True).stdout.strip()=='enabled'
+        run(['systemctl','restart','jianwei-lite.service'])
+        manager.health('0.1.0')
+        REPORT['checks']['authenticated_host_socket_and_boot_service']=True
         api('lite/users',{'username':'household','password':'isolated-household-test-password'},cookie,method='PUT')
         _,headers=api('lite/login',{'username':'household','password':'isolated-household-test-password'})
         member=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_member='))
@@ -206,6 +212,8 @@ else:raise RuntimeError('disk guard failed')
         except Exception:pass
         try:manager.compose('down','--remove-orphans')
         except Exception:pass
+        for service in ('jianwei-lite.service','jianwei-lite-control.service'):
+            subprocess.run(['systemctl','disable','--now',service],capture_output=True)
         run(['umount',str(ROOT.parent)])
 
 if __name__=='__main__':main()
