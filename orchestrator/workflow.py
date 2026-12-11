@@ -141,8 +141,14 @@ def step(job):
                 else:
                     check=OpenList(account).stat(mapped['path'])
                     if check.get('is_dir') or int(check.get('size',-1))!=mapped['size']:mapped=None
-            local=Path('/legacy-media')/path.removeprefix('/media/') if path.startswith('/media/') else None
-            if mapped or (local and local.is_file() and local.suffix.lower() in media.VIDEO and local.stat().st_size>0):
+            if mapped and not mapped['connector_id']:
+                try:
+                    local=local_path(mapped['path'],[config.ROOT/'downloads',config.ROOT/'library'])
+                    if local.stat().st_size!=mapped['size'] or mapped['size']<=0:mapped=None
+                except (OSError,ValueError):mapped=None
+            if not mapped:
+                raise Deferred('Emby已有相同影视身份，但Lite尚无可核实的文件映射；请先关联或导入现库，未重复下载',retry_after=600)
+            if mapped:
                 parent=emby.find(identity | {'episode':None}) if identity.get('episode') else found
                 ctx['emby_id']=str(parent[0]['Id']) if parent else str(item['Id'])
                 if mapped and job['policy'].get('secondary_accounts'):

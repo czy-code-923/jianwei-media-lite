@@ -198,3 +198,15 @@ def test_metadata_budget_pauses_growth_without_deleting_existing_files(household
     from orchestrator.adapters import Deferred
     with pytest.raises(Deferred):media.atomic_write(folder/'new.json',b'{}')
     assert existing.exists() and not (folder/'new.json').exists()
+
+
+def test_native_existing_item_with_unknown_mapping_does_not_redownload(household,monkeypatch):
+    from orchestrator.adapters import Deferred
+    with db.tx() as c:c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','native',true,'{}')",(uuid.uuid4(),))
+    class Native:
+        def find(self,identity):return [{'Id':'already-there','Path':'/unmanaged/existing/Movie.mkv'}]
+    monkeypatch.setattr(workflow,'adapter',lambda row:Native())
+    monkeypatch.setattr(workflow.media,'metadata',lambda *a,**kw:pytest.fail('must not search/acquire before existing item is reconciled'))
+    job=workflow.create_job('existing',{'source':'tmdb','media_id':777,'media_type':'movie'})
+    claim=workflow.claim('fixture')
+    with pytest.raises(Deferred,match='未重复下载'):workflow.step(claim)
