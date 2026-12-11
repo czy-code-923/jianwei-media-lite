@@ -233,6 +233,12 @@ else:raise RuntimeError('disk guard failed')
         REPORT['data_disk_bytes']=shutil.disk_usage(ROOT)._asdict()
         REPORT['image_sizes_bytes']={k:v['size'] for k,v in json.loads((ASSETS/'release.json').read_text())['images'].items()}
         REPORT['offline_asset_bytes']=sum(p.stat().st_size for p in ASSETS.iterdir() if p.is_file())
+        group=run(['systemctl','show','jianwei-lite-ci.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
+        cg=Path('/sys/fs/cgroup')/group.lstrip('/')
+        REPORT['cgroup']={name:(cg/name).read_text().strip() for name in ('memory.max','memory.peak','memory.events','cpu.max')}
+        events=dict(line.split() for line in REPORT['cgroup']['memory.events'].splitlines())
+        assert int(events.get('oom_kill',0))==0,events
+        REPORT['checks']['shared_2g_cgroup_no_oom']=True
         print('LITE_LIFECYCLE_RESULT',json.dumps(REPORT,ensure_ascii=False))
     finally:
         stop.set()

@@ -258,6 +258,21 @@ WantedBy=multi-user.target
         key = self.runtime / 'backup.key'
         if not key.exists():
             write(key, secrets.token_hex(32))
+        # During replacement both a compressed snapshot and its encrypted
+        # output coexist with the previous valid backup. Count the live data
+        # before stopping anything; video payload and regenerable caches are excluded.
+        payload={'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
+        estimated=32*1024**2
+        for name in ('data','emby','qbittorrent','caddy'):
+            for root,dirs,files in os.walk(self.runtime/name,followlinks=False):
+                dirs[:]=[d for d in dirs if d not in ('downloads','staging','cache','logs','transcoding-temp') and not (Path(root)/d).is_symlink()]
+                for file in files:
+                    p=Path(root)/file
+                    if not p.is_symlink() and p.is_file() and p.suffix.lower() not in payload:estimated+=p.stat().st_size+1024
+        native=self.compose('exec','-T','database','psql','-U','jianwei','-d','jianwei','-Atc',"SELECT pg_database_size('jianwei')",capture_output=True,text=True).stdout.strip()
+        estimated+=int(native)
+        if shutil.disk_usage(self.runtime).free<int(estimated*2.2)+5*1024**3:
+            raise ValueError('备份暂存与保留一份旧备份所需空间不足，原备份未改动')
         running = self.compose('ps', '--services', '--status', 'running', capture_output=True, text=True).stdout.split()
         paused = [x for x in running if x != 'database']
         if paused:
@@ -276,7 +291,7 @@ WantedBy=multi-user.target
                             continue
                         def keep(info):
                             parts = Path(info.name).parts
-                            if Path(info.name).suffix.lower() in {'.mkv','.mp4','.avi','.ts','.m2ts','.mov','.flac','.mp3'} or info.issym() or info.islnk() or any(x in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for x in parts):
+                            if Path(info.name).suffix.lower() in payload or info.issym() or info.islnk() or any(x in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for x in parts):
                                 return None
                             return info
                         tar.add(p, arcname=name, filter=keep)
