@@ -25,7 +25,7 @@ services:
     image: ${JW_IMAGE:?Use a verified release manifest}
     user: '10004:10004'
     read_only: true
-    tmpfs: [/tmp:size=33554432,mode=1777]
+    tmpfs: ["/tmp:size=33554432,mode=1777"]
     mem_limit: 320m
     cpus: 0.6
     stop_grace_period: 100s
@@ -69,7 +69,7 @@ services:
       TASKS_COPY_WORKERS: '1'
       GOMEMLIMIT: 96MiB
       GOMAXPROCS: '1'
-    tmpfs: [/opt/openlist/data:size=33554432,uid=10004,gid=10004,mode=0700]
+    tmpfs: ["/opt/openlist/data:size=33554432,uid=10004,gid=10004,mode=0700"]
     volumes: [./runtime/openlist-transfer:/opt/openlist-transfer]
     ports: [127.0.0.1:13202:5244]
   downloader:
@@ -94,7 +94,7 @@ services:
     init: true
     read_only: true
     environment: {JW_BROWSER_TOKEN: '${JW_BROWSER_TOKEN}', TZ: Asia/Shanghai, DISPLAY: ':99'}
-    tmpfs: [/tmp:size=100663296,mode=1777]
+    tmpfs: ["/tmp:size=100663296,mode=1777"]
     security_opt: [no-new-privileges:true, 'seccomp:./current/deploy/chromium-seccomp.json']
     volumes: []
   tls:
