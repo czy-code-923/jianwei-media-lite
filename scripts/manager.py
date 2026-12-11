@@ -260,7 +260,7 @@ WantedBy=multi-user.target
                             continue
                         def keep(info):
                             parts = Path(info.name).parts
-                            if info.issym() or info.islnk() or any(x in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for x in parts):
+                            if Path(info.name).suffix.lower() in {'.mkv','.mp4','.avi','.ts','.m2ts','.mov','.flac','.mp3'} or info.issym() or info.islnk() or any(x in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for x in parts):
                                 return None
                             return info
                         tar.add(p, arcname=name, filter=keep)

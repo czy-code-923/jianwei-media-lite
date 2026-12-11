@@ -11,7 +11,7 @@ def sizes():
         total = 0
         for folder in ('metadata', 'library'):
             for p in (config.ROOT / folder).rglob('*'):
-                if p.is_file() and not p.is_symlink():
+                if p.is_file() and not p.is_symlink() and p.suffix.lower() not in {'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}:
                     total += p.stat().st_size
         _usage.update(at=time.monotonic(), size=total, root=str(config.ROOT))
     return _usage['size']

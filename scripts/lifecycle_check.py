@@ -98,7 +98,7 @@ def main():
         # re-checksum it; shipping compose remains configurable through env.
         os.environ['JW_HEALTH_ATTEMPTS']='12'
         manager.install(ASSETS,'emby,cloud,pt,dian',systemd=False)
-        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite-ci.slice'}
+        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite-ci.slice','JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
         manager.save_env(values)
         manager.compose('up','-d','--force-recreate')
         manager.health('0.1.0')
@@ -137,6 +137,13 @@ asyncio.run(main())
 """
         manager.compose('exec','-T','collector','python','-c',chromium)
         REPORT['checks']['sandbox_browser_local_document']=True
+        ui=(SOURCE/'scripts/ui_check.py').read_text()
+        result=manager.compose('exec','-T','collector','python','-c',ui,input=json.dumps({'password':password}),capture_output=True,text=True)
+        assert 'UI_RESPONSIVE_AND_REQUEST_FLOW_OK' in result.stdout
+        for width in (360,768,1440):
+            cid=manager.compose('ps','-q','collector',capture_output=True,text=True).stdout.strip()
+            run(['docker','cp',cid+':/tmp/lite-requests-'+str(width)+'.png',str(ASSETS/('lite-requests-'+str(width)+'.png'))])
+        REPORT['checks']['responsive_ui_and_request_journey']=True
         # Database and worker process restart with durable request state.
         manager.compose('restart','database','lite')
         manager.health('0.1.0')
