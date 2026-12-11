@@ -358,7 +358,7 @@ WantedBy=multi-user.target
                 self.compose('up', '-d', *paused)
         return {'ok': True, 'path': str(dest / 'latest.jwbackup'), 'retention': 1, 'encryption': 'AES-256-CBC + encrypt-then-HMAC-SHA256', 'key': str(key)}
 
-    def restore(self, archive, restart=True, restore_env=False):
+    def restore(self, archive, restart=True, restore_env=False, target_release=None):
         archive = child(self.runtime / 'backups', Path(archive))
         if shutil.disk_usage(self.root).free < archive.stat().st_size * 3 + 1024**3:
             raise ValueError('恢复空间不足')
@@ -381,9 +381,15 @@ WantedBy=multi-user.target
             run(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '250000', '-pass', 'file:' + str(self.runtime / 'backup.key'), '-in', encrypted, '-out', plain])
             unpack(plain, temp / 'snapshot')
             temp = temp / 'snapshot'
+            release=child(self.root/'releases',Path(target_release)) if target_release else self.root/'current'
+            expected=(release/'VERSION').read_text().strip()
+            saved=json.loads((temp/'version.json').read_text())['version']
+            if saved!=expected:
+                raise ValueError('备份版本与目标代码不一致；请使用匹配版本的备份，当前服务未改动')
             running=self.compose('ps','--services','--status','running',capture_output=True,text=True).stdout.split()
             paused=[x for x in running if x!='database']
             if paused:self.compose('stop',*paused)
+            if target_release:self.activate(release)
             if restore_env:
                 write(self.envfile, (temp / 'instance.env').read_text())
             with (temp / 'database.dump').open('rb') as f:
@@ -559,10 +565,9 @@ def main():
         previous = Path(version.get('previous') or '')
         if not previous.is_relative_to(manager.root / 'releases') or not previous.is_dir():
             raise ValueError('没有可回滚版本')
-        manager.compose('stop', 'lite')
-        manager.activate(previous)
         # image IDs and secrets in the backup belong to the pre-upgrade version.
-        manager.restore(manager.runtime / 'backups/latest.jwbackup', restore_env=True)
+        # Validate the authenticated snapshot version before stopping or switching.
+        manager.restore(manager.runtime / 'backups/latest.jwbackup', restore_env=True,target_release=previous)
         result = {'ok': True, 'rolled_back': previous.name}
     elif args.command == 'uninstall':
         manager.compose('down', '--remove-orphans')

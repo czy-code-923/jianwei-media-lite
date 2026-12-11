@@ -81,6 +81,8 @@ sudo sh /opt/jianwei-lite/current/uninstall.sh --root /opt/jianwei-lite
 
 升级先核验源码及镜像，再备份、切换版本并检查健康接口的**实际版本号**；失败恢复旧源码、镜像配置和数据库。正常保留上一版本以便手动回滚。卸载只停止本项目，保留 runtime 数据；重新启动当前 Compose 即可恢复。自启动由 Docker restart policy 和本项目 systemd 服务共同管理。
 
+恢复前会核对已认证备份的版本与目标源码；不匹配时在停止服务之前拒绝操作。只保留一份备份意味着后续手工备份或下一次升级会替换早期快照；若上一版已没有匹配快照，手动回滚会明确拒绝，不能把新数据库强行交给旧代码。
+
 备份只保留一份 `runtime/backups/latest.jwbackup`，AES-256-CBC 加密并用独立派生密钥做 encrypt-then-HMAC；认证通过后才解密。`runtime/backup.key` **不在备份内**，必须另行安全保存。备份包含数据库、加密授权、master.key、SSD元数据、STRM及Emby必要配置，排除下载视频、暂存、日志和再生缓存。创建备份和恢复时暂时停止本项目相关应用以保持一致性，不意味着视频内容已备份。
 
 管理员忘记密码：
