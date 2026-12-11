@@ -15,7 +15,7 @@ jobs:
         with: {python-version: '3.13'}
       - run: python scripts/build_release.py
       - name: Exercise isolated lifecycle and record resource use
-        run: sudo --preserve-env=PATH python scripts/lifecycle_check.py
+        run: sudo --preserve-env=PATH,GITHUB_ACTIONS python scripts/lifecycle_check.py
       - name: Publish verified assets
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |

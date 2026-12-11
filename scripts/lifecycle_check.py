@@ -106,10 +106,10 @@ def main():
         REPORT['checks']['install']=True
         password=(manager.runtime/'data/initial-admin.txt').read_text().strip()
         _,headers=api('lite/login',{'username':'admin','password':password})
-        cookie=headers['Set-Cookie'].split(';')[0]
+        cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_admin='))
         api('lite/users',{'username':'household','password':'isolated-household-test-password'},cookie,method='PUT')
         _,headers=api('lite/login',{'username':'household','password':'isolated-household-test-password'})
-        member=headers['Set-Cookie'].split(';')[0]
+        member=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_member='))
         request={'title':'隔离求片夹具','source':'tmdb','media_type':'movie','media_id':123,'idempotency_key':str(uuid.uuid4())}
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             jobs=list(pool.map(lambda _:api('lite/requests',request,member)[0]['job_id'],range(8)))
