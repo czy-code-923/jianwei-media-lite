@@ -153,3 +153,23 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
 def test_released_source_preserves_unavailable_authorization_error():
     from orchestrator.adapters import CloudAuthorizationExpired
     assert '授权' in CloudAuthorizationExpired().safe_message or '登录' in CloudAuthorizationExpired().safe_message
+
+
+def test_local_media_requires_explicit_opt_in_and_shares_bounded_relay(household, monkeypatch):
+    from orchestrator import lite_emby
+    cid=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','native',true,'{}')",(cid,))
+        c.execute("INSERT INTO resources(id,asset_key,path,size,emby_item_id,emby_source_id) VALUES(%s,'local','local.mkv',4,'item','version1')",(uuid.uuid4(),))
+    monkeypatch.setattr(lite_emby,'connection',lambda:{'id':cid,'config':{'url':'http://emby:8096'}})
+    real=httpx.AsyncClient
+    def native(req):
+        if req.url.path=='/Users/Me':return httpx.Response(200,json={'Id':'viewer'})
+        if req.url.path.endswith('/Items/item'):return httpx.Response(200,json={'MediaSources':[{'Id':'version1'}]})
+        return httpx.Response(200,content=b'test',headers={'Content-Type':'video/mp4','Content-Length':'4'})
+    monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real(transport=httpx.MockTransport(native)))
+    path='/emby/Videos/item/stream?api_key=valid&MediaSourceId=version1'
+    assert household.get(path).status_code==409
+    db.save_setting('stream_proxy',{'local_enabled':True,'max_transfers':1,'limit_kib':1024})
+    assert household.get(path).content==b'test'
+    with db.tx() as c:assert c.execute('SELECT count(*) AS n FROM proxy_transfers').fetchone()['n']==0

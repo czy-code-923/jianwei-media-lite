@@ -196,6 +196,14 @@ def install(app, admin):
                 (info['role'] == 'admin', info['username'], '%' + q[:100] + '%', (max(1, min(10000, page)) - 1) * 30)).fetchall()
         return {'items': items}
 
+    @app.get('/api/lite/metadata-search')
+    def metadata_search(request:Request,q:str='',kind:str='movie'):
+        info=me(request)
+        rate('metadata-search:'+info['username'],30)
+        if kind not in ('movie','tv') or not 1<=len(q.strip())<=100:raise HTTPException(400,'请输入作品名和正确类型')
+        from .catalog import search
+        return search(q.strip(),kind,'tmdb')
+
     @app.post('/api/lite/requests/{key}/cancel')
     def cancel(key: uuid.UUID, request: Request):
         info = me(request)

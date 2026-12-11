@@ -30,6 +30,8 @@ Emby 可使用本机可选组件或用户自行配置的现有独立服务。Ope
 sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud,dian
 ```
 
+已安装后切换可选组件可用 `manager.py components --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud`；只加载当前版本选中的镜像并停止取消选择的本项目组件。
+
 只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选组件离线镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256 和载入后的镜像 ID。正式安装不需要在线 pip、npm 或 apt。
 
 默认总控为 `http://127.0.0.1:13200`。首次随机管理员密码在 `/opt/jianwei-lite/runtime/data/initial-admin.txt`（0600）；用户名 `admin`。通过 SSH 端口转发访问并立即更改密码。没有通用默认口令。
@@ -60,7 +62,7 @@ ssh -L 13200:127.0.0.1:13200 user@YOUR_NEW_SERVER
 
 支持 302 的 Emby 客户端可以尝试 `https://YOUR_NEW_DOMAIN/emby` 入口。每次媒体请求使用客户端自己的 Emby 令牌核对用户、媒体库可见性、资源 ID 和版本归属，再选择健康等价副本；禁止未知媒体字节通过普通 API 代理。原生 Emby 网页与全部第三方客户端的兼容性没有统一验收。不要把管理后台账号当作 Emby 播放账号。
 
-默认不把视频代理到 VPS。非裸302来源必须明确开启代理，才会受并发和每连接限速约束；网盘登录成功不等于支持直接播放。原生 Emby 内部 STRM 使用受控签名引用，只能供 Emby 内部探测，公网 Caddy 屏蔽该路径。生产客户端起播与长期观看需要用户以后另测。
+默认不把视频代理到 VPS。本地视频通过公网入口播放也必须在“播放调度 → 代理与本地传输”显式开启，受同一全局并发和限速预算约束。非裸302来源必须明确开启代理，才会受并发和每连接限速约束；网盘登录成功不等于支持直接播放。原生 Emby 内部 STRM 使用受控签名引用，只能供 Emby 内部探测，公网 Caddy 屏蔽该路径。生产客户端起播与长期观看需要用户以后另测。
 
 ## 升级、备份、恢复和卸载
 

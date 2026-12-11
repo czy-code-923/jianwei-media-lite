@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -176,9 +177,14 @@ else:raise RuntimeError('disk guard failed')
         marker=manager.compose('exec','-T','lite','python','-c',"from orchestrator import db;assert not db.setting('failed_upgrade_marker');print('RESTORED')",capture_output=True,text=True).stdout
         assert 'RESTORED' in marker
         REPORT['checks']['failed_upgrade_restores_code_and_db']=True
-        manager.compose('down','--remove-orphans')
+        # Install/uninstall must leave an unrelated container running.
+        unrelated='jianwei-lite-unrelated-ci'
+        run(['docker','run','-d','--name',unrelated,'--entrypoint','/bin/sleep',manager.env()['POSTGRES_IMAGE'],'600'],stdout=subprocess.DEVNULL)
+        run([sys.executable,str(SOURCE/'scripts/manager.py'),'uninstall','--root',str(ROOT)])
+        assert run(['docker','inspect',unrelated,'--format','{{.State.Running}}'],capture_output=True,text=True).stdout.strip()=='true'
+        run(['docker','rm','-f',unrelated],stdout=subprocess.DEVNULL)
         assert (manager.runtime/'data/master.key').exists()
-        manager.compose('up','-d')
+        manager.install(good,'emby,cloud,pt,dian',systemd=False)
         manager.health('0.1.1')
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['uninstall_keep_data_and_reinstall']=True

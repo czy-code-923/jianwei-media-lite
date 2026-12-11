@@ -1,11 +1,14 @@
 """Authenticated Emby API front door with checked resource ownership and 302 delivery."""
 import re
 import hashlib
+import asyncio
+import time
+import uuid
 from urllib.parse import urlencode
 import httpx
 from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel, Field
-from fastapi.responses import Response, RedirectResponse
+from fastapi.responses import Response, RedirectResponse, StreamingResponse
 from . import db, gateway, stream_proxy
 from .adapters import Emby
 
@@ -36,6 +39,46 @@ class HouseholdUser(BaseModel):
     enabled: bool = True
     all_libraries: bool = False
     libraries: list[str] = Field(default_factory=list, max_length=100)
+
+
+async def local_response(row,base,path,params,headers,request,viewer):
+    cfg=stream_proxy.settings()
+    if not cfg['local_enabled']:raise HTTPException(409,'本地文件播放消耗服务器流量，请由管理员显式启用本地媒体传输')
+    range_value=request.headers.get('range','')
+    if range_value and not re.fullmatch(r'bytes=(?:\d+-\d*|-\d+)',range_value):raise HTTPException(416,'仅支持单段字节范围')
+    lease=uuid.uuid4()
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(67922109)')
+        if c.execute('SELECT count(*) AS n FROM proxy_transfers WHERE expires_at>now()').fetchone()['n']>=cfg['max_transfers']:
+            raise HTTPException(429,'服务器媒体传输并发已满',headers={'Retry-After':'10'})
+        c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '60 seconds')",(lease,row['id'],viewer))
+    client=httpx.AsyncClient(timeout=30,trust_env=False,follow_redirects=False)
+    try:
+        upstream=await client.send(client.build_request(request.method,base+'/'+path,params=params,
+            headers=headers|({'Range':range_value} if range_value else {})),stream=True)
+        if upstream.status_code not in (200,206):raise HTTPException(502,'本地媒体传输未被Emby接受')
+    except Exception:
+        await client.aclose()
+        with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
+        raise
+    async def chunks():
+        sent=0;started=last=time.monotonic()
+        try:
+            async for chunk in upstream.aiter_bytes(65536):
+                sent+=len(chunk)
+                # Small chunks and a full accumulated deadline give a real
+                # rate limit, including a stalled downstream or slow upstream.
+                delay=sent/(cfg['limit_kib']*1024)-(time.monotonic()-started)
+                if delay>0:await asyncio.sleep(delay)
+                if time.monotonic()-last>10:
+                    with db.tx() as c:c.execute("UPDATE proxy_transfers SET bytes=%s,expires_at=now()+interval '60 seconds' WHERE id=%s",(sent,lease))
+                    last=time.monotonic()
+                yield chunk
+        finally:
+            await upstream.aclose();await client.aclose()
+            with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
+            db.audit('local_stream','本地原文件传输结束，消耗服务器流量',details={'bytes':sent})
+    return StreamingResponse(chunks(),status_code=upstream.status_code,headers={k:v for k,v in upstream.headers.items() if k.lower() in ('content-type','content-length','content-range','accept-ranges')})
 
 
 def install(app, admin):
@@ -117,9 +160,11 @@ def install(app, admin):
                 if source_id and source_id not in {str(s.get('Id')) for s in item.get('MediaSources', [])}:
                     raise HTTPException(403, '播放版本不属于此资源')
                 with db.tx() as c:
-                    mapped = c.execute('SELECT 1 FROM resources WHERE emby_item_id=%s AND available AND retired_at IS NULL LIMIT 1', (item_id,)).fetchone()
+                    mapped = c.execute('SELECT connector_id FROM resources WHERE emby_item_id=%s AND (%s=\'\' OR emby_source_id=%s) AND available AND retired_at IS NULL ORDER BY connector_id NULLS LAST LIMIT 1', (item_id,source_id,source_id)).fetchone()
                 if not mapped:
                     raise HTTPException(409, '该资源尚无 Lite 映射，请完成入库后播放')
+                if mapped['connector_id'] is None:
+                    return await local_response(row,base,path,params,headers,request,viewer)
                 from starlette.concurrency import run_in_threadpool
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
                     viewer=viewer, enforce=True, media_source_id=source_id, delivery=True, method=request.method)

@@ -16,7 +16,7 @@ class Request(BaseModel):
     ua:str=Field(default='',max_length=1000)
     ip:str=Field(default='',max_length=100)
 
-def settings():return {'max_transfers':1,'limit_kib':4096}|db.setting('stream_proxy',{})
+def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False}|db.setting('stream_proxy',{})
 
 def response(body):
     try:ticket=unseal(body.ticket)

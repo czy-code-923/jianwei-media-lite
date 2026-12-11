@@ -162,9 +162,14 @@ class Manager:
                 raise ValueError('导入镜像身份与清单不符')
             loaded[envkeys[name]] = actual
         previous = (self.root / 'current').resolve() if (self.root / 'current').exists() else None
-        if previous and not upgrade:
-            raise ValueError('已有实例，请使用 upgrade')
         oldenv = self.env() if self.envfile.exists() else None
+        if previous and not upgrade:
+            if previous.name != manifest['version'] or (oldenv or {}).get('JW_IMAGE') != loaded['JW_IMAGE']:
+                raise ValueError('已有不同版本实例，请使用 upgrade')
+            self.compose('up','-d')
+            self.health(manifest['version'])
+            if systemd:self.services()
+            return {'ok':True,'version':manifest['version'],'resumed_existing_data':True}
         if previous:
             self.backup()
         target = self.root / 'releases' / manifest['version']
@@ -243,7 +248,7 @@ WantedBy=multi-user.target
         if not key.exists():
             write(key, secrets.token_hex(32))
         running = self.compose('ps', '--services', '--status', 'running', capture_output=True, text=True).stdout.split()
-        paused = [x for x in running if x != 'database' and x != 'tls']
+        paused = [x for x in running if x != 'database']
         if paused:
             self.compose('stop', *paused)
         try:
@@ -254,7 +259,7 @@ WantedBy=multi-user.target
                 plain = Path(temp) / 'snapshot.tar.gz'
                 with tarfile.open(plain, 'w:gz') as tar:
                     tar.add(dump, arcname='database.dump')
-                    for name in ('data', 'emby', 'instance.env', 'version.json'):
+                    for name in ('data', 'emby', 'qbittorrent', 'caddy', 'Caddyfile', 'domain.json', 'instance.env', 'version.json'):
                         p = self.runtime / name
                         if not p.exists():
                             continue
@@ -301,18 +306,19 @@ WantedBy=multi-user.target
             unpack(plain, temp / 'snapshot')
             temp = temp / 'snapshot'
             running=self.compose('ps','--services','--status','running',capture_output=True,text=True).stdout.split()
-            paused=[x for x in running if x not in ('database','tls')]
+            paused=[x for x in running if x!='database']
             if paused:self.compose('stop',*paused)
             if restore_env:
                 write(self.envfile, (temp / 'instance.env').read_text())
             with (temp / 'database.dump').open('rb') as f:
                 self.compose('exec', '-T', 'database', 'pg_restore', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
-            for name in ('data', 'emby'):
+            for name in ('data', 'emby', 'qbittorrent', 'caddy'):
                 if (temp / name).exists():
                     shutil.copytree(temp / name, self.runtime / name, dirs_exist_ok=True)
-            for p in (self.runtime / 'data').rglob('*'):
-                if not p.is_symlink():
-                    os.chown(p, 10004, 10004)
+                    for p in (self.runtime/name).rglob('*'):
+                        if not p.is_symlink():os.chown(p,10004,10004)
+            for name in ('Caddyfile','domain.json'):
+                if (temp/name).exists():write(self.runtime/name,(temp/name).read_text(),0o644 if name=='Caddyfile' else 0o600)
             if (temp / 'version.json').exists():
                 write(self.runtime / 'version.json', (temp / 'version.json').read_text())
         if restart:
@@ -333,6 +339,28 @@ WantedBy=multi-user.target
         self.compose('up', '-d', 'lite', 'tls')
         write(self.runtime / 'domain.json', json.dumps({'domain': domain, 'enabled': True, 'renewal': 'Caddy automatic ACME'}))
         return {'ok': True, 'message': 'TLS申请已提交，证书签发前管理页面不会通过HTTP开放'}
+
+    def components(self,assets,profiles):
+        profiles=set(filter(None,profiles.split(',')))
+        mapping={'emby':('emby','EMBY_IMAGE'),'cloud':('openlist','OPENLIST_IMAGE'),
+                 'pt':('downloader','QBIT_IMAGE'),'dian':('collector','COLLECTOR_IMAGE')}
+        if not profiles<=set(mapping):raise ValueError('未知组件')
+        manifest=verify_assets(Path(assets))
+        if manifest['version']!=self.status()['version']['version']:raise ValueError('组件必须来自当前安装版本')
+        values=self.env()
+        old=set(filter(None,values.get('COMPOSE_PROFILES','').split(',')))
+        for name in profiles:
+            service,key=mapping[name];image=manifest['images'][service]
+            run(['docker','load','-i',Path(assets)/image['archive']],stdout=subprocess.DEVNULL)
+            values[key]=image['id']
+        for name in old-profiles-{'tls'}:
+            self.compose('--profile',name,'stop',mapping[name][0])
+        values['COMPOSE_PROFILES']=','.join(sorted(profiles|(old&{'tls'})))
+        values['JW_CLOUD_ENABLED']='1' if 'cloud' in profiles else '0'
+        self.save_env(values)
+        self.compose('up','-d')
+        self.health()
+        return {'ok':True,'components':sorted(profiles)}
 
     def domain_disable(self, delete=False):
         self.compose('--profile', 'tls', 'stop', 'tls')
@@ -424,7 +452,7 @@ def serve(manager):
 
 def main():
     parser = argparse.ArgumentParser(description='见微 Lite 离线安装、升级、备份恢复')
-    parser.add_argument('command', choices=['install', 'upgrade', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
+    parser.add_argument('command', choices=['install', 'upgrade', 'components', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
     parser.add_argument('--root', default='/opt/jianwei-lite')
     parser.add_argument('--assets', default=str(SOURCE))
     parser.add_argument('--profiles', default='emby')
@@ -436,8 +464,13 @@ def main():
     if args.command == 'serve':
         serve(manager)
         return
+    manager.runtime.mkdir(parents=True,exist_ok=True,mode=0o700)
+    lock=(manager.runtime/'manager.lock').open('a')
+    if args.command!='status':fcntl.flock(lock,fcntl.LOCK_EX)
     if args.command in ('install', 'upgrade'):
         result = manager.install(args.assets, args.profiles, args.command == 'upgrade', not args.no_systemd)
+    elif args.command=='components':
+        result=manager.components(args.assets,args.profiles)
     elif args.command == 'backup':
         result = manager.backup()
     elif args.command == 'restore':
