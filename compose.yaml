@@ -25,6 +25,7 @@ services:
     image: ${JW_IMAGE:?Use a verified release manifest}
     user: '10004:10004'
     read_only: true
+    networks: [default, dian]
     tmpfs: ["/tmp:size=33554432,mode=1777"]
     mem_limit: 320m
     cpus: 0.6
@@ -88,6 +89,7 @@ services:
     profiles: [dian]
     image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.0}
     user: '10004:10004'
+    networks: [dian]
     mem_limit: 448m
     cpus: 0.4
     pids_limit: 192
@@ -110,6 +112,7 @@ services:
     ports: ['80:80', '443:443']
     volumes: [./runtime/Caddyfile:/etc/caddy/Caddyfile:ro, ./runtime/caddy:/data]
 networks:
+  dian: {}
   default:
     ipam:
       config: [{subnet: '172.30.62.0/24'}]
