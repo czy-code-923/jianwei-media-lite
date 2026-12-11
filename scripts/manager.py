@@ -175,7 +175,7 @@ class Manager:
         # host checks and localhost authentication enabled.
         write(config,'[Preferences]\n'+r'WebUI\Password_PBKDF2="@ByteArray('+encoded+')"\n'+
               '\n'.join([r'WebUI\Username=admin',r'WebUI\Port=13201',
-              r'WebUI\HostHeaderValidation=true',r'WebUI\ServerDomains=localhost;127.0.0.1;downloader',
+              r'WebUI\HostHeaderValidation=true',r'WebUI\ServerDomains="localhost;127.0.0.1;downloader"',
               r'WebUI\CSRFProtection=true',r'WebUI\LocalHostAuth=true',
               r'WebUI\UseUPnP=false',r'Downloads\SavePath=/data/downloads'])+'\n')
         os.chown(config.parent,10004,10004)
