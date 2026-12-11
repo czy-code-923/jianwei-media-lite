@@ -5,7 +5,7 @@ from playwright.sync_api import sync_playwright
 
 credentials=json.load(sys.stdin)
 with sync_playwright() as p:
-    browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,args=['--disable-dev-shm-usage'])
+    browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=['--disable-dev-shm-usage'])
     page=browser.new_page(viewport={'width':1440,'height':1000})
     failures=[]
     page.on('pageerror',lambda e:failures.append(str(e)))

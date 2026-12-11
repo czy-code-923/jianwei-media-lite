@@ -147,7 +147,7 @@ def main():
 from playwright.async_api import async_playwright
 async def main():
  async with async_playwright() as p:
-  b=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,args=['--disable-dev-shm-usage'])
+  b=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=['--disable-dev-shm-usage'])
   page=await b.new_page();await page.set_content('<h1>Lite isolated browser</h1>');assert await page.title()==''
   await asyncio.sleep(4);await b.close()
 asyncio.run(main())
