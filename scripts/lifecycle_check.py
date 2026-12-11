@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -122,6 +123,15 @@ def main():
             jobs=list(pool.map(lambda _:api('lite/requests',request,member)[0]['job_id'],range(8)))
         assert len(set(jobs))==1
         REPORT['checks']['concurrent_idempotency']=True
+        # Controllers are tested against actual optional binaries. No drive/PT
+        # account is configured, and no real download is implied by this boot.
+        req=urllib.request.Request('http://127.0.0.1:13202/api/auth/login',data=json.dumps({'username':'admin','password':manager.env()['OPENLIST_ADMIN_PASSWORD']}).encode(),headers={'Content-Type':'application/json'})
+        with urllib.request.urlopen(req,timeout=20) as response:token=json.load(response)['data']['token']
+        with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:13202/api/admin/driver/list',headers={'Authorization':token}),timeout=20) as response:drivers=json.load(response)
+        assert drivers['code']==200 and len(drivers['data'])>=94
+        REPORT['checks']['openlist_login_and_driver_catalog']=len(drivers['data'])
+        with urllib.request.urlopen('http://127.0.0.1:13201',timeout=20) as response:assert response.status==200
+        REPORT['checks']['downloader_webui_boot']=True
         # Real Emby binary health, not a vendor mock.
         for _ in range(45):
             try:
@@ -156,6 +166,27 @@ asyncio.run(main())
             raw=manager.compose('exec','-T','collector','python','-c',"import sys;from pathlib import Path;sys.stdout.buffer.write(Path('/tmp/lite-requests-"+str(width)+".png').read_bytes())",capture_output=True).stdout
             (ASSETS/('lite-requests-'+str(width)+'.png')).write_bytes(raw)
         REPORT['checks']['responsive_ui_and_request_journey']=True
+        # Local internal CA exercises TLS termination and trusted forwarding;
+        # this is not a public DNS/ACME issuance or renewal test.
+        (manager.runtime/'Caddyfile').write_text('localhost {\n tls internal\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n}\n')
+        (manager.runtime/'Caddyfile').chmod(0o644)
+        manager.compose('--profile','tls','up','-d','tls')
+        context=ssl._create_unverified_context()
+        for _ in range(20):
+            try:
+                with urllib.request.urlopen('https://localhost/health',context=context,timeout=3) as response:assert json.load(response)['ok']
+                break
+            except Exception:time.sleep(1)
+        else:raise AssertionError('local TLS failed')
+        login=urllib.request.Request('https://localhost/api/lite/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'X-JW-Intent':'admin','Content-Type':'application/json'})
+        with urllib.request.urlopen(login,context=context,timeout=10) as response:
+            assert any('Secure' in x and x.startswith('jw_admin=') for x in response.headers.get_all('Set-Cookie'))
+        try:urllib.request.urlopen('https://localhost/media/internal/source/invalid',context=context,timeout=5)
+        except urllib.error.HTTPError as error:assert error.code==404
+        else:raise AssertionError('private source exposed')
+        manager.compose('--profile','tls','stop','tls')
+        REPORT['checks']['local_tls_secure_cookie_private_source_boundary']=True
+        REPORT['public_acme_verified']=False
         # Database and worker process restart with durable request state.
         manager.compose('restart','database','lite')
         manager.health('0.1.0')
