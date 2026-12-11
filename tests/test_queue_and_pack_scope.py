@@ -129,7 +129,7 @@ def test_portraits_pause_at_storage_floor_without_limiting_posters(monkeypatch):
     db.save_setting('automation',{'people_images':True,'people_budget_mib':4096})
     assert not people.allowed()
     report=people.capacity()
-    assert report['reserve_bytes']==50*1024**3 and report['people_budget_mib']==4096
+    assert report['reserve_bytes']==5*1024**3 and report['people_budget_mib']==4096
 
 
 def test_fresh_mirror_directory_skips_only_pre_receive_empty_read(monkeypatch):

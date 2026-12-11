@@ -16,6 +16,7 @@ def run(stop):
     from . import workflow, recognition, feeds, indexer, automation, tracking, resource_delete
     from . import seed_sources, mappings, subtitles, request_inventory, replicas, records, cloud
     from . import dianying, libraries, share_intake, share_mirrors, people
+    from . import lite_storage, mirror_service, primary_lifecycle, path_repair
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
     actions = [
@@ -32,7 +33,9 @@ def run(stop):
         ('source-cleanup', 30, seed_sources.one, True),
         ('mapping', 60, mappings.one, True),
         ('subtitles', 60, subtitles.one, True),
-        ('copies', 30, replicas.one, False),
+        ('mirrors', 30, mirror_service.tick, False),
+        ('primary-lifecycle', 120, primary_lifecycle.watch, False),
+        ('path-repair', 30, path_repair.one, True),
         ('copy-expiry', 60, replicas.expire_one, False),
         ('cloud', 60, cloud.reconcile, True),
         ('seeding-policy', 60, workflow.stop_seeding_if_disabled, True),
@@ -42,6 +45,7 @@ def run(stop):
         ('share-revoke', 60, share_mirrors.cleanup_one, True),
         ('people', 300, people.one, False),
         ('records', 3600, records.maintain, True),
+        ('cache-retention', 3600, lite_storage.maintain, True),
     ]
     try:
         share_intake.recover_manual_handoffs()

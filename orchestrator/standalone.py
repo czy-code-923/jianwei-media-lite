@@ -1,6 +1,7 @@
 """Independent household accounts and requests, separate from Emby's own accounts."""
 import secrets
 import time
+import os
 import uuid
 from fastapi import Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -24,6 +25,8 @@ def bootstrap():
     if not db.setting('gateway_secret'):
         db.save_setting('gateway_secret', seal({'token': secrets.token_urlsafe(48)}))
     db.save_setting('sync_worker_stages', ['waiting', 'cancelled'])
+    if os.getenv('JW_CLOUD_ENABLED') == '1' and os.getenv('JW_OPENLIST_PASSWORD'):
+        db.save_setting('openlist_admin', seal({'password': os.environ['JW_OPENLIST_PASSWORD']}))
 
 
 def rate(key, limit=10):
@@ -125,7 +128,7 @@ def install(app, admin):
         with db.tx() as c:
             c.execute("INSERT INTO lite_sessions VALUES(%s,%s,now()+interval '8 hours')", (digest(token), body.username))
         response.delete_cookie('jw_admin')
-        response.set_cookie('jw_member', token, httponly=True, secure=request.url.scheme == 'https', samesite='strict', max_age=28800)
+        response.set_cookie('jw_member', token, httponly=True, secure=request.url.scheme == 'https' or request.headers.get('x-forwarded-proto') == 'https', samesite='strict', max_age=28800)
         return {'ok': True, 'role': 'member'}
 
     @app.get('/api/lite/me')

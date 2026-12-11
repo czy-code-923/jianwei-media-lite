@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import fcntl
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -57,6 +58,18 @@ def unpack(archive, target):
         tar.extractall(target, filter='data')
 
 
+def backup_mac(path, key, limit=None):
+    mac = hmac.new(hashlib.sha256(key + b'authentication').digest(), digestmod=hashlib.sha256)
+    with path.open('rb') as f:
+        remaining=path.stat().st_size if limit is None else limit
+        while remaining:
+            chunk=f.read(min(1024*1024,remaining))
+            if not chunk:raise ValueError('备份长度无效')
+            mac.update(chunk)
+            remaining-=len(chunk)
+    return mac.digest()
+
+
 def verify_assets(assets):
     manifest = json.loads((assets / 'release.json').read_text())
     if manifest.get('repository') != REPO or not re.fullmatch(r'\d+\.\d+\.\d+', manifest.get('version', '')):
@@ -105,11 +118,12 @@ class Manager:
         return run(['docker', 'compose', '-p', PROJECT, '--project-directory', self.root,
                     '--env-file', self.envfile, '-f', self.root / 'current/compose.yaml', *args], **kwargs)
 
-    def health(self):
-        for _ in range(60):
+    def health(self, expected=None):
+        for _ in range(int(os.getenv('JW_HEALTH_ATTEMPTS', '60'))):
             try:
                 with urllib.request.urlopen('http://127.0.0.1:13200/health', timeout=2) as r:
-                    if json.load(r)['ok']:
+                    value=json.load(r)
+                    if value['ok'] and (expected is None or value.get('version') == expected):
                         return
             except Exception:
                 pass
@@ -163,17 +177,18 @@ class Manager:
             os.chown(p, 10004, 10004)
         values = oldenv or {'POSTGRES_PASSWORD': secrets.token_hex(32), 'OPENLIST_ADMIN_PASSWORD': secrets.token_urlsafe(36),
             'JW_BROWSER_TOKEN': secrets.token_urlsafe(40), 'COMPOSE_PROFILES': ','.join(profiles),
+            'JW_CLOUD_ENABLED': '1' if 'cloud' in profiles else '0',
             'JW_ORIGINS': 'http://127.0.0.1:13200,http://localhost:13200'}
         self.save_env(values | loaded)
         self.activate(target)
         try:
             self.compose('up', '-d', '--remove-orphans')
-            self.health()
+            self.health(manifest['version'])
         except Exception:
             if previous:
                 self.activate(previous)
                 self.save_env(oldenv)
-                self.restore(self.runtime / 'backups/latest.tar.gz', restart=False)
+                self.restore(self.runtime / 'backups/latest.jwbackup', restart=False)
                 self.compose('up', '-d')
                 self.health()
             raise
@@ -223,7 +238,10 @@ WantedBy=multi-user.target
         dest.mkdir(exist_ok=True, mode=0o700)
         # Data includes encrypted provider credentials. The backup is private (0600),
         # local only, and intentionally excludes video payload and regenerable caches.
-        part = dest / 'latest.tar.gz.part'
+        part = dest / 'latest.jwbackup.part'
+        key = self.runtime / 'backup.key'
+        if not key.exists():
+            write(key, secrets.token_hex(32))
         running = self.compose('ps', '--services', '--status', 'running', capture_output=True, text=True).stdout.split()
         paused = [x for x in running if x != 'database' and x != 'tls']
         if paused:
@@ -233,7 +251,8 @@ WantedBy=multi-user.target
                 dump = Path(temp) / 'database.dump'
                 with dump.open('wb') as f:
                     self.compose('exec', '-T', 'database', 'pg_dump', '-U', 'jianwei', '-Fc', 'jianwei', stdout=f)
-                with tarfile.open(part, 'w:gz') as tar:
+                plain = Path(temp) / 'snapshot.tar.gz'
+                with tarfile.open(plain, 'w:gz') as tar:
                     tar.add(dump, arcname='database.dump')
                     for name in ('data', 'emby', 'instance.env', 'version.json'):
                         p = self.runtime / name
@@ -245,21 +264,47 @@ WantedBy=multi-user.target
                                 return None
                             return info
                         tar.add(p, arcname=name, filter=keep)
+                run(['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '250000', '-salt', '-pass', 'file:' + str(key), '-in', plain, '-out', part])
             part.chmod(0o600)
-            os.replace(part, dest / 'latest.tar.gz')
+            tag = backup_mac(part, key.read_bytes())
+            with part.open('ab') as f:
+                f.write(tag)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(part, dest / 'latest.jwbackup')
         finally:
             if paused:
                 self.compose('up', '-d', *paused)
-        return {'ok': True, 'path': str(dest / 'latest.tar.gz'), 'retention': 1}
+        return {'ok': True, 'path': str(dest / 'latest.jwbackup'), 'retention': 1, 'encryption': 'AES-256-CBC + encrypt-then-HMAC-SHA256', 'key': str(key)}
 
-    def restore(self, archive, restart=True):
+    def restore(self, archive, restart=True, restore_env=False):
         archive = child(self.runtime / 'backups', Path(archive))
         if shutil.disk_usage(self.root).free < archive.stat().st_size * 3 + 1024**3:
             raise ValueError('恢复空间不足')
         with tempfile.TemporaryDirectory(dir=self.runtime) as temp:
             temp = Path(temp)
-            unpack(archive, temp)
-            self.compose('stop', 'lite')
+            size=archive.stat().st_size-32
+            if size<=0:raise ValueError('备份长度无效')
+            with archive.open('rb') as f:
+                f.seek(size)
+                expected=f.read(32)
+            if not hmac.compare_digest(expected, backup_mac(archive, (self.runtime / 'backup.key').read_bytes(),size)):
+                raise ValueError('备份完整性校验失败')
+            encrypted=temp/'encrypted.bin'
+            with archive.open('rb') as source,encrypted.open('wb') as target:
+                remaining=size
+                while remaining:
+                    chunk=source.read(min(1048576,remaining))
+                    target.write(chunk);remaining-=len(chunk)
+            plain = temp / 'snapshot.tar.gz'
+            run(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '250000', '-pass', 'file:' + str(self.runtime / 'backup.key'), '-in', encrypted, '-out', plain])
+            unpack(plain, temp / 'snapshot')
+            temp = temp / 'snapshot'
+            running=self.compose('ps','--services','--status','running',capture_output=True,text=True).stdout.split()
+            paused=[x for x in running if x not in ('database','tls')]
+            if paused:self.compose('stop',*paused)
+            if restore_env:
+                write(self.envfile, (temp / 'instance.env').read_text())
             with (temp / 'database.dump').open('rb') as f:
                 self.compose('exec', '-T', 'database', 'pg_restore', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
             for name in ('data', 'emby'):
@@ -268,8 +313,10 @@ WantedBy=multi-user.target
             for p in (self.runtime / 'data').rglob('*'):
                 if not p.is_symlink():
                     os.chown(p, 10004, 10004)
+            if (temp / 'version.json').exists():
+                write(self.runtime / 'version.json', (temp / 'version.json').read_text())
         if restart:
-            self.compose('up', '-d', 'lite')
+            self.compose('up', '-d', *sorted(set(paused)|{'lite'}))
             self.health()
         return {'ok': True}
 
@@ -282,7 +329,7 @@ WantedBy=multi-user.target
         values['JW_ORIGINS'] = 'http://127.0.0.1:13200,http://localhost:13200,https://' + domain
         values['COMPOSE_PROFILES'] = ','.join(sorted(set(values.get('COMPOSE_PROFILES', '').split(',')) | {'tls'})).strip(',')
         self.save_env(values)
-        write(self.runtime / 'Caddyfile', '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n', 0o644)
+        write(self.runtime / 'Caddyfile', '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n', 0o644)
         self.compose('up', '-d', 'lite', 'tls')
         write(self.runtime / 'domain.json', json.dumps({'domain': domain, 'enabled': True, 'renewal': 'Caddy automatic ACME'}))
         return {'ok': True, 'message': 'TLS申请已提交，证书签发前管理页面不会通过HTTP开放'}
@@ -310,7 +357,7 @@ WantedBy=multi-user.target
                 pass
         return {'version': json.loads((self.runtime / 'version.json').read_text()),
                 'domain': json.loads((self.runtime / 'domain.json').read_text()) if (self.runtime / 'domain.json').exists() else {'enabled': False},
-                'certificates': certs, 'renewal': 'Caddy 自动检查并续期', 'backup_exists': (self.runtime / 'backups/latest.tar.gz').exists()}
+                'certificates': certs, 'renewal': 'Caddy 自动检查并续期', 'backup_exists': (self.runtime / 'backups/latest.jwbackup').exists()}
 
     def action(self, action, body):
         if action == 'status':
@@ -348,7 +395,16 @@ def serve(manager):
                 with (manager.runtime / 'manager.lock').open('a') as lock:
                     if body['action'] != 'status':
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    result = manager.action(body['action'], body.get('body') or {})
+                    if body['action'] == 'backup':
+                        # A backup stops the app for a consistent snapshot. Return before
+                        # that stop, then let the independent host process own the work.
+                        log = manager.runtime / 'host-operation.log'
+                        with log.open('wb') as output:
+                            log.chmod(0o600)
+                            subprocess.Popen([sys.executable, str(SOURCE / 'scripts/manager.py'), 'backup', '--root', str(manager.root)], stdout=output, stderr=output, start_new_session=True)
+                        result = {'ok': True, 'message': '备份已交给本机管理器；完成状态见系统页或host-operation.log'}
+                    else:
+                        result = manager.action(body['action'], body.get('body') or {})
                 raw = json.dumps(result, ensure_ascii=False).encode()
                 self.send_response(200)
             except Exception as error:
@@ -385,7 +441,7 @@ def main():
     elif args.command == 'backup':
         result = manager.backup()
     elif args.command == 'restore':
-        result = manager.restore(manager.runtime / 'backups/latest.tar.gz')
+        result = manager.restore(manager.runtime / 'backups/latest.jwbackup')
     elif args.command == 'rollback':
         version = json.loads((manager.runtime / 'version.json').read_text())
         previous = Path(version.get('previous') or '')
@@ -394,15 +450,12 @@ def main():
         manager.compose('stop', 'lite')
         manager.activate(previous)
         # image IDs and secrets in the backup belong to the pre-upgrade version.
-        with tarfile.open(manager.runtime / 'backups/latest.tar.gz') as tar:
-            data = tar.extractfile('instance.env').read().decode()
-        write(manager.envfile, data)
-        manager.restore(manager.runtime / 'backups/latest.tar.gz')
+        manager.restore(manager.runtime / 'backups/latest.jwbackup', restore_env=True)
         result = {'ok': True, 'rolled_back': previous.name}
     elif args.command == 'uninstall':
         manager.compose('down', '--remove-orphans')
         for service in ('jianwei-lite.service', 'jianwei-lite-control.service'):
-            run(['systemctl', 'disable', '--now', service], check=False) if False else subprocess.run(['systemctl', 'disable', '--now', service], capture_output=True)
+            subprocess.run(['systemctl', 'disable', '--now', service], capture_output=True)
         result = {'ok': True, 'retained_data': str(manager.runtime)}
     elif args.command == 'domain':
         result = manager.domain(args.domain or '', args.email or '')

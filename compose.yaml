@@ -4,6 +4,7 @@ x-logging: &logging
   options: {max-size: 3m, max-file: '2'}
 x-safe: &safe
   restart: unless-stopped
+  cgroup_parent: ${JW_CGROUP_PARENT:-}
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
   pids_limit: 96
@@ -34,6 +35,8 @@ services:
       JW_DB_POOL_MAX: '6'
       JW_ORIGINS: ${JW_ORIGINS:-http://127.0.0.1:13200,http://localhost:13200}
       JW_BROWSER_TOKEN: ${JW_BROWSER_TOKEN}
+      JW_CLOUD_ENABLED: ${JW_CLOUD_ENABLED:-0}
+      JW_OPENLIST_PASSWORD: ${OPENLIST_ADMIN_PASSWORD}
       TZ: Asia/Shanghai
     ports: [127.0.0.1:13200:8080]
     volumes: [./runtime/data:/data, /run/jianwei-lite:/run/jianwei-lite:ro]
@@ -43,7 +46,7 @@ services:
     <<: *safe
     profiles: [emby]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
-    image: ${EMBY_IMAGE:-emby/embyserver:4.9.1.90}
+    image: ${EMBY_IMAGE:-emby/embyserver:4.10.3.0}
     mem_limit: 800m
     cpus: 0.7
     environment: {UID: '10004', GID: '10004', GIDLIST: '10004', TZ: Asia/Shanghai}
@@ -97,9 +100,15 @@ services:
   tls:
     <<: *safe
     profiles: [tls]
+    networks:
+      default: {ipv4_address: '172.30.62.10'}
     image: ${CADDY_IMAGE:-caddy:2.10.2-alpine}
     cap_add: [NET_BIND_SERVICE]
     mem_limit: 64m
     cpus: 0.1
     ports: ['80:80', '443:443']
     volumes: [./runtime/Caddyfile:/etc/caddy/Caddyfile:ro, ./runtime/caddy:/data]
+networks:
+  default:
+    ipam:
+      config: [{subnet: '172.30.62.0/24'}]

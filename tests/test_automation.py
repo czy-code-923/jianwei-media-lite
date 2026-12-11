@@ -43,6 +43,7 @@ def test_pack_matching_and_explicit_boundaries():
     assert media.expected_episodes({},TV|{'episode_start':1,'episode_end':20})==set(range(1,21))
 
 def test_collection_search_creates_one_parent_and_per_episode_resource_keys(monkeypatch):
+    db.save_setting('policy',{'mode':'local'})
     from orchestrator import sources
     source('emby');sid=source();job=workflow.create_job('仙逆',TV|{'episode_start':1,'episode_end':20},{'collection_only':True})
     class Emby:

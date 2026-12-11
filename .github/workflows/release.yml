@@ -1,0 +1,26 @@
+name: Build and exercise offline release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions: {contents: write}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with: {python-version: '3.13'}
+      - run: python scripts/build_release.py
+      - name: Exercise isolated lifecycle and record resource use
+        run: sudo --preserve-env=PATH python scripts/lifecycle_check.py
+      - name: Publish verified assets
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME · 见微媒体管家 Lite" --notes-file docs/release-notes.md --target "$GITHUB_SHA"
+          else
+            gh release create "build-$GITHUB_RUN_ID" dist/* --title "隔离验收构建 $GITHUB_RUN_ID" --draft --prerelease --notes-file docs/release-notes.md --target "$GITHUB_SHA"
+          fi

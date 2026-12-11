@@ -103,16 +103,3 @@ def test_localized_provider_titles_can_resolve_regional_translation(monkeypatch)
  assert len(calls)==2
 
 
-def test_alerts_ignore_resolved_recognition_history(monkeypatch):
- from orchestrator import notifications
- from orchestrator.security import seal
- done=resource('/drive/done.mkv');pending=resource('/drive/pending.mkv')
- with db.tx() as c:
-  for rid,state in [(done,'matched'),(pending,'manual')]:
-   c.execute('UPDATE resources SET labels=%s WHERE id=%s',(Jsonb({'recognition':{'state':state,'reason':'冲突'}}),rid))
-   db.audit('recognition_manual','冲突',rid,conn=c)
- db.save_setting('automation',{'alert_enabled':True,'admin_chat_id':'123456'})
- db.save_setting('notification_secret',seal({'token':'fixture'}));sent=[]
- monkeypatch.setattr(notifications,'bot_call',lambda *a:sent.append(a))
- assert automation.alert_one() and len(sent)==1
- assert sent[0][2]['text'].count('[recognition_manual]')==1

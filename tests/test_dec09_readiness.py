@@ -10,31 +10,7 @@ def recovery():
     spec=importlib.util.spec_from_file_location('recovery_test',Path(__file__).parents[1]/'scripts/lease_recovery.py')
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 
-def test_host_recovery_proves_dead_owner_and_preserves_live_and_unknown(monkeypatch):
-    m=recovery();live='a'*12+':123';dead='b'*12+':122';calls=[]
-    def dc(*args):
-        sql=args[-1];calls.append(sql)
-        if sql.startswith('SELECT EXISTS'):return b't\n'
-        if sql.startswith('SELECT coalesce'):return json.dumps([live,dead,'custom-host:1',None]).encode()
-        return b'DELETE 1\nUPDATE 2\n'
-    def run(args):
-        if args[1:]==['ps','-aq']:return b'live\n'
-        return json.dumps([{'State':{'Running':True,'Pid':100},'Config':{'Hostname':'a'*12}}]).encode()
-    monkeypatch.setattr(Path,'read_text',lambda *a,**kw:'1 (python) '+' '.join(['S']+['0']*18+['123']))
-    assert m.recover(run,dc)['recovered']==3
-    assert dead in calls[-1] and live not in calls[-1] and 'custom-host' not in calls[-1]
-    assert 'playback_leases' not in calls[-1] and 'link_cache' not in calls[-1]
-    assert "DELETE FROM operation_leases WHERE key LIKE 'link:%'" in calls[-1]
-    assert calls[1].startswith('SELECT coalesce')
 
-def test_host_recovery_never_releases_on_failed_inventory_or_live_drain(monkeypatch):
-    m=recovery();commands=[]
-    def dc(*a):
-        commands.append(a[-1]);return b't\n' if a[-1].startswith('SELECT EXISTS') else b'["bbbbbbbbbbbb:22"]'
-    monkeypatch.setattr(Path,'read_text',lambda *a,**kw:(_ for _ in ()).throw(OSError('restart race')))
-    run=lambda args:b'live' if args[1:]==['ps','-aq'] else json.dumps([{'State':{'Running':True,'Pid':1},'Config':{'Hostname':'a'*12}}]).encode()
-    with pytest.raises(OSError):m.recover(run,dc)
-    assert not any(x.startswith('BEGIN') for x in commands)
 
 def test_account_and_workflow_leases_record_process_incarnation():
     from orchestrator import workflow

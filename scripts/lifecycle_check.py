@@ -1,0 +1,193 @@
+"""Disposable Linux CI only. Real Docker/PG/Emby; provider IO is never asserted."""
+import concurrent.futures
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+from manager import Manager, run
+from build_release import checksums, hashfile
+
+SOURCE=Path(__file__).resolve().parents[1]
+ASSETS=SOURCE/'dist'
+ROOT=Path('/mnt/jianwei-lite-ci/instance')
+REPORT={'scope':'isolated Linux CI; Docker cgroup quota and 30GiB data filesystem; host OS and Docker layers are outside quota',
+        'target_2c2g_30g_host_verified':False,'provider_end_to_end':False,'checks':{},'samples':[]}
+
+
+def api(path,body=None,cookie='',method=None):
+    req=urllib.request.Request('http://127.0.0.1:13200/api/'+path,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method or ('POST' if body is not None else 'GET'),
+        headers={'Content-Type':'application/json','X-JW-Intent':'admin','Cookie':cookie})
+    with urllib.request.urlopen(req,timeout=30) as response:
+        return json.load(response),response.headers
+
+
+def sample(stop):
+    while not stop.wait(2):
+        raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
+        REPORT['samples'].append({'at':time.time(),'containers':[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]})
+
+
+def variant(version,broken=False):
+    dest=ASSETS.parent/('candidate-'+version)
+    dest.mkdir()
+    original=json.loads((ASSETS/'release.json').read_text())
+    manifest=json.loads(json.dumps(original))
+    manifest['version']=version
+    manifest['source']='source-'+version+'.tar.gz'
+    with tarfile.open(ASSETS/original['source']) as old,tarfile.open(dest/manifest['source'],'w:gz') as new:
+        for member in old.getmembers():
+            if not member.isfile():continue
+            data=old.extractfile(member).read()
+            if member.name in ('VERSION','orchestrator/config.py'):
+                data=data.replace(original['version'].encode(),version.encode())
+            member.size=len(data)
+            new.addfile(member,io.BytesIO(data))
+    dockerfile=dest/'Dockerfile.candidate'
+    content='FROM '+original['images']['lite']['id']+'\nUSER root\n'
+    content+=f'''RUN sed -i "s/VERSION = '{original['version']}'/VERSION = '{version}'/" /app/orchestrator/config.py
+USER 10004:10004
+'''
+    if broken:
+        content+='CMD ["python", "-c", "from orchestrator import db;import time;db.save_setting(\'failed_upgrade_marker\',True);time.sleep(600)"]\n'
+    dockerfile.write_text(content)
+    tag='jianwei-lite-candidate:'+version
+    run(['docker','build','-t',tag,'-f',str(dockerfile),str(dest)])
+    image=json.loads(run(['docker','image','inspect',tag],capture_output=True,text=True).stdout)[0]
+    archive='image-candidate-'+version+'.tar.gz'
+    with gzip.open(dest/archive,'wb',compresslevel=1) as f:
+        proc=subprocess.Popen(['docker','save',tag],stdout=subprocess.PIPE)
+        shutil.copyfileobj(proc.stdout,f)
+        assert proc.wait()==0
+    manifest['images']['lite'].update(id=image['Id'],archive=archive)
+    for key,value in original['images'].items():
+        if key!='lite':os.link(ASSETS/value['archive'],dest/value['archive'])
+    (dest/'release.json').write_text(json.dumps(manifest))
+    checksums(dest)
+    return dest
+
+
+def main():
+    if not os.getenv('GITHUB_ACTIONS'):
+        raise RuntimeError('This script is restricted to a disposable CI runner')
+    run(['truncate','-s','30G','/tmp/jianwei-lite-disk.img'])
+    run(['mkfs.ext4','-F','-m','0','/tmp/jianwei-lite-disk.img'],stdout=subprocess.DEVNULL)
+    ROOT.parent.mkdir(parents=True,exist_ok=True)
+    run(['mount','-o','loop','/tmp/jianwei-lite-disk.img',str(ROOT.parent)])
+    # A real shared hard cap for all own containers; it does not include host OS.
+    slice_file=Path('/run/systemd/system/jianwei-lite-ci.slice')
+    slice_file.write_text('[Slice]\nMemoryMax=2G\nCPUQuota=200%\n')
+    run(['systemctl','daemon-reload'])
+    run(['systemctl','start','jianwei-lite-ci.slice'])
+    manager=Manager(ROOT)
+    stop=threading.Event()
+    monitor=threading.Thread(target=sample,args=(stop,),daemon=True)
+    try:
+        # Inject a CI-only cgroup parent into the verified source archive and
+        # re-checksum it; shipping compose remains configurable through env.
+        os.environ['JW_HEALTH_ATTEMPTS']='12'
+        manager.install(ASSETS,'emby,cloud,pt,dian',systemd=False)
+        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite-ci.slice'}
+        manager.save_env(values)
+        manager.compose('up','-d','--force-recreate')
+        manager.health('0.1.0')
+        monitor.start()
+        REPORT['checks']['install']=True
+        password=(manager.runtime/'data/initial-admin.txt').read_text().strip()
+        _,headers=api('lite/login',{'username':'admin','password':password})
+        cookie=headers['Set-Cookie'].split(';')[0]
+        api('lite/users',{'username':'household','password':'isolated-household-test-password'},cookie,method='PUT')
+        _,headers=api('lite/login',{'username':'household','password':'isolated-household-test-password'})
+        member=headers['Set-Cookie'].split(';')[0]
+        request={'title':'隔离求片夹具','source':'tmdb','media_type':'movie','media_id':123,'idempotency_key':str(uuid.uuid4())}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            jobs=list(pool.map(lambda _:api('lite/requests',request,member)[0]['job_id'],range(8)))
+        assert len(set(jobs))==1
+        REPORT['checks']['concurrent_idempotency']=True
+        # Real Emby binary health, not a vendor mock.
+        for _ in range(45):
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:13296/emby/System/Info/Public',timeout=3) as response:
+                    REPORT['emby']=json.load(response)
+                    break
+            except Exception:time.sleep(2)
+        assert REPORT.get('emby',{}).get('Version')
+        REPORT['checks']['emby_native_boot']=True
+        # Actual optional Chromium process against a local document, no account,
+        # paid unlock, website verification or external scraping.
+        chromium="""import asyncio
+from playwright.async_api import async_playwright
+async def main():
+ async with async_playwright() as p:
+  b=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,args=['--disable-dev-shm-usage'])
+  page=await b.new_page();await page.set_content('<h1>Lite isolated browser</h1>');assert await page.title()==''
+  await asyncio.sleep(4);await b.close()
+asyncio.run(main())
+"""
+        manager.compose('exec','-T','collector','python','-c',chromium)
+        REPORT['checks']['sandbox_browser_local_document']=True
+        # Database and worker process restart with durable request state.
+        manager.compose('restart','database','lite')
+        manager.health('0.1.0')
+        assert len(api('lite/requests',cookie=member)[0]['items'])==1
+        REPORT['checks']['database_and_worker_restart']=True
+        # Force a disk admission decision using actual 30GiB filesystem values.
+        check="""from orchestrator import db,workflow,capacity
+from orchestrator.adapters import Deferred
+j=workflow.create_job('disk fixture',{'source':'tmdb','media_id':999,'media_type':'movie'},{'mode':'upload_then_delete','local_max_file_gb':100})
+try:capacity.admit(j,20*1024**3)
+except Deferred:print('DISK_BACKPRESSURE_OK')
+else:raise RuntimeError('disk guard failed')
+"""
+        assert 'DISK_BACKPRESSURE_OK' in manager.compose('exec','-T','lite','python','-c',check,capture_output=True,text=True).stdout
+        REPORT['checks']['disk_preflight_30g']=True
+        manager.backup()
+        assert not (manager.runtime/'backups/latest.jwbackup').read_bytes().startswith(b'\x1f\x8b')
+        manager.restore(manager.runtime/'backups/latest.jwbackup')
+        assert len(api('lite/requests',cookie=member)[0]['items'])==1
+        REPORT['checks']['encrypted_backup_restore']=True
+        good=variant('0.1.1')
+        manager.install(good,'emby,cloud,pt,dian',upgrade=True,systemd=False)
+        assert api('lite/me',cookie=member)[0]['version']=='0.1.1'
+        REPORT['checks']['successful_upgrade']=True
+        bad=variant('0.1.2',True)
+        try:manager.install(bad,'emby,cloud,pt,dian',upgrade=True,systemd=False)
+        except RuntimeError:pass
+        else:raise AssertionError('broken version accepted')
+        manager.health('0.1.1')
+        marker=manager.compose('exec','-T','lite','python','-c',"from orchestrator import db;assert not db.setting('failed_upgrade_marker');print('RESTORED')",capture_output=True,text=True).stdout
+        assert 'RESTORED' in marker
+        REPORT['checks']['failed_upgrade_restores_code_and_db']=True
+        manager.compose('down','--remove-orphans')
+        assert (manager.runtime/'data/master.key').exists()
+        manager.compose('up','-d')
+        manager.health('0.1.1')
+        assert len(api('lite/requests',cookie=member)[0]['items'])==1
+        REPORT['checks']['uninstall_keep_data_and_reinstall']=True
+        REPORT['data_disk_bytes']=shutil.disk_usage(ROOT)._asdict()
+        REPORT['image_sizes_bytes']={k:v['size'] for k,v in json.loads((ASSETS/'release.json').read_text())['images'].items()}
+        REPORT['offline_asset_bytes']=sum(p.stat().st_size for p in ASSETS.iterdir() if p.is_file())
+        print('LITE_LIFECYCLE_RESULT',json.dumps(REPORT,ensure_ascii=False))
+    finally:
+        stop.set()
+        if monitor.is_alive():monitor.join(10)
+        (ASSETS/'verification.json').write_text(json.dumps(REPORT,ensure_ascii=False,indent=2))
+        checksums()
+        try:manager.compose('logs','--tail','30')
+        except Exception:pass
+        try:manager.compose('down','--remove-orphans')
+        except Exception:pass
+        run(['umount',str(ROOT.parent)])
+
+if __name__=='__main__':main()

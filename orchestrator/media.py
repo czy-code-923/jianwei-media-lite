@@ -121,6 +121,10 @@ def native_labels(labels,item):
 
 def atomic_write(path, data):
     if not path.is_symlink() and path.is_file() and path.stat().st_size==len(data) and len(data)<=8*1024**2 and path.read_bytes()==data:return
+    if any(path.absolute().is_relative_to((config.ROOT/folder).absolute()) for folder in ('metadata','library')):
+        from .lite_storage import admit
+        delta=max(0,len(data)-(path.stat().st_size if path.is_file() else 0))
+        if delta and not admit(delta):raise Deferred('SSD元数据预算或磁盘保底不足，请调整存储预算后继续',retry_after=600)
     path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
     with temp.open('wb') as f:

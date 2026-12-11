@@ -77,6 +77,7 @@ def test_primary_verification_rejects_missing_or_landscape_poster():
     with pytest.raises(Deferred):artwork.require_primary(Emby(),'movie')
 
 def test_cast_queue_is_idempotent_and_persists_ssd_plan():
+    db.save_setting('automation',{'people_images':True})
     from orchestrator import people
     meta={'credits':{'cast':[{'id':5,'name':'演员','character':'角色','profile_path':'/valid.jpg'}]}}
     people.enqueue('61',meta);people.enqueue('61',meta)
