@@ -377,9 +377,12 @@ WantedBy=multi-user.target
         for _ in range(30):
             try:
                 with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
-                    probe.settimeout(1)
+                    probe.settimeout(2)
                     probe.connect(str(socketdir/'control.sock'))
-                return
+                    payload=b'{"action":"status"}'
+                    header=b'POST /action HTTP/1.0\r\nX-Control-Key: '+(socketdir/'control.key').read_text().strip().encode()+b'\r\nContent-Length: '+str(len(payload)).encode()+b'\r\n\r\n'
+                    probe.sendall(header+payload)
+                    if b' 200 ' in probe.recv(128).split(b'\r\n',1)[0]:return
             except OSError:time.sleep(.2)
         raise RuntimeError('本机控制服务未就绪，请查看journalctl -u jianwei-lite-control.service')
 
