@@ -134,6 +134,15 @@ def main():
         # re-checksum it; shipping compose remains configurable through env.
         os.environ['JW_HEALTH_ATTEMPTS']='12'
         os.environ['JW_CGROUP_PARENT']='jianwei-lite.slice'
+        # Personal official acquisition/export is exercised but never uploaded.
+        personal=ROOT.parent/'emby-personal.tar.gz'
+        run([sys.executable,str(SOURCE/'scripts/manager.py'),'fetch-emby','--assets',str(ASSETS),'--export-emby',str(personal)])
+        assert hashfile(personal)==personal.with_suffix('.gz.sha256').read_text().split()[0]
+        run(['docker','load','-i',str(personal)],stdout=subprocess.DEVNULL)
+        from manager import external_image
+        external_image(json.loads((ASSETS/'release.json').read_text())['images']['emby'])
+        REPORT['personal_emby_archive_bytes']=personal.stat().st_size
+        REPORT['checks']['personal_official_emby_export_load_and_verify']=True
         monitor.start()
         manager.install(ASSETS,'emby,cloud,pt,dian',systemd=True,resource_memory_mib=1024,resource_cpus=1)
         (manager.runtime/'Caddyfile').write_text('localhost {\n tls internal\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n}\n')
