@@ -91,19 +91,23 @@ def cover(key,portrait=False,custom_title=None):
 
 
 def queue(rows,force=False):
+    from .library_collage import SELECTIONS
+    curated=bool(db.connectors('tmdb'))
     with db.tx() as c:
         for library_id,template,title in rows:
+            variant='curated' if curated and template in SELECTIONS and not title else 'designed'
             c.execute("""INSERT INTO library_cover_tasks(library_id,template,title,force) VALUES(%s,%s,%s,%s)
                 ON CONFLICT(library_id) DO UPDATE SET template=excluded.template,title=excluded.title,force=excluded.force,
-                done=false,error='',attempts=0,next_run=now() WHERE excluded.force OR NOT library_cover_tasks.done""",(library_id,template,title,force))
+                done=false,error='',attempts=0,next_run=now() WHERE excluded.force OR NOT library_cover_tasks.done
+                OR library_cover_tasks.variant<>%s""",(library_id,template,title,force,variant))
 
 
 def cover_state():
-    with db.tx() as c:return {x['library_id']:x for x in c.execute('SELECT library_id,done,attempts,error FROM library_cover_tasks').fetchall()}
+    with db.tx() as c:return {x['library_id']:x for x in c.execute('SELECT library_id,done,attempts,error,variant FROM library_cover_tasks').fetchall()}
 
 
 def one():
-    from . import artwork
+    from . import artwork,library_collage
     from .adapters import Emby,Deferred
     from .security import redacted_error
     from .background_budget import busy
@@ -118,12 +122,17 @@ def one():
         library=next((x for x in db.setting('library_catalog_live',[]) if x['id']==task['library_id']),None)
         if not library:raise ValueError('媒体库已移除或目录尚未确认')
         client=Emby(emby[0]);key=task['template'];title=task['title']
-        wide=cover(key,custom_title=title or None)
-        poster=cover(key,portrait=True,custom_title=title or None)
-        artwork.sync_item(client,task['library_id'],{'Primary':poster,'Thumb':wide,'Backdrop':wide},force=task['force'])
+        curated=key in library_collage.SELECTIONS and not title and bool(db.connectors('tmdb'))
+        if curated:
+            poster=wide=library_collage.cover(key)
+        else:
+            wide=cover(key,custom_title=title or None)
+            poster=cover(key,portrait=True,custom_title=title or None)
+        variant='curated' if curated else 'designed'
+        artwork.sync_item(client,task['library_id'],{'Primary':poster,'Thumb':wide,'Backdrop':wide},force=task['force'] or (curated and task['variant']!=variant))
         images=client.api('GET','/Items/'+task['library_id']+'/Images').json()
         if not {'Primary','Thumb','Backdrop'}.issubset({x.get('ImageType') for x in images}):raise Deferred('Emby 正在确认封面，稍后核对',retry_after=120)
-        with db.tx() as c:c.execute("UPDATE library_cover_tasks SET done=true,error='' WHERE library_id=%s",(task['library_id'],))
+        with db.tx() as c:c.execute("UPDATE library_cover_tasks SET done=true,error='',variant=%s WHERE library_id=%s",(variant,task['library_id']))
     except Exception as error:
         with db.tx() as c:c.execute("UPDATE library_cover_tasks SET attempts=attempts+1,error=%s WHERE library_id=%s",(redacted_error(error),task['library_id']))
     return True

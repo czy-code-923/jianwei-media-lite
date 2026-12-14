@@ -9,8 +9,8 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel, Field
-from fastapi.responses import Response, RedirectResponse, StreamingResponse
-from . import db, gateway, stream_proxy
+from fastapi.responses import Response, RedirectResponse, StreamingResponse, FileResponse
+from . import db, emby_images, gateway, stream_proxy
 from .adapters import Deferred,Emby
 
 
@@ -306,15 +306,35 @@ def install(app, admin):
         if len(tokens) > 1:
             raise HTTPException(401, 'Emby 授权不一致')
         token = next(iter(tokens), '')
+        image=emby_images.IMAGE.fullmatch(path) if read_only else None
+        public_image=False
+        native_tag=None
+        if image:
+            tags=[v for k,v in request.query_params.multi_items() if k.lower()=='tag']
+            tag=tags[0] if len(tags)==1 else ''
+            if not token:
+                cover=await run_in_threadpool(emby_images.catalog_cover,image)
+                if cover:return FileResponse(cover,media_type='image/jpeg')
+                if emby_images.TAG.fullmatch(tag):
+                    secret=await run_in_threadpool(gateway.shared_secret)
+                    native_tag=await run_in_threadpool(emby_images.claim,secret,row['id'],image,tag)
+                    public_image=bool(native_tag)
+            else:
+                claimed=emby_images.TAG.fullmatch(tag)
+                if claimed:native_tag=claimed[1]
         headers = {k: v for k, v in request.headers.items() if k in ('content-type', 'accept', 'user-agent', 'x-emby-client', 'x-emby-device-id', 'x-emby-device-name', 'x-emby-client-version')}
         if authorization:
             headers['X-Emby-Authorization'] = authorization
         if token:
             headers['X-Emby-Token'] = token
         params = [(k, v) for k, v in request.query_params.multi_items() if k.lower() not in ('api_key', 'x-emby-token')]
+        if public_image:
+            params=[(k,str(min(int(v),1920 if k.lower()!='quality' else 90))) for k,v in params
+                    if k.lower() in ('width','height','maxwidth','maxheight','quality') and re.fullmatch(r'[1-9]\d{0,4}',v)]
+        if native_tag is not None:params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',native_tag)]
         async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False) as client:
             user = None
-            if not public:
+            if not (public or public_image):
                 if not token:
                     raise HTTPException(401, '需要 Emby 用户授权')
                 session = await run_in_threadpool(playback_session, row['id'], token)
@@ -329,6 +349,9 @@ def install(app, admin):
                     raise HTTPException(403, 'Emby 账号已停用')
                 if path_lower == 'users/me' and read_only:
                     return Response(verified.content, media_type='application/json', headers={'Cache-Control': 'no-store'})
+                if image:
+                    allowed=await client.get(base+'/Users/'+user['Id']+'/Items/'+image[1],headers=headers)
+                    if allowed.status_code!=200:raise HTTPException(404,'此媒体图片不可用')
                 if not session['device_key']:
                     session['device_key']=hashlib.sha256(token.encode()).hexdigest()
             elif login:
@@ -385,6 +408,12 @@ def install(app, admin):
                 if login and upstream.status_code == 200:
                     await run_in_threadpool(remember_session, row['id'], body)
                     return Response(bytes(body), media_type='application/json', headers={'Cache-Control': 'no-store'})
+                if (user and request.method=='GET' and upstream.status_code==200 and 'application/json' in kind
+                        and len(body)<4*1024*1024 and emby_images.ITEM_READ.fullmatch(path)):
+                    secret=await run_in_threadpool(gateway.shared_secret)
+                    if secret:
+                        signed=emby_images.image_tags(json.loads(body),secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
+                        return Response(json.dumps(signed,ensure_ascii=False).encode(),media_type='application/json')
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
                     await run_in_threadpool(active_device,row['id'],user,session,'',stop=True)
                     with db.tx() as c:

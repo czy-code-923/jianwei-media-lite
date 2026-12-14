@@ -1,0 +1,76 @@
+"""Image requests made by players whose image loader omits the Emby token."""
+import hashlib
+import hmac
+import re
+import time
+
+from . import config,db
+
+ITEM_ID=r'[A-Za-z0-9_-]{1,100}'
+IMAGE=re.compile(r'Items/('+ITEM_ID+r')/Images/(Primary|Thumb|Backdrop|Banner|Logo|Art|Disc|Screenshot|Box|BoxRear|Menu|Chapter|Thumbnail|LogoLight|LogoLightColor)(?:/(\d{1,3}))?',re.I)
+TAG=re.compile(r'([A-Za-z0-9_-]{1,128})\.jw(\d{1,10})\.([0-9a-f]{64})\.([0-9a-f]{32})')
+ITEM_READ=re.compile(r'(?:Items(?:/[^/]+)?|Users/'+ITEM_ID+r'/(?:Views|Items(?:/[^/]+)?)|Shows/'+ITEM_ID+r'/(?:Seasons|Episodes|NextUp))',re.I)
+LIFETIME=6*3600
+
+
+def signature(secret,connector,item,role,index,tag,expires,session):
+    message='\n'.join(('emby-image-v1',str(connector),item,role.lower(),str(index),tag,str(expires),session))
+    return hmac.new(secret.encode(),message.encode(),hashlib.sha256).hexdigest()[:32]
+
+
+def image_tags(data,secret,connector,session):
+    # Round the expiration so a client keeps the same cache key between lists.
+    expires=(int(time.time())//3600+6)*3600
+    def mark(item,role,index,tag):
+        if (not isinstance(item,str) or not re.fullmatch(ITEM_ID,item)
+                or not isinstance(tag,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',tag)):return tag
+        value=signature(secret,connector,item,role,index,tag,expires,session)
+        return f'{tag}.jw{expires}.{session}.{value}'
+    def rewrite(row):
+        if not isinstance(row,dict):return
+        item=str(row.get('Id',''))
+        tags=row.get('ImageTags')
+        if isinstance(tags,dict):
+            for role,tag in tags.items():tags[role]=mark(item,role,0,tag)
+        for field,owner in (('BackdropImageTags',item),('ParentBackdropImageTags',str(row.get('ParentBackdropItemId','')))):
+            tags=row.get(field)
+            if isinstance(tags,list):row[field]=[mark(owner,'Backdrop',i,tag) for i,tag in enumerate(tags)]
+        for field,owner,role in (('PrimaryImageTag',item,'Primary'),('SeriesPrimaryImageTag',row.get('SeriesId'),'Primary'),
+                                 ('AlbumPrimaryImageTag',row.get('AlbumId'),'Primary'),('ParentThumbImageTag',row.get('ParentThumbItemId'),'Thumb'),
+                                 ('ParentLogoImageTag',row.get('ParentLogoItemId'),'Logo')):
+            if row.get(field):row[field]=mark(str(owner or ''),role,0,row[field])
+    if isinstance(data,list):
+        for row in data:rewrite(row)
+    elif isinstance(data,dict):
+        for row in data.get('Items') or []:rewrite(row)
+        rewrite(data)
+    return data
+
+
+def claim(secret,connector,match,tag):
+    value=TAG.fullmatch(tag)
+    if not secret or not value:return None
+    original,expires,session,proof=value.groups()
+    now=time.time()
+    if not now<=int(expires)<=now+LIFETIME:return None
+    item,role,index=match.groups()
+    expected=signature(secret,connector,item,role,int(index or 0),original,expires,session)
+    if not hmac.compare_digest(proof,expected):return None
+    with db.tx() as c:
+        if not c.execute('SELECT 1 FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s AND expires_at>now()',(connector,session)).fetchone():return None
+    return original
+
+
+def catalog_cover(match):
+    """Only fixed category art can be read without an authenticated image tag."""
+    from .libraries import CATALOG,automatic_target
+    item,role,index=match.groups()
+    if role.lower() not in ('primary','thumb','backdrop') or int(index or 0)!=0:return None
+    catalog=db.setting('library_catalog_live',[])
+    for key,_,_ in CATALOG:
+        row=automatic_target(key,catalog)
+        if row and row['id']==item:
+            curated=config.ROOT/'metadata/library-covers-v2'/f'{key}.jpg'
+            legacy=config.ROOT/'metadata/library-covers-v1'/(key+('-portrait' if role.lower()=='primary' else '')+'.jpg')
+            return curated if curated.is_file() else legacy if legacy.is_file() else None
+    return None

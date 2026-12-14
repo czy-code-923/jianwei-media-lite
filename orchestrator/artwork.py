@@ -15,6 +15,14 @@ def jpeg(raw):
         image.load();image=ImageOps.exif_transpose(image).convert('RGB');image.thumbnail((1920,1920))
         out=io.BytesIO();image.save(out,'JPEG',quality=87);return out.getvalue()
 
+def ensure_portrait(path):
+    from .media import atomic_write
+    if not path.is_file():return False
+    with Image.open(path) as image:
+        if image.width<image.height:return False
+        portrait=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7')
+    out=io.BytesIO();portrait.save(out,'JPEG',quality=87);atomic_write(path,out.getvalue());return True
+
 def fetch(url,path,replace=False):
     from .media import atomic_write
     if path.is_file() and not replace:
@@ -49,6 +57,11 @@ def fetch(url,path,replace=False):
 
 def tmdb_image(value,width='w1280'):
     return 'https://image.tmdb.org/t/p/'+width+value if isinstance(value,str) and re.fullmatch(r'/[A-Za-z0-9_-]+\.(jpg|png)',value) else ''
+
+def season_metadata(meta,number):
+    current=meta.get('_season') or {}
+    if str(current.get('season_number'))==str(number):return current
+    return next((season for season in meta.get('_seasons',[]) if str(season.get('season_number'))==str(number)),{})
 
 def landscape(source,target,title='',placeholder=False):
     from .media import atomic_write
@@ -171,15 +184,11 @@ def prepare(meta,identity,entry=None):
         path=directory/(role+'.jpg');url=tmdb_image(meta.get(key)) or meta.get('_'+role+'_url','')
         if url and fetch(url,path,replace=saved.get(role,{}).get('url')!=url):roles[role]={'source':meta.get('_provider',identity.get('source','tmdb')),'url':url}
     poster=directory/'poster.jpg'
-    if poster.is_file():
-        with Image.open(poster) as image:
-            if image.width>=image.height:
-                image=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7');out=io.BytesIO();image.save(out,'JPEG',quality=87);atomic_write(poster,out.getvalue())
-                roles.setdefault('poster',saved.get('poster',{}))['aspect_adjusted']=True
+    if ensure_portrait(poster):roles.setdefault('poster',saved.get('poster',{}))['aspect_adjusted']=True
     season=int(identity.get('season') or 0);episode=int(identity.get('episode') or 0)
-    season_meta=meta.get('_season') or next((s for s in meta.get('_seasons',[]) if int(s.get('season_number',0))==season),{})
+    season_meta=season_metadata(meta,season)
     season_path=directory/('season%02d-poster.jpg'%season)
-    if season:
+    if identity.get('media_type')=='tv' and identity.get('season') is not None:
         url=tmdb_image(season_meta.get('poster_path'),'w780') or season_meta.get('_poster_url','')
         if url and fetch(url,season_path,replace=saved.get('season',{}).get('url')!=url):roles['season']={'source':meta.get('_provider',identity.get('source','tmdb')),'url':url}
         elif not season_path.exists() and (directory/'poster.jpg').exists():shutil.copyfile(directory/'poster.jpg',season_path);roles['season']={'source':'series_poster_fallback'}
@@ -202,7 +211,9 @@ def prepare(meta,identity,entry=None):
         with Image.open(source) as image:
             image=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7');out=io.BytesIO();image.save(out,'JPEG',quality=87);atomic_write(directory/'poster.jpg',out.getvalue())
         roles['poster']={'source':'local_frame_or_placeholder'}
-    if season and not season_path.exists():shutil.copyfile(directory/'poster.jpg',season_path)
+    if identity.get('media_type')=='tv' and identity.get('season') is not None and not season_path.exists():
+        atomic_write(season_path,(directory/'poster.jpg').read_bytes())
+    if ensure_portrait(season_path):roles.setdefault('season',saved.get('season',{}))['aspect_adjusted']=True
     current=directory/'metadata.json'
     if not current.exists():atomic_write(current,json.dumps(meta|{'_identity':identity},ensure_ascii=False).encode())
     atomic_write(manifest,json.dumps(saved|roles,ensure_ascii=False,indent=2).encode())
@@ -218,14 +229,16 @@ def sync_item(emby,item_id,roles,force=False):
         exists=bool(item.get('BackdropImageTags')) if role=='Backdrop' else bool(item.get('ImageTags',{}).get(role))
         content=Path(path).read_bytes();sha=digest(content.hex())
         tag=(item.get('BackdropImageTags') or [''])[0] if role=='Backdrop' else item.get('ImageTags',{}).get(role,'')
-        if exists and (not force or known.get(role)==sha and known.get(role+':tag')==tag):continue
         image=next((x for x in infos if x.get('ImageType')==role and (role!='Backdrop' or int(x.get('ImageIndex') or 0)==0)),{})
         native=image.get('Path','')
+        owned=None
         if native.startswith('/media/jianwei/'):
-            # Emby intentionally mounts managed STRM/artwork read-only. Update
-            # through our owned SSD mount, then ask Emby to reread its image tag.
             owned=local_path(config.ROOT/'library'/native.removeprefix('/media/jianwei/'),[config.ROOT/'library'],exists=False)
             if owned.suffix.lower() not in ('.jpg','.jpeg','.png','.webp'):raise ValueError('invalid owned artwork path')
+        if exists and (owned is None or owned.is_file()) and (not force or known.get(role)==sha and known.get(role+':tag')==tag):continue
+        if owned:
+            # Emby reads the SSD mount. Lite repairs a missing sidecar at the
+            # existing path before asking Emby to refresh its image tag.
             from .media import atomic_write
             atomic_write(owned,content);known[role]=sha;changed+=1;refresh=True
             db.save_setting('artwork_sync:'+str(item_id),known);continue
@@ -291,9 +304,14 @@ def tracking(emby,series_id,identity,files,meta,force=False):
         seasons=emby.api('GET','/Shows/'+str(series_id)+'/Seasons').json().get('Items',[])
         for season in seasons:
             n=int(season.get('IndexNumber',0))
-            if identity.get('season') and n!=int(identity['season']):continue
-            sync_item(emby,season['Id'],{'Primary':directory/('season%02d-poster.jpg'%n),'Backdrop':directory/'backdrop.jpg','Thumb':directory/'backdrop.jpg'},force)
-            season_meta=meta.get('_season') or next((s for s in meta.get('_seasons',[]) if int(s.get('season_number',0))==n),{})
+            if identity.get('season') is not None and n!=int(identity['season']):continue
+            season_meta=season_metadata(meta,n)
+            poster=directory/('season%02d-poster.jpg'%n)
+            if not poster.is_file():
+                season_identity={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}|{'season':n}
+                poster=prepare(meta,season_identity)/poster.name
+            sync_item(emby,season['Id'],{'Primary':poster,'Backdrop':directory/'backdrop.jpg','Thumb':directory/'backdrop.jpg'},force)
+            require_primary(emby,season['Id'],portrait=False)
             if policy['rich_metadata']:sync_missing_overview(emby,season['Id'],season_meta.get('overview') or meta.get('overview',''))
         for entry in files:
             with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s',(entry['id'],)).fetchone()

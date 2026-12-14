@@ -192,6 +192,7 @@ def test_member_login_rate_limit(household):
 def test_standalone_playback_auth_and_version_membership(household, monkeypatch):
     from orchestrator import lite_emby
     row = {'id': uuid.uuid4(), 'kind': 'emby', 'config': {'url': 'http://emby:8096'}}
+    db.save_setting('gateway_secret',seal({'token':'test-artwork-key'*3}))
     with db.tx() as c:
         c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','native',true,'{}')", (row['id'],))
     monkeypatch.setattr(lite_emby, 'connection', lambda: row)
@@ -205,10 +206,14 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
             return httpx.Response(200, text='Emby Server')
         if req.url.path == '/Users/AuthenticateByName':
             return httpx.Response(200, json={'AccessToken': 'good', 'User': {'Id': 'u1'}})
+        if req.url.path == '/Items/item/Images/Primary' and req.url.params.get('tag')=='native-tag':
+            return httpx.Response(200,headers={'Content-Type':'image/jpeg'},content=b'image-fixture')
         if revoked or req.headers.get('x-emby-token') != 'good':
             return httpx.Response(401)
         if req.url.path == '/Users/u1':
             return httpx.Response(200, json={'Id': 'u1', 'Policy': {}})
+        if req.url.path=='/Users/u1/Items':
+            return httpx.Response(200,json={'Items':[{'Id':'item','ImageTags':{'Primary':'native-tag'}}]})
         if req.url.path == '/Sessions/Logout':
             revoked = True
             return httpx.Response(204)
@@ -217,6 +222,11 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
     monkeypatch.setattr(lite_emby.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(upstream)))
     db.save_setting('playback_lines', [{'key': 'sichuan', 'enabled': True, 'mode': 'auto'}])
     app_path = '/emby/line/sichuan/emby'
+    from orchestrator import library_art
+    db.save_setting('library_catalog_live',[{'id':'public-cover','paths':['/media/jianwei/catalog/japanese_animation']}])
+    cover=library_art.cover('japanese_animation',portrait=True)
+    assert household.get(app_path+'/Items/public-cover/Images/Primary').content==cover.read_bytes()
+    assert household.get(app_path+'/Items/public-cover/Images').status_code==401
     assert household.get(app_path+'/System/Info/Public').json()['ServerName'] == 'Fixture Emby'
     assert household.get(app_path+'/Users/Public').json() == []
     assert household.get(app_path+'/System/Ping').text == 'Emby Server'
@@ -232,10 +242,17 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
     assert household.get(app_path+'/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
     assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
     assert household.get('/emby/Users/Me?api_key=bad', headers={'X-Emby-Token': 'good'}).status_code == 401
+    tags=household.get(app_path+'/Users/u1/Items',headers={'X-Emby-Token':'good'}).json()['Items'][0]['ImageTags']
+    grant={'tag':tags['Primary']}
+    assert household.get(app_path+'/Items/item/Images/Primary',params=grant).content==b'image-fixture'
+    assert household.get(app_path+'/Items/other/Images/Primary',params=grant).status_code==401
+    assert household.get(app_path+'/Items/item/Images/Backdrop',params=grant).status_code==401
+    assert household.get(app_path+'/Items/item/Images/Primary').status_code==401
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=other').status_code == 403
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=version1').status_code == 409
     assert household.post('/emby/Sessions/Logout', headers={'X-Emby-Token': 'good'}).status_code == 204
     assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).status_code == 401
+    assert household.get(app_path+'/Items/item/Images/Primary',params=grant).status_code==401
     with db.tx() as c:
         assert not c.execute('SELECT 1 FROM emby_playback_sessions WHERE connector_id=%s', (row['id'],)).fetchone()
 

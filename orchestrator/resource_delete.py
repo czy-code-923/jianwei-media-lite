@@ -1,5 +1,5 @@
 """Durable deletion of selected media and exclusive metadata, never whole drives."""
-import json,shutil,time,uuid
+import errno,json,re,shutil,time,uuid
 from pathlib import Path
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel
@@ -118,10 +118,18 @@ def perform(task):
                     data=json.loads(manifest.read_text(encoding='utf-8'));data['files']=[f for f in data.get('files',[]) if f.get('id') not in {r['id'] for r in rows}]
                     if data['files']:media.atomic_write(manifest,json.dumps(data,ensure_ascii=False).encode())
                     else:manifest.unlink()
-                if not list(parent.rglob('*.strm')) and not any(p.suffix.lower() in media.VIDEO for p in parent.rglob('*') if p.is_file()):
+                if not any(p.suffix.lower() in media.VIDEO|{'.strm'} for p in parent.rglob('*') if p.is_file()):
                     # Only metadata in this known organized media folder.
                     for path in list(parent.rglob('*')):
                         if path.is_file() and path.suffix.lower() in ('.jpg','.png','.nfo','.json'):local_path(path,[config.ROOT/'library']).unlink()
+                    title=parent.parent if parent.name.startswith('Season ') else parent
+                    if re.search(r'\[(?:tmdb|tvdb|musicbrainz|local_music)id=[A-Za-z0-9_-]+\]$',title.name,re.I):
+                        try:
+                            local_path(parent,[config.ROOT/'library'],exists=False).rmdir()
+                        except FileNotFoundError:removed_mappings.add(str(parent))
+                        except OSError as error:
+                            if error.errno not in (errno.ENOTEMPTY,errno.EEXIST):raise
+                        else:removed_mappings.add(str(parent))
         with db.tx() as c:
             shared=c.execute('SELECT 1 FROM resources WHERE asset_key=%s AND NOT(id=ANY(%s)) LIMIT 1',(resource['asset_key'],ids)).fetchone()
         if not shared:

@@ -260,7 +260,7 @@ else if(view==='resources'){
 }
 else if(view==='libraries'){
   const d=await api('libraries');items=d.items;
-  html=card('Emby 原生库',table(['名称','类型','目录','封面状态'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?'已验证竖版和横版':x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排'])),
+  html=card('Emby 原生库',table(['名称','类型','目录','封面状态'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排'])),
     btn('创建媒体库组','provision')+btn('新建媒体库','library-new')+btn('补齐封面','library-covers')+btn('同步分类目录','library-sync')+btn('同步显示顺序','library-order')+
     (d.complete_catalog&&d.emby.some(x=>x.paths.some(p=>/^\/media\/jianwei\/basic\/(movies|tv|animation)$/.test(p)))?btn('收起重复空库','library-retire'):''))+
     card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),x.compatible?esc(x.library_name):'待核对绑定'])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'));

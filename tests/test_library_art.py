@@ -25,3 +25,17 @@ def test_color_collage_uses_fixed_source_posters_and_requires_two(monkeypatch):
     path=library_collage.cover('chinese_movies')
     with Image.open(path) as image:assert image.size==(1280,720) and len(image.getcolors(1280*720))>10
     assert library_collage.cover('chinese_movies')==path and len(calls)==1
+
+def test_season_preparation_does_not_inherit_another_season_metadata(monkeypatch):
+    from orchestrator import artwork
+    from orchestrator import db
+    seen=[]
+    def fetch(url,path,replace=False):
+        seen.append(url);Image.new('RGB',(90,150),'blue').save(path);return True
+    monkeypatch.setattr(artwork,'fetch',fetch)
+    db.save_setting('automation',{'media_artwork':True})
+    meta={'_title':'fixture','_season':{'season_number':1,'poster_path':'/first.jpg'},
+          '_seasons':[{'season_number':'2','poster_path':'/second.jpg'}]}
+    folder=artwork.prepare(meta,{'source':'tmdb','media_id':111,'media_type':'tv','season':2})
+    assert seen==['https://image.tmdb.org/t/p/w780/second.jpg']
+    with Image.open(folder/'season02-poster.jpg') as image:assert image.height>image.width
