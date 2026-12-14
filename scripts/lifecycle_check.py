@@ -31,7 +31,7 @@ PHASE='install'
 
 
 def cgroup_values():
-    return {name:(CG/name).read_text().strip() for name in ('memory.max','memory.current','memory.peak','memory.events','memory.swap.max','cpu.max','cpu.stat','memory.stat') if (CG/name).exists()}
+    return {name:(CG/name).read_text().strip() for name in ('memory.max','memory.current','memory.peak','memory.events','memory.events.local','memory.swap.max','cpu.max','cpu.stat','memory.stat') if (CG/name).exists()}
 
 
 def api(path,body=None,cookie='',method=None):
@@ -138,8 +138,8 @@ def main():
         run(['systemctl','restart','jianwei-lite.service'])
         manager.health('0.1.0')
         REPORT['checks']['authenticated_host_socket_and_boot_service']=True
-        run([sys.executable,str(SOURCE/'scripts/manager.py'),'resources','--root',str(ROOT),'--resource-memory-mib','1152','--resource-cpus','1'])
-        assert int((CG/'memory.max').read_text())==1152*1024**2
+        run([sys.executable,str(SOURCE/'scripts/manager.py'),'resources','--root',str(ROOT),'--resource-memory-mib','992','--resource-cpus','0.75'])
+        assert int((CG/'memory.max').read_text())==992*1024**2
         run([sys.executable,str(SOURCE/'scripts/manager.py'),'resources','--root',str(ROOT),'--resource-memory-mib','1024','--resource-cpus','1'])
         assert int((CG/'memory.max').read_text())==1024**3
         REPORT['checks']['live_resource_adjustment_and_back_to_one_gib']=True
