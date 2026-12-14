@@ -26,7 +26,7 @@ def main():
     if not os.getenv('GITHUB_ACTIONS') or not Path('/dev/kvm').exists():raise RuntimeError('Requires an isolated Linux CI runner with KVM; no emulated CPU substitute')
     assets=args.assets.resolve();manifest=json.loads((assets/'release.json').read_text())
     result={'scope':'KVM whole guest, 1 vCPU, 30,000,000,000 byte virtual system disk, no swap; Ubuntu OS, Docker and all seven services included; external test driver and synthetic remote BT peer excluded',
-            'source_commit':manifest['commit'],'fixture':'300 synthetic local two-frame clips/local NFO; 64MiB synthetic BT payload; sandboxed browser; local TLS; no real suppliers/films/public ACME',
+            'source_commit':manifest['commit'],'probe_commit':run(['git','rev-parse','HEAD'],capture_output=True,text=True).stdout.strip(),'fixture':'300 synthetic local two-frame clips/local NFO; 64MiB synthetic BT payload; sandboxed browser; local TLS; no real suppliers/films/public ACME',
             'preparation':'OS packages, offline image import, initial installation and fixture preparation at 2GiB, then clean cold boots at 1GiB and 2GiB; cold installation at 1GiB is not asserted','runs':{}}
     with tempfile.TemporaryDirectory(prefix='jianwei-lite-vm-') as temporary:
         work=Path(temporary);key=work/'id';known=work/'known_hosts';disk=work/'guest.qcow2'
@@ -64,7 +64,7 @@ def main():
         try:
             run(ssh+['sudo cloud-init status --wait'],timeout=900)
             run(ssh+['sudo mkdir -p /srv/assets /srv/source && sudo chown liteci:liteci /srv/assets /srv/source'])
-            selected=[assets/'release.json',assets/'SHA256SUMS',assets/manifest['source']]+[assets[x['archive']] for x in manifest['images'].values() if not x.get('external')]
+            selected=[assets/'release.json',assets/'SHA256SUMS',assets/manifest['source']]+[assets/x['archive'] for x in manifest['images'].values() if not x.get('external')]
             run(scp+selected+['liteci@127.0.0.1:/srv/assets/'],timeout=600)
             personal=work/'emby-personal.tar.gz'
             run([sys.executable,SOURCE/'scripts/manager.py','fetch-emby','--assets',assets,'--export-emby',personal],timeout=300)
@@ -77,7 +77,7 @@ def main():
             info={b'name':b'fixture.bin',b'piece length':len(piece),b'length':64*1024**2,b'pieces':hashlib.sha1(piece).digest()*256,b'private':1}
             peer_script=work/'peer.py';peer_script.write_text(PEER.replace("('0.0.0.0',6881)","('127.0.0.1',6881)"))
             peer=subprocess.Popen([sys.executable,str(peer_script),hashlib.sha1(bencode(info)).hexdigest()],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            for mib in (1024,2048):
+            for mib in (1024,1536,2048):
                 vm=boot(mib)
                 try:
                     run(ssh+['sudo python3 /srv/source/scripts/whole_host_guest.py probe'],timeout=480)

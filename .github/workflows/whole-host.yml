@@ -18,7 +18,7 @@ jobs:
       - name: Download verified build assets
         env: {GH_TOKEN: '${{ github.token }}', RELEASE: '${{ inputs.release }}'}
         run: gh release download "$RELEASE" --dir dist
-      - name: Exercise whole 1GiB and 2GiB guests
+      - name: Exercise whole 1GiB, 1.5GiB and 2GiB guests
         run: sudo --preserve-env=PATH,GITHUB_ACTIONS python3 scripts/whole_host_check.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
