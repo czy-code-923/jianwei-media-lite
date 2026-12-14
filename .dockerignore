@@ -2,6 +2,8 @@
 .venv
 runtime
 dist
+**/dist
+**/node_modules
 .test-data
 .pytest_cache
 **/__pycache__

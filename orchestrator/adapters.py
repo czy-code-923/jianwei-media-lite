@@ -443,6 +443,8 @@ def anonymous_media_link(url,ua):
 
 class MTeam(Adapter):
     def call(self, path, body=None, form=None):
+        if self.cfg.get('search_only') and path not in ('/api/member/profile','/api/torrent/search'):
+            raise UpstreamError('此馒头连接仅用于检索，禁止请求种子和下载',permanent=True)
         result = self.json('POST', path, json=body, data=form, headers={'x-api-key': self.secret.get('token','')})
         if str(result.get('code')) not in ('0', 'SUCCESS', '200'):
             raise UpstreamError('馒头接口未授权或参数不被接受，请检查 API 地址和令牌', permanent=True)
@@ -450,7 +452,7 @@ class MTeam(Adapter):
 
     def test(self):
         self.call('/api/member/profile')
-        return {'ok': True, 'capabilities': CAPABILITIES['mteam']}
+        return {'ok': True, 'capabilities': CAPABILITIES['mteam'] | {'torrent': not self.cfg.get('search_only',False)}}
 
     def search(self, identity, title):
         from .security import digest,seal
@@ -472,6 +474,8 @@ class MTeam(Adapter):
                  'imdb': x.get('imdb',''), 'source': str(self.row['id']), 'kind': 'torrent'} for x in data.get('data', [])]
 
     def torrent(self, candidate):
+        if self.cfg.get('search_only'):
+            raise UpstreamError('此馒头连接仅用于检索，禁止请求种子和下载',permanent=True)
         if self.cfg.get('download_cost_mode','allow')!='allow':
             detail=self.call('/api/torrent/detail',form={'id':candidate['id']}) or {}
             candidate['discount']=(detail.get('status') or {}).get('discount','UNKNOWN')

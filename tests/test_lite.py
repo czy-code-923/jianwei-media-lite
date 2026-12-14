@@ -231,6 +231,46 @@ def test_released_source_preserves_unavailable_authorization_error():
     assert '授权' in CloudAuthorizationExpired().safe_message or '登录' in CloudAuthorizationExpired().safe_message
 
 
+def test_device_budget_counts_distinct_devices_and_releases_on_stop(household):
+    from fastapi import HTTPException
+    from orchestrator.lite_emby import active_device
+    cid=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','native',true,'{}')",(cid,))
+    user={'Id':'viewer','Policy':{'SimultaneousStreamLimit':1}}
+    first={'device_key':'tv','device_name':'电视'}
+    second={'device_key':'phone','device_name':'手机'}
+    active_device(cid,user,first,'item',check=True)
+    active_device(cid,user,second,'item',refresh=True)
+    active_device(cid,user,first,'item')
+    active_device(cid,user,first,'item')
+    with pytest.raises(HTTPException) as blocked:
+        active_device(cid,user,second,'item')
+    assert blocked.value.status_code==429
+    active_device(cid,user,first,'another-item',stop=True)
+    with pytest.raises(HTTPException):
+        active_device(cid,user,second,'item')
+    active_device(cid,user,first,'item',stop=True)
+    active_device(cid,user,second,'item')
+
+
+def test_named_playback_lines_and_mteam_search_only(household):
+    from fastapi import HTTPException
+    from orchestrator.adapters import MTeam,UpstreamError
+    from orchestrator.playback_lines import match
+    path='/api/playback/lines/home-direct'
+    assert household.put(path,json={'key':'home-direct','name':'直连','mode':'direct'}).status_code==200
+    row,tail,prefix=match('line/home-direct/Videos/item/stream')
+    assert (row['mode'],tail,prefix)==('direct','Videos/item/stream','/emby/line/home-direct/')
+    assert household.delete(path).status_code==200
+    with pytest.raises(HTTPException) as missing:
+        match('line/home-direct/Videos/item/stream')
+    assert missing.value.status_code==404
+    connector={'id':uuid.uuid4(),'kind':'mteam','config':{'url':'https://api.m-team.cc','search_only':True},'secret':''}
+    with pytest.raises(UpstreamError,match='仅用于检索'):
+        MTeam(connector).torrent({'id':'never-requested'})
+
+
 def test_local_media_requires_explicit_opt_in_and_shares_bounded_relay(household, monkeypatch):
     from orchestrator import lite_emby
     cid=uuid.uuid4()

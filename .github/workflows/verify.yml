@@ -26,4 +26,5 @@ jobs:
       - run: pip install '.[test]'
       - run: python -m pytest -q --junitxml=results.xml tests
       - run: node --check orchestrator/static/lite.js
+      - run: node --check orchestrator/static/bootstrap.js && npm --prefix frontend ci --no-audit --no-fund && npm --prefix frontend run build
       - run: python -m compileall -q orchestrator scripts && sh -n install.sh uninstall.sh

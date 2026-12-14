@@ -45,7 +45,11 @@ class Dianying(Adapter):
         with account_slot(self.row),httpx.Client(timeout=85,trust_env=False) as client:
             try:r=client.post('http://collector:8087/collect',headers={'Authorization':'Bearer '+token},json=body)
             except httpx.HTTPError:raise Deferred('网页采集暂未完成；未重复解锁',retry_after=120) from None
-        if r.status_code==429:raise Deferred('网页采集器忙，已合并等待',retry_after=30)
+        if r.status_code==429:
+            try:detail=str(r.json().get('detail') or '')
+            except ValueError:detail=''
+            wait=r.headers.get('Retry-After','')
+            raise Deferred(detail[:180] or '网页采集器忙，已合并等待',retry_after=min(int(wait),300) if wait.isdecimal() else 30)
         if r.status_code==503:raise Deferred('癫影浏览器服务正在关闭，请稍后重试',retry_after=300)
         if r.status_code!=200:
             try:message=str(r.json().get('detail','页面读取失败'))[:180]

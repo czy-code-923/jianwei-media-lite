@@ -227,3 +227,10 @@ CREATE TABLE IF NOT EXISTS emby_playback_sessions(
  connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,
  token_hash text NOT NULL, user_id text NOT NULL, expires_at timestamptz NOT NULL,
  PRIMARY KEY(connector_id,token_hash));
+ALTER TABLE emby_playback_sessions ADD COLUMN IF NOT EXISTS device_key text NOT NULL DEFAULT '';
+ALTER TABLE emby_playback_sessions ADD COLUMN IF NOT EXISTS device_name text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS emby_active_devices(
+ connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,
+ user_id text NOT NULL, device_key text NOT NULL, device_name text NOT NULL,
+ item_id text NOT NULL, expires_at timestamptz NOT NULL,
+ PRIMARY KEY(connector_id,user_id,device_key));

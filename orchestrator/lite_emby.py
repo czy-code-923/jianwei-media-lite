@@ -24,7 +24,7 @@ def connection():
 def playback_session(connector_id, token):
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     with db.tx() as c:
-        return c.execute('SELECT user_id FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s AND expires_at>now()',
+        return c.execute('SELECT user_id,device_key,device_name FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s AND expires_at>now()',
                          (connector_id, token_hash)).fetchone()
 
 
@@ -34,12 +34,38 @@ def remember_session(connector_id, body):
     token = result.get('AccessToken', '')
     if not isinstance(user_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', user_id) or not isinstance(token, str) or not token:
         raise HTTPException(502, 'Emby 登录响应缺少账户身份')
+    info=result.get('SessionInfo') or {}
+    device_key=hashlib.sha256(str(info.get('DeviceId') or token).encode()).hexdigest()
+    name=str(info.get('DeviceName') or info.get('Client') or 'Emby 客户端')[:100]
     with db.tx() as c:
         c.execute('DELETE FROM emby_playback_sessions WHERE expires_at<=now()')
-        c.execute("""INSERT INTO emby_playback_sessions(connector_id,token_hash,user_id,expires_at)
-                     VALUES(%s,%s,%s,now()+interval '90 days')
-                     ON CONFLICT(connector_id,token_hash) DO UPDATE SET user_id=excluded.user_id,expires_at=excluded.expires_at""",
-                  (connector_id, hashlib.sha256(token.encode()).hexdigest(), user_id))
+        c.execute("""INSERT INTO emby_playback_sessions(connector_id,token_hash,user_id,device_key,device_name,expires_at)
+                     VALUES(%s,%s,%s,%s,%s,now()+interval '90 days')
+                     ON CONFLICT(connector_id,token_hash) DO UPDATE SET user_id=excluded.user_id,device_key=excluded.device_key,
+                     device_name=excluded.device_name,expires_at=excluded.expires_at""",
+                  (connector_id, hashlib.sha256(token.encode()).hexdigest(), user_id,device_key,name))
+
+
+def active_device(connector, user, session, item, *, stop=False, refresh=False, check=False):
+    args=(connector,user['Id'],session['device_key'])
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,56))',(str(connector)+':'+user['Id'],))
+        if stop:
+            c.execute("DELETE FROM emby_active_devices WHERE connector_id=%s AND user_id=%s AND device_key=%s AND (%s='' OR item_id=%s)",(*args,item,item))
+            return
+        if refresh:
+            c.execute("UPDATE emby_active_devices SET expires_at=now()+interval '3 minutes' WHERE connector_id=%s AND user_id=%s AND device_key=%s AND item_id=%s AND expires_at>now()",(*args,item))
+            return
+        c.execute('DELETE FROM emby_active_devices WHERE connector_id=%s AND user_id=%s AND expires_at<=now()',args[:2])
+        limit=int(user.get('Policy',{}).get('SimultaneousStreamLimit') or 0)
+        others=c.execute('SELECT count(*) AS n FROM emby_active_devices WHERE connector_id=%s AND user_id=%s AND device_key<>%s',args).fetchone()['n']
+        if limit>0 and others>=limit:
+            raise HTTPException(429,'这个账号已达同时播放设备上限，请先停止另一台设备',headers={'Retry-After':'15'})
+        if check:return
+        c.execute("""INSERT INTO emby_active_devices(connector_id,user_id,device_key,device_name,item_id,expires_at)
+                     VALUES(%s,%s,%s,%s,%s,now()+interval '3 minutes') ON CONFLICT(connector_id,user_id,device_key)
+                     DO UPDATE SET item_id=excluded.item_id,device_name=excluded.device_name,expires_at=excluded.expires_at""",
+                  (*args,session['device_name'] or 'Emby 客户端',item))
 
 
 def apply_policy(values):
@@ -61,9 +87,10 @@ class HouseholdUser(BaseModel):
     enabled: bool = True
     all_libraries: bool = False
     libraries: list[str] = Field(default_factory=list, max_length=100)
+    device_limit: int | None = Field(default=None,ge=0,le=30)
 
 
-async def local_response(row,base,path,params,headers,request,viewer):
+async def local_response(row,base,path,params,headers,request,viewer,admit=None):
     cfg=stream_proxy.settings()
     if not cfg['local_enabled']:raise HTTPException(409,'本地文件播放消耗服务器流量，请由管理员显式启用本地媒体传输')
     range_value=request.headers.get('range','')
@@ -75,11 +102,16 @@ async def local_response(row,base,path,params,headers,request,viewer):
             raise HTTPException(429,'服务器媒体传输并发已满',headers={'Retry-After':'10'})
         c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '60 seconds')",(lease,row['id'],viewer))
     client=httpx.AsyncClient(timeout=30,trust_env=False,follow_redirects=False)
+    upstream=None
     try:
         upstream=await client.send(client.build_request(request.method,base+'/'+path,params=params,
             headers=headers|({'Range':range_value} if range_value else {})),stream=True)
         if upstream.status_code not in (200,206):raise HTTPException(502,'本地媒体传输未被Emby接受')
+        if admit:
+            from starlette.concurrency import run_in_threadpool
+            await run_in_threadpool(admit)
     except Exception:
+        if upstream is not None:await upstream.aclose()
         await client.aclose()
         with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
         raise
@@ -106,36 +138,50 @@ async def local_response(row,base,path,params,headers,request,viewer):
 def install(app, admin):
     @app.get('/api/lite/emby/users', dependencies=[Depends(admin)])
     def users():
-        emby=Emby(connection())
+        connector=connection();emby=Emby(connector)
+        with db.tx() as c:
+            devices=c.execute('SELECT user_id,device_name,expires_at FROM emby_active_devices WHERE connector_id=%s AND expires_at>now() ORDER BY expires_at DESC',(connector['id'],)).fetchall()
         return {'items': [{'id':u['Id'],'name':u['Name'],'enabled':not u.get('Policy',{}).get('IsDisabled'),
             'administrator':u.get('Policy',{}).get('IsAdministrator',False),'all_libraries':u.get('Policy',{}).get('EnableAllFolders',False),
-            'libraries':u.get('Policy',{}).get('EnabledFolders',[])} for u in emby.api('GET','/Users').json()]}
+            'libraries':u.get('Policy',{}).get('EnabledFolders',[]),'has_password':bool(u.get('HasConfiguredPassword',u.get('HasPassword'))),
+            'device_limit':int(u.get('Policy',{}).get('SimultaneousStreamLimit') or 0),
+            'active_devices':[{'name':d['device_name'],'expires_at':d['expires_at']} for d in devices if d['user_id']==u['Id']]} for u in emby.api('GET','/Users').json()]}
 
     @app.put('/api/lite/emby/users/{uid}', dependencies=[Depends(admin)])
     def user_save(uid: str, body: HouseholdUser):
         if uid!='new' and not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',uid):raise HTTPException(400,'无效用户编号')
-        emby=Emby(connection())
+        connector=connection();emby=Emby(connector)
+        body.name=body.name.strip()
+        if not body.name or not all(re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(x)) for x in body.libraries):raise HTTPException(400,'账号名称或媒体库编号无效')
         if body.password and len(body.password)<12:raise HTTPException(400,'密码至少12位')
         native=emby.api('GET','/Users').json()
         user=next((u for u in native if u['Id']==uid),None)
+        if any(u['Name'].casefold()==body.name.casefold() and u['Id']!=uid for u in native):raise HTTPException(409,'Emby 账号已存在')
+        if body.libraries and not body.all_libraries:
+            known={str(folder.get('ItemId')) for folder in emby.api('GET','/Library/VirtualFolders').json()}
+            if not set(body.libraries).issubset(known):raise HTTPException(400,'选中的媒体库已变化，请刷新后重试')
         if uid=='new':
             if not body.password:raise HTTPException(400,'新账号必须设置密码')
-            if any(u['Name'].casefold()==body.name.casefold() for u in native):raise HTTPException(409,'Emby账号已存在')
             user=emby.api('POST','/Users/New',json={'Name':body.name}).json()
             uid=user['Id']
         if not user:raise HTTPException(404,'Emby用户不存在')
         if user.get('Policy',{}).get('IsAdministrator'):raise HTTPException(403,'原生管理员请在Emby管理界面维护')
+        if user['Name']!=body.name:emby.api('POST','/Users/'+uid,json={'Id':uid,'Name':body.name})
         policy=user.get('Policy',{})|{'IsDisabled':True}
-        emby.api('POST','/Users/'+uid+'/Policy',json=policy)
         # Password reset has an intermediate empty-password state. Keep the
         # account disabled until both steps succeed; failure leaves it disabled.
         if body.password:
+            emby.api('POST','/Users/'+uid+'/Policy',json=policy)
             emby.api('POST','/Users/'+uid+'/Password',json={'ResetPassword':True})
             emby.api('POST','/Users/'+uid+'/Password',json={'CurrentPw':'','NewPw':body.password})
-        if not all(re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(x)) for x in body.libraries):raise HTTPException(400,'媒体库编号无效')
         policy.update(IsDisabled=not body.enabled,EnableAllFolders=body.all_libraries,EnabledFolders=body.libraries,
             EnableVideoPlaybackTranscoding=False,EnableAudioPlaybackTranscoding=False,EnablePlaybackRemuxing=False)
+        if body.device_limit is not None:policy['SimultaneousStreamLimit']=body.device_limit
         emby.api('POST','/Users/'+uid+'/Policy',json=policy)
+        if body.password or not body.enabled:
+            with db.tx() as c:
+                for table in ('emby_playback_sessions','emby_active_devices'):
+                    c.execute('DELETE FROM '+table+' WHERE connector_id=%s AND user_id=%s',(connector['id'],uid))
         db.audit('emby_user','Emby家庭账号已维护',uid)
         return {'ok':True,'id':uid}
 
@@ -144,6 +190,8 @@ def install(app, admin):
         if '..' in path.split('/') or '\\' in path or not path or path.startswith('/'):
             raise HTTPException(400, '无效 Emby 路径')
         row = connection()
+        from . import playback_lines
+        line,path,stream_prefix=playback_lines.match(path)
         base = row['config']['url'].rstrip('/')
         path_lower = path.lower()
         read_only = request.method in ('GET', 'HEAD')
@@ -184,10 +232,12 @@ def install(app, admin):
                     raise HTTPException(403, 'Emby 账号已停用')
                 if path_lower == 'users/me' and read_only:
                     return Response(verified.content, media_type='application/json', headers={'Cache-Control': 'no-store'})
+                if not session['device_key']:
+                    session['device_key']=hashlib.sha256(token.encode()).hexdigest()
             elif login:
                 from .standalone import rate
                 rate('emby-login:' + request.client.host)
-            viewer = ('emby:' + user['Id'] + ':' + hashlib.sha256((token + request.headers.get('x-emby-device-id', request.query_params.get('DeviceId', ''))).encode()).hexdigest()[:24]) if user else ''
+            viewer = ('emby:' + user['Id'] + ':' + session['device_key'][:24]) if user else ''
             media = re.fullmatch(r'(?:Videos/([^/]+)/stream(?:\.[A-Za-z0-9]+)?|Items/([^/]+)/Download)', path, re.I)
             if media:
                 item_id = media[1] or media[2]
@@ -204,14 +254,24 @@ def install(app, admin):
                     mapped = c.execute('SELECT connector_id FROM resources WHERE emby_item_id=%s AND (%s=\'\' OR emby_source_id=%s) AND available AND retired_at IS NULL ORDER BY connector_id NULLS LAST LIMIT 1', (item_id,source_id,source_id)).fetchone()
                 if not mapped:
                     raise HTTPException(409, '该资源尚无 Lite 映射，请完成入库后播放')
+                admit=None
+                if request.method=='GET':
+                    from functools import partial
+                    admit=partial(active_device,row['id'],user,session,item_id)
+                    await run_in_threadpool(admit,check=True)
                 if mapped['connector_id'] is None:
-                    return await local_response(row,base,path,params,headers,request,viewer)
+                    if line and (line['connector_id'] or line['mode']=='direct'):raise HTTPException(409,'此线路不提供本地文件传输')
+                    return await local_response(row,base,path,params,headers,request,viewer,admit)
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
-                    viewer=viewer, enforce=True, media_source_id=source_id, delivery=True, method=request.method)
+                    viewer=viewer, enforce=True, media_source_id=source_id, delivery=True, method=request.method,
+                    connector_id=uuid.UUID(line['connector_id']) if line and line['connector_id'] else None, route_mode=line['mode'] if line else 'auto')
                 if result['mode'] == 'proxy':
-                    return stream_proxy.response(stream_proxy.Request(ticket=result['ticket'], method=request.method,
+                    return await run_in_threadpool(stream_proxy.response,stream_proxy.Request(ticket=result['ticket'], method=request.method,
                         range=request.headers.get('range', ''), if_range=request.headers.get('if-range', ''),
-                        viewer=viewer, ua=request.headers.get('user-agent', ''), ip=request.client.host))
+                        viewer=viewer, ua=request.headers.get('user-agent', ''), ip=request.client.host),admit=admit)
+                if result['mode']=='metadata':
+                    return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes'})
+                if admit:await run_in_threadpool(admit)
                 return RedirectResponse(result['url'], 302, headers={'Cache-Control': 'no-store'})
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
                 raise HTTPException(409, 'Lite 入口仅提供原文件播放，请使用支持302的客户端')
@@ -228,6 +288,7 @@ def install(app, admin):
                     await run_in_threadpool(remember_session, row['id'], body)
                     return Response(bytes(body), media_type='application/json', headers={'Cache-Control': 'no-store'})
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
+                    await run_in_threadpool(active_device,row['id'],user,session,'',stop=True)
                     with db.tx() as c:
                         c.execute('DELETE FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s',
                                   (row['id'], hashlib.sha256(token.encode()).hexdigest()))
@@ -238,11 +299,14 @@ def install(app, admin):
                         source['SupportsTranscoding'] = False
                         source['SupportsDirectPlay'] = False
                         source['SupportsDirectStream'] = True
-                        source['DirectStreamUrl'] = '/emby/Videos/' + path.split('/')[1] + '/stream?' + urlencode({'MediaSourceId': source.get('Id', ''), 'api_key': token})
+                        source['DirectStreamUrl'] = stream_prefix+'Videos/' + path.split('/')[1] + '/stream?' + urlencode({'MediaSourceId': source.get('Id', ''), 'api_key': token})
                     return Response(json.dumps(data).encode(), media_type='application/json')
                 if path.lower().startswith('sessions/playing') and upstream.status_code < 300 and user:
                     event = json.loads(await request.body())
                     item_id = str(event.get('ItemId', ''))
+                    if item_id:
+                        stopped=path_lower.endswith('/stopped')
+                        await run_in_threadpool(active_device,row['id'],user,session,item_id,stop=stopped,refresh=not stopped)
                     with db.tx() as c:
                         if path.lower().endswith('/stopped'):
                             c.execute('DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s', (viewer, item_id))

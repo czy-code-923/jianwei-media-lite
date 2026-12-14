@@ -1,0 +1,167 @@
+import { flushSync } from 'react-dom'
+import { createRoot, type Root } from 'react-dom/client'
+import { Activity, ArrowUpRight, CircleHelp, Clapperboard, HardDrive, LayoutDashboard, ListTodo, Menu, Moon, PanelLeft, Plus, RefreshCw, Search, SlidersHorizontal, Sun, Tv } from 'lucide-react'
+import './styles.css'
+
+const nav = [
+  ['overview', '总览', LayoutDashboard], ['requests', '求片', Clapperboard],
+  ['subscriptions', '追新', Tv], ['jobs', '任务', ListTodo],
+] as const
+
+function Brand() {
+  return <><span className="brand-mark" aria-hidden="true"><Activity size={19}/></span><span>见微<small>媒体管家 Lite</small></span></>
+}
+
+function Workspace() {
+  return <>
+    <a className="skip-link" href="#content">跳转至内容</a>
+    <section id="login" hidden><form id="login-form" className="login-card">
+      <div className="brand"><Brand/></div>
+      <h1>登录媒体管家</h1>
+      <label>账号<input name="username" autoComplete="username" required /></label>
+      <label>密码<input name="password" type="password" autoComplete="current-password" required /></label>
+      <details><summary>使用动态验证码</summary><label>动态验证码<input name="otp" inputMode="numeric" autoComplete="one-time-code"/></label></details>
+      <button className="primary">登录</button><button type="button" className="quiet" id="recover">使用恢复码找回密码</button><p id="login-error" role="alert"/>
+    </form></section>
+    <div id="shell" hidden>
+      <aside id="sidebar" aria-label="工作区导航">
+        <a className="brand" id="home-link" href="#overview" aria-label="见微 · 媒体管家 Lite"><Brand/></a>
+        <nav id="nav" aria-label="主导航"/>
+        <div className="aside-foot"><a href="https://github.com/czy-code-923/jianwei-media-lite" target="_blank" rel="noopener" aria-label="使用说明"><CircleHelp size={17}/><span>使用说明</span><ArrowUpRight size={14}/></a></div>
+      </aside>
+      <button type="button" id="nav-backdrop" aria-label="关闭导航" tabIndex={-1} hidden/>
+      <div className="workspace" id="workspace">
+        <header className="global-bar">
+          <div className="global-path">
+            <button type="button" id="menu-toggle" className="icon-button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><Menu size={19}/></button>
+            <button type="button" id="sidebar-collapse" className="icon-button" aria-label="折叠侧边栏" aria-controls="sidebar" aria-expanded="true"><PanelLeft size={18}/></button>
+            <span className="global-label">工作台</span><span aria-hidden="true" className="global-label">/</span><span id="section-label">总览</span>
+          </div>
+          <div className="global-actions">
+            <form id="global-search" role="search" aria-label="全局片名检索" className="global-search"><Search size={16}/><input aria-label="搜索片名" name="title" placeholder="全局搜索片名" type="search" required maxLength={180}/></form>
+            <button type="button" id="theme-toggle" className="icon-button" aria-label="切换为深色模式" title="切换主题"><Sun size={17}/><Moon size={17}/></button>
+            <div className="account"><span id="avatar" aria-hidden="true"/><span id="identity"/><button className="quiet" id="logout">退出</button></div>
+          </div>
+        </header>
+        <main>
+          <header className="page-header"><div><h1 id="page-title">总览</h1><p id="description"/></div><button id="refresh"><RefreshCw size={15}/>刷新</button></header>
+          <form className="card filters" role="search" aria-label="当前页面筛选">
+            <label>搜索<input id="query" type="search" placeholder="按名称查找"/></label>
+            <label id="state-label" hidden>状态<select id="state"/></label>
+            <button type="submit" id="search"><Search size={15}/>查找</button>
+            <button type="button" id="filter-drawer" hidden><SlidersHorizontal size={15}/>筛选</button>
+            <div className="pager" aria-label="分页"><button type="button" id="prev">上一页</button><span id="page" aria-label="当前页">1</span><button type="button" id="next">下一页</button></div>
+          </form>
+          <div id="content" aria-live="polite" tabIndex={-1}/>
+          <footer><span>见微 · 媒体管家 Lite <span id="version"/></span><span>AGPL-3.0</span></footer>
+        </main>
+        <nav id="mobile-nav" aria-label="快捷导航">
+          {nav.map(([key, label, Icon]) => <a key={key} href={'#'+key}><Icon size={19}/><span>{label}</span></a>)}
+          <button type="button" id="more-nav"><Menu size={19}/><span>全部</span></button>
+        </nav>
+      </div>
+    </div>
+    <dialog id="dialog" aria-labelledby="dialog-title"><form id="editor">
+      <h2 id="dialog-title"/><div id="fields"/><p id="form-error" role="alert"/>
+      <div className="dialog-actions"><button type="button" id="cancel">关闭</button><button id="save" className="primary">保存</button></div>
+    </form></dialog>
+    <div id="toast" hidden role="status"/>
+  </>
+}
+
+type Job = { id?: string; title: string; label: string; progress?: number }
+type Subscription = { id?: string; title: string; detail: string; label: string }
+type Connection = { id: string; name: string; status: string; normal?: boolean }
+type Summary = {
+  paused: boolean; worker: string; resources: number; free: number; completed: number; errors: number;
+  memory?: { used: number; total: number; host: number; cpu: string };
+  pipeline: [string, number][]; jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
+}
+
+function Overview({ value }: { value: Summary }) {
+  const highest = Math.max(1, ...value.pipeline.map(([, n]) => n))
+  const metrics = [
+    { Icon: Clapperboard, label: '已入库资源', count: value.resources, link: '#resources' },
+    { Icon: HardDrive, label: '可用空间', count: `${value.free} GiB`, link: '#storage' },
+    { Icon: ListTodo, label: '今日完成', count: value.completed, link: '#jobs' },
+    { Icon: Activity, label: '24 小时错误', count: value.errors, link: '#audit' },
+  ]
+  return <div className="overview-grid grid grid-cols-12">
+    <section className="card overview-status col-span-12">
+      <div><h2>自动调度 <span className="overview-badge">{value.paused ? '已暂停' : '运行中'}</span></h2><p className="muted">工作器 {value.worker}</p></div>
+      <div className="actions"><button data-action="request" className="primary"><Plus size={16}/>创建求片</button><button data-action="pause">{value.paused ? '恢复自动任务' : '暂停自动任务'}</button></div>
+    </section>
+    {metrics.map(({ Icon, label, count, link }) => <a className="card overview-metric" href={link} key={label}>
+      <span><Icon size={16}/>{label}<ArrowUpRight size={14} className="metric-arrow"/></span><strong>{count}</strong>
+    </a>)}
+    <section className="card overview-queue">
+      <div className="card-header"><h2>任务流水线</h2><a href="#jobs">查看任务 <ArrowUpRight size={14}/></a></div>
+      <div className="queue-scroll" tabIndex={0} aria-label="流水线各状态的任务量"><ol className="queue-chart">
+        {value.pipeline.map(([label, count]) => <li key={label}>
+          <strong>{count}</strong><svg className="chart-track" viewBox="0 0 24 80" aria-hidden="true"><rect x="0" y={80 - Math.max(4, count / highest * 80)} width="24" height="80" rx="4"/></svg><small>{label}</small>
+        </li>)}
+      </ol></div>
+    </section>
+    <section className="card overview-capacity">
+      <div className="card-header"><h2>共享资源预算</h2>{value.memory && <button data-action="resource-budget">调整</button>}</div>
+      {value.memory ? <><strong>{value.memory.used} <small>/ {value.memory.total} MiB</small></strong><progress value={value.memory.used} max={value.memory.total} aria-label="Lite 已用内存"/>
+        <dl><div><dt>服务组 CPU 限额</dt><dd>{value.memory.cpu} 核</dd></div><div><dt>宿主机可用内存</dt><dd>{value.memory.host} MiB</dd></div></dl></> : <p className="muted">等待主机管理器上报。</p>}
+    </section>
+    <section className="card overview-list">
+      <div className="card-header"><h2>近期任务</h2><a href="#jobs">查看全部 <ArrowUpRight size={14}/></a></div>
+      {value.jobs.length ? <ul>{value.jobs.slice(0,5).map((x,i) => <li key={x.id ?? i}><span>{x.title}</span><small>{x.label}{Number.isFinite(x.progress) ? ` · ${x.progress}%` : ''}</small></li>)}</ul> : <p className="overview-empty">还没有任务。创建求片后可在这里查看进度。</p>}
+    </section>
+    <section className="card overview-list">
+      <div className="card-header"><h2>近期追新</h2><a href="#subscriptions">查看追新 <ArrowUpRight size={14}/></a></div>
+      {value.subscriptions.length ? <ul>{value.subscriptions.slice(0,5).map((x,i) => <li key={x.id ?? i}><span>{x.title}</span><small>{x.detail} · {x.label}</small></li>)}</ul> : <p className="overview-empty">还没有追新规则。</p>}
+    </section>
+    <section className="card overview-list">
+      <div className="card-header"><h2>连接与刮削</h2><a href="#audit">查看记录 <ArrowUpRight size={14}/></a></div>
+      {value.connections.length ? <ul>{value.connections.slice(0,6).map(x => <li key={x.id}><span>{x.name}</span><small className={x.normal ? 'connection-ok' : ''}>{x.status}</small></li>)}</ul> : <p className="overview-empty">还没有启用服务连接。</p>}
+    </section>
+    {!value.jobs.length && <details className="card overview-example col-span-12">
+      <summary>查看任务显示示例</summary><p>以下是示例数据，不会写入媒体库或触发任务。</p>
+      <ul><li>《宇宙时空之旅》S01E02 · 等待选择来源</li><li>《海洋》 · 已入库</li></ul>
+    </details>}
+  </div>
+}
+
+let overview: Root | undefined
+
+export function showOverview(node: HTMLElement, value: Summary) {
+  overview ??= createRoot(node)
+  overview.render(<Overview value={value}/>)
+}
+
+export function clearOverview() {
+  overview?.unmount()
+  overview = undefined
+}
+
+export function mount(node: HTMLElement) {
+  const root = createRoot(node)
+  flushSync(() => root.render(<Workspace/>))
+  node.classList.add('modern-ui')
+  const themeButton = document.getElementById('theme-toggle')!
+  const scheme = matchMedia('(prefers-color-scheme: dark)')
+  const theme = () => localStorage.getItem('jw-theme') || (scheme.matches ? 'dark' : 'light')
+  function applyTheme() {
+    document.documentElement.dataset.theme = theme()
+    themeButton.setAttribute('aria-label', theme() === 'dark' ? '切换为浅色模式' : '切换为深色模式')
+  }
+  applyTheme()
+  scheme.addEventListener('change', applyTheme)
+  themeButton.addEventListener('click', () => { localStorage.setItem('jw-theme', theme() === 'dark' ? 'light' : 'dark'); applyTheme() })
+  const collapse = document.getElementById('sidebar-collapse')!
+  function setCollapsed(value: boolean) {
+    node.classList.toggle('sidebar-collapsed', value)
+    collapse.setAttribute('aria-expanded', String(!value))
+    collapse.setAttribute('aria-label', value ? '展开侧边栏' : '折叠侧边栏')
+  }
+  setCollapsed(localStorage.getItem('jw-sidebar') === 'compact')
+  collapse.addEventListener('click', () => {
+    const value = !node.classList.contains('sidebar-collapsed')
+    localStorage.setItem('jw-sidebar', value ? 'compact' : 'expanded')
+    setCollapsed(value)
+  })
+}

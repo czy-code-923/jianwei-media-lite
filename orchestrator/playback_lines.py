@@ -1,0 +1,75 @@
+"""Named playback entry points, each constrained by the account's capabilities."""
+from typing import Literal
+from uuid import UUID
+
+from fastapi import Depends,HTTPException
+from pydantic import BaseModel,Field
+from psycopg.types.json import Jsonb
+
+from . import db
+
+
+class Line(BaseModel):
+    key:str=Field(pattern=r'^[a-z][a-z0-9-]{1,29}$')
+    name:str=Field(min_length=1,max_length=60)
+    mode:Literal['direct','proxy','auto']='auto'
+    connector_id:UUID|None=None
+    enabled:bool=True
+
+
+def match(path):
+    if not path.startswith('line/'):
+        return None,path,'/emby/'
+    parts=path.split('/',2)
+    if len(parts)!=3 or not parts[2]:raise HTTPException(404,'播放线路或地址不存在')
+    label=parts[1]
+    line=next((x for x in db.setting('playback_lines',[]) if x['key']==label and x['enabled']),None)
+    if line is None:raise HTTPException(404,'播放线路未开启或已移除')
+    return line,parts[2],'/emby/line/'+label+'/'
+
+
+def install(app,admin):
+    @app.get('/api/playback/lines',dependencies=[Depends(admin)])
+    def view():
+        return {'items':db.setting('playback_lines',[])}
+
+    def select_locked(conn):
+        conn.execute('SELECT pg_advisory_xact_lock(67922128)')
+        row=conn.execute("SELECT value FROM settings WHERE key='playback_lines'").fetchone()
+        return row['value'] if row else []
+
+    def write(conn,items):
+        conn.execute("INSERT INTO settings(key,value) VALUES('playback_lines',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(items),))
+        db.audit('playback_lines','已保存独立播放入口和线路策略',conn=conn)
+
+    @app.put('/api/playback/lines/{key}',dependencies=[Depends(admin)])
+    def save(key:str,line:Line):
+        from .drive_capabilities import mode
+        line.name=line.name.strip()
+        if key!=line.key or not line.name:raise HTTPException(400,'请填写有效的线路标识和名称')
+        if line.connector_id is not None:
+            row=next((x for x in db.connectors('openlist',enabled=False) if x['id']==line.connector_id),None)
+            if not row or row['config'].get('playback_helper_for'):
+                raise HTTPException(400,'请选择存在的网盘主连接')
+            allowed=mode(row['config'])
+            if line.enabled and (not row['enabled'] or allowed=='off' or line.mode!='auto' and allowed not in (line.mode,'auto')):
+                raise HTTPException(409,'指定网盘没有启用这种传输方式，请先检查网盘播放设置')
+        replacement=line.model_dump(mode='json')
+        with db.tx() as conn:
+            items=select_locked(conn)
+            for index,item in enumerate(items):
+                if item['key']==key:
+                    items[index]=replacement
+                    break
+            else:
+                if len(items)>=24:raise HTTPException(409,'最多设置24条独立播放线路')
+                items.append(replacement)
+            write(conn,items)
+        return {'ok':True}
+
+    @app.delete('/api/playback/lines/{key}',dependencies=[Depends(admin)])
+    def remove(key:str):
+        with db.tx() as conn:
+            items=select_locked(conn)
+            write(conn,[item for item in items if item['key']!=key])
+        return {'ok':True}

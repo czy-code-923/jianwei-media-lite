@@ -25,6 +25,8 @@ def estimate(row,candidate):
     return {'factor':factor,'estimated_bytes':int(int(candidate.get('size',0))*factor),'discount':discount,'seedbox_accounting':bool(cfg.get('seedbox_accounting')),'expiry_risk':expired,'mode':cfg.get('download_cost_mode','allow')}
 
 def blocked_reason(row,candidate):
+    if row['kind']=='mteam' and row['config'].get('search_only'):
+        return '此馒头连接仅用于检索'
     e=estimate(row,candidate)
     if e['factor'] and e['mode']=='free_only':return '此下载来源按盒子IP计费，不享受Free；仅免费策略禁止自动下单' if e['seedbox_accounting'] else '优惠未确认、非免费或即将到期；仅免费策略禁止自动下单'
     if e['factor'] and e['mode']=='budget' and float(row['config'].get('metered_daily_gb',0))<=0:return '本站计费下载预算为0，已阻止下单；可在下载源调度设置每日预算'

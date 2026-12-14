@@ -59,7 +59,7 @@ class Credentials(BaseModel):
 
 
 class User(Credentials):
-    password: str = Field(min_length=12, max_length=200)
+    password: str = Field(default='', max_length=200)
     enabled: bool = True
 
 
@@ -174,6 +174,13 @@ def install(app, admin):
         from .admin_accounts import credential
         if credential(body.username):
             raise HTTPException(409, '与管理员账号重名')
+        if not body.password:
+            with db.tx() as c:
+                changed=c.execute('UPDATE lite_users SET enabled=%s WHERE username=%s RETURNING username',(body.enabled,body.username)).fetchone()
+                if not changed:raise HTTPException(400,'新账号必须设置至少12位的密码')
+                if not body.enabled:c.execute('DELETE FROM lite_sessions WHERE username=%s',(body.username,))
+            return {'ok':True,'message':'求片账号状态已更新'}
+        if len(body.password)<12:raise HTTPException(400,'密码至少12位')
         recovery = secrets.token_urlsafe(32)
         with db.tx() as c:
             c.execute('INSERT INTO lite_users(username,password_hash,enabled,recovery_hash) VALUES(%s,%s,%s,%s) ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash,enabled=excluded.enabled,recovery_hash=excluded.recovery_hash',

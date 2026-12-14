@@ -177,6 +177,8 @@ def connectors():
     for r in rows:
         r['configured']=bool(r.pop('secret'))
         r['capabilities']=CAPABILITIES.get(r['kind'],{})
+        if r['kind']=='mteam' and r['config'].get('search_only'):
+            r['capabilities']=r['capabilities']|{'torrent':False}
     return {'items':rows,'kinds':list(REGISTRY),'dianying':{'status':'browser_ui','url':'https://m.dian115.com/announcements','message':'癫影使用TMDB作品路由和正常网页采集；OpenAPI仍需要站方批准的SDK，不模拟其认证。'}}
 
 class Connector(BaseModel):
@@ -613,9 +615,10 @@ def index():
 
 from . import automation
 automation.install(app,admin)
-from . import cloud_login,playback_settings
+from . import cloud_login,playback_settings,playback_lines
 cloud_login.install(app,admin)
 playback_settings.install(app,admin)
+playback_lines.install(app,admin)
 from . import drive_capabilities
 drive_capabilities.install(app,admin)
 from . import site_catalog

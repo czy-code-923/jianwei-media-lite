@@ -18,7 +18,7 @@ class Request(BaseModel):
 
 def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False}|db.setting('stream_proxy',{})
 
-def response(body):
+def response(body,admit=None):
     try:ticket=unseal(body.ticket)
     except Exception:raise HTTPException(403,'代理凭证无效')
     if ticket.get('mode')!='proxy' or ticket.get('expires',0)<time.time() or any(ticket.get(k,'')!=getattr(body,k) for k in ('viewer','ua','ip')):raise HTTPException(403,'代理凭证过期或会话不匹配')
@@ -61,6 +61,7 @@ def response(body):
                 response_headers['X-JW-Source-Length']=total[1]
                 response_headers.pop('content-range',None);status=200
             cleanup();return Response(status_code=status,headers=response_headers)
+        if admit:admit()
         def chunks():
             sent=0;start=last=time.monotonic()
             try:

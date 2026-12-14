@@ -3,11 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#f3f6fa">
+<meta name="theme-color" content="#fafafa">
   <title>见微 · 媒体管家 Lite</title>
   <link rel="stylesheet" href="/static/lite.css">
 </head>
 <body>
+<div id="app">
 <a class="skip-link" href="#content">跳转至内容</a>
 <section id="login" hidden>
   <form id="login-form" class="login-card">
@@ -65,6 +66,7 @@
   </form>
 </dialog>
 <div id="toast" hidden role="status"></div>
-<script src="/static/lite.js"></script>
+</div>
+<script type="module" src="/static/bootstrap.js"></script>
 </body>
 </html>
