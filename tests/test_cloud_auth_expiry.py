@@ -41,3 +41,14 @@ def test_managed_115_connection_test_does_not_accept_cached_directory(monkeypatc
     result=adapters.OpenList(row).test()
     assert result['ok'] and result['authorization_required'] is False
     assert calls==[('GET','/files',1)]
+
+
+def test_other_drives_cannot_pass_connection_test_with_stale_openlist_cache(monkeypatch):
+    row=account();row['config']['driver']='AliyundriveOpen'
+    monkeypatch.setattr(adapters,'endpoint',lambda url,*args:url)
+    def listing(self,method,path,**kwargs):
+        if kwargs['json'].get('refresh'):return {'code':401,'message':'expired provider authorization'}
+        return {'code':200,'data':{'content':[{'name':'stale cached item'}]}}
+    monkeypatch.setattr(adapters.OpenList,'json',listing)
+    with pytest.raises(adapters.UpstreamError) as error:adapters.OpenList(row).test()
+    assert error.value.status==401 and error.value.permanent

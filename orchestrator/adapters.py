@@ -331,7 +331,8 @@ class OpenList(Adapter):
             from .feeds import Share115
             result=Share115(self.row).request('GET','/files',params={'aid':1,'cid':'0','limit':1,'offset':0,'format':'json'})
             return {'ok':True,'authorization_required':False,'entries':len(result.get('data') or []),'capabilities':CAPABILITIES['openlist']}
-        result = self.list(self.cfg.get('root', '/'), 1)
+        result = self.call('list', {'path':self.path(self.cfg.get('root','/')),
+            'password':self.secret.get('path_password',''),'page':1,'per_page':100,'refresh':True}) or {}
         return {'ok': True, 'entries': len(result.get('content') or []), 'capabilities': CAPABILITIES['openlist']}
 
     def list(self, path, page=1):
