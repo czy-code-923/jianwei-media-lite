@@ -49,6 +49,7 @@ def main():
     try:
         REPORT['memory_at_start']=memory()
         REPORT['cpu_count']=os.cpu_count()
+        REPORT['service_group_memory_max_bytes']=int(Path('/sys/fs/cgroup/jianwei-lite.slice/memory.max').read_text())
         REPORT['checks']['no_swap']=memory()['SwapTotal']==0
         REPORT['checks']['native_service_health']=False
         deadline=time.monotonic()+120
@@ -76,7 +77,9 @@ def main():
             assert response.read()==b'Ok.';cookie=response.headers['Set-Cookie'].split(';')[0]
         REPORT['checks']['qbit_native_login']=True
         context=ssl._create_unverified_context()
-        with urllib.request.urlopen('https://localhost:18443/health',context=context,timeout=20) as response:REPORT['checks']['local_tls']=json.load(response)['ok']
+        try:
+            with urllib.request.urlopen('https://localhost:18443/health',context=context,timeout=20) as response:REPORT['checks']['local_tls']=json.load(response)['ok']
+        except (OSError,ValueError):REPORT['checks']['local_tls']=False
         # Each run is a new download, rather than rechecking a cached payload.
         qbit(cookie,'torrents/delete',{'hashes':'all','deleteFiles':'true'})
         time.sleep(2)
