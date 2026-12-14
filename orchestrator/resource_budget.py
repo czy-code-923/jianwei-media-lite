@@ -28,7 +28,9 @@ def snapshot():
     try:
         root=Path('/sys/fs/cgroup')
         maximum=(root/'memory.max').read_text().strip()
-        if maximum!='max':amounts.append(int(maximum)-int((root/'memory.current').read_text()))
+        if maximum!='max':
+            stats=dict(line.split() for line in (root/'memory.stat').read_text().splitlines())
+            amounts.append(int(maximum)-int((root/'memory.current').read_text())+int(stats.get('inactive_file',0)))
     except (OSError,ValueError):pass
     try:
         available=next(int(line.split()[1])*1024 for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))

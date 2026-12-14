@@ -29,6 +29,7 @@ def download_verified(url,path,expected):
     if hashfile(path)!=expected:raise ValueError('pinned component checksum mismatch')
 
 def main():
+    if DIST.exists() and any(DIST.iterdir()):raise ValueError('发布输出目录不为空，请先归档旧资产再构建；不会混入上一轮二进制')
     DIST.mkdir(exist_ok=True)
     version=(ROOT/'VERSION').read_text().strip()
     manifest={'repository':'czy-code-923/jianwei-media-lite','version':version,'platform':'linux/amd64',

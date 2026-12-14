@@ -20,19 +20,28 @@ Emby 可使用本机可选组件或用户自行配置的现有独立服务。Ope
 
 ## 一次安装
 
-适用 Linux amd64、Python 3.12+、Docker Engine / Compose v2、OpenSSL；启用自启动管理需 systemd。其它架构本版没有镜像验收。
+适用 Linux amd64、Python 3.12+、Docker Engine / Compose v2、OpenSSL。共享资源配额及自启动管理需要 systemd + cgroup v2；其它架构本版没有镜像验收。`--no-systemd` 仅供自行管理进程的高级部署，不具备这里的整组1GiB保证。
 
-1. 从同一个正式 Release 下载源码包、`release.json`、`SHA256SUMS`，以及 `image-lite-*`、`image-database-*`。需要本机 Emby 则另下 `image-emby-*`；其他组件各自下载 `image-openlist-*`、`image-downloader-*`、`image-collector-*`、`image-tls-*`。下载器对应 `pt`、OpenList 对应 `cloud`、癫影采集器对应 `dian`。
+1. 从同一个正式 Release 下载源码包、`release.json`、`SHA256SUMS`，以及 `image-lite-*`、`image-database-*`。Emby为独立许可，不在Release中重新分发二进制；其他组件各自下载 `image-openlist-*`、`image-downloader-*`、`image-collector-*`、`image-tls-*`。下载器对应 `pt`、OpenList 对应 `cloud`、癫影采集器对应 `dian`。
 2. 在下载目录先执行 `sha256sum -c SHA256SUMS --ignore-missing`，再解压源码到单独目录。不要通过 curl 管道执行远程安装脚本。
-3. 在解压出的源码目录执行，例如：
+
+启用本机 Emby 前，本人需从官方源取得本版清单固定的镜像。先核验并解压Lite源码，再执行：
 
 ```sh
-sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud,dian
+sudo python3 scripts/manager.py fetch-emby --assets /path/to/release-downloads
+```
+
+该命令只拉取`release.json`指定的官方不可变摘要，并校验平台、所有文件系统层和运行配置。目标主机离线时，可在本人联网Linux机器加`--export-emby /path/emby-personal.tar.gz`导出个人安装包及`.sha256`，在目标机先`sha256sum -c emby-personal.tar.gz.sha256`、再`docker load -i emby-personal.tar.gz`，最后执行安装。安装器会再次核对本地镜像，不凭版本标签冒充相同内容，也不会自动在线回退。此获取流程依据[Emby官方条款](https://emby.media/terms.html)，不改变Emby本身的使用许可。
+
+在解压出的源码目录执行安装，例如：
+
+```sh
+sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud,pt,dian --resource-memory-mib 1024 --resource-cpus 1
 ```
 
 已安装后切换可选组件可用 `manager.py components --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud`；只加载当前版本选中的镜像并停止取消选择的本项目组件。
 
-只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选组件离线镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256，再将已核验归档导入后的本地不可变镜像 ID 写入实例配置。Docker旧镜像库与containerd镜像库可能显示不同ID，来源ID与本地ID的映射保存到runtime/image-resolution.json；不会退回在线拉取。正式安装不需要在线 pip、npm 或 apt。
+只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选开源组件离线镜像或本人取得的匹配Emby镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256，再将已核验归档导入后的本地不可变镜像 ID 写入实例配置。Docker旧镜像库与containerd镜像库可能显示不同ID，来源ID与本地ID的映射保存到runtime/image-resolution.json；不会退回在线拉取。正式安装不需要在线 pip、npm 或 apt。
 
 默认总控为 `http://127.0.0.1:13200`。首次随机管理员密码在 `/opt/jianwei-lite/runtime/data/initial-admin.txt`（0600）；用户名 `admin`。通过 SSH 端口转发访问并立即更改密码。没有通用默认口令。
 
@@ -99,11 +108,19 @@ sudo python3 /opt/jianwei-lite/current/scripts/manager.py reset-admin --root /op
 
 ## 资源与边界
 
-2核2G / 30G 是设计目标，**不是已经通过的真实整机承诺**。每个组件的上限相加不能当作真实占用。低配应优先云端转存；PT大文件不能先塞进30G主机。后台会做大小预检和空间预留；空间不足时等待，保留进度和明确原因。
+当前紧凑模式以整套相关服务共享 **1核 / 1024MiB** 为目标；包含本机Emby、OpenList、下载器、采集器、TLS与持久本机控制进程。通过独立systemd slice限制总量、禁止该组使用交换空间，并按主机可用内存与CPU负载延后后台任务。这不是整台1GiB主机验收：OS、Docker Engine、独立CLI命令和其它服务仍须另留空间。每个组件的上限相加不能当作真实占用。低配应优先云端转存；PT大文件不能先塞进30G主机。后台会做大小预检和空间预留；空间不足时等待，保留进度和明确原因。
 
-应用元数据（不含视频）默认预算1536MiB、可再生图片缓存128MiB、审计30天、已投递本地事件7天；Docker日志每服务最多2×3MiB；只保留一份备份。Emby自己的元数据与缓存、OS、镜像及回滚镜像均须计入磁盘和内存，不被这些应用预算覆盖。低配全组件同时峰值、真实媒体下载、全部网盘和客户端播放仍需实测。
+后台总览会显示整组实际占用与上限。浏览器和封面解码跨进程共用一个重型任务名额；监测失联或余量不足时保留任务并重试。下载器默认一个下载、两个上传、两条磁盘IO线程与80个连接，可在原生下载器自行调整。预算可独立修改，例如：
 
-保留的剧集封面降级逻辑使用 FFmpeg 只解码一张静态图，子进程单线程、128MiB数据限制、20秒CPU限制；不会因此启用服务器视频转码或remux。正式镜像包含该解码工具，大小计入镜像预算。
+```sh
+sudo python3 /opt/jianwei-lite/current/scripts/manager.py resources --root /opt/jianwei-lite --resource-memory-mib 1024 --resource-cpus 1
+```
+
+降低限额前会检查现有工作集；不满足安全余量时拒绝降低。这个限额只作用于Lite，不会调整其它项目。你的2核2G主机还需给系统、Docker和已有服务保留空间；不把未测量的其它服务视为零开销。
+
+应用元数据（不含视频）默认预算1536MiB、可再生图片缓存128MiB、审计30天、已投递本地事件7天；Docker日志每服务最多2×3MiB；只保留一份备份。Emby自己的元数据与缓存、OS、镜像及回滚镜像均须计入磁盘和内存，不被这些应用预算覆盖。低配全组件同时峰值、真实媒体下载、全部网盘和客户端播放仍以验收报告的实际覆盖为准。
+
+保留的剧集封面降级逻辑使用 FFmpeg 只解码一张静态图，子进程单线程、192MiB数据限制、2MiB线程栈限制、20秒CPU限制；不会因此启用服务器视频转码或remux。正式镜像包含该解码工具，大小计入镜像预算。
 
 ## 开发检查
 
