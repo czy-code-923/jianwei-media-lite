@@ -104,25 +104,22 @@ def main():
     ROOT.parent.mkdir(parents=True,exist_ok=True)
     run(['mount','-o','loop','/tmp/jianwei-lite-disk.img',str(ROOT.parent)])
     # A real shared hard cap for all own containers; it does not include host OS.
-    slice_file=Path('/run/systemd/system/jianwei-lite-ci.slice')
-    slice_file.write_text('[Slice]\nMemoryMax=1G\nMemorySwapMax=0\nCPUQuota=100%\n')
-    run(['systemctl','daemon-reload'])
-    run(['systemctl','start','jianwei-lite-ci.slice'])
-    group=run(['systemctl','show','jianwei-lite-ci.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
-    CG=Path('/sys/fs/cgroup')/group.lstrip('/')
     manager=Manager(ROOT)
+    manager.resource_limits(1024,1)
+    group=run(['systemctl','show','jianwei-lite.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
+    CG=Path('/sys/fs/cgroup')/group.lstrip('/')
     stop=threading.Event()
     monitor=threading.Thread(target=sample,args=(stop,),daemon=True)
     try:
         # Inject a CI-only cgroup parent into the verified source archive and
         # re-checksum it; shipping compose remains configurable through env.
         os.environ['JW_HEALTH_ATTEMPTS']='12'
-        os.environ['JW_CGROUP_PARENT']='jianwei-lite-ci.slice'
+        os.environ['JW_CGROUP_PARENT']='jianwei-lite.slice'
         monitor.start()
-        manager.install(ASSETS,'emby,cloud,pt,dian',systemd=False)
+        manager.install(ASSETS,'emby,cloud,pt,dian',systemd=True,resource_memory_mib=1024,resource_cpus=1)
         (manager.runtime/'Caddyfile').write_text('localhost {\n tls internal\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n}\n')
         (manager.runtime/'Caddyfile').chmod(0o644)
-        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite-ci.slice','COMPOSE_PROFILES':'emby,cloud,pt,dian,tls','JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
+        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite.slice','COMPOSE_PROFILES':'emby,cloud,pt,dian,tls','JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
         manager.save_env(values)
         manager.compose('up','-d','--force-recreate')
         manager.health('0.1.0')
@@ -316,7 +313,7 @@ else:raise RuntimeError('disk guard failed')
         REPORT['data_disk_bytes']=shutil.disk_usage(ROOT)._asdict()
         REPORT['image_sizes_bytes']={k:v['size'] for k,v in json.loads((ASSETS/'release.json').read_text())['images'].items()}
         REPORT['offline_asset_bytes']=sum(p.stat().st_size for p in ASSETS.iterdir() if p.is_file())
-        group=run(['systemctl','show','jianwei-lite-ci.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
+        group=run(['systemctl','show','jianwei-lite.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
         cg=Path('/sys/fs/cgroup')/group.lstrip('/')
         REPORT['cgroup']=cgroup_values()
         events=dict(line.split() for line in REPORT['cgroup']['memory.events'].splitlines())
