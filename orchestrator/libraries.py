@@ -318,8 +318,11 @@ def retire_empty_basic(emby):
             populated=(directory.exists() and (not directory.is_dir() or next(directory.iterdir(),None) is not None))
             if populated or c.execute("SELECT 1 FROM resources WHERE starts_with(labels->>'library_path',%s) AND retired_at IS NULL LIMIT 1",(str(directory)+'/',)).fetchone():
                 retained.append({'name':name,'reason':'SSD目录或映射包含内容'});continue
-            reply=emby.api('GET','/Items',params={'ParentId':lid,'Recursive':'true','Limit':1,'EnableTotalRecordCount':'true'}).json()
-            if reply.get('Items')!=[] or reply.get('TotalRecordCount')!=0:
+            reply=emby.api('GET','/Items',params={'ParentId':lid,'Recursive':'true','Limit':2,'Fields':'Path','EnableTotalRecordCount':'true'}).json()
+            items=reply.get('Items')
+            # This Emby endpoint includes its own physical root as a Folder.
+            empty=isinstance(items,list) and reply.get('TotalRecordCount')==len(items) and len(items)<=1 and all(item.get('Type')=='Folder' and item.get('Path')==root for item in items)
+            if not empty:
                 retained.append({'name':name,'reason':'Emby 库存在条目或暂时无法确认空库'});continue
             emby.api('POST','/Library/VirtualFolders/Delete',json={'Id':lid,'RefreshLibrary':False})
             removed.append(native)

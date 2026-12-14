@@ -86,7 +86,7 @@ def test_live_binding_checks_media_kind_and_path_escape():
  with pytest.raises(Deferred):libraries.location({'media_type':'movie'},{'origin_country':['CN']},'Title')
 
 
-def test_complete_catalog_only_retires_unbound_empty_generic_views(monkeypatch):
+def test_complete_catalog_only_retires_unbound_empty_generic_views():
  raw=[{'ItemId':key,'Name':name,'Locations':['/media/jianwei/'+('basic' if key in ('documentary','music','variety') else 'catalog')+'/'+key],'CollectionType':kind} for key,name,kind in libraries.CATALOG]
  raw.extend({'ItemId':key,'Name':name,'Locations':['/media/jianwei/basic/'+key],'CollectionType':kind} for key,name,kind,_ in libraries.BASIC_LIBRARIES if key in ('movies','tv','animation'))
  db.save_setting('library_bindings',{'other_tv':'tv'})
@@ -99,7 +99,7 @@ def test_complete_catalog_only_retires_unbound_empty_generic_views(monkeypatch):
    elif path=='/Users':data=[]
    elif path=='/Items':
     assert args['params']['ParentId']=='movies'
-    data={'Items':[],'TotalRecordCount':0}
+    data={'Items':[{'Id':'mounted-folder','Type':'Folder','Path':'/media/jianwei/basic/movies'}],'TotalRecordCount':1}
    else:
     assert method=='POST' and path=='/Library/VirtualFolders/Delete' and args['json']['Id']=='movies'
     raw[:]=[row for row in raw if row['ItemId']!='movies'];data={}
