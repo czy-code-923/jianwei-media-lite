@@ -138,6 +138,11 @@ def main():
         run(['systemctl','restart','jianwei-lite.service'])
         manager.health('0.1.0')
         REPORT['checks']['authenticated_host_socket_and_boot_service']=True
+        run([sys.executable,str(SOURCE/'scripts/manager.py'),'resources','--root',str(ROOT),'--resource-memory-mib','1152','--resource-cpus','1'])
+        assert int((CG/'memory.max').read_text())==1152*1024**2
+        run([sys.executable,str(SOURCE/'scripts/manager.py'),'resources','--root',str(ROOT),'--resource-memory-mib','1024','--resource-cpus','1'])
+        assert int((CG/'memory.max').read_text())==1024**3
+        REPORT['checks']['live_resource_adjustment_and_back_to_one_gib']=True
         api('lite/users',{'username':'household','password':'isolated-household-test-password'},cookie,method='PUT')
         _,headers=api('lite/login',{'username':'household','password':'isolated-household-test-password'})
         member=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_member='))

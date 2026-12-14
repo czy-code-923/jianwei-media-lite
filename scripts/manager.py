@@ -173,10 +173,31 @@ class Manager:
         memory_mib=int(memory_mib);cpus=float(cpus)
         if not 512<=memory_mib<=8192 or not .25<=cpus<=8:raise ValueError('资源限额超出允许范围')
         parent='jianwei-lite.slice'
+        if not Path('/sys/fs/cgroup/cgroup.controllers').exists():raise ValueError('共享资源配额需要启用cgroup v2的Linux系统')
+        existing=subprocess.run(['systemctl','show',parent,'-p','ControlGroup','--value'],capture_output=True,text=True)
+        if existing.returncode==0 and existing.stdout.strip():
+            group=Path('/sys/fs/cgroup')/existing.stdout.strip().lstrip('/')
+            if (group/'memory.max').exists():
+                maximum=(group/'memory.max').read_text().strip()
+                current=int((group/'memory.current').read_text())
+                stats=dict(line.split() for line in (group/'memory.stat').read_text().splitlines())
+                working=current-int(stats.get('inactive_file',0))
+                if maximum!='max' and memory_mib*1024**2<int(maximum) and working+64*1024**2>memory_mib*1024**2:
+                    raise ValueError('当前服务工作集接近新限额，请等待后台任务空闲后再降低；原限额未改动')
         write(Path('/etc/systemd/system')/(parent),'[Slice]\nMemoryMax='+str(memory_mib)+'M\nMemorySwapMax=0\nCPUQuota='+str(cpus*100)+'%\n',0o644)
         run(['systemctl','daemon-reload'])
         run(['systemctl','start',parent])
+        run(['systemctl','set-property','--runtime',parent,'MemoryMax='+str(memory_mib)+'M','MemorySwapMax=0','CPUQuota='+str(cpus*100)+'%'])
         return {'JW_CGROUP_PARENT':parent,'JW_RESOURCE_MEMORY_MIB':str(memory_mib),'JW_RESOURCE_CPUS':str(cpus)}
+
+    def set_resources(self,memory_mib=None,cpus=None):
+        values=self.env()
+        limits=self.resource_limits(memory_mib if memory_mib is not None else values.get('JW_RESOURCE_MEMORY_MIB',1024),cpus if cpus is not None else values.get('JW_RESOURCE_CPUS',1))
+        self.save_env(values|limits|{'JW_RESOURCE_SHARED':'1'})
+        self.compose('up','-d')
+        self.services()
+        self.health()
+        return {'ok':True,'memory_mib':int(limits['JW_RESOURCE_MEMORY_MIB']),'cpus':float(limits['JW_RESOURCE_CPUS'])}
 
     def compose(self, *args, **kwargs):
         return run(['docker', 'compose', '-p', PROJECT, '--project-directory', self.root,
@@ -602,7 +623,7 @@ def serve(manager):
 
 def main():
     parser = argparse.ArgumentParser(description='见微 Lite 离线安装、升级、备份恢复')
-    parser.add_argument('command', choices=['install', 'upgrade', 'components', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
+    parser.add_argument('command', choices=['install', 'upgrade', 'components', 'resources', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
     parser.add_argument('--root', default='/opt/jianwei-lite')
     parser.add_argument('--assets', default=str(SOURCE))
     parser.add_argument('--profiles', default='emby')
@@ -623,6 +644,8 @@ def main():
         result = manager.install(args.assets, args.profiles, args.command == 'upgrade', not args.no_systemd,args.resource_memory_mib,args.resource_cpus)
     elif args.command=='components':
         result=manager.components(args.assets,args.profiles)
+    elif args.command=='resources':
+        result=manager.set_resources(args.resource_memory_mib,args.resource_cpus)
     elif args.command == 'backup':
         result = manager.backup()
     elif args.command == 'restore':
