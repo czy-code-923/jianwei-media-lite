@@ -31,6 +31,7 @@ def services(manager):
 def main():
     if not Path('/etc/jianwei-lite-disposable-vm').exists():raise RuntimeError('Only the marked disposable VM may run this probe')
     manager=Manager(ROOT)
+    version=json.loads(Path('/srv/assets/release.json').read_text())['version']
     if sys.argv[1]=='prepare':
         manager.install(Path('/srv/assets'),'emby,cloud,pt,dian',systemd=True,resource_memory_mib=1024,resource_cpus=1)
         (manager.runtime/'Caddyfile').write_text('localhost {\n tls internal\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n}\n')
@@ -49,7 +50,6 @@ def main():
     try:
         REPORT['memory_at_start']=memory()
         REPORT['cpu_count']=os.cpu_count()
-        REPORT['service_group_memory_max_bytes']=int(Path('/sys/fs/cgroup/jianwei-lite.slice/memory.max').read_text())
         REPORT['checks']['no_swap']=memory()['SwapTotal']==0
         REPORT['checks']['native_service_health']=False
         deadline=time.monotonic()+120
@@ -57,12 +57,14 @@ def main():
             if any(line.startswith('oom_kill ') and int(line.split()[1])>0 for line in Path('/proc/vmstat').read_text().splitlines()):
                 raise RuntimeError('whole guest OOM during cold startup; this memory tier cannot pass')
             try:
-                manager.health('0.1.0')
+                manager.health(version)
                 with urllib.request.urlopen('http://127.0.0.1:13296/emby/System/Info/Public',timeout=3) as response:assert json.load(response)['Version']=='4.10.3.0'
                 break
             except Exception:time.sleep(2)
         else:raise RuntimeError('native services not healthy after cold boot')
         time.sleep(30)
+        group=run(['systemctl','show','jianwei-lite.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
+        REPORT['service_group_memory_max_bytes']=int((Path('/sys/fs/cgroup')/group.lstrip('/')/'memory.max').read_text())
         REPORT['idle_memory']=memory()
         REPORT['checks']['native_service_health']=True
         token=(manager.runtime/'ci-native-token').read_text()

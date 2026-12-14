@@ -90,7 +90,7 @@ services:
   collector:
     <<: *safe
     profiles: [dian]
-    image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.0}
+    image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.1}
     user: '10004:10004'
     networks: [dian]
     mem_limit: 512m

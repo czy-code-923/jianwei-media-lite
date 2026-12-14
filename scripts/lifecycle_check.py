@@ -22,6 +22,11 @@ from build_release import checksums, hashfile
 from load_check import emby_library,start_torrent,finish_torrent,http
 
 SOURCE=Path(__file__).resolve().parents[1]
+VERSION=(SOURCE/'VERSION').read_text().strip()
+_major,_minor,_patch=map(int,VERSION.split('.'))
+NEXT_VERSION=f'{_major}.{_minor}.{_patch+1}'
+GOOD_VERSION=f'{_major}.{_minor}.{_patch+3}'
+BAD_VERSION=f'{_major}.{_minor}.{_patch+4}'
 ASSETS=SOURCE/'dist'
 ROOT=Path('/mnt/jianwei-lite-ci/instance')
 REPORT={'scope':'isolated Linux CI; all seven service containers and the persistent host controller share 1CPU/1GiB, no swap; 30GiB data filesystem; host OS, Docker engine/layers and the CI driver are outside quota',
@@ -170,7 +175,7 @@ def main():
             'JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
         manager.save_env(values)
         manager.compose('up','-d','--force-recreate')
-        manager.health('0.1.0')
+        manager.health(VERSION)
         REPORT['checks']['install']=True
         PHASE='all_services_idle'
         time.sleep(8)
@@ -183,10 +188,10 @@ def main():
         _,headers=api('lite/login',{'username':'admin','password':password})
         cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_admin='))
         manager.services()
-        assert api('system/status',cookie=cookie)[0]['version']['version']=='0.1.0'
+        assert api('system/status',cookie=cookie)[0]['version']['version']==VERSION
         assert run(['systemctl','is-enabled','jianwei-lite.service'],capture_output=True,text=True).stdout.strip()=='enabled'
         run(['systemctl','restart','jianwei-lite.service'])
-        manager.health('0.1.0')
+        manager.health(VERSION)
         REPORT['checks']['authenticated_host_socket_and_boot_service']=True
         run([sys.executable,str(SOURCE/'scripts/manager.py'),'resources','--root',str(ROOT),'--resource-memory-mib','992','--resource-cpus','0.75'])
         assert int((CG/'memory.max').read_text())==992*1024**2
@@ -314,7 +319,7 @@ asyncio.run(main())
         REPORT['checks']['native_services_graceful_shutdown']=True
         # Database and worker process restart with durable request state.
         manager.compose('restart','database','lite')
-        manager.health('0.1.0')
+        manager.health(VERSION)
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['database_and_worker_restart']=True
         # Force a disk admission decision using actual 30GiB filesystem values.
@@ -333,22 +338,22 @@ else:raise RuntimeError('disk guard failed')
         manager.restore(manager.runtime/'backups/latest.jwbackup')
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['encrypted_backup_restore']=True
-        good=variant('0.1.1')
+        good=variant(NEXT_VERSION)
         manager.install(good,'emby,cloud,pt,dian',upgrade=True,systemd=False)
-        assert api('lite/me',cookie=member)[0]['version']=='0.1.1'
+        assert api('lite/me',cookie=member)[0]['version']==NEXT_VERSION
         REPORT['checks']['successful_upgrade']=True
         run([sys.executable,str(SOURCE/'scripts/manager.py'),'rollback','--root',str(ROOT)])
-        manager.health('0.1.0')
+        manager.health(VERSION)
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['manual_rollback_restores_code_and_db']=True
-        good=variant('0.1.3')
+        good=variant(GOOD_VERSION)
         manager.install(good,'emby,cloud,pt,dian',upgrade=True,systemd=False)
-        manager.health('0.1.3')
-        bad=variant('0.1.4',True)
+        manager.health(GOOD_VERSION)
+        bad=variant(BAD_VERSION,True)
         try:manager.install(bad,'emby,cloud,pt,dian',upgrade=True,systemd=False)
         except RuntimeError:pass
         else:raise AssertionError('broken version accepted')
-        manager.health('0.1.3')
+        manager.health(GOOD_VERSION)
         marker=manager.compose('exec','-T','lite','python','-c',"from orchestrator import db;assert not db.setting('failed_upgrade_marker');print('RESTORED')",capture_output=True,text=True).stdout
         assert 'RESTORED' in marker
         REPORT['checks']['failed_upgrade_restores_code_and_db']=True
@@ -356,7 +361,7 @@ else:raise RuntimeError('disk guard failed')
         refused=subprocess.run([sys.executable,str(SOURCE/'scripts/manager.py'),'rollback','--root',str(ROOT)],capture_output=True,text=True)
         assert refused.returncode!=0 and '备份版本与目标代码不一致' in refused.stderr
         assert (ROOT/'current').resolve()==current
-        manager.health('0.1.3')
+        manager.health(GOOD_VERSION)
         REPORT['checks']['incompatible_rollback_preserves_running_instance']=True
         # Install/uninstall must leave an unrelated container running.
         unrelated='jianwei-lite-unrelated-ci'
@@ -366,7 +371,7 @@ else:raise RuntimeError('disk guard failed')
         run(['docker','rm','-f',unrelated],stdout=subprocess.DEVNULL)
         assert (manager.runtime/'data/master.key').exists()
         manager.install(good,'emby,cloud,pt,dian',systemd=False)
-        manager.health('0.1.3')
+        manager.health(GOOD_VERSION)
         manager.services()
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['uninstall_keep_data_and_reinstall']=True
