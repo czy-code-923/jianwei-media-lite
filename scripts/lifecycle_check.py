@@ -19,7 +19,7 @@ import urllib.parse
 import uuid
 from manager import Manager, run
 from build_release import checksums, hashfile
-from load_check import emby_library,start_torrent,finish_torrent
+from load_check import emby_library,start_torrent,finish_torrent,http
 
 SOURCE=Path(__file__).resolve().parents[1]
 ASSETS=SOURCE/'dist'
@@ -46,7 +46,7 @@ def engine_memory():
             fields={k:int(v.split()[0])*1024 for k,v in (line.split(':',1) for line in (Path('/proc')/pid/'smaps_rollup').read_text().splitlines() if ':' in line) if k in ('Rss','Pss')}
             rows.append({'name':name,'pid':int(pid),'rss_bytes':fields['Rss'],'pss_bytes':fields['Pss']})
         except (OSError,ValueError,KeyError):pass
-    return {'at':time.time(),'processes':rows,'pss_bytes':sum(row['pss_bytes'] for row in rows),'scope':'shared Docker/containerd daemons and shims outside the Lite quota; excludes host OS and the CI driver'}
+    return {'at':time.time(),'available':bool(rows),'processes':rows,'pss_bytes':sum(row['pss_bytes'] for row in rows),'scope':'shared Docker/containerd daemons and shims outside the Lite quota; excludes host OS and the CI driver'}
 
 
 def api(path,body=None,cookie='',method=None):
@@ -225,7 +225,7 @@ finally:
         assert 'BOUNDED_FRAME_FIXTURE_OK' in result.stdout
         REPORT['checks']['bounded_local_frame_fixture']=True
         PHASE='emby_300_movie_index'
-        REPORT['emby_library_fixture']=emby_library(manager)
+        REPORT['emby_library_fixture'],native_token=emby_library(manager)
         REPORT['checks']['emby_300_local_movie_index']=True
         raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
         REPORT['loaded_library_snapshot']=[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]
@@ -340,6 +340,10 @@ else:raise RuntimeError('disk guard failed')
         manager.services()
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['uninstall_keep_data_and_reinstall']=True
+        restored=http('http://127.0.0.1:13296/emby/Items?Recursive=true&IncludeItemTypes=Movie&Limit=1&EnableTotalRecordCount=true',headers={'X-Emby-Token':native_token})
+        assert restored.get('TotalRecordCount',0)>=300
+        with urllib.request.urlopen('https://localhost/health',context=context,timeout=10) as response:assert json.load(response)['ok']
+        REPORT['checks']['restored_native_emby_catalog_token_and_tls']=True
         ids=manager.compose('ps','-q',capture_output=True,text=True).stdout.split()
         actual=json.loads(run(['docker','inspect',*ids],capture_output=True,text=True).stdout)
         REPORT['final_services']=[{'name':x['Name'],'running':x['State']['Running'],'oom_killed':x['State']['OOMKilled'],'restarts':x['RestartCount']} for x in actual]

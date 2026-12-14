@@ -51,7 +51,7 @@ def emby_library(manager,count=300):
         if total>=count:break
         time.sleep(2)
     if total<count:raise RuntimeError('Emby local fixture index incomplete: '+str(total))
-    return {'indexed_movies':total,'seconds':round(time.monotonic()-began,2),'media':'300 synthetic two-frame clips and local NFO; no real film or metadata-provider acceptance'}
+    return {'indexed_movies':total,'seconds':round(time.monotonic()-began,2),'media':'300 synthetic two-frame clips and local NFO; no real film or metadata-provider acceptance'},auth['AccessToken']
 
 
 def bencode(value):
