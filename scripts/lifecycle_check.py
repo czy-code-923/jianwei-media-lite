@@ -19,6 +19,7 @@ import urllib.parse
 import uuid
 from manager import Manager, run
 from build_release import checksums, hashfile
+from load_check import emby_library,start_torrent,finish_torrent
 
 SOURCE=Path(__file__).resolve().parents[1]
 ASSETS=SOURCE/'dist'
@@ -173,6 +174,13 @@ def main():
             except Exception:time.sleep(2)
         assert REPORT.get('emby',{}).get('Version')
         REPORT['checks']['emby_native_boot']=True
+        PHASE='emby_300_movie_index'
+        REPORT['emby_library_fixture']=emby_library(manager)
+        REPORT['checks']['emby_300_local_movie_index']=True
+        raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
+        REPORT['loaded_library_snapshot']=[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]
+        REPORT['loaded_library_cgroup']=cgroup_values()
+        torrent_fixture=start_torrent(manager,qcookie)
         # Actual optional Chromium process against a local document, no account,
         # paid unlock, website verification or external scraping.
         chromium="""import asyncio
@@ -184,7 +192,7 @@ async def main():
   await asyncio.sleep(4);await b.close()
 asyncio.run(main())
 """
-        PHASE='sandbox_browser_and_ui'
+        PHASE='browser_during_local_bt_download'
         manager.compose('exec','-T','collector','python','-c',chromium)
         REPORT['checks']['sandbox_browser_local_document']=True
         ui=(SOURCE/'scripts/ui_check.py').read_text()
@@ -219,6 +227,9 @@ asyncio.run(main())
         else:raise AssertionError('private source exposed')
         REPORT['checks']['local_tls_secure_cookie_private_source_boundary']=True
         REPORT['public_acme_verified']=False
+        PHASE='local_bt_verification'
+        REPORT['bt_fixture']=finish_torrent(manager,qcookie,torrent_fixture)
+        REPORT['checks']['local_bt_protocol_transfer_and_hash']=True
         # Database and worker process restart with durable request state.
         manager.compose('restart','database','lite')
         manager.health('0.1.0')
@@ -317,6 +328,7 @@ finally:
         if monitor.is_alive():monitor.join(10)
         REPORT['cgroup']=cgroup_values()
         REPORT['last_phase']=PHASE
+        subprocess.run(['docker','rm','-f','jw-validation-peer'],capture_output=True)
         (ASSETS/'verification.json').write_text(json.dumps(REPORT,ensure_ascii=False,indent=2))
         checksums()
         try:
