@@ -15,6 +15,7 @@ class Line(BaseModel):
     mode:Literal['direct','proxy','auto']='auto'
     connector_id:UUID|None=None
     enabled:bool=True
+    regional:bool=False
 
 
 def match(path):
@@ -47,12 +48,13 @@ def install(app,admin):
         from .drive_capabilities import mode
         line.name=line.name.strip()
         if key!=line.key or not line.name:raise HTTPException(400,'请填写有效的线路标识和名称')
+        if line.regional and line.mode!='auto':raise HTTPException(400,'地区策略需选择自动线路')
         if line.connector_id is not None:
             row=next((x for x in db.connectors('openlist',enabled=False) if x['id']==line.connector_id),None)
             if not row or row['config'].get('playback_helper_for'):
                 raise HTTPException(400,'请选择存在的网盘主连接')
             allowed=mode(row['config'])
-            if line.enabled and (not row['enabled'] or allowed=='off' or line.mode!='auto' and allowed not in (line.mode,'auto')):
+            if line.enabled and (not row['enabled'] or allowed=='off' or line.mode!='auto' and allowed not in (line.mode,'auto') or line.regional and allowed!='auto'):
                 raise HTTPException(409,'指定网盘没有启用这种传输方式，请先检查网盘播放设置')
         replacement=line.model_dump(mode='json')
         with db.tx() as conn:

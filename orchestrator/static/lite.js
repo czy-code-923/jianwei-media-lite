@@ -43,7 +43,10 @@ document.addEventListener('keydown', event => {
 });
 mobileNav.addEventListener('change', () => setNav(false, false));
 function renderNav(role) {
-  $('#nav').innerHTML = navGroups.map(([label, links]) => {
+  if(window.JianweiUI){
+    const groups=navGroups.map(([name,keys])=>({name,items:keys.filter(key=>role==='admin'||key==='requests').map(key=>({key,label:pages[key]}))}));
+    window.JianweiUI.showNavigation($('#nav'),groups.filter(group=>group.items.length));
+  } else $('#nav').innerHTML = navGroups.map(([label, links]) => {
     const visible = links.filter(key => role === 'admin' || key === 'requests');
     return visible.length ? '<div class="nav-group"><div class="nav-group-title">' + esc(label) + '</div>' +
       visible.map(key => '<a href="#' + key + '" aria-label="' + esc(pages[key]) + '" title="' + esc(pages[key]) + '"><span class="nav-icon" aria-hidden="true"></span><span>' + esc(pages[key]) + '</span></a>').join('') + '</div>' : '';
@@ -60,6 +63,8 @@ function syncPageControls(view,states){
     $('#state-label').hidden=true;
     $('#filter-drawer').setAttribute('aria-label','按状态筛选');
   }
+  const link=$('#nav a[aria-current="page"]');
+  if(link?.closest('details'))link.closest('details').open=true;
 }
 const toggleLabel=value=>value?'已开启':'已关闭';
 const list=rows=>'<dl class="settings-list">'+rows.map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value??'—')}</dd>`).join('')+'</dl>';
@@ -259,16 +264,18 @@ else if(view==='automation'){
     card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
 }
 else if(view==='gateway'){
-  const [d,r,h,connections,lines]=await Promise.all([api('gateway/status'),api('playback/relay'),api('system/status'),api('connectors'),api('playback/lines')]);
+  const [d,r,h,connections,lines,region]=await Promise.all([api('gateway/status'),api('playback/relay'),api('system/status'),api('connectors'),api('playback/lines'),api('playback/regions')]);
   const names=new Map(connections.items.map(x=>[x.id,x.name]));
   const titles={...lineModes,auto:'双持 · 302 优先',off:'不参与播放'};
   const host=h.domain?.enabled&&/^[a-z0-9.-]+$/.test(h.domain?.playback||'')?h.domain.playback:'';
   html=card('播放入口',domainLinks(h),btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test'))+
     card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],lines.items.map(x=>{
       const path='/emby/line/'+x.key;
-      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(lineModes[x.mode]),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),esc(host?'https://'+host+path:path),btn('编辑','playback-line',x.key)+btn('移除','remove-line',x.key)];
+      const link=host?'https://'+host+path:path;
+      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(x.regional?'按地区自动选择':lineModes[x.mode]),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),'<code class="playback-url">'+esc(link)+'</code>'+btn('复制','copy-playback-line',link),btn('编辑','playback-line',x.key)+btn('移除','remove-line',x.key)];
     })),btn('新建线路','playback-line'))+
-    card('传输方式',list([['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',r.max_transfers+' 路'],['每路传输限速',r.limit_kib+' KiB/s'],['拥挤时等待',d.settings.retry_after+' 秒']]),btn('代理与本地传输','relay-settings'))+
+    card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入']]),btn('编辑地区规则','playback-regions'))+
+    card('传输方式',list([['网盘代理流量','原文件视频字节经过 RN'],['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',r.max_transfers+' 路'],['每路传输限速',r.limit_kib+' KiB/s'],['拥挤时等待',d.settings.retry_after+' 秒']]),btn('代理与本地传输','relay-settings'))+
     card('网盘分配',table(['网盘','取源策略','近期播放启动','后台任务','探测','操作'],d.account_load.map(x=>{
       const row=connections.items.find(cx=>cx.id===x.id);
       return [esc(names.get(x.id)||'已移除网盘'),esc(titles[row?.config.delivery_mode||'off']),esc(x.starts),esc(x.downloads),esc(x.probes),btn('调整','gateway',x.id)];
@@ -615,11 +622,25 @@ if(a==='playback-line'){
   return modal(id?'编辑播放线路':'新建播放线路',field('name','显示名称',row.name||'','text','例如 家庭直连、服务器代理')+
     (id?'':field('key','线路标识','','text','使用小写英文字母开头，可包含数字和连字符，例如 home-direct'))+
     select('mode','取源方式',Object.entries(lineModes),row.mode||'auto')+
+    field('regional','自动线路使用地区规则',row.regional,'checkbox','只在自动选择时可用；其他地区与无法识别的 IP 走代理')+
     select('connector_id','限定网盘',[['','使用所有符合条件的网盘'],...drives.map(x=>[x.id,x.name])],row.connector_id||'')+
     field('enabled','启用线路',row.enabled??true,'checkbox'),f=>{
       const key=id||f.get('key').trim().toLowerCase();
-      return api('playback/lines/'+encodeURIComponent(key),'PUT',{key,name:f.get('name'),mode:f.get('mode'),connector_id:f.get('connector_id')||null,enabled:f.has('enabled')});
+      return api('playback/lines/'+encodeURIComponent(key),'PUT',{key,name:f.get('name'),mode:f.get('mode'),regional:f.has('regional'),connector_id:f.get('connector_id')||null,enabled:f.has('enabled')});
     });
+}
+if(a==='copy-playback-line'){
+  await navigator.clipboard.writeText(id);
+  toast('已复制客户端地址');
+  return;
+}
+if(a==='playback-regions'){
+  const d=await api('playback/regions'),p=d.settings;
+  return modal('播放地区规则',field('enabled','开启地区分流',p.enabled,'checkbox')+
+    field('apply_to_default','同时用于默认播放入口',p.apply_to_default,'checkbox','开启后默认入口也只允许选中的省份走 302')+
+    '<p class="muted">选中的省份优先用 302，不可用时可走已开启的代理。其余地区只允许代理。以客户端当前公网 IP 的归属地为准。</p>'+
+    box('允许直连的省份','<div class="province-choices">'+d.provinces.map(x=>field('provinces',x,p.provinces.includes(x),'checkbox')).join('')+'</div>'),
+    f=>api('playback/regions','PUT',{enabled:f.has('enabled'),apply_to_default:f.has('apply_to_default'),provinces:f.getAll('provinces')}));
 }
 if(a==='remove-line')return modal('移除这条播放线路','<p>使用这条地址的客户端需要切换到其他线路。</p>',()=>api('playback/lines/'+encodeURIComponent(id),'DELETE'));
 

@@ -615,10 +615,11 @@ def index():
 
 from . import automation
 automation.install(app,admin)
-from . import cloud_login,playback_settings,playback_lines
+from . import cloud_login,playback_settings,playback_lines,playback_regions
 cloud_login.install(app,admin)
 playback_settings.install(app,admin)
 playback_lines.install(app,admin)
+playback_regions.install(app,admin)
 from . import drive_capabilities
 drive_capabilities.install(app,admin)
 from . import site_catalog

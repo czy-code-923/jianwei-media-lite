@@ -1,12 +1,37 @@
 import { flushSync } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
-import { Activity, ArrowUpRight, CircleHelp, Clapperboard, HardDrive, LayoutDashboard, ListTodo, Menu, Moon, PanelLeft, Plus, RefreshCw, Search, SlidersHorizontal, Sun, Tv } from 'lucide-react'
+import { Activity, ArrowUpRight, ChevronDown, CircleHelp, Clapperboard, Cloud, Download, FolderOpen, Globe2, HardDrive, LayoutDashboard, ListTodo, Menu, Moon, PanelLeft, Plus, Radio, RefreshCw, Route, Search, Shield, SlidersHorizontal, Sparkles, Sun, Tv, Users, WandSparkles } from 'lucide-react'
 import './styles.css'
 
 const nav = [
   ['overview', '总览', LayoutDashboard], ['requests', '求片', Clapperboard],
   ['subscriptions', '追新', Tv], ['jobs', '任务', ListTodo],
 ] as const
+
+const pageIcons = {
+  overview: LayoutDashboard, requests: Clapperboard, search: Search, subscriptions: Tv, shares: Cloud, feeds: Radio,
+  resources: FolderOpen, libraries: FolderOpen, drives: HardDrive, sites: Globe2, emby: Tv, downloaders: Download,
+  jobs: ListTodo, storage: HardDrive, automation: WandSparkles, metadata: Sparkles, gateway: Route,
+  users: Users, security: Shield, system: SlidersHorizontal, audit: Activity,
+}
+type Group = { name: string; items: { key: string; label: string }[] }
+
+function Navigation({ groups }: { groups: Group[] }) {
+  const current = location.hash.slice(1) || 'overview'
+  return <>{groups.map(group => <details className="nav-group" open key={group.name}>
+    <summary className="nav-group-title">{group.name}<ChevronDown size={13}/></summary>
+    <div>{group.items.map(({ key, label }) => {
+      const Icon = pageIcons[key as keyof typeof pageIcons] || FolderOpen
+      return <a href={'#'+key} key={key} title={label} aria-label={label} aria-current={key===current ? 'page' : undefined}><Icon size={16} strokeWidth={1.7} className="nav-symbol"/><span>{label}</span></a>
+    })}</div>
+  </details>)}</>
+}
+
+let navigation: Root | undefined
+export function showNavigation(node:HTMLElement, groups:Group[]) {
+  navigation ??= createRoot(node)
+  flushSync(() => navigation?.render(<Navigation groups={groups}/>))
+}
 
 function Brand() {
   return <><span className="brand-mark" aria-hidden="true"><Activity size={19}/></span><span>见微<small>媒体管家 Lite</small></span></>

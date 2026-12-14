@@ -243,7 +243,7 @@ def test_confirmed_dead_share_ends_scan_without_transfers(household,monkeypatch)
     from orchestrator import feeds
     fid,jid=uuid.uuid4(),uuid.uuid4()
     with db.tx() as c:
-        c.execute("INSERT INTO feeds(id,name,kind,provider,config,enabled,manual_requested) VALUES(%s,'dead-share','share','115',%s,false,true)",(fid,Jsonb({'intake_job_id':str(jid)})))
+        c.execute("INSERT INTO feeds(id,name,kind,provider,secret,config,enabled,manual_requested) VALUES(%s,'dead-share','share','115','',%s,false,true)",(fid,Jsonb({'intake_job_id':str(jid)})))
     def rejected(feed):raise feeds.ShareUnavailable()
     monkeypatch.setattr(feeds,'scan',rejected)
     assert feeds.one(manual_only=True)
@@ -292,6 +292,30 @@ def test_named_playback_lines_and_mteam_search_only(household):
     connector={'id':uuid.uuid4(),'kind':'mteam','config':{'url':'https://api.m-team.cc','search_only':True},'secret':''}
     with pytest.raises(UpstreamError,match='仅用于检索'):
         MTeam(connector).torrent({'id':'never-requested'})
+
+
+def test_playback_regions_routes_unknown_and_unselected_ip_through_relay(household,monkeypatch):
+    import ipaddress
+    from orchestrator import playback_regions as regions
+    folder=config.ROOT/'geo'
+    folder.mkdir()
+    def record(address,province):
+        packed=ipaddress.ip_address(address).packed
+        return packed+packed+bytes((regions.PROVINCES.index(province),))
+    v4,v6=regions.paths()
+    v4.write_bytes(regions.MAGIC+record('1.0.8.0','广东')+record('14.196.0.0','四川'))
+    v6.write_bytes(regions.MAGIC+record('2001:250:2000::','四川'))
+    path='/api/playback/regions'
+    assert household.put(path,json={'enabled':True,'provinces':['四川'],'apply_to_default':False}).status_code==200
+    assert regions.mode_for('auto',{'regional':True},'14.196.0.0')=='auto'
+    assert regions.mode_for('auto',{'regional':True},'::ffff:14.196.0.0')=='auto'
+    assert regions.mode_for('auto',{'regional':True},'2001:250:2000::')=='auto'
+    for other in ('1.0.8.0','8.8.8.8','2606:4700::1111','127.0.0.1','bad'):
+        assert regions.mode_for('auto',{'regional':True},other)=='proxy'
+    assert regions.mode_for('auto',None,'8.8.8.8')=='auto'
+    assert regions.mode_for('direct',{'regional':False},'8.8.8.8')=='direct'
+    assert household.put(path,json={'enabled':True,'provinces':['四川'],'apply_to_default':True}).status_code==200
+    assert regions.mode_for('auto',None,'8.8.8.8')=='proxy'
 
 
 def test_local_media_requires_explicit_opt_in_and_shares_bounded_relay(household, monkeypatch):

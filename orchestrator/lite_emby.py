@@ -194,7 +194,7 @@ def install(app, admin):
         if '..' in path.split('/') or '\\' in path or not path or path.startswith('/'):
             raise HTTPException(400, '无效 Emby 路径')
         row = connection()
-        from . import playback_lines
+        from . import playback_lines,playback_regions
         line,path,stream_prefix=playback_lines.match(path)
         base = row['config']['url'].rstrip('/')
         path_lower = path.lower()
@@ -266,9 +266,10 @@ def install(app, admin):
                 if mapped['connector_id'] is None:
                     if line and (line['connector_id'] or line['mode']=='direct'):raise HTTPException(409,'此线路不提供本地文件传输')
                     return await local_response(row,base,path,params,headers,request,viewer,admit)
+                route_mode=await run_in_threadpool(playback_regions.mode_for,line['mode'] if line else 'auto',line,request.client.host)
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
                     viewer=viewer, enforce=True, media_source_id=source_id, delivery=True, method=request.method,
-                    connector_id=uuid.UUID(line['connector_id']) if line and line['connector_id'] else None, route_mode=line['mode'] if line else 'auto')
+                    connector_id=uuid.UUID(line['connector_id']) if line and line['connector_id'] else None, route_mode=route_mode)
                 if result['mode'] == 'proxy':
                     return await run_in_threadpool(stream_proxy.response,stream_proxy.Request(ticket=result['ticket'], method=request.method,
                         range=request.headers.get('range', ''), if_range=request.headers.get('if-range', ''),

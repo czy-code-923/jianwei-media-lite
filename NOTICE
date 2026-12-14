@@ -18,6 +18,8 @@ The modified integration source and its additional attribution terms remain at:
 https://github.com/czy-code-923/emby-cloud-runtime
 
 External software is not relicensed by this project:
+Offline region tables derive from IP2Region data v3.15.0 (Apache-2.0).
+https://github.com/lionsoul2014/ip2region/tree/5244ebad081e9f32b2113bc08e980489f0e6c6fe/data
 Emby Server: https://emby.media/terms.html (separately licensed).
 Release assets do not redistribute its binary. Its fixed official image is
 used in disposable tests; users obtain it personally from the official registry.
