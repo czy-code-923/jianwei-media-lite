@@ -68,8 +68,8 @@ def main():
             run(scp+selected+['liteci@127.0.0.1:/srv/assets/'],timeout=600)
             personal=work/'emby-personal.tar.gz'
             run([sys.executable,SOURCE/'scripts/manager.py','fetch-emby','--assets',assets,'--export-emby',personal],timeout=300)
-            run(scp+[personal,'liteci@127.0.0.1:/srv/emby-personal.tar.gz'],timeout=300)
-            run(ssh+['sudo docker load -i /srv/emby-personal.tar.gz && tar -xzf /srv/assets/'+manifest['source']+' -C /srv/source'],timeout=300)
+            run(scp+[personal,'liteci@127.0.0.1:/home/liteci/emby-personal.tar.gz'],timeout=300)
+            run(ssh+['sudo docker load -i /home/liteci/emby-personal.tar.gz && tar -xzf /srv/assets/'+manifest['source']+' -C /srv/source'],timeout=300)
             run(scp+[SOURCE/'scripts/whole_host_guest.py',SOURCE/'scripts/load_check.py','liteci@127.0.0.1:/srv/source/scripts/'])
             run(ssh+['sudo python3 /srv/source/scripts/whole_host_guest.py prepare'],timeout=600)
             shutdown(vm);vm=None
