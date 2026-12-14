@@ -9,4 +9,4 @@ COPY pyproject.toml LICENSE NOTICE ./
 COPY LICENSES ./LICENSES
 COPY orchestrator ./orchestrator
 USER 10004:10004
-CMD ["uvicorn","orchestrator.api:app","--host","0.0.0.0","--port","8080","--no-access-log","--proxy-headers","--forwarded-allow-ips=127.0.0.1,172.30.62.10"]
+CMD ["uvicorn","orchestrator.api:app","--host","0.0.0.0","--port","8080","--no-access-log","--proxy-headers"]

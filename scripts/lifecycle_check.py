@@ -28,6 +28,7 @@ REPORT={'scope':'isolated Linux CI; all seven service containers and the persist
         'target_1c1g_host_verified':False,'target_2c2g_30g_host_verified':False,'provider_end_to_end':False,'checks':{},'samples':[]}
 CG=Path('/sys/fs/cgroup/jianwei-lite-ci.slice')
 PHASE='install'
+TLS_URL='https://localhost:18443'
 
 
 def cgroup_values():
@@ -147,7 +148,9 @@ def main():
         manager.install(ASSETS,'emby,cloud,pt,dian',systemd=True,resource_memory_mib=1024,resource_cpus=1)
         (manager.runtime/'Caddyfile').write_text('localhost {\n tls internal\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n}\n')
         (manager.runtime/'Caddyfile').chmod(0o644)
-        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite.slice','COMPOSE_PROFILES':'emby,cloud,pt,dian,tls','JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
+        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite.slice','COMPOSE_PROFILES':'emby,cloud,pt,dian,tls',
+            'JW_TLS_HTTP_PUBLISH':'127.0.0.1:18480','JW_TLS_HTTPS_PUBLISH':'127.0.0.1:18443',
+            'JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
         manager.save_env(values)
         manager.compose('up','-d','--force-recreate')
         manager.health('0.1.0')
@@ -267,15 +270,15 @@ asyncio.run(main())
         context=ssl._create_unverified_context()
         for _ in range(20):
             try:
-                with urllib.request.urlopen('https://localhost/health',context=context,timeout=3) as response:assert json.load(response)['ok']
+                with urllib.request.urlopen(TLS_URL+'/health',context=context,timeout=3) as response:assert json.load(response)['ok']
                 break
             except Exception:time.sleep(1)
         else:raise AssertionError('local TLS failed')
-        login=urllib.request.Request('https://localhost/api/lite/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'X-JW-Intent':'admin','Content-Type':'application/json'})
+        login=urllib.request.Request(TLS_URL+'/api/lite/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'X-JW-Intent':'admin','Content-Type':'application/json'})
         with urllib.request.urlopen(login,context=context,timeout=10) as response:
             assert any('Secure' in x and x.startswith('jw_admin=') for x in response.headers.get_all('Set-Cookie'))
-        original_certificate=hashlib.sha256(ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('localhost',443),timeout=5))).hexdigest()
-        try:urllib.request.urlopen('https://localhost/media/internal/source/invalid',context=context,timeout=5)
+        original_certificate=hashlib.sha256(ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('localhost',18443),timeout=5))).hexdigest()
+        try:urllib.request.urlopen(TLS_URL+'/media/internal/source/invalid',context=context,timeout=5)
         except urllib.error.HTTPError as error:assert error.code==404
         else:raise AssertionError('private source exposed')
         REPORT['checks']['local_tls_secure_cookie_private_source_boundary']=True
@@ -352,8 +355,8 @@ else:raise RuntimeError('disk guard failed')
             try:
                 restored=http('http://127.0.0.1:13296/emby/Items?Recursive=true&IncludeItemTypes=Movie&Limit=1&EnableTotalRecordCount=true',headers={'X-Emby-Token':native_token})
                 assert restored.get('TotalRecordCount',0)>=300
-                with urllib.request.urlopen('https://localhost/health',context=context,timeout=10) as response:assert json.load(response)['ok']
-                restored_certificate=hashlib.sha256(ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('localhost',443),timeout=5))).hexdigest()
+                with urllib.request.urlopen(TLS_URL+'/health',context=context,timeout=10) as response:assert json.load(response)['ok']
+                restored_certificate=hashlib.sha256(ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('localhost',18443),timeout=5))).hexdigest()
                 assert original_certificate==restored_certificate
                 break
             except (urllib.error.URLError,OSError,AssertionError):time.sleep(1)
