@@ -47,7 +47,7 @@ services:
   emby:
     <<: *safe
     profiles: [emby]
-    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, KILL]
     image: ${EMBY_IMAGE:-emby/embyserver:4.10.3.0}
     mem_limit: 800m
     cpus: 0.7
@@ -77,7 +77,7 @@ services:
   downloader:
     <<: *safe
     profiles: [pt]
-    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, KILL]
     image: ${QBIT_IMAGE:-lscr.io/linuxserver/qbittorrent:5.1.4}
     mem_limit: 192m
     cpus: 0.35

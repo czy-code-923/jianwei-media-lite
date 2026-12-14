@@ -274,6 +274,7 @@ asyncio.run(main())
         login=urllib.request.Request('https://localhost/api/lite/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'X-JW-Intent':'admin','Content-Type':'application/json'})
         with urllib.request.urlopen(login,context=context,timeout=10) as response:
             assert any('Secure' in x and x.startswith('jw_admin=') for x in response.headers.get_all('Set-Cookie'))
+        original_certificate=hashlib.sha256(ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('localhost',443),timeout=5))).hexdigest()
         try:urllib.request.urlopen('https://localhost/media/internal/source/invalid',context=context,timeout=5)
         except urllib.error.HTTPError as error:assert error.code==404
         else:raise AssertionError('private source exposed')
@@ -282,6 +283,13 @@ asyncio.run(main())
         PHASE='local_bt_verification'
         REPORT['bt_fixture']=finish_torrent(manager,qcookie,torrent_fixture)
         REPORT['checks']['local_bt_protocol_transfer_and_hash']=True
+        manager.compose('stop','emby','downloader')
+        stopped_ids=manager.compose('ps','-aq','emby','downloader',capture_output=True,text=True).stdout.split()
+        stopped=json.loads(run(['docker','inspect',*stopped_ids],capture_output=True,text=True).stdout)
+        REPORT['native_shutdown']=[{'name':x['Name'],'exit_code':x['State']['ExitCode'],'oom_killed':x['State']['OOMKilled']} for x in stopped]
+        assert len(stopped)==2 and all(x['State']['ExitCode'] in (0,130,143) and not x['State']['OOMKilled'] for x in stopped),REPORT['native_shutdown']
+        manager.compose('up','-d','emby','downloader')
+        REPORT['checks']['native_services_graceful_shutdown']=True
         # Database and worker process restart with durable request state.
         manager.compose('restart','database','lite')
         manager.health('0.1.0')
@@ -340,9 +348,16 @@ else:raise RuntimeError('disk guard failed')
         manager.services()
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['uninstall_keep_data_and_reinstall']=True
-        restored=http('http://127.0.0.1:13296/emby/Items?Recursive=true&IncludeItemTypes=Movie&Limit=1&EnableTotalRecordCount=true',headers={'X-Emby-Token':native_token})
-        assert restored.get('TotalRecordCount',0)>=300
-        with urllib.request.urlopen('https://localhost/health',context=context,timeout=10) as response:assert json.load(response)['ok']
+        for _ in range(45):
+            try:
+                restored=http('http://127.0.0.1:13296/emby/Items?Recursive=true&IncludeItemTypes=Movie&Limit=1&EnableTotalRecordCount=true',headers={'X-Emby-Token':native_token})
+                assert restored.get('TotalRecordCount',0)>=300
+                with urllib.request.urlopen('https://localhost/health',context=context,timeout=10) as response:assert json.load(response)['ok']
+                restored_certificate=hashlib.sha256(ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('localhost',443),timeout=5))).hexdigest()
+                assert original_certificate==restored_certificate
+                break
+            except (urllib.error.URLError,OSError,AssertionError):time.sleep(1)
+        else:raise RuntimeError('Restored native catalog, authorization or certificate did not become ready')
         REPORT['checks']['restored_native_emby_catalog_token_and_tls']=True
         ids=manager.compose('ps','-q',capture_output=True,text=True).stdout.split()
         actual=json.loads(run(['docker','inspect',*ids],capture_output=True,text=True).stdout)
