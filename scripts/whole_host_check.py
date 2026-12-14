@@ -27,7 +27,7 @@ def main():
     assets=args.assets.resolve();manifest=json.loads((assets/'release.json').read_text())
     result={'scope':'KVM whole guest, 1 vCPU, 30,000,000,000 byte virtual system disk, no swap; Ubuntu OS, Docker and all seven services included; external test driver and synthetic remote BT peer excluded',
             'source_commit':manifest['commit'],'probe_commit':run(['git','rev-parse','HEAD'],capture_output=True,text=True).stdout.strip(),'fixture':'300 synthetic local two-frame clips/local NFO; 64MiB synthetic BT payload; sandboxed browser; local TLS; no real suppliers/films/public ACME',
-            'preparation':'OS packages, offline image import, initial installation and fixture preparation at 2GiB, then clean cold boots at 1GiB and 2GiB; cold installation at 1GiB is not asserted','runs':{}}
+            'preparation':'OS packages, offline image import, initial installation and fixture preparation at 2GiB, then clean cold boots at 1/1.5/2GiB with a 1024MiB service slice; if its budget defers the browser at 2GiB, retain those failures and retest 1.5/2GiB with a 1536MiB slice; cold installation at 1GiB is not asserted','runs':{}}
     with tempfile.TemporaryDirectory(prefix='jianwei-lite-vm-') as temporary:
         work=Path(temporary);key=work/'id';known=work/'known_hosts';disk=work/'guest.qcow2'
         run(['ssh-keygen','-q','-t','ed25519','-N','','-f',key])

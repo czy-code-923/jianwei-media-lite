@@ -20,7 +20,7 @@ Emby 可使用本机可选组件或用户自行配置的现有独立服务。Ope
 
 ## 一次安装
 
-适用 Linux amd64、Python 3.12+、Docker Engine / Compose v2、OpenSSL。共享资源配额及自启动管理需要 systemd + cgroup v2；其它架构本版没有镜像验收。`--no-systemd` 仅供自行管理进程的高级部署，不具备这里的整组1GiB保证。
+适用 Linux amd64、Python 3.12+、Docker Engine / Compose v2、OpenSSL。共享资源配额及自启动管理需要 systemd + cgroup v2；其它架构本版没有镜像验收。`--no-systemd` 仅供自行管理进程的高级部署，不具备这里的整组配额保证。
 
 1. 从同一个正式 Release 下载源码包、`release.json`、`SHA256SUMS`，以及 `image-lite-*`、`image-database-*`。Emby为独立许可，不在Release中重新分发二进制；其他组件各自下载 `image-openlist-*`、`image-downloader-*`、`image-collector-*`、`image-tls-*`。下载器对应 `pt`、OpenList 对应 `cloud`、癫影采集器对应 `dian`。
 2. 在下载目录先执行 `sha256sum -c SHA256SUMS --ignore-missing`，再解压源码到单独目录。不要通过 curl 管道执行远程安装脚本。
@@ -36,10 +36,12 @@ sudo python3 scripts/manager.py fetch-emby --assets /path/to/release-downloads
 在解压出的源码目录执行安装，例如：
 
 ```sh
-sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud,pt,dian --resource-memory-mib 1024 --resource-cpus 1
+sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud,pt,dian --resource-memory-mib 1536 --resource-cpus 1
 ```
 
 已安装后切换可选组件可用 `manager.py components --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud`；只加载当前版本选中的镜像并停止取消选择的本项目组件。
+
+新安装同时选择本机Emby和采集器时，默认服务组预算1536MiB/1CPU；其它新安装默认1024MiB/1CPU。显式参数和已保存的配额优先。已有1024MiB实例要加入完整采集功能时，先用下文`resources`命令调整预算，再启用组件；程序不会偷偷提高用户已设的限额。
 
 只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选开源组件离线镜像或本人取得的匹配Emby镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256，再将已核验归档导入后的本地不可变镜像 ID 写入实例配置。Docker旧镜像库与containerd镜像库可能显示不同ID，来源ID与本地ID的映射保存到runtime/image-resolution.json；不会退回在线拉取。正式安装不需要在线 pip、npm 或 apt。
 
@@ -70,6 +72,8 @@ ssh -L 13200:127.0.0.1:13200 user@YOUR_NEW_SERVER
 先把一个**新的域名**解析到新主机，并放行 TCP80/443，再下载同版本 TLS 镜像。在“域名与维护”配置域名和证书邮箱。Caddy 自动申请和续期，状态页显示已有证书到期时间；签发前不会通过 HTTP 开放管理页面。可关闭入口或删除证书；应用端口仍是回环监听。不要填入原生产域名。
 
 管理员会话、CSRF、登录限流、密码恢复、动态验证码、加密凭据和账号状态检查独立运行。开启域名需安装并运行本机控制服务；容器不挂 Docker socket。
+
+已有反向代理占用80/443时，不要停止它来安装Lite。可以给现有代理新增一个独立域名，将上游指向`127.0.0.1:13200`，由该代理管理TLS；不启用Lite的`tls`组件。代理必须覆盖`X-Forwarded-Proto: https`和`X-Forwarded-For`，并透传Host。在本实例`runtime/instance.env`中将`JW_ORIGINS`设为这个新HTTPS地址，将`JW_TRUSTED_PROXIES`明确设为该代理在Docker侧的来源IP（默认网络的宿主网关是`172.30.62.1`，应先核对），然后重启本项目服务。不要信任任意代理IP。使用外部代理时，域名签发、续期、关闭和删除由外部代理负责；Lite中的按钮只管理自己的Caddy。本次未配置或改动任何现有代理。
 
 支持 302 的 Emby 客户端可以尝试 `https://YOUR_NEW_DOMAIN/emby` 入口。每次媒体请求使用客户端自己的 Emby 令牌核对用户、媒体库可见性、资源 ID 和版本归属，再选择健康等价副本；禁止未知媒体字节通过普通 API 代理。原生 Emby 网页与全部第三方客户端的兼容性没有统一验收。不要把管理后台账号当作 Emby 播放账号。
 
@@ -108,12 +112,14 @@ sudo python3 /opt/jianwei-lite/current/scripts/manager.py reset-admin --root /op
 
 ## 资源与边界
 
-当前紧凑模式以整套相关服务共享 **1核 / 1024MiB** 为目标；包含本机Emby、OpenList、下载器、采集器、TLS与持久本机控制进程。通过独立systemd slice限制总量、禁止该组使用交换空间，并按主机可用内存与CPU负载延后后台任务。这不是整台1GiB主机验收：OS、Docker Engine、独立CLI命令和其它服务仍须另留空间。每个组件的上限相加不能当作真实占用。低配应优先云端转存；PT大文件不能先塞进30G主机。后台会做大小预检和空间预留；空间不足时等待，保留进度和明确原因。
+完整组件推荐服务组预算 **1核 / 1536MiB**，并为OS、Docker和已有服务另留空间。1024MiB配额已实测能冷启动7服务和传输64MiB，但浏览器因预算不足持续延后，不能称为全功能通过。暖构建机曾在1GiB cgroup中完成全部操作，进程PSS却超过1GiB；冷启动整机结果揭示了共享代码页的记账差异，不能只取较好的一轮数字。正式Release的`whole-host-verification.json`分别记录1/1.5/2GiB整机和不同服务配额，只有`passed: true`的档位通过该合成负载。
+
+独立systemd slice限制本项目总量、禁止该组使用交换空间，并按主机可用内存与CPU负载延后后台任务。每个组件的上限相加不能当作实际占用。低配应优先云端转存；PT大文件不能先塞进30G主机。后台会做大小预检和空间预留；空间不足时等待，保留进度和明确原因。
 
 后台总览会显示整组实际占用与上限。浏览器和封面解码跨进程共用一个重型任务名额；监测失联或余量不足时保留任务并重试。下载器默认一个下载、两个上传、两条磁盘IO线程与80个连接，可在原生下载器自行调整。预算可独立修改，例如：
 
 ```sh
-sudo python3 /opt/jianwei-lite/current/scripts/manager.py resources --root /opt/jianwei-lite --resource-memory-mib 1024 --resource-cpus 1
+sudo python3 /opt/jianwei-lite/current/scripts/manager.py resources --root /opt/jianwei-lite --resource-memory-mib 1536 --resource-cpus 1
 ```
 
 降低限额前会检查现有工作集；不满足安全余量时拒绝降低。这个限额只作用于Lite，不会调整其它项目。你的2核2G主机还需给系统、Docker和已有服务保留空间；不把未测量的其它服务视为零开销。

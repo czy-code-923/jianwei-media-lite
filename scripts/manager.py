@@ -331,7 +331,8 @@ class Manager:
             'JW_CLOUD_ENABLED': '1' if 'cloud' in profiles else '0',
             'JW_ORIGINS': 'http://127.0.0.1:13200,http://localhost:13200'}
         if systemd:
-            values=values|self.resource_limits(resource_memory_mib if resource_memory_mib is not None else values.get('JW_RESOURCE_MEMORY_MIB',1024),resource_cpus if resource_cpus is not None else values.get('JW_RESOURCE_CPUS',1))
+            default_memory=1536 if 'emby' in profiles and 'dian' in profiles else 1024
+            values=values|self.resource_limits(resource_memory_mib if resource_memory_mib is not None else values.get('JW_RESOURCE_MEMORY_MIB',default_memory),resource_cpus if resource_cpus is not None else values.get('JW_RESOURCE_CPUS',1))
         values=values|{'JW_RESOURCE_SHARED':'1' if values.get('JW_CGROUP_PARENT') else '0'}
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(target)
         self.save_env(values | loaded)
