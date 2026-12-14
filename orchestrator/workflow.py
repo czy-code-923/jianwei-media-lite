@@ -16,6 +16,11 @@ TERMINAL={'completed','failed','cancelled','blocked'}
 STAGE={'searching':'searching','downloading':'downloading','uploading':'importing','verifying':'importing','importing':'importing','completed':'completed','failed':'failed'}
 LABEL={'searching':'正在检索本地库与多源资源','downloading':'下载中，保留保种源','uploading':'待上传 / 上传中','verifying':'校验中，尚未删除本地','importing':'元数据整理与增量入库','completed':'已核实 Emby 入库','failed':'任务失败，请查看媒体管家'}
 
+def series_for_paths(items,native_paths):
+    matches=[item for item in items if item.get('Path') and all(path.startswith(item['Path'].rstrip('/')+'/') for path in native_paths)]
+    if len(matches)!=1:raise Deferred('等待 Emby 唯一匹配本次整理路径所在的剧集',retry_after=60)
+    return matches[0]
+
 def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
     if not identity.get('media_id') or identity.get('source') not in ('tmdb','tvdb','musicbrainz','local_music'):
@@ -441,30 +446,20 @@ def step(job):
             emby.changed([x.replace(str(config.ROOT/'library'),'/media/jianwei') for x in ctx['organized']])
             transition(job,'importing',90,ctx,30)
             return
-        found=emby.find(identity)
-        if not found:
-            raise Deferred('等待 Emby 增量识别',retry_after=60)
-        parent=found[0]
-        if identity['media_type']=='tv':
-            if identity.get('episode'):
-                mapped=found
-                # 回调核实资料源时使用父剧 ID；子集映射保留原生单集 ID。
-                series=emby.find(identity | {'episode':None})
-                parent=series[0] if series else parent
-            else:
-                params={'Fields':'Path,ProviderIds,MediaSources,MediaStreams','Limit':1000}
-                if identity.get('season'):params['Season']=int(identity['season'])
-                episodes=emby.api('GET','/Shows/'+str(parent['Id'])+'/Episodes',params=params).json().get('Items',[])
-                present={int(x.get('IndexNumber',0)) if identity.get('season') else int(x.get('ParentIndexNumber',0))*100000+int(x.get('IndexNumber',0)) for x in episodes}
-                if not set(ctx['expected']).issubset(present):
-                    raise Deferred('Emby 尚未识别全部目标集数',retry_after=120)
-                mapped=episodes
-        else:
-            mapped=found
         organized=ctx['organized']
-        if len(organized)!=len(ctx['files']):
+        if len(organized)!=len(ctx['files']) or not organized:
             raise Deferred('入库文件与整理路径数量未核实',retry_after=60)
         native_paths={str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in organized}
+        found=emby.find(identity | {'episode':None} if identity['media_type']=='tv' else identity)
+        if not found:
+            raise Deferred('等待 Emby 增量识别',retry_after=60)
+        if identity['media_type']=='tv':
+            parent=series_for_paths(found,native_paths)
+            params={'Fields':'Path,ProviderIds,MediaSources,MediaStreams','Limit':1000}
+            if identity.get('season'):params['Season']=int(identity['season'])
+            mapped=emby.api('GET','/Shows/'+str(parent['Id'])+'/Episodes',params=params).json().get('Items',[])
+        else:
+            parent=found[0];mapped=found
         by_path={}
         for item in mapped:
             paths={item.get('Path')}|{source.get('Path') for source in item.get('MediaSources') or []}
@@ -474,6 +469,9 @@ def step(job):
                 by_path[path]=item
         if len(by_path)!=len(native_paths):
             raise Deferred('等待 Emby 识别已整理文件的准确路径',retry_after=60)
+        if identity['media_type']=='tv':
+            present={int(x.get('IndexNumber',0)) if identity.get('season') else int(x.get('ParentIndexNumber',0))*100000+int(x.get('IndexNumber',0)) for x in by_path.values()}
+            if not set(ctx['expected']).issubset(present):raise Deferred('Emby 尚未按正确季集识别本次文件',retry_after=120)
         imported=[]
         with db.tx() as c:
             for f,path in zip(ctx['files'],organized):

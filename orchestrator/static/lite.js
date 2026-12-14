@@ -261,8 +261,9 @@ else if(view==='resources'){
 else if(view==='libraries'){
   const d=await api('libraries');items=d.items;
   html=card('Emby 原生库',table(['名称','类型','目录','封面状态'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?'已验证竖版和横版':x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排'])),
-    btn('创建媒体库组','provision')+btn('新建媒体库','library-new')+btn('补齐封面','library-covers')+btn('同步分类目录','library-sync')+btn('同步显示顺序','library-order'))+
-    card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),esc(x.library_name||'未绑定')])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'));
+    btn('创建媒体库组','provision')+btn('新建媒体库','library-new')+btn('补齐封面','library-covers')+btn('同步分类目录','library-sync')+btn('同步显示顺序','library-order')+
+    (d.complete_catalog&&d.emby.some(x=>x.paths.some(p=>/^\/media\/jianwei\/basic\/(movies|tv|animation)$/.test(p)))?btn('收起重复空库','library-retire'):''))+
+    card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),x.compatible?esc(x.library_name):'待核对绑定'])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'));
 }
 else if(view==='storage'){
   const [d,s,i,c]=await Promise.all([api('settings'),api('storage/status'),api('storage/inventory'),api('connectors')]);
@@ -599,9 +600,14 @@ if(a==='resource-delete'){
     field('name','输入完整文件名确认')+field('all_copies','同时删除同版本的所有副本',false,'checkbox'),f=>api('resources/'+id+'/delete','POST',{confirm_name:f.get('name'),all_copies:f.has('all_copies')}));
 }
 if(a==='import-local')return modal('导入本地媒体',field('path','应用 downloads 目录内的绝对文件路径')+identityFields(),f=>api('resources/import-local','POST',{path:f.get('path'),title:f.get('title'),identity:identity(f)}));
-if(a==='provision')return modal('创建媒体库组',select('scope','建立范围',[['full','完整分类 · 16 个'],['basic','快速开始 · 6 个基础库']],'full')+
-  field('cover','补齐竖版封面与横版背景',true,'checkbox')+field('switch_default_bindings','后续按完整分类自动入库',true,'checkbox','接管由 Lite 初始化的通用绑定。已有媒体与手动专属目录保留。'),
-  f=>api('libraries/provision','POST',{basic:f.get('scope')==='basic',cover:f.has('cover'),switch_default_bindings:f.has('switch_default_bindings')}));
+if(a==='provision'){
+  const d=await api('libraries');
+  return modal('创建媒体库组',select('scope','建立范围',[['full','完整分类 · 16 个'],...(d.complete_catalog?[]:[['basic','快速开始 · 6 个基础库']])],'full')+
+    field('cover','补齐竖版封面与横版背景',true,'checkbox')+field('switch_default_bindings','后续按完整分类自动入库',true,'checkbox','接管由 Lite 初始化的通用绑定。已有媒体与手动专属目录保留。'),
+    f=>api('libraries/provision','POST',{basic:f.get('scope')==='basic',cover:f.has('cover'),switch_default_bindings:f.has('switch_default_bindings')}));
+}
+if(a==='library-retire')return modal('收起重复空库','<p>逐一核对电影、剧集、动画基础库。只有目录为空、Emby 无条目、无资源映射且无绑定或单独授权的入口才会从 Emby 移除。</p>',
+  async()=>{const d=await api('libraries/retire-empty-basic','POST',{});return {...d,message:[d.message,...d.retained.map(x=>x.name+' · '+x.reason)].join('。')};});
 if(a==='library-new')return modal('新建 Emby 媒体库',field('name','媒体库名称')+select('kind','内容类型',Object.entries(libraryTypes).filter(([key])=>key),'movies')+
   field('cover','生成竖版封面与横版背景',true,'checkbox')+'<p>系统为新库建立独立 SSD 目录。创建后可绑定媒体分类或指定网盘目录。</p>',f=>api('libraries/custom','POST',{name:f.get('name'),kind:f.get('kind'),cover:f.has('cover')}));
 if(a==='library-covers')return api('libraries/covers','POST',{});

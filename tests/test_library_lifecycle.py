@@ -86,6 +86,39 @@ def test_live_binding_checks_media_kind_and_path_escape():
  with pytest.raises(Deferred):libraries.location({'media_type':'movie'},{'origin_country':['CN']},'Title')
 
 
+def test_complete_catalog_only_retires_unbound_empty_generic_views(monkeypatch):
+ raw=[{'ItemId':key,'Name':name,'Locations':['/media/jianwei/'+('basic' if key in ('documentary','music','variety') else 'catalog')+'/'+key],'CollectionType':kind} for key,name,kind in libraries.CATALOG]
+ raw.extend({'ItemId':key,'Name':name,'Locations':['/media/jianwei/basic/'+key],'CollectionType':kind} for key,name,kind,_ in libraries.BASIC_LIBRARIES if key in ('movies','tv','animation'))
+ db.save_setting('library_bindings',{'other_tv':'tv'})
+ (config.ROOT/'library/basic/animation').mkdir(parents=True)
+ (config.ROOT/'library/basic/animation/existing.strm').touch()
+ class Emby:
+  def api(self,method,path,**args):
+   from types import SimpleNamespace
+   if path=='/Library/VirtualFolders':data=raw
+   elif path=='/Users':data=[]
+   elif path=='/Items':
+    assert args['params']['ParentId']=='movies'
+    data={'Items':[],'TotalRecordCount':0}
+   else:
+    assert method=='POST' and path=='/Library/VirtualFolders/Delete' and args['json']['Id']=='movies'
+    raw[:]=[row for row in raw if row['ItemId']!='movies'];data={}
+   return SimpleNamespace(json=lambda:data)
+ result=libraries.retire_empty_basic(Emby())
+ assert result['removed']==['电影'] and {x['name'] for x in result['retained']}=={'剧集','动画'}
+ assert libraries.binding({'media_type':'movie','category':'documentary'})['id']=='documentary'
+ assert libraries.binding({'media_type':'movie','category':'western_movies'})['id']=='western_movies'
+
+
+def test_series_mapping_uses_exact_directory_owner():
+ from orchestrator.workflow import series_for_paths
+ old={'Id':'old','Path':'/media/jianwei/basic/tv/Series'}
+ new={'Id':'new','Path':'/media/jianwei/catalog/japanese_tv/Series'}
+ similar={'Id':'similar','Path':new['Path']+' Extended'}
+ assert series_for_paths([old,similar,new],{new['Path']+'/Season 01/Series S01E04.strm'})==new
+ with pytest.raises(Deferred):series_for_paths([old,similar,new],{old['Path']+'/E01.strm',new['Path']+'/E02.strm'})
+
+
 def test_removed_folder_detaches_native_ids_without_deleting_resources():
  old='/media/jianwei/catalog/documentary'
  libraries.record_catalog([{'ItemId':'doc','Name':'纪录片','Locations':[old],'CollectionType':''}])

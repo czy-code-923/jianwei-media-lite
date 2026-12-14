@@ -39,6 +39,17 @@ class ProvisionLibraries(BaseModel):
     switch_default_bindings:bool=False
     cover:bool=True
 
+
+def automatic_target(key,catalog,explicit=None):
+    if explicit:return next((row for row in catalog if row['id']==explicit),None)
+    paths=['/media/jianwei/catalog/'+key]
+    if key in {'documentary','variety','music'}:paths.append('/media/jianwei/basic/'+key)
+    for path in paths:
+        matches=[row for row in catalog if path in row['paths']]
+        if len(matches)==1:return matches[0]
+        if matches:return None
+    return None
+
 BASIC_LIBRARIES=[
     ('movies','电影','movies',('chinese_movies','western_movies','asian_movies','other_movies','concerts')),
     ('tv','剧集','tvshows',('chinese_tv','western_tv','korean_tv','japanese_tv','other_tv')),
@@ -142,14 +153,19 @@ def binding(identity,meta=None):
     key=classify(identity,meta);catalog=db.setting('library_catalog_live',None)
     if catalog is None:return None  # Legacy/bootstrap installation, before first catalog tracking.
     explicit=db.setting('library_bindings',{}).get(key)
-    expected='/media/jianwei/catalog/'+key
-    row=next((r for r in catalog if r['id']==explicit),None) if explicit else next((r for r in catalog if expected in r.get('paths',[])),None)
+    row=automatic_target(key,catalog,explicit)
     if not row:raise Deferred('分类媒体库已移除或未绑定，请在媒体库分类重新绑定；资源文件保持',retry_after=900)
     if str(row['id']) in db.setting('paused_library_ids',[]):raise Deferred('目标媒体库已停用，保留资源且不进行自动入库',retry_after=3600)
     if key=='documentary' and row.get('type'):raise Deferred('纪录片需要影视混合媒体库，请调整绑定',retry_after=900)
     kind={'movie':'movies','tv':'tvshows','series':'tvshows','music':'music'}[identity['media_type']]
     if row.get('type') and row['type']!=kind:raise Deferred('目标媒体库类型与资源不兼容，请重新绑定；未整理资源',retry_after=900)
-    return row
+    paths=library_routes.owned_paths(row,catalog)
+    if not paths:raise Deferred('分类媒体库需要独占的媒体管家目录，请解除重叠绑定',retry_after=900)
+    if len(paths)>1:
+        standard=[p for p in paths if p=='/media/jianwei/catalog/'+key]
+        if len(standard)!=1:raise Deferred('目标媒体库有多个可写目录，无法自动选定唯一入库根目录',retry_after=900)
+        paths=standard
+    return row|{'paths':paths}
 
 
 def refresh_for_import(emby):
@@ -223,6 +239,8 @@ def provision(basic=False,switch_default_bindings=False,cover=True):
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922516)')
         existing=emby.api('GET','/Library/VirtualFolders').json()
+        if basic and catalog_complete(record_catalog(existing)):
+            raise HTTPException(409,'当前已使用完整分类库，无需再创建基础库')
         for item in items:
             twin=next((x for x in existing if x['Name'].casefold()==item['name'].casefold()),None)
             if twin and item['emby_path'] not in twin.get('Locations',[]):
@@ -264,6 +282,58 @@ def provision(basic=False,switch_default_bindings=False,cover=True):
             'message':f'已核对 {len(jobs)} 个媒体库，新建 {len(made)} 个'+(f'，已安排 {len(jobs)} 个封面' if cover else '')+
                 ('。同名库需手动绑定：'+'、'.join(conflicts) if conflicts else '')}
 
+
+def catalog_complete(catalog):
+    from . import library_routes
+    targets=[automatic_target(key,catalog) for key,_,_ in CATALOG]
+    return (all(targets) and len({row['id'] for row in targets})==len(CATALOG)
+            and all(row['type']==definition[2] and library_routes.owned_paths(row,catalog) for row,definition in zip(targets,CATALOG)))
+
+
+def retire_empty_basic(emby):
+    from psycopg.types.json import Jsonb
+    from .library_routes import owned_paths
+    from .security import local_path
+    removed=[];retained=[]
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(67922516)')
+        catalog=record_catalog(emby.api('GET','/Library/VirtualFolders').json())
+        if not catalog_complete(catalog):raise HTTPException(409,'请先确认 16 个分类都有独立入库库')
+        users=emby.api('GET','/Users').json()
+        if not isinstance(users,list):raise HTTPException(409,'Emby 未返回用户库权限，稍后重试')
+        bindings=db.setting('library_bindings',{});routes=db.setting('library_folder_routes',[])
+        for key,name,kind,_ in BASIC_LIBRARIES:
+            if key not in ('movies','tv','animation'):continue
+            root='/media/jianwei/basic/'+key
+            native=next((row for row in catalog if root in row['paths']),None)
+            if not native:continue
+            lid=native['id']
+            directory=local_path(config.ROOT/'library/basic'/key,[config.ROOT/'library'],exists=False)
+            if native['name']!=name or native['type']!=kind or native['paths']!=[root] or owned_paths(native,catalog)!=[root]:
+                retained.append({'name':native['name'],'reason':'目录或设置与 Lite 基础库不符'});continue
+            if lid in bindings.values() or any(route['library_id']==lid for route in routes):
+                retained.append({'name':name,'reason':'仍有入库绑定'});continue
+            if any(lid in {str(x) for x in (user.get('Policy',{}).get('EnabledFolders') or [])} for user in users):
+                retained.append({'name':name,'reason':'仍有用户单独授权到该库'});continue
+            populated=(directory.exists() and (not directory.is_dir() or next(directory.iterdir(),None) is not None))
+            if populated or c.execute("SELECT 1 FROM resources WHERE starts_with(labels->>'library_path',%s) AND retired_at IS NULL LIMIT 1",(str(directory)+'/',)).fetchone():
+                retained.append({'name':name,'reason':'SSD目录或映射包含内容'});continue
+            reply=emby.api('GET','/Items',params={'ParentId':lid,'Recursive':'true','Limit':1,'EnableTotalRecordCount':'true'}).json()
+            if reply.get('Items')!=[] or reply.get('TotalRecordCount')!=0:
+                retained.append({'name':name,'reason':'Emby 库存在条目或暂时无法确认空库'});continue
+            emby.api('POST','/Library/VirtualFolders/Delete',json={'Id':lid,'RefreshLibrary':False})
+            removed.append(native)
+        if removed:
+            confirmed=record_catalog(emby.api('GET','/Library/VirtualFolders').json())
+            remaining={row['id'] for row in confirmed}
+            for row in removed:
+                if row['id'] in remaining:raise HTTPException(409,'Emby 尚未确认移除，请刷新检查')
+                c.execute('DELETE FROM library_cover_tasks WHERE library_id=%s',(row['id'],))
+            c.execute("INSERT INTO settings(key,value) VALUES('retired_basic_views',%s) ON CONFLICT(key) DO UPDATE SET value=settings.value||excluded.value",(Jsonb({row['id']:row for row in removed}),))
+            db.audit('library_cleanup','已移除已验证的重复空库入口，未操作媒体文件',details={'removed':[row['name'] for row in removed]},conn=c)
+    return {'ok':True,'removed':[row['name'] for row in removed],'retained':retained,
+            'message':f'已移除 {len(removed)} 个重复空库，{len(retained)} 个需保留'}
+
 def install(app,admin):
     @app.get('/api/libraries',dependencies=[Depends(admin)])
     def libraries():
@@ -274,20 +344,23 @@ def install(app,admin):
             rows=db.connectors('emby');existing=adapter(rows[0]).api('GET','/Library/VirtualFolders').json() if rows else []
             if existing:record_catalog(existing)
         else:existing=[{'Name':x['name'],'ItemId':x['id'],'Locations':x['paths'],'CollectionType':x['type']} for x in catalog]
+        catalog=[{'name':x['Name'],'id':str(x['ItemId']),'paths':x.get('Locations',[]),'type':x.get('CollectionType') or ''} for x in existing]
         bindings=db.setting('library_bindings',{})
+        from .library_routes import owned_paths
         items=[]
         for item in definitions():
             selected=bindings.get(item['key'])
-            linked=next((x for x in existing if str(x['ItemId'])==selected),None) if selected else next((x for x in existing if item['emby_path'] in x.get('Locations',[])),None)
-            owned=next((p for p in (linked or {}).get('Locations',[]) if p.startswith('/media/jianwei/') and '..' not in Path(p).parts),None)
-            actual=(linked or {}).get('CollectionType') or ''
+            linked=automatic_target(item['key'],catalog,selected)
+            paths=owned_paths(linked,catalog) if linked else []
+            owned=paths[0] if len(paths)==1 else item['emby_path'] if item['emby_path'] in paths else None
+            actual=(linked or {}).get('type') or ''
             expected=item['type']
             compatible=bool(owned) and ((not expected and not actual) or (expected=='music' and actual=='music') or (expected and expected!='music' and actual in ('',expected)))
             if owned:item=item|{'emby_path':owned,'local_path':str(config.ROOT/'library'/Path(owned).relative_to('/media/jianwei'))}
-            items.append(item|{'compatible':compatible,'library_id':str(linked['ItemId']) if linked else '', 'explicit_library_id':selected or '', 'library_name':linked['Name'] if linked else '', 'native_type':actual if linked else None})
+            items.append(item|{'compatible':compatible,'library_id':linked['id'] if linked else '', 'explicit_library_id':selected or '', 'library_name':linked['name'] if linked else '', 'native_type':actual if linked else None})
         from .library_art import cover_state
         covers=cover_state()
-        return {'items':items,'tracking':db.setting('library_sync_status',{}),'retired':db.setting('library_catalog_retired',{}),'emby':[{'name':x['Name'],'id':str(x.get('ItemId')),'paths':x.get('Locations',[]),'type':x.get('CollectionType') or '','cover':covers.get(str(x.get('ItemId')))} for x in ordered(existing)]}
+        return {'items':items,'complete_catalog':catalog_complete(catalog),'tracking':db.setting('library_sync_status',{}),'retired':db.setting('library_catalog_retired',{}),'emby':[x|{'cover':covers.get(x['id'])} for x in ordered(catalog)]}
     @app.put('/api/libraries/bindings',dependencies=[Depends(admin)])
     def bind(body:LibraryBinding):
         expected=next((t for k,n,t in CATALOG if k==body.category),None)
@@ -318,6 +391,10 @@ def install(app,admin):
     def create(body:ProvisionLibraries|None=None):
         body=body or ProvisionLibraries()
         return provision(body.basic,body.switch_default_bindings,body.cover)
+    @app.post('/api/libraries/retire-empty-basic',dependencies=[Depends(admin)])
+    def retire():
+        from .lite_emby import HouseholdEmby,connection
+        return retire_empty_basic(HouseholdEmby(connection()))
     @app.post('/api/libraries/custom',dependencies=[Depends(admin)])
     def custom(body:NewLibrary):
         from .security import digest
