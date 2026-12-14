@@ -93,6 +93,18 @@ class HouseholdUser(BaseModel):
     device_limit: int | None = Field(default=None,ge=0,le=30)
 
 
+class DeleteHouseholdUser(BaseModel):
+    name:str=Field(min_length=1,max_length=64)
+
+
+def clear_user_sessions(connector,uid,name=None):
+    from .household_access import revoke
+    with db.tx() as c:
+        for table in ('emby_playback_sessions','emby_active_devices'):
+            c.execute('DELETE FROM '+table+' WHERE connector_id=%s AND user_id=%s',(connector,uid))
+        revoke(c,connector,uid,name)
+
+
 async def local_response(row,base,path,params,headers,request,viewer,admit=None):
     cfg=stream_proxy.settings()
     if not cfg['local_enabled']:raise HTTPException(409,'本地文件播放消耗服务器流量，请由管理员显式启用本地媒体传输')
@@ -155,7 +167,11 @@ def install(app, admin):
         if uid!='new' and not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',uid):raise HTTPException(400,'无效用户编号')
         connector=connection();emby=Emby(connector)
         body.name=body.name.strip()
-        if not body.name or not all(re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(x)) for x in body.libraries):raise HTTPException(400,'账号名称或媒体库编号无效')
+        if not body.name or any(ord(x)<32 for x in body.name) or not all(re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(x)) for x in body.libraries):raise HTTPException(400,'账号名称或媒体库编号无效')
+        from .admin_accounts import primary
+        with db.tx() as c:
+            taken=c.execute('SELECT 1 FROM administrators WHERE lower(username)=lower(%s) UNION ALL SELECT 1 FROM lite_users WHERE lower(username)=lower(%s)',(body.name,body.name)).fetchone()
+        if taken or primary().casefold()==body.name.casefold():raise HTTPException(409,'账号名称与现有 Lite 本地账号冲突')
         if body.password and len(body.password)<12:raise HTTPException(400,'密码至少12位')
         native=emby.api('GET','/Users').json()
         user=next((u for u in native if u['Id']==uid),None)
@@ -169,6 +185,7 @@ def install(app, admin):
             uid=user['Id']
         if not user:raise HTTPException(404,'Emby用户不存在')
         if user.get('Policy',{}).get('IsAdministrator'):raise HTTPException(403,'原生管理员请在Emby管理界面维护')
+        if body.password or not body.enabled:clear_user_sessions(connector['id'],uid)
         if user['Name']!=body.name:
             emby.api('POST','/Users/'+uid,json=user|{'Name':body.name})
         policy=user.get('Policy',{})|{'IsDisabled':True}
@@ -182,12 +199,27 @@ def install(app, admin):
             EnableVideoPlaybackTranscoding=False,EnableAudioPlaybackTranscoding=False,EnablePlaybackRemuxing=False)
         if body.device_limit is not None:policy['SimultaneousStreamLimit']=body.device_limit
         emby.api('POST','/Users/'+uid+'/Policy',json=policy)
-        if body.password or not body.enabled:
-            with db.tx() as c:
-                for table in ('emby_playback_sessions','emby_active_devices'):
-                    c.execute('DELETE FROM '+table+' WHERE connector_id=%s AND user_id=%s',(connector['id'],uid))
+        if body.password or not body.enabled:clear_user_sessions(connector['id'],uid,body.name)
+        elif user['Name']!=body.name:
+            from .household_access import owner
+            with db.tx() as c:c.execute('UPDATE lite_emby_members SET username=%s WHERE owner_key=%s',(body.name,owner(connector['id'],uid)))
         db.audit('emby_user','Emby家庭账号已维护',uid)
         return {'ok':True,'id':uid}
+
+    @app.post('/api/lite/emby/users/{uid}/delete',dependencies=[Depends(admin)])
+    def user_delete(uid:str,body:DeleteHouseholdUser):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',uid):raise HTTPException(400,'无效用户编号')
+        connector=connection();emby=Emby(connector)
+        current=next((u for u in emby.api('GET','/Users').json() if u['Id']==uid),None)
+        if not current:raise HTTPException(404,'家庭账号不存在')
+        if current.get('Policy',{}).get('IsAdministrator'):raise HTTPException(403,'原生管理员不能在 Lite 删除')
+        if current['Name']!=body.name:raise HTTPException(409,'请输入当前完整账号名确认删除')
+        emby.api('POST','/Users/'+uid+'/Policy',json=current.get('Policy',{})|{'IsDisabled':True})
+        clear_user_sessions(connector['id'],uid)
+        emby.api('DELETE','/Users/'+uid)
+        clear_user_sessions(connector['id'],uid)
+        db.audit('emby_user','已删除共享家庭账号，保留其历史求片记录',uid)
+        return {'ok':True,'message':'家庭账号已删除'}
 
     @app.api_route('/emby/{path:path}', methods=['GET', 'HEAD', 'POST', 'DELETE'])
     async def front(path: str, request: Request):
@@ -195,7 +227,8 @@ def install(app, admin):
             raise HTTPException(400, '无效 Emby 路径')
         row = connection()
         from . import playback_lines,playback_regions
-        line,path,stream_prefix=playback_lines.match(path)
+        from starlette.concurrency import run_in_threadpool
+        line,path,stream_prefix=await run_in_threadpool(playback_lines.match,path,request.url.hostname)
         base = row['config']['url'].rstrip('/')
         path_lower = path.lower()
         read_only = request.method in ('GET', 'HEAD')
@@ -218,7 +251,6 @@ def install(app, admin):
         if token:
             headers['X-Emby-Token'] = token
         params = [(k, v) for k, v in request.query_params.multi_items() if k.lower() not in ('api_key', 'x-emby-token')]
-        from starlette.concurrency import run_in_threadpool
         async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False) as client:
             user = None
             if not public:

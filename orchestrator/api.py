@@ -559,12 +559,13 @@ def domain_check():
     import socket
     import ssl
     settings=control('status')['domain']
-    results=[]
-    for role,host in (('admin',settings.get('domain')),('playback',settings.get('playback'))):
-        if not host or not settings.get('enabled'):continue
+    from concurrent.futures import ThreadPoolExecutor
+    if not settings.get('enabled'):return {'items':[]}
+    def verify(role,host):
         try:
-            ip=next(ipaddress.ip_address(entry[4][0]) for entry in socket.getaddrinfo(host,443,family=socket.AF_INET,type=socket.SOCK_STREAM))
-            if not ip.is_global:raise ValueError('需要公网地址')
+            addresses=[ipaddress.ip_address(entry[4][0]) for entry in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)]
+            if not addresses or not all(ip.is_global for ip in addresses):raise ValueError('需要公网地址')
+            ip=next((address for address in addresses if address.version==4),addresses[0])
             ctx=ssl.create_default_context()
             def fetch(path, peek=False):
                 # Use the verified DNS answer for the connection, while keeping
@@ -574,15 +575,17 @@ def domain_check():
                         tls.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\nAccept: application/json\r\n\r\n').encode('ascii'))
                         with http.client.HTTPResponse(tls) as reply:
                             reply.begin()
-                            return reply.status, reply.read(512) if peek else b''
-            status, first=fetch('/health',True)
+                            return reply.status,reply.read(512) if peek else b'',tls.getpeercert()
+            status,first,cert=fetch('/health',True)
             healthy=status==200 and json.loads(first)=={'ok':True,'version':config.VERSION}
-            root_status,_=fetch('/')
+            root_status,_,_=fetch('/')
             healthy=healthy and root_status==(200 if role=='admin' else 404)
-            results.append({'role':role,'domain':host,'ok':healthy,'message':'证书受信任，入口响应通过' if healthy else '证书可用，入口路由响应不符'})
+            return {'role':role,'domain':host,'ok':healthy,'expires_epoch':int(ssl.cert_time_to_seconds(cert['notAfter'])),'message':'证书受信任，入口响应通过' if healthy else '证书可用，入口路由响应不符'}
         except Exception:
-            results.append({'role':role,'domain':host,'ok':False,'message':'未验证通过，请检查 DNS、证书和反代路由'})
-    return {'items':results}
+            return {'role':role,'domain':host,'ok':False,'message':'未验证通过，请检查 DNS、证书和反代路由'}
+    hosts=[('admin',settings.get('domain')),('playback',settings.get('playback'))]+[('playback',r['host']) for r in settings.get('playback_aliases',[])]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return {'items':list(pool.map(lambda item:verify(*item),[item for item in hosts if item[1]]))}
 
 class HostAction(BaseModel):
     action:str
@@ -592,10 +595,15 @@ class HostAction(BaseModel):
 def host_action(body:HostAction):
     if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','certificate_cloudflare','credentials','storage_policy','storage_cleanup','browser_set','resources_set'):
         raise HTTPException(400,'未开放的主机操作')
+    if body.action=='domain_apply':
+        active={row['key'] for row in db.setting('playback_lines',[]) if row['enabled']}
+        aliases=body.body.get('playback_aliases') or []
+        if not isinstance(aliases,list) or any(not isinstance(item,dict) or not isinstance(item.get('line',''),str) or item.get('line') and item['line'] not in active for item in aliases):
+            raise HTTPException(400,'备用播放域名只能绑定到启用的线路')
     result=control(body.action,body.body)
     db.audit('host_action','已提交主机操作：'+body.action)
     if body.action=='domain_apply':
-        db.save_setting('domain',{'domain':body.body.get('domain',''),'enabled':True})
+        db.save_setting('domain',result.get('domain') or {'domain':body.body.get('domain',''),'enabled':True})
     elif body.action=='domain_disable':
         value=db.setting('domain',{}) | {'enabled':False}
         db.save_setting('domain',value)
@@ -615,6 +623,8 @@ def index():
 
 from . import automation
 automation.install(app,admin)
+from . import scan_schedule
+scan_schedule.install(app,admin)
 from . import cloud_login,playback_settings,playback_lines,playback_regions
 cloud_login.install(app,admin)
 playback_settings.install(app,admin)

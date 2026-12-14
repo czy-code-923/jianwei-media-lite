@@ -19,11 +19,12 @@ def infer_identity(path):
         identity.update(season=parsed['season'],episode=parsed['episode'])
     return identity
 
-def one():
-    from .scan_schedule import claim
-    claimed=claim()
+def one(manual_only=False):
+    from . import automation,scan_schedule
+    claimed=scan_schedule.claim(manual_only=True) if manual_only else scan_schedule.claim()
     if not claimed:return False
     row,cursor=claimed
+    limits=scan_schedule.limits(row,automation.settings())
     try:
         cloud=OpenList(row)
         from .scan_schedule import page_turn
@@ -55,13 +56,16 @@ def one():
             if attempt in (1,3,8):
                 db.audit('index_error','目录索引暂未成功，保留存量资源并退避重试',row['id'],{'attempts':attempt,'retry_seconds':delay},conn=c)
         return True
+    directory_limit=int(db.system()['index_max_dirs'])
     with db.tx() as c:
         from . import reconcile
         started=cursor['scan_started_at']
         if cursor['page']==1:
             started=c.execute('UPDATE index_cursors SET scan_started_at=now() WHERE connector_id=%s AND path=%s RETURNING scan_started_at',(row['id'],cursor['path'])).fetchone()['scan_started_at']
         state=cursor.get('scan_state') or {}
-        previous=set(state.get('seen',[])) if cursor['page']>1 else set()
+        bounded=total<=10000 and (cursor['page']==1 or state.get('bounded',True))
+        seen_before=state.get('seen',[])
+        previous=set(seen_before if bounded else seen_before[-100:]) if cursor['page']>1 else set()
         names=[hashlib.sha256(e['name'].encode()).hexdigest() for e in content]
         seen=previous|set(names)
         # A changed/split directory or stale legacy continuation is not a
@@ -70,8 +74,9 @@ def one():
         consistent=(len(names)==len(set(names)) and not previous.intersection(names)
                     and (cursor['page']==1 or state.get('total')==total and state.get('page')==cursor['page']-1))
         more=cursor['page']*100<total
-        complete=consistent and len(seen)==total and not more
-        restart=not consistent or not more and not complete or len(seen)>100000
+        complete=consistent and not more and (not bounded or len(seen)==total)
+        restart=not consistent or not more and not complete
+        directory_count=c.execute('SELECT count(*) AS n FROM index_cursors WHERE connector_id=%s',(row['id'],)).fetchone()['n'] if any(e.get('is_dir') for e in content) else 0
         for entry in content:
             name=entry.get('name','')
             if not name or '/' in name or '\\' in name or name in ('.','..'):
@@ -79,20 +84,20 @@ def one():
             path=posixpath.join(cursor['path'],name)
             if '/见微副本/' in path or path.endswith('/见微副本'):continue
             if entry.get('is_dir'):
-                count=c.execute('SELECT count(*) AS n FROM index_cursors WHERE connector_id=%s',(row['id'],)).fetchone()['n']
-                if count<int(db.system()['index_max_dirs']):
-                    c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(row['id'],path))
+                if directory_count<directory_limit:
+                    directory_count+=c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(row['id'],path)).rowcount
             elif Path(name).suffix.lower() in media.VIDEO:
                 reconcile.observed(c,row,path,entry)
             else:
                 from . import subtitles
                 subtitles.observe(c,row,path,entry)
-        if complete:reconcile.missing(c,row['id'],cursor['path'],started)
-        delay=120 if restart else 30 if more else max(3600,int(db.system()['index_interval']))
-        saved={} if restart or complete else {'total':total,'page':cursor['page'],'seen':sorted(seen)}
+        if complete and bounded:reconcile.missing(c,row['id'],cursor['path'],started)
+        delay=120 if restart else limits['spacing_seconds'] if more else limits['revisit_seconds']
+        saved={} if restart or complete else {'total':total,'page':cursor['page'],'seen':sorted(seen) if bounded else names,'bounded':bounded}
         c.execute("UPDATE index_cursors SET page=%s,scan_state=%s,next_run=now()+%s*interval '1 second',last_success=now(),fingerprint=%s,failures=0,last_error=%s,lease_until=NULL WHERE connector_id=%s AND path=%s",
                   (1 if restart or not more else cursor['page']+1,Jsonb(saved),delay,
                    hashlib.sha256(json.dumps(content,sort_keys=True).encode()).hexdigest(),'分页快照变化或未完整，保留索引并重新核对本目录' if restart else '',row['id'],cursor['path']))
+        if complete:c.execute('UPDATE index_cursors SET manual_until=NULL WHERE connector_id=%s AND path=%s',(row['id'],cursor['path']))
     # 不支持变化游标的驱动做有界低频分页对账；删除由单资源可用性复核处理。
     return True
 

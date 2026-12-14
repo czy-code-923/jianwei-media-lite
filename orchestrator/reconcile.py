@@ -56,11 +56,12 @@ def observed(c,row,path,entry):
 
 def missing(c,connector,directory,started):
     # Only a fully successful directory snapshot can mark a child as missing.
-    c.execute("UPDATE resources SET missing_since=coalesce(missing_since,now()) WHERE connector_id=%s AND last_seen_at<%s AND left(path,length(%s)+1)=%s||'/' AND position('/' in substring(path from length(%s)+2))=0 AND retired_at IS NULL",(connector,started,directory,directory,directory))
+    prefix=directory.rstrip('/')+'/'
+    c.execute("UPDATE resources SET missing_since=coalesce(missing_since,now()) WHERE connector_id=%s AND last_seen_at<%s AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0 AND retired_at IS NULL",(connector,started,prefix,prefix))
     # Missing resources leave the routing pool after the configured grace;
     # upstream errors never call this routine and never erase source files.
     from . import db
     c.execute("UPDATE resources SET available=false,mapping_version=mapping_version+1 WHERE connector_id=%s AND available AND missing_since<now()-%s*interval '1 hour'",(connector,int(db.system()['missing_grace_hours'])))
     from . import path_repair
-    for row in c.execute("SELECT id FROM resources WHERE connector_id=%s AND missing_since IS NOT NULL AND last_seen_at<%s AND left(path,length(%s)+1)=%s||'/' AND position('/' in substring(path from length(%s)+2))=0 AND emby_item_id<>'' AND retired_at IS NULL LIMIT 20",(connector,started,directory,directory,directory)).fetchall():
+    for row in c.execute("SELECT id FROM resources WHERE connector_id=%s AND missing_since IS NOT NULL AND last_seen_at<%s AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0 AND emby_item_id<>'' AND retired_at IS NULL LIMIT 20",(connector,started,prefix,prefix)).fetchall():
         path_repair.enqueue(row,conn=c)

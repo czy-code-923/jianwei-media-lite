@@ -22,12 +22,17 @@ TITLES={
  'variety':('综艺','LIFE ON STAGE','stage','#a48b73'),
  'concerts':('演唱会','LIVE IN CONCERT','stage','#6c3e65'),
  'music':('音乐','SOUND & SILENCE','record','#7d8d9f'),
+ 'movies':('电影','CINEMA','cinema','#a58470'),
+ 'tv':('剧集','SERIES','city','#708495'),
+ 'animation':('动画','ANIMATION','orbit','#8794a3'),
 }
 
-def cover(key,portrait=False):
+def cover(key,portrait=False,custom_title=None):
     from .media import atomic_write
     title,subtitle,motif,accent=TITLES[key];w,h=(720,1080) if portrait else (1280,720)
-    root=config.ROOT/'metadata'/'library-covers-v1';path=root/(key+('-portrait' if portrait else '')+'.jpg')
+    if custom_title:title=custom_title
+    cache_key=key+('-'+digest(title)[:20] if custom_title else '')
+    root=config.ROOT/'metadata'/'library-covers-v1';path=root/(cache_key+('-portrait' if portrait else '')+'.jpg')
     if path.is_file():return path
     image=Image.new('RGB',(w,h),'#eeeae3');d=ImageDraw.Draw(image)
     # Flat ink, generous margins and simple drafted shapes: no AI imagery,
@@ -76,11 +81,52 @@ def cover(key,portrait=False):
         d.line((cx-210,cy+170,cx+210,cy+170),fill=accent,width=4)
         for dx in (-130,0,130):d.line((cx+dx,cy-170,cx+dx*.4,cy+110),fill='#c3b7a5',width=2)
     y=h-250 if portrait else h-245
-    d.text((margin+30,y),title,font=font(56 if portrait else 67,True),fill=dark)
+    heading=font(56 if portrait else 67,True)
+    while len(title)>1 and d.textlength(title,font=heading)>w-2*margin-60:title=title[:-2]+'…'
+    d.text((margin+30,y),title,font=heading,fill=dark)
     d.text((margin+32,y+100),subtitle,font=font(19),fill=muted)
     d.line((margin+30,h-105,w-margin-30,h-105),fill='#d7d2ca',width=1)
     d.text((margin+30,h-95),'JIANWEI  ·  SELECTED LIBRARY',font=font(13),fill=muted)
     raw=io.BytesIO();image.save(raw,'JPEG',quality=93);atomic_write(path,raw.getvalue());return path
+
+
+def queue(rows,force=False):
+    with db.tx() as c:
+        for library_id,template,title in rows:
+            c.execute("""INSERT INTO library_cover_tasks(library_id,template,title,force) VALUES(%s,%s,%s,%s)
+                ON CONFLICT(library_id) DO UPDATE SET template=excluded.template,title=excluded.title,force=excluded.force,
+                done=false,error='',attempts=0,next_run=now() WHERE excluded.force OR NOT library_cover_tasks.done""",(library_id,template,title,force))
+
+
+def cover_state():
+    with db.tx() as c:return {x['library_id']:x for x in c.execute('SELECT library_id,done,attempts,error FROM library_cover_tasks').fetchall()}
+
+
+def one():
+    from . import artwork
+    from .adapters import Emby,Deferred
+    from .security import redacted_error
+    from .background_budget import busy
+    if busy():return False
+    emby=db.connectors('emby')
+    if len(emby)!=1:return False
+    with db.tx() as c:
+        task=c.execute('SELECT * FROM library_cover_tasks WHERE NOT done AND attempts<6 AND next_run<=now() ORDER BY next_run LIMIT 1 FOR UPDATE SKIP LOCKED').fetchone()
+        if not task:return False
+        c.execute("UPDATE library_cover_tasks SET next_run=now()+interval '3 minutes' WHERE library_id=%s",(task['library_id'],))
+    try:
+        library=next((x for x in db.setting('library_catalog_live',[]) if x['id']==task['library_id']),None)
+        if not library:raise ValueError('媒体库已移除或目录尚未确认')
+        client=Emby(emby[0]);key=task['template'];title=task['title']
+        wide=cover(key,custom_title=title or None)
+        poster=cover(key,portrait=True,custom_title=title or None)
+        artwork.sync_item(client,task['library_id'],{'Primary':poster,'Thumb':wide,'Backdrop':wide},force=task['force'])
+        images=client.api('GET','/Items/'+task['library_id']+'/Images').json()
+        if not {'Primary','Thumb','Backdrop'}.issubset({x.get('ImageType') for x in images}):raise Deferred('Emby 正在确认封面，稍后核对',retry_after=120)
+        with db.tx() as c:c.execute("UPDATE library_cover_tasks SET done=true,error='' WHERE library_id=%s",(task['library_id'],))
+    except Exception as error:
+        with db.tx() as c:c.execute("UPDATE library_cover_tasks SET attempts=attempts+1,error=%s WHERE library_id=%s",(redacted_error(error),task['library_id']))
+    return True
 
 def apply(emby,keys=None):
     from . import libraries,artwork,library_collage

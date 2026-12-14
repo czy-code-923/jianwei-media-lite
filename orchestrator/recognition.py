@@ -52,7 +52,7 @@ def identify(resource,options=None):
     try:meta=media.metadata(identity,parsed['title'])
     except UpstreamError as error:
         if error.status!=404 or identity.get('media_type')!='tv' or not identity.get('season'):raise
-        identity.pop('season');meta=media.metadata(identity,parsed['title'])
+        return mark(resource,'manual','资料源未收录命名中指定的季，请核实季数',parsed=parsed)
     if not options.get('identity') and not parsed.get('media_id') and parsed.get('file_title') and parsed['file_title']!=parsed['title'] and not title_identity.compatible(parsed['file_title'],meta,identity):
         return mark(resource,'manual','文件夹与文件名片名不一致，需人工选择，不自动格式化',parsed=parsed)
     if identity['media_type']=='tv':

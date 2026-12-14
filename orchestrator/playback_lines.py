@@ -16,17 +16,23 @@ class Line(BaseModel):
     connector_id:UUID|None=None
     enabled:bool=True
     regional:bool=False
+    provinces:list[str]|None=Field(default=None,min_length=1,max_length=31)
 
 
-def match(path):
+def match(path,host=None):
+    domain=db.setting('domain',{}) if host else {}
+    pinned=next((item['line'] for item in domain.get('playback_aliases',[]) if item['host']==host),'') if domain.get('enabled') else ''
+    if not path.startswith('line/') and not pinned:return None,path,'/emby/'
     if not path.startswith('line/'):
-        return None,path,'/emby/'
-    parts=path.split('/',2)
-    if len(parts)!=3 or not parts[2]:raise HTTPException(404,'播放线路或地址不存在')
-    label=parts[1]
+        label=pinned;prefix='/emby/'
+    else:
+        parts=path.split('/',2)
+        if len(parts)!=3 or not parts[2]:raise HTTPException(404,'播放线路或地址不存在')
+        label,path=parts[1:];prefix='/emby/line/'+label+'/'
+        if pinned and pinned!=label:raise HTTPException(404,'此播放域名已经绑定独立线路')
     line=next((x for x in db.setting('playback_lines',[]) if x['key']==label and x['enabled']),None)
     if line is None:raise HTTPException(404,'播放线路未开启或已移除')
-    return line,parts[2],'/emby/line/'+label+'/'
+    return line,path,prefix
 
 
 def install(app,admin):
@@ -49,6 +55,10 @@ def install(app,admin):
         line.name=line.name.strip()
         if key!=line.key or not line.name:raise HTTPException(400,'请填写有效的线路标识和名称')
         if line.regional and line.mode!='auto':raise HTTPException(400,'地区策略需选择自动线路')
+        if line.provinces is not None:
+            from .playback_regions import PROVINCES
+            if not line.regional or set(line.provinces)-set(PROVINCES):raise HTTPException(400,'请选择有效的线路省份')
+            line.provinces=[x for x in PROVINCES if x in line.provinces]
         if line.connector_id is not None:
             row=next((x for x in db.connectors('openlist',enabled=False) if x['id']==line.connector_id),None)
             if not row or row['config'].get('playback_helper_for'):
@@ -71,6 +81,7 @@ def install(app,admin):
 
     @app.delete('/api/playback/lines/{key}',dependencies=[Depends(admin)])
     def remove(key:str):
+        if any(x['line']==key for x in db.setting('domain',{}).get('playback_aliases',[])):raise HTTPException(409,'此线路已绑定播放域名，请先解除绑定')
         with db.tx() as conn:
             items=select_locked(conn)
             write(conn,[item for item in items if item['key']!=key])

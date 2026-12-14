@@ -318,6 +318,48 @@ def test_playback_regions_routes_unknown_and_unselected_ip_through_relay(househo
     assert regions.mode_for('auto',None,'8.8.8.8')=='proxy'
 
 
+def test_named_host_pins_policy_and_allows_10_gigabit_cap(household):
+    from fastapi import HTTPException
+    from orchestrator.playback_lines import match
+    db.save_setting('domain',{'enabled':True,'playback_aliases':[{'host':'home.example.net','line':'house'}]})
+    response=household.put('/api/playback/lines/house',json={'key':'house','name':'家庭','mode':'auto','regional':True,'provinces':['四川']})
+    assert response.status_code==200
+    selected,path,prefix=match('System/Info/Public','home.example.net')
+    assert selected['provinces']==['四川'] and path=='System/Info/Public' and prefix=='/emby/'
+    with pytest.raises(HTTPException):match('line/relay/Videos/item/stream','home.example.net')
+    assert household.delete('/api/playback/lines/house').status_code==409
+    assert household.put('/api/playback/relay',json={'limit_kib':1220704}).status_code==200
+    assert household.get('/api/playback/relay').json()['limit_kib']==1220704
+
+
+def test_emby_member_login_and_request_ownership_follow_user_id(household,monkeypatch):
+    from orchestrator import household_access
+    cid=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','native',true,%s)",
+            (cid,Jsonb({'url':'http://emby:8096','allow_private':True})))
+    monkeypatch.setattr(household_access,'endpoint',lambda *a:None)
+    real=httpx.Client
+    def upstream(req):
+        if req.url.path=='/Sessions/Logout':return httpx.Response(204)
+        if b'fixture-shared-password' not in req.content:return httpx.Response(401)
+        return httpx.Response(200,json={'AccessToken':'fixture','User':{'Id':'fixture-id','Name':'家庭用户','Policy':{},'HasPassword':True}})
+    monkeypatch.setattr(household_access.httpx,'Client',lambda **kwargs:real(transport=httpx.MockTransport(upstream)))
+    from orchestrator.api import app
+    client=TestClient(app);client.headers['X-JW-Intent']='admin'
+    assert client.post('/api/lite/login',json={'username':'家庭用户','password':'invalid'}).status_code==401
+    assert client.post('/api/lite/login',json={'username':'家庭用户','password':'fixture-shared-password'}).json()['role']=='member'
+    assert client.get('/api/lite/me').json()['username']=='家庭用户'
+    assert client.get('/api/lite/emby/users').status_code==401
+    assert client.post('/api/lite/requests',json=body()).status_code==200
+    with db.tx() as c:
+        entry=c.execute('SELECT requester FROM requests').fetchone()
+        assert entry['requester']==household_access.owner(cid,'fixture-id')
+        household_access.revoke(c,cid,'fixture-id','改名后')
+    assert client.get('/api/lite/me').status_code==401
+    assert household.get('/api/lite/requests').json()['items'][0]['requester']=='改名后'
+
+
 def test_local_media_requires_explicit_opt_in_and_shares_bounded_relay(household, monkeypatch):
     from orchestrator import lite_emby
     cid=uuid.uuid4()

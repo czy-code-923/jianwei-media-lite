@@ -169,9 +169,11 @@ def publish_budget(manager,stop):
             host_busy=bool(previous_cpu and total>previous_cpu[0] and 1-(idle-previous_cpu[1])/(total-previous_cpu[0])>.85)
             previous_cpu=(total,idle)
             limit=int(maximum) if maximum!='max' else host+current
-            reclaimable=min(int(stats.get('inactive_file',0)),limit//4)
+            clean_file=max(0,int(stats.get('file',0))-sum(int(stats.get(k,0)) for k in ('shmem','file_dirty','file_writeback')))
+            reclaimable=min(max(int(stats.get('inactive_file',0)),clean_file),limit//4)
             state={'at':time.time(),'memory_limit_bytes':limit,'memory_current_bytes':current,
                 'available_bytes':max(0,min(limit-current+reclaimable-32*1024**2,host-128*1024**2)),
+                'memory_reclaimable_bytes':reclaimable,'memory_anon_bytes':int(stats.get('anon',0))+int(stats.get('shmem',0)),
                 'host_available_bytes':host,'host_cpu_busy':host_busy,'cpus':int(quota)/int(period) if quota!='max' else os.cpu_count(),
                 'cpu_usage_usec':int(cpu.get('usage_usec',0)),'memory_events':(root/'memory.events').read_text().strip()}
             path=Path('/run/jianwei-lite-budget/resources.json')
@@ -564,13 +566,28 @@ WantedBy=multi-user.target
             self.health()
         return {'ok': True}
 
-    def domain(self, domain, email, playback='', mode='managed'):
+    @staticmethod
+    def playback_hosts(value):
+        items=[{'host':value['playback'],'line':''}] if value.get('playback') else []
+        return items+value.get('playback_aliases',[])
+
+    def domain(self, domain, email, playback='', mode='managed', playback_aliases=None, cert_method=''):
         pattern = r'(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
         email_ok = bool(re.fullmatch(r'[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}', email))
         if not re.fullmatch(pattern, domain) or (playback and (playback == domain or not re.fullmatch(pattern, playback))) or ((email or mode=='managed') and not email_ok):
             raise ValueError('域名或邮箱格式无效')
         if mode not in ('managed', 'external'):
             raise ValueError('请选择有效的证书管理方式')
+        aliases=playback_aliases or []
+        if not isinstance(aliases,list) or len(aliases)>8:raise ValueError('最多添加 8 个备用播放域名')
+        hosts={domain,playback}
+        for row in aliases:
+            if not isinstance(row,dict) or set(row)!={'host','line'} or not isinstance(row['host'],str) or not isinstance(row['line'],str):raise ValueError('播放域名或线路格式有误')
+            if not re.fullmatch(pattern,row['host']) or row['host'] in hosts or row['line'] and not re.fullmatch(r'[a-z][a-z0-9-]{1,29}',row['line']):raise ValueError('播放域名重复或格式有误')
+            hosts.add(row['host'])
+        cert_method=cert_method or ('managed_http' if mode=='managed' else 'external')
+        if cert_method not in ({'managed_http'} if mode=='managed' else {'external','cloudflare_dns'}):raise ValueError('证书验证方式与入口模式不匹配')
+        config_value={'domain':domain,'playback':playback,'playback_aliases':aliases,'email':email,'enabled':True,'mode':mode,'cert_method':cert_method}
         old = self.env()
         if mode == 'managed' and not old.get('CADDY_IMAGE'):
             raise ValueError('请先导入本版本的TLS离线镜像')
@@ -605,13 +622,15 @@ WantedBy=multi-user.target
         prior = path.read_text() if path.exists() else None
         if mode == 'managed':
             values['COMPOSE_PROFILES'] = ','.join(sorted(profiles | {'tls'}))
-            config = '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n'
-            if playback:
-                config += playback + ' {\n @playing path /emby/* /health\n handle @playing {\n reverse_proxy lite:8080\n }\n handle {\n respond 404\n }\n}\n'
+            config = '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n @private path /media/* /emby/*\n respond @private 404\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n'
+            playback_hosts=self.playback_hosts(config_value)
+            if playback_hosts:
+                config += ', '.join(row['host'] for row in playback_hosts) + ' {\n @playing path /emby/* /health\n handle @playing {\n reverse_proxy lite:8080\n }\n handle {\n respond 404\n }\n}\n'
             write(path, config, 0o644)
         try:
-            self.save_env(values)
-            self.compose('up', '-d', *(['lite', 'tls'] if mode == 'managed' else ['lite']))
+            if values!=old or mode=='managed':
+                self.save_env(values)
+                self.compose('up', '-d', *(['lite', 'tls'] if mode == 'managed' else ['lite']))
             if mode == 'managed' and 'tls' in profiles:
                 self.compose('restart', 'tls')
             self.health()
@@ -624,8 +643,8 @@ WantedBy=multi-user.target
             self.compose('up', '-d', *(['lite', 'tls'] if 'tls' in profiles else ['lite']))
             if 'tls' in profiles:self.compose('restart', 'tls')
             raise ValueError('域名未能应用，已恢复原配置') from None
-        write(self.runtime / 'domain.json', json.dumps({'domain': domain, 'playback': playback, 'email': email, 'enabled': True, 'mode': mode}))
-        return {'ok': True, 'message': '已申请证书，请验证公网访问' if mode=='managed' else '已保存域名。由现有反向代理签发证书并绑定后，使用「验证 HTTPS」'}
+        write(self.runtime / 'domain.json', json.dumps(config_value))
+        return {'ok': True,'domain':config_value,'message': '已申请证书，请验证公网访问' if mode=='managed' else '已保存域名。证书和反向代理启用后可验证公网入口。'}
 
     def components(self,assets,profiles):
         profiles=set(filter(None,profiles.split(',')))
@@ -729,9 +748,10 @@ WantedBy=multi-user.target
             os.chown(target,10004,10004)
         return {'ok': True}
 
-    def certbot_lineage(self, domain):
-        names = {domain.get('domain'), domain.get('playback')} - {'', None}
-        for name in ('jianwei-lite', 'jianwei-lite-rn'):
+    def certbot_lineage(self, domain, host=''):
+        names={host} if host else {domain.get('domain'), domain.get('playback')} - {'',None}
+        configured=f'jianwei-lite-{hashlib.sha256(host.encode()).hexdigest()[:12]}' if host else ''
+        for name in ((configured,) if host else ('jianwei-lite', 'jianwei-lite-rn')):
             path = Path('/etc/letsencrypt/live') / name / 'fullchain.pem'
             if not path.exists():
                 continue
@@ -751,7 +771,10 @@ WantedBy=multi-user.target
         operation = body.get('operation')
         if operation not in ('test', 'apply', 'renew'):
             raise ValueError('请选择测试、申请或续期')
-        hosts = [host for host in (domain.get('domain'), domain.get('playback')) if host]
+        target=body.get('host','')
+        eligible=[entry['host'] for entry in domain.get('playback_aliases',[])]
+        if target and target not in eligible:raise ValueError('请选择已登记的备用播放域名')
+        hosts = [target] if target else [host for host in (domain.get('domain'), domain.get('playback')) if host]
         if not hosts or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]{1,251})[a-z0-9]', host) for host in hosts):
             raise ValueError('请先保存有效域名')
         credential = self.runtime / 'cloudflare-dns.ini'
@@ -760,17 +783,18 @@ WantedBy=multi-user.target
             raise ValueError('Cloudflare API Token 格式无效')
         if not token and not credential.is_file():
             raise ValueError('请填写限定目标区域的 Cloudflare DNS API Token')
-        lineage = dns['lineage'] or 'jianwei-lite'
-        if not dns['lineage'] and (Path('/etc/letsencrypt/renewal') / f'{lineage}.conf').exists():
+        existing=self.certbot_lineage(domain,target) if target else dns['lineage']
+        lineage=existing or ('jianwei-lite-'+hashlib.sha256(target.encode()).hexdigest()[:12] if target else 'jianwei-lite')
+        if not existing and (Path('/etc/letsencrypt/renewal') / f'{lineage}.conf').exists():
             raise ValueError('同名证书的域名与当前设置不同，请在主机核对后继续')
         old = credential.read_text() if credential.is_file() else None
         options = ['--non-interactive', '--no-directory-hooks', '--cert-name', lineage]
         auth = ['--dns-cloudflare', '--dns-cloudflare-credentials', str(credential),'--dns-cloudflare-propagation-seconds','30']
         domains = [arg for host in hosts for arg in ('-d', host)]
         email = (body.get('email') or domain.get('email') or '').strip()
-        if operation == 'apply' and not dns['lineage'] and not re.fullmatch(r'[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}', email):
+        if operation == 'apply' and not existing and not re.fullmatch(r'[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}', email):
             raise ValueError('第一次申请需要填写证书联系人邮箱')
-        if operation == 'renew' and (not dns['configured'] or not dns['lineage'] or token):
+        if operation == 'renew' and (not (existing and (dns['configured'] if not target else dns.get('aliases',{}).get(target,{}).get('configured'))) or token):
             raise ValueError('请先保存 DNS 验证配置，再使用已配置的令牌续期')
         if token:
             write(credential, 'dns_cloudflare_api_token = '+token+'\n', 0o600)
@@ -784,7 +808,7 @@ WantedBy=multi-user.target
         if operation == 'test':
             command += ['certonly', '--dry-run']+options+auth+domains
             if email:command += ['--email',email,'--agree-tos']
-        elif operation == 'apply' and dns['lineage']:
+        elif operation == 'apply' and existing:
             command += ['reconfigure']+options+auth
         elif operation == 'apply':
             command += ['certonly','--agree-tos','--email',email]+options+auth+domains
@@ -798,7 +822,11 @@ WantedBy=multi-user.target
         if operation == 'test':
             restore_token()
             return {'ok':True,'message':'DNS 测试签发成功，线上证书与续期设置保持当前状态'}
-        write(self.runtime/'cloudflare-dns.json',json.dumps({'lineage':lineage,'hosts':hosts}))
+        record=self.runtime/'cloudflare-dns.json'
+        saved=json.loads(record.read_text()) if record.is_file() else {}
+        if target:saved.setdefault('aliases',{})[target]={'lineage':lineage,'hosts':hosts}
+        else:saved.update(lineage=lineage,hosts=hosts)
+        write(record,json.dumps(saved))
         if operation == 'renew':
             if before == chain.resolve():return {'ok':True,'message':'已检查续期窗口，证书当前无需更新'}
             hook = Path('/etc/letsencrypt/renewal-hooks/deploy/50-jianwei-lite-rn-nginx')
@@ -819,14 +847,14 @@ WantedBy=multi-user.target
                 certs.append({'domain': p.stem, 'expires': cert['notAfter']})
             except Exception:
                 pass
+        names={domain.get('domain'),*(r['host'] for r in self.playback_hosts(domain))}-{None,''}
         if domain.get('mode')=='external':
-            names = {domain.get('domain'), domain.get('playback')} - {'',None}
             for p in sorted(Path('/etc/letsencrypt/live').glob('*/fullchain.pem'))[:100]:
                 try:
                     cert = ssl._ssl._test_decode_cert(str(p))
                     matching = names & {name for kind,name in cert.get('subjectAltName',()) if kind=='DNS'}
-                    certs.extend({'domain':name,'expires':cert['notAfter']} for name in sorted(matching))
-                except (OSError,ssl.SSLError):
+                    certs.extend({'domain':name,'expires':cert['notAfter'],'expires_epoch':int(ssl.cert_time_to_seconds(cert['notAfter'])),'lineage':p.parent.name} for name in sorted(matching))
+                except (OSError,ssl.SSLError,ValueError):
                     continue
         lineage = self.certbot_lineage(domain) if domain.get('mode')=='external' else ''
         dns_file = self.runtime/'cloudflare-dns.json'
@@ -834,7 +862,8 @@ WantedBy=multi-user.target
         from importlib.util import find_spec
         dns_certificate = {'available': bool(shutil.which('certbot') and find_spec('certbot_dns_cloudflare')) and domain.get('mode')=='external',
                            'configured': bool(lineage and dns_config.get('lineage')==lineage and (self.runtime/'cloudflare-dns.ini').is_file()),
-                           'lineage':lineage}
+                           'lineage':lineage,'aliases':{name:{'lineage':site,'configured':bool(site and dns_config.get('aliases',{}).get(name,{}).get('lineage')==site and (self.runtime/'cloudflare-dns.ini').is_file())}
+                              for name in (item['host'] for item in domain.get('playback_aliases',[])) if (site:=self.certbot_lineage(domain,name))}}
         return {'version': json.loads((self.runtime / 'version.json').read_text()),
                 'domain': domain,
                 'certificates': certs, 'renewal': 'Certbot' if domain.get('mode')=='external' else 'Caddy',
@@ -852,7 +881,7 @@ WantedBy=multi-user.target
             return self.backup()
         if action == 'domain_apply':
             return self.domain(body.get('domain', '').lower().strip(), body.get('email', ''),
-                               body.get('playback', '').lower().strip(), body.get('mode', 'managed'))
+                               body.get('playback', '').lower().strip(), body.get('mode', 'managed'),body.get('playback_aliases'),body.get('cert_method',''))
         if action == 'certificate_cloudflare':
             return self.cloudflare_certificate(body)
         if action in ('domain_disable', 'certificate_delete'):

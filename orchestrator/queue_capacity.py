@@ -49,7 +49,8 @@ def limits(cfg):return decision(cfg)['effective']
 def snapshot(cfg):
     info=host()
     recommendation='balanced' if info['cpu_threads']>=4 and info['memory_available_mib']>=2048 else 'quiet'
-    activity=db.setting('queue_activity',{})
+    from . import lite_worker
+    activity=lite_worker.activity() or db.setting('queue_activity',{})
     import time
     age=max(0,int(time.time()-activity.get('at',0)))
     # The API is a different cgroup. Never present its memory decision as the

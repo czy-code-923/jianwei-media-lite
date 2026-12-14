@@ -51,6 +51,12 @@ ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS failures integer NOT NULL DEF
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS last_error text NOT NULL DEFAULT '';
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS scan_state jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS manual_until timestamptz;
+CREATE INDEX IF NOT EXISTS index_cursors_due ON index_cursors(connector_id,next_run);
+CREATE TABLE IF NOT EXISTS library_cover_tasks(
+ library_id text PRIMARY KEY, template text NOT NULL, title text NOT NULL,
+ force boolean NOT NULL DEFAULT false, done boolean NOT NULL DEFAULT false,
+ attempts integer NOT NULL DEFAULT 0, error text NOT NULL DEFAULT '', next_run timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS cleanup_receipts(
  job_id uuid NOT NULL REFERENCES jobs(id), path text NOT NULL, proof jsonb NOT NULL,
  state text NOT NULL DEFAULT 'prepared', created_at timestamptz NOT NULL DEFAULT now(),
@@ -234,3 +240,10 @@ CREATE TABLE IF NOT EXISTS emby_active_devices(
  user_id text NOT NULL, device_key text NOT NULL, device_name text NOT NULL,
  item_id text NOT NULL, expires_at timestamptz NOT NULL,
  PRIMARY KEY(connector_id,user_id,device_key));
+
+CREATE TABLE IF NOT EXISTS lite_emby_members(
+ owner_key text PRIMARY KEY, connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,
+ user_id text NOT NULL, username text NOT NULL, UNIQUE(connector_id,user_id));
+CREATE TABLE IF NOT EXISTS lite_emby_member_sessions(
+ token_hash text PRIMARY KEY, owner_key text NOT NULL REFERENCES lite_emby_members(owner_key) ON DELETE CASCADE,
+ expires_at timestamptz NOT NULL, checked_at timestamptz NOT NULL DEFAULT now());

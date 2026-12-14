@@ -6,7 +6,7 @@ from . import db, stream_proxy
 class Relay(BaseModel):
     local_enabled: bool = False
     max_transfers: int = Field(default=1, ge=1, le=2)
-    limit_kib: int = Field(default=4096, ge=256, le=10240)
+    limit_kib: int = Field(default=4096, ge=256, le=1220704)
 
 class Server(BaseModel):
     video: bool = False

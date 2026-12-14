@@ -1,4 +1,4 @@
-import uuid
+import time,uuid
 import pytest
 from fastapi.testclient import TestClient
 from orchestrator import db,api,automation,naming,media,indexer,recognition,catalog,scan_schedule
@@ -94,7 +94,7 @@ def test_persistent_scan_spacing_budget_and_next_hour(monkeypatch):
     with db.tx() as c:c.execute('UPDATE index_cursors SET next_run=now()-interval \'1 second\'')
     assert scan_schedule.claim() is None
     with db.tx() as c:c.execute("UPDATE index_cursors SET lease_until=now()-interval '1 second'")
-    gates=db.setting('scan_account_budget');gates[str(cid)]['window']-=3601;gates[str(cid)]['next']=0;db.save_setting('scan_account_budget',gates)
+    gates=db.setting('scan_account_budget');gates[str(cid)]['turns']=[time.time()-3601];gates[str(cid)]['next']=0;db.save_setting('scan_account_budget',gates)
     assert scan_schedule.claim()
 
 def test_scanner_does_not_starve_other_accounts_or_retry_failure_immediately(monkeypatch):

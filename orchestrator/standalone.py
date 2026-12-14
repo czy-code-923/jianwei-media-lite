@@ -1,4 +1,4 @@
-"""Independent household accounts and requests, separate from Emby's own accounts."""
+"""Household login and request ownership, with legacy Lite-only accounts."""
 import secrets
 import time
 import os
@@ -45,20 +45,26 @@ def rate(key, limit=10):
 
 
 def member(request: Request):
+    token=request.cookies.get('jw_member','')
+    if not token:raise HTTPException(401,'请登录')
     with db.tx() as c:
-        row = c.execute('SELECT u.username FROM lite_sessions s JOIN lite_users u USING(username) WHERE s.token_hash=%s AND s.expires_at>now() AND u.enabled', (digest(request.cookies.get('jw_member', '')),)).fetchone()
+        row = c.execute('SELECT u.username FROM lite_sessions s JOIN lite_users u USING(username) WHERE s.token_hash=%s AND s.expires_at>now() AND u.enabled', (digest(token),)).fetchone()
+    if row:return {'username':row['username'],'owner_key':row['username']}
+    from .household_access import member as emby_member
+    row=emby_member(token)
     if not row:
         raise HTTPException(401, '请登录')
-    return row['username']
+    return row
 
 
 class Credentials(BaseModel):
-    username: str = Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_.@-]+$')
+    username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=200)
     otp: str = Field(default='', max_length=10)
 
 
 class User(Credentials):
+    username: str = Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_.@-]+$')
     password: str = Field(default='', max_length=200)
     enabled: bool = True
 
@@ -131,15 +137,16 @@ def install(app, admin):
             response.delete_cookie('jw_member')
             return result | {'role': 'admin'}
         rate('lite-login:' + request.client.host)
+        rate('lite-login-user:'+digest(body.username.casefold()),12)
         with db.tx() as c:
-            user = c.execute('SELECT * FROM lite_users WHERE username=%s AND enabled', (body.username,)).fetchone()
-        # Missing user still pays the password hashing cost.
-        encoded = user['password_hash'] if user else password_hash('unavailable-account')
-        if not password_check(body.password, encoded) or not user:
-            raise HTTPException(401, '账号或密码不正确')
-        token = secrets.token_urlsafe(40)
-        with db.tx() as c:
-            c.execute("INSERT INTO lite_sessions VALUES(%s,%s,now()+interval '8 hours')", (digest(token), body.username))
+            user=c.execute('SELECT * FROM lite_users WHERE lower(username)=lower(%s) ORDER BY username=%s DESC LIMIT 1',(body.username,body.username)).fetchone()
+        if user:
+            if not password_check(body.password,user['password_hash']) or not user['enabled']:raise HTTPException(401,'账号或密码不正确')
+            token=secrets.token_urlsafe(40)
+            with db.tx() as c:c.execute("INSERT INTO lite_sessions VALUES(%s,%s,now()+interval '8 hours')",(digest(token),user['username']))
+        else:
+            from .household_access import sign_in
+            token=sign_in(body.username.strip(),body.password)
         response.delete_cookie('jw_admin')
         response.set_cookie('jw_member', token, httponly=True, secure=request.url.scheme == 'https' or request.headers.get('x-forwarded-proto') == 'https', samesite='strict', max_age=28800)
         return {'ok': True, 'role': 'member'}
@@ -153,12 +160,13 @@ def install(app, admin):
         except HTTPException as error:
             if error.status_code != 401:
                 raise
-        return {'role': 'member', 'username': member(request), 'version': config.VERSION}
+        return {'role':'member','version':config.VERSION}|member(request)
 
     @app.post('/api/lite/logout')
     def logout(request: Request, response: Response):
         with db.tx() as c:
             c.execute('DELETE FROM lite_sessions WHERE token_hash=%s', (digest(request.cookies.get('jw_member', '')),))
+            c.execute('DELETE FROM lite_emby_member_sessions WHERE token_hash=%s',(digest(request.cookies.get('jw_member','')),))
             c.execute('DELETE FROM sessions WHERE token_hash=%s', (digest(request.cookies.get('jw_admin', '')),))
         response.delete_cookie('jw_admin')
         response.delete_cookie('jw_member')
@@ -202,7 +210,7 @@ def install(app, admin):
 
     def requester(request):
         info = me(request)
-        return info['username']
+        return info.get('owner_key',info['username'])
 
     @app.post('/api/lite/requests')
     def require(body: Require, request: Request):
@@ -213,8 +221,8 @@ def install(app, admin):
         info = me(request)
         if status not in ('','accepted','downloading','completed','failed','cancelled'):raise HTTPException(400,'未知求片状态')
         with db.tx() as c:
-            items = c.execute("SELECT r.require_key,r.requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s) ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
-                (info['role'] == 'admin', info['username'], '%' + q[:100] + '%', status,status,(max(1, min(10000, page)) - 1) * 30)).fetchall()
+            items = c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s) ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
+                (info['role'] == 'admin', info.get('owner_key',info['username']), '%' + q[:100] + '%', status,status,(max(1, min(10000, page)) - 1) * 30)).fetchall()
         return {'items': items}
 
     @app.get('/api/lite/metadata-search')
@@ -230,7 +238,7 @@ def install(app, admin):
         info = me(request)
         with db.tx() as c:
             row = c.execute('SELECT * FROM requests WHERE require_key=%s FOR UPDATE', (str(key),)).fetchone()
-            if not row or info['role'] != 'admin' and row['requester'] != info['username']:
+            if not row or info['role'] != 'admin' and row['requester'] != info.get('owner_key',info['username']):
                 raise HTTPException(404, '求片不存在')
             c.execute("UPDATE requests SET status='cancelled',updated_at=now() WHERE require_key=%s", (str(key),))
             if row['job_id']:
@@ -242,7 +250,7 @@ def install(app, admin):
         info=me(request)
         with db.tx() as c:
             row=c.execute('SELECT * FROM requests WHERE require_key=%s FOR UPDATE',(str(key),)).fetchone()
-            if not row or info['role']!='admin' and row['requester']!=info['username']:raise HTTPException(404,'求片不存在')
+            if not row or info['role']!='admin' and row['requester']!=info.get('owner_key',info['username']):raise HTTPException(404,'求片不存在')
             if row['status'] not in ('completed','failed','cancelled'):raise HTTPException(409,'只能归档已结束求片')
             c.execute('UPDATE requests SET archived_at=now() WHERE require_key=%s',(str(key),))
         return {'ok':True}

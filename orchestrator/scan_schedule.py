@@ -2,8 +2,11 @@
 import time,uuid
 from contextvars import ContextVar
 from contextlib import contextmanager
+from fastapi import Depends,HTTPException
+from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
 from . import db,automation
+from .security import account_path,GuardError
 
 page_active=ContextVar('bounded_directory_page',default=False)
 
@@ -24,30 +27,106 @@ def page_turn(account):
         page_active.reset(token)
         with db.tx() as c:c.execute('DELETE FROM account_leases WHERE id=%s',(lease,))
 
-def claim():
+class Limits(BaseModel):
+    enabled:bool=True
+    spacing_seconds:int|None=Field(default=None,ge=15,le=3600)
+    pages_per_hour:int|None=Field(default=None,ge=1,le=120)
+    revisit_hours:int|None=Field(default=None,ge=1,le=168)
+
+
+class Scan(BaseModel):
+    account_id:uuid.UUID|None=None
+    path:str=Field(default='',max_length=2048)
+
+
+def limits(row,cfg):
+    saved=row['config'].get('index_limits') or {}
+    seconds=max(cfg['scan_spacing_seconds'],int(row['config'].get('interval_seconds',5)),saved.get('spacing_seconds') or 0)
+    return {'enabled':saved.get('enabled',True),'spacing_seconds':seconds,
+            'pages_per_hour':min(cfg['scan_pages_per_hour'],saved.get('pages_per_hour') or 120),
+            'revisit_seconds':max(cfg['scan_seconds'],(saved.get('revisit_hours') or 0)*3600)}
+
+
+def accounts():
+    rows=db.connectors('openlist');drivers={r['config'].get('driver') for r in rows}
+    helpers={'UCTV':'UC','QuarkTV':'Quark'}
+    return [r for r in rows if not r['config'].get('playback_helper_for') and helpers.get(r['config'].get('driver'),'') not in drivers]
+
+
+def install(app,admin):
+    @app.get('/api/resources/scan-settings',dependencies=[Depends(admin)])
+    def view():
+        cfg=automation.settings();gates=db.setting('scan_account_budget',{});now=time.time()
+        return {'enabled':cfg['scan_enabled'],'paused':db.system()['paused'],'items':[
+            {'id':row['id'],'name':row['name'],'root':row['config'].get('root','/'),'limits':row['config'].get('index_limits',{}),
+             'effective':limits(row,cfg),'used':len(recent(gates.get(str(row['id']),{}),now))}
+            for row in accounts()]}
+
+    @app.put('/api/resources/scan-settings/{cid}',dependencies=[Depends(admin)])
+    def save(cid:uuid.UUID,body:Limits):
+        if not any(row['id']==cid for row in accounts()):raise HTTPException(404,'网盘主连接不存在或已停用')
+        with db.tx() as c:
+            c.execute('SELECT pg_advisory_xact_lock(67922156)')
+            c.execute("UPDATE connectors SET config=config||%s WHERE id=%s AND enabled",(Jsonb({'index_limits':body.model_dump()}),cid))
+            db.audit('scan_settings','已调整网盘目录限流；保留当前退避和小时额度',cid,conn=c)
+        return {'ok':True}
+
+    @app.post('/api/resources/scan',dependencies=[Depends(admin)])
+    def request_scan(body:Scan|None=None):
+        body=body or Scan();cfg=automation.settings()
+        if not cfg['scan_enabled']:raise HTTPException(409,'目录扫描总开关已关闭，请先在自动化中开启')
+        rows=[r for r in accounts() if limits(r,cfg)['enabled'] and (body.account_id is None or body.account_id==r['id'])]
+        if not rows:raise HTTPException(409,'请选择允许目录扫描的网盘')
+        if body.path and not body.account_id:raise HTTPException(400,'指定目录前请先选择网盘')
+        with db.tx() as c:
+            c.execute('SELECT pg_advisory_xact_lock(67922156)')
+            for row in rows:
+                root=row['config'].get('root','/')
+                try:path=account_path(body.path,root) if body.path else root
+                except GuardError as error:raise HTTPException(400,str(error)) from None
+                if '/见微副本/' in path or path.endswith('/见微副本'):raise HTTPException(400,'副本保留目录不参与扫描')
+                c.execute("""INSERT INTO index_cursors(connector_id,path,manual_until) VALUES(%s,%s,now()+interval '2 hours')
+                  ON CONFLICT(connector_id,path) DO UPDATE SET manual_until=greatest(index_cursors.manual_until,excluded.manual_until),
+                    next_run=CASE WHEN index_cursors.failures=0 AND index_cursors.last_error='' AND index_cursors.page=1
+                      AND (index_cursors.manual_until IS NULL OR index_cursors.manual_until<now())
+                      AND (index_cursors.lease_until IS NULL OR index_cursors.lease_until<now())
+                      THEN least(index_cursors.next_run,now()) ELSE index_cursors.next_run END""",(row['id'],path))
+            db.audit('scan_requested','已预约所选网盘目录的限速扫描',details={'accounts':len(rows)},conn=c)
+        return {'ok':True,'message':'已预约所选目录。扫描继续遵守网盘间隔、滑动小时额度和失败退避。'}
+
+
+def recent(gate,now):
+    if 'turns' in gate:return [int(stamp) for stamp in gate['turns'] if 0<=now-int(stamp)<3600]
+    # Keep the remaining quota of an upgrade that landed mid-window.
+    old=int(gate.get('window',0));count=max(0,min(120,int(gate.get('pages',0))))
+    return [old]*count if 0<=now-old<3600 else []
+
+
+def claim(manual_only=False):
     from .background_budget import busy
     if busy():return None
     cfg=automation.settings()
     if not cfg['scan_enabled']:return None
-    if not automation.in_window(cfg):return None
-    rows=db.connectors('openlist');parents={r['config'].get('driver') for r in rows}
-    accounts=[r for r in rows if not r['config'].get('playback_helper_for') and not (r['config'].get('driver') in ('UCTV','QuarkTV') and {'UCTV':'UC','QuarkTV':'Quark'}[r['config']['driver']] in parents)]
-    if not accounts:return None
-    by_id={r['id']:r for r in accounts};now=int(time.time())
+    manual_only=manual_only or not automation.in_window(cfg)
+    rows=accounts()
+    if not rows:return None
+    now=int(time.time())
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922156)')
-        for row in accounts:
-            c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(row['id'],row['config'].get('root','/')))
-        candidates=c.execute('SELECT * FROM index_cursors WHERE connector_id=ANY(%s) AND next_run<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY (page>1) DESC,next_run,connector_id,path FOR UPDATE SKIP LOCKED', (list(by_id),)).fetchall()
         gates=c.execute("SELECT value FROM settings WHERE key='scan_account_budget'").fetchone()
-        gates=dict(gates['value']) if gates else {}
-        for cursor in candidates:
-            if '/见微副本/' in cursor['path'] or cursor['path'].endswith('/见微副本'):continue
-            key=str(cursor['connector_id']);gate=gates.get(key,{})
-            if now-int(gate.get('window',0))>=3600:gate={'window':now,'pages':0,'next':0}
-            if gate.get('next',0)>now or gate['pages']>=cfg['scan_pages_per_hour']:continue
-            account=by_id[cursor['connector_id']]
+        active_keys={str(r['id']) for r in rows}
+        gates={k:v for k,v in gates['value'].items() if k in active_keys} if gates else {}
+        for account in sorted(rows,key=lambda row:gates.get(str(row['id']),{}).get('next',0)):
+            key=str(account['id']);gate=gates.get(key,{});rule=limits(account,cfg);turns=recent(gate,now)
+            if not rule['enabled'] or gate.get('next',0)>now or turns and turns[-1]+rule['spacing_seconds']>now or len(turns)>=rule['pages_per_hour']:continue
             if account.get('circuit_until') and account['circuit_until'].timestamp()>time.time():continue
+            if not manual_only:c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(account['id'],account['config'].get('root','/')))
+            cursor=c.execute("""SELECT * FROM index_cursors WHERE connector_id=%s AND next_run<=now()
+                AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR manual_until>now())
+                AND path NOT LIKE '%%/见微副本/%%' AND path NOT LIKE '%%/见微副本'
+                ORDER BY (manual_until>now()) DESC NULLS LAST,(page>1) DESC,next_run,path LIMIT 1 FOR UPDATE SKIP LOCKED""",
+                (account['id'],manual_only)).fetchone()
+            if not cursor:continue
             # Admission failures do not discover a page. Avoid spending the
             # entire hourly scan budget on requests known to be blocked before
             # I/O. The account_slot lock still rechecks races before sending.
@@ -56,9 +135,9 @@ def claim():
               EXISTS(SELECT 1 FROM playback_demands WHERE connector_id=%s AND expires_at>now()) OR
               EXISTS(SELECT 1 FROM account_leases WHERE connector_id=%s AND expires_at>now() AND scope IN ('link','mirror-priority')) AS blocked""",(account['id'],)*3).fetchone()['blocked']
             if blocked:continue
-            gate.update(pages=gate['pages']+1,next=now+cfg['scan_spacing_seconds']);gates[key]=gate
+            gates[key]={'turns':[*turns,now],'next':now+rule['spacing_seconds']}
             c.execute("INSERT INTO settings(key,value) VALUES('scan_account_budget',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(gates),))
             # Crash recovery retries after this lease; account budgets survive restarts.
             c.execute("UPDATE index_cursors SET lease_until=now()+interval '5 minutes' WHERE connector_id=%s AND path=%s",(cursor['connector_id'],cursor['path']))
-            return by_id[cursor['connector_id']],cursor
+            return account,cursor
     return None

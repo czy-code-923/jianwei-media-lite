@@ -68,6 +68,8 @@ def policy():return RegionPolicy().model_dump()|db.setting('playback_regions',{}
 
 def mode_for(mode, line, ip):
     if mode!='auto':return mode
+    overrides=(line or {}).get('provinces')
+    if overrides:return 'auto' if identify(ip) in overrides else 'proxy'
     if not line or line.get('regional'):
         settings=policy()
         if settings['enabled'] and (line or settings['apply_to_default']):
@@ -94,10 +96,15 @@ def install(app, admin):
         return {'ok':True}
 
     @app.get('/emby/route-status')
-    async def probe(request:Request):
+    async def probe(request:Request,line:str=''):
         # No IP value or credentials are returned. This is diagnostic only;
         # media access still requires Emby authorization on every route.
         ip=request.client.host
         province=await run_in_threadpool(identify,ip)
-        settings=await run_in_threadpool(policy)
-        return {'province':province,'regional_mode':'auto' if province in settings['provinces'] else 'proxy'}
+        if not line:
+            settings=await run_in_threadpool(policy)
+            return {'province':province,'regional_mode':'auto' if province in settings['provinces'] else 'proxy'}
+        from .playback_lines import match
+        route,_,_=await run_in_threadpool(match,'line/'+line+'/route-status',request.url.hostname)
+        decision=await run_in_threadpool(mode_for,route['mode'],route,ip)
+        return {'province':province,'regional_mode':decision,'line':line,'dataset':VERSION}

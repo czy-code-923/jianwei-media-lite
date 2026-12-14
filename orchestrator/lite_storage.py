@@ -40,6 +40,7 @@ def maintain():
         p.unlink()
     with db.tx() as c:
         c.execute('DELETE FROM lite_sessions WHERE expires_at<now()')
+        c.execute('DELETE FROM lite_emby_member_sessions WHERE expires_at<now()')
         c.execute("DELETE FROM audit WHERE created_at<now()-interval '30 days'")
         c.execute("DELETE FROM outbox WHERE sent_at<now()-interval '7 days'")
         c.execute('DELETE FROM lite_disk_reservations WHERE expires_at<now()')

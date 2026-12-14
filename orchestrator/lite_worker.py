@@ -4,6 +4,14 @@ import time
 import uuid
 from . import db
 
+_activity=None
+LANES={'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1}
+
+
+def activity():
+    if _activity is None:return None
+    return {'at':int(time.time()),'running':{_activity:1} if _activity else {},'effective':LANES,'serial':True}
+
 
 def start():
     stop = threading.Event()
@@ -13,12 +21,15 @@ def start():
 
 
 def run(stop):
+    global _activity
     from . import workflow, recognition, feeds, indexer, automation, tracking, resource_delete
     from . import seed_sources, mappings, subtitles, request_inventory, replicas, records, cloud
     from . import dianying, libraries, share_intake, share_mirrors, people
-    from . import lite_storage, mirror_service, primary_lifecycle, path_repair
+    from . import lite_storage, mirror_service, primary_lifecycle, path_repair, library_art
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
+    next_heartbeat=0
+    _activity=''
     actions = [
         ('outbox', 3, tracking.dispatch_one, True),
         ('workflow', 3, lambda: workflow.work_once(owner, manual_only=db.system()['paused'] or not automation.in_window()), True),
@@ -26,7 +37,7 @@ def run(stop):
         ('transfer', 5, lambda: feeds.transfer_one(manual_only=db.system()['paused'] or not automation.in_window()), True),
         ('feed', 30, lambda: feeds.one(manual_only=db.system()['paused'] or not automation.in_window()), True),
         ('subscription', 30, lambda: indexer.subscriptions(manual_only=db.system()['paused'] or not automation.in_window()), True),
-        ('index', 30, indexer.one, False),
+        ('index', 15, lambda: indexer.one(manual_only=db.system()['paused']), True),
         ('auto-import', 60, automation.one, False),
         ('request-inventory', 30, request_inventory.one, True),
         ('resource-delete', 15, resource_delete.one, True),
@@ -41,6 +52,7 @@ def run(stop):
         ('seeding-policy', 60, workflow.stop_seeding_if_disabled, True),
         ('dian-budget', 600, dianying.reconcile_one, False),
         ('library', 300, libraries.sync_one, False),
+        ('library-covers', 12, library_art.one, True),
         ('share-probe', 60, share_mirrors.probe_one, False),
         ('share-revoke', 60, share_mirrors.cleanup_one, True),
         ('people', 300, people.one, False),
@@ -53,7 +65,9 @@ def run(stop):
         record_error('startup-recovery', error)
     while not stop.is_set():
         try:
-            db.save_setting('worker_seen', int(time.time()))
+            if time.monotonic()>=next_heartbeat:
+                db.save_setting('worker_seen',int(time.time()))
+                next_heartbeat=time.monotonic()+12
             for name, interval, action, manual in actions:
                 if stop.is_set():
                     break
@@ -63,16 +77,16 @@ def run(stop):
                 if not manual and (db.system()['paused'] or not automation.in_window()):
                     continue
                 # All browser/download/index operations share this one lane.
-                db.save_setting('queue_activity', {'at': int(time.time()), 'running': {name: 1},
-                    'effective': {'workflow_concurrency': 1, 'recognition_concurrency': 1, 'transfer_concurrency': 1},
-                    'serial': True})
+                _activity=name
                 try:
                     action()
                 except Exception as error:
                     record_error(name, error)
+                finally:_activity=''
         except Exception as error:
             record_error('worker', error)
         stop.wait(3)
+    _activity=None
 
 
 def record_error(name, error):

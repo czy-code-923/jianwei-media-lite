@@ -96,16 +96,15 @@ def parse(path):
     if len(set((s.lower(),int(i)) for s,i in tagged))>1:return {'manual_reason':'路径包含多个不同资料编号，需手动指定'}
     category_map={n:k for k,n,_ in libraries.CATALOG}|{'国产电影':'chinese_movies'}
     category=next((category_map[x] for x in reversed(parts[:-1]) if x in category_map),'')
-    generic={x.casefold() for x in set(category_map)|{'见微媒体库','电影','剧集','动漫','Movies','TV','TV Shows','media','测试','见微副本','cloud','drive','library','downloads','staging','资源','合集','电视剧','Inbox','Incoming','待整理','待入库','资源待整理'}}
+    generic={x.casefold() for x in set(category_map)|{'见微媒体库','电影','剧集','动漫','Movies','TV','TV Shows','media','测试','见微副本','cloud','drive','library','downloads','staging','资源','合集','电视剧','Inbox','Incoming','待整理','待入库','资源待整理','视频','备份','转存','我的接收','我的分享','网盘下载','share','backup','video','videos','download','qBittorrent'}}
     parents=[];parent_years=[]
     for part in reversed(parts[1:-1]):
         if re.fullmatch(r'시즌\s*\d+|(?:제\s*)?\d+\s*기|第[零一二三四五六七八九十百千\d]+期',part):continue
         if re.fullmatch(r'(?i)(?:(?:19|20)\d{2}年?|最新|热门|经典|新上|新片|高分|高清|4K|1080p|2160p|\s)*(?:电影|剧集|电视剧|合集|影视|资源|movies?|tv|series)(?:合集|资源|更新|\s)*',part):continue
-        if part.casefold() in generic or re.fullmatch(r'(?i)Season[ ._-]*\d+|S\d+|第[零一二三四五六七八九十\d]+季|[\d]+[pP]|[48][kK]|[0-9a-f-]{32,36}|(?:115|cloud|drive)[-_].*',part):continue
+        if part.casefold() in generic or re.fullmatch(r'(?i)Season[ ._-]*\d+|S\d+|第[零一二三四五六七八九十\d]+季|[\d]+[pP]|[48][kK]|[0-9a-f-]{32,36}|(?:115|cloud|drive)[-_].*|(?:\d{6,}|(?:19|20)\d{2}[-_.]\d{1,2}[-_.]\d{1,2})(?:[-_ ]?(?:备份|转存|整理|backup))?',part):continue
         title=clean_title(part)
         if len(title)>=2:
             parents.append(title)
-            from datetime import date
             from .release_names import release_year
             found=release_year(part)
             parent_years.append(int(found[0]) if found else None)
@@ -115,7 +114,6 @@ def parse(path):
     if not title or len(title)>120 or re.search(r'\d{8,}|[0-9a-f]{16,}|\d{4}-\d{2}-\d{2}',title,re.I):
         return {'manual_reason':'命名无法可靠提取片名，保留原名并等待手动指定'}
     tv=episode is not None or season is not None or category in {k for k,_,t in libraries.CATALOG if t=='tvshows'}
-    from datetime import date
     from .release_names import release_year
     year=release_year(stem)
     result={'title':title,'file_title':file_title,'season':season,'episode':episode,'media_type':'tv' if tv else 'movie','category':category,'year':int(year[0]) if year else (parent_years[0] if parent_years else None)}
