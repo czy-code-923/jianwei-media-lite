@@ -77,6 +77,22 @@ def test_manual_local_import_preserves_policy_and_is_idempotent_while_paused(hou
     assert db.setting('policy',{}).get('mode','cloud_direct')=='cloud_direct'
 
 
+def test_recognized_local_resource_enters_import_without_a_downloader(household,monkeypatch):
+    from orchestrator import media,recognition
+    source=config.ROOT/'downloads'/'Example.mp4'
+    source.write_bytes(b'fixture')
+    rid=uuid.uuid4()
+    identity={'source':'tmdb','media_type':'movie','media_id':123}
+    with db.tx() as c:
+        c.execute('INSERT INTO resources(id,asset_key,path,size,identity) VALUES(%s,%s,%s,%s,%s)',
+                  (rid,media.asset_key(identity),str(source),source.stat().st_size,Jsonb(identity)))
+    monkeypatch.setattr(media,'metadata',lambda *_:{'_title':'Example'})
+    result=recognition.queue_resource(rid)
+    assert not result.get('skipped')
+    job=workflow.claim('fixture',manual_only=True)
+    assert job['policy']['mode']=='local' and job['state']=='verifying' and not job['context']['manual_attached']
+
+
 def test_member_cannot_read_or_mutate_admin_resources(household):
     client, _ = member_client(household, 'alice')
     for path in ('connectors', 'resources', 'settings', 'audit', 'lite/users', 'lite/storage', 'system/status'):

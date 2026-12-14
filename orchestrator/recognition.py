@@ -123,14 +123,20 @@ def queue_resource(rid,merge_only=False):
     require_active(resource)
     if resource['labels'].get('content_changed'):raise HTTPException(409,'文件内容已变化，请先手动重新确认资料身份')
     if resource['emby_item_id'] and resource['verified_at']:return {'ok':True,'skipped':True,'message':'资源已入库，未重复刮削或生成STRM'}
-    if not resource['connector_id']:raise HTTPException(409,'本地文件请使用导入入口')
+    local=not resource['connector_id']
+    if local:
+        from . import config
+        from .security import local_path
+        path=local_path(resource['path'],[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging'])
+        if path.stat().st_size!=resource['size']:
+            raise HTTPException(409,'本地文件大小已变化，请重新导入')
     if not resource['identity'].get('media_id'):raise HTTPException(409,'请先自动识别或手动指定资料')
     from . import library_routes
     identity=media.normalize_identity(library_routes.identity(resource,resource['identity']))
     if identity!=resource['identity']:
         with db.tx() as c:c.execute('UPDATE resources SET identity=%s WHERE id=%s',(Jsonb(identity),rid))
         resource['identity']=identity
-    other=equivalent(resource)
+    other=None if local else equivalent(resource)
     if other:
         from .reconcile import fingerprint
         account=next((x for x in db.connectors('openlist') if x['id']==resource['connector_id']),None)
@@ -159,10 +165,11 @@ def queue_resource(rid,merge_only=False):
     entry=workflow.resource_entry(resource)
     entry['name']=naming.standard_name(meta,identity,entry['name']) or media.entry_name(entry['name'],identity,title)
     with db.tx() as c:
-        job=workflow.create_job(title,identity,{'mode':'cloud_direct','organize_cloud':False,'upgrade':bool(resource['labels'].get('library_detached'))},resource_id=rid,conn=c)
+        policy={'mode':'local' if local else 'cloud_direct','organize_cloud':False,'upgrade':bool(resource['labels'].get('library_detached'))}
+        job=workflow.create_job(title,identity,policy,resource_id=rid,conn=c)
         fresh=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(job['id'],)).fetchone()
         if fresh['state'] not in ('searching','blocked','failed') or fresh.get('lease_until') and fresh['lease_until'].timestamp()>time.time():return {'ok':True,'id':str(job['id']),'skipped':True,'message':'该资源已有入库任务，未重复提交'}
-        c.execute("UPDATE jobs SET state='verifying',context=%s,attempt=0,last_error='',cancel_requested=false,next_run=now() WHERE id=%s",(Jsonb({'files':[entry],'manual_attached':True,'manual_run':True}),job['id']))
+        c.execute("UPDATE jobs SET state='verifying',context=%s,attempt=0,last_error='',cancel_requested=false,next_run=now() WHERE id=%s",(Jsonb({'files':[entry],'manual_attached':not local,'manual_run':True}),job['id']))
         from .security import unseal
         for feed in c.execute("SELECT id,secret FROM feed_entries WHERE state IN ('transferred','review') LIMIT 1000").fetchall():
             saved=unseal(feed['secret'])
