@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tarfile
 import pytest
+import subprocess
 
 pytest.importorskip('fcntl')
 spec=importlib.util.spec_from_file_location('lite_manager',Path(__file__).parents[1]/'scripts/manager.py')
@@ -52,3 +53,25 @@ def test_root_rejects_symlink_and_filesystem_root(tmp_path):
     with pytest.raises(ValueError):manager.Manager('/')
     (tmp_path/'link').symlink_to(tmp_path)
     with pytest.raises(ValueError):manager.Manager(tmp_path/'link')
+
+
+@pytest.mark.parametrize('change',['layers','command'])
+def test_external_emby_requires_the_fixed_layers_and_runtime_config(monkeypatch,change):
+    image={'official_digest':'emby/embyserver@sha256:'+'1'*64,'ref':'emby/embyserver:4.10.3.0','os':'linux','architecture':'amd64','rootfs_layers':['sha256:known-layer'],'config':{'Cmd':['server'],'Env':['SAFE=1']}}
+    info={'Id':'sha256:'+'2'*64,'Os':'linux','Architecture':'amd64','RootFS':{'Layers':['sha256:known-layer']},'Config':{'Cmd':['server'],'Env':['SAFE=1']}}
+    monkeypatch.setattr(manager,'run',lambda *a,**k:subprocess.CompletedProcess(a,0,stdout=json.dumps([info])))
+    assert manager.external_image(image)[0]==info['Id']
+    if change=='layers':info['RootFS']['Layers']=['sha256:different-layer']
+    else:info['Config']['Cmd']=['unexpected-program']
+    with pytest.raises(ValueError,match='缺少经过核验'):manager.external_image(image)
+
+
+def test_external_emby_never_silently_pulls_or_accepts_a_tag_alone(monkeypatch):
+    image={'official_digest':'emby/embyserver@sha256:'+'1'*64,'ref':'emby/embyserver:4.10.3.0','os':'linux','architecture':'amd64','rootfs_layers':[],'config':{}}
+    calls=[]
+    def missing(args,**kwargs):
+        calls.append(args)
+        raise subprocess.CalledProcessError(1,args)
+    monkeypatch.setattr(manager,'run',missing)
+    with pytest.raises(ValueError):manager.external_image(image)
+    assert all(x[:3]==['docker','image','inspect'] for x in calls)

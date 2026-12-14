@@ -18,6 +18,9 @@ The modified integration source and its additional attribution terms remain at:
 https://github.com/czy-code-923/emby-cloud-runtime
 
 External software is not relicensed by this project:
+Emby Server: https://emby.media/terms.html (separately licensed).
+Release assets do not redistribute its binary. Its fixed official image is
+used in disposable tests; users obtain it personally from the official registry.
 OpenList: https://github.com/OpenListTeam/OpenList (AGPL-3.0)
 Authorization protocol references: https://github.com/OpenListTeam/OpenList-APIPages
 qBittorrent: https://github.com/qbittorrent/qBittorrent (GPL-2.0-or-later)

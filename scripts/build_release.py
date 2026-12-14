@@ -54,6 +54,14 @@ def main():
     for name,ref in refs.items():
         if name not in ('lite','collector','openlist'):run(['docker','pull',ref])
         info=json.loads(run(['docker','image','inspect',ref],capture_output=True,text=True).stdout)[0]
+        if name=='emby':
+            # Emby is separately licensed: test the official binary, publish
+            # its immutable identity/metadata rather than redistributing it.
+            manifest['images'][name]={'id':info['Id'],'ref':ref,'digests':info['RepoDigests'],
+                'official_digest':next(x for x in info['RepoDigests'] if x.startswith('emby/embyserver@sha256:')),
+                'size':info['Size'],'external':True,'config':info['Config'],'rootfs_layers':info['RootFS']['Layers'],
+                'os':info['Os'],'architecture':info['Architecture'],'terms':'https://emby.media/terms.html'}
+            continue
         archive='image-'+name+'-'+version+'.tar.gz'
         with gzip.open(DIST/archive,'wb',compresslevel=1) as output:
             proc=subprocess.Popen(['docker','save',ref],stdout=subprocess.PIPE)

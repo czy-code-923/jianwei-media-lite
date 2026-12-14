@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import datetime
+import gzip
 import fcntl
 import hashlib
 import hmac
@@ -89,6 +90,22 @@ def load_verified_image(archive):
     return actual,refs[0]
 
 
+def external_image(image):
+    expected=image['official_digest']
+    if not re.fullmatch(r'emby/embyserver@sha256:[0-9a-f]{64}',expected):raise ValueError('Emby必须来自固定官方镜像摘要')
+    def configuration(config):
+        lists=('Env','Entrypoint','Cmd','OnBuild','Shell')
+        objects=('ExposedPorts','Volumes','Labels','Healthcheck')
+        return {k:config.get(k) or [] for k in lists}|{k:config.get(k) or {} for k in objects}|{k:config.get(k) or '' for k in ('User','WorkingDir','StopSignal')}
+    for ref in (expected,image['ref']):
+        try:
+            info=json.loads(run(['docker','image','inspect',ref],capture_output=True,text=True).stdout)[0]
+        except subprocess.CalledProcessError:continue
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}',info['Id']) or info['Os']!=image['os'] or info['Architecture']!=image['architecture'] or info['RootFS']['Layers']!=image['rootfs_layers'] or configuration(info['Config'])!=configuration(image['config']):continue
+        return info['Id'],ref
+    raise ValueError('缺少经过核验的本人Emby镜像；先执行 fetch-emby，离线机器请先校验并docker load本人准备的镜像')
+
+
 def verify_assets(assets):
     manifest = json.loads((assets / 'release.json').read_text())
     if manifest.get('repository') != REPO or not re.fullmatch(r'\d+\.\d+\.\d+', manifest.get('version', '')):
@@ -103,6 +120,7 @@ def verify_assets(assets):
     # A checksum is required for the manifest and every consumed archive.
     names = ['release.json', manifest['source']]
     for value in manifest['images'].values():
+        if value.get('external'):continue
         if (assets / value['archive']).exists():
             names.append(value['archive'])
     for name in names:
@@ -281,7 +299,7 @@ class Manager:
         previous_resolution=json.loads((self.runtime/'image-resolution.json').read_text()) if (self.runtime/'image-resolution.json').exists() else {}
         for name in sorted(required):
             image = manifest['images'][name]
-            actual,ref=load_verified_image(assets/image['archive'])
+            actual,ref=external_image(image) if image.get('external') else load_verified_image(assets/image['archive'])
             loaded[envkeys[name]] = actual
             resolved[name]={'source_id':image['id'],'local_id':actual,'ref':ref}
         previous = (self.root / 'current').resolve() if (self.root / 'current').exists() else None
@@ -382,7 +400,12 @@ WantedBy=multi-user.target
                     payload=b'{"action":"status"}'
                     header=b'POST /action HTTP/1.0\r\nX-Control-Key: '+(socketdir/'control.key').read_text().strip().encode()+b'\r\nContent-Length: '+str(len(payload)).encode()+b'\r\n\r\n'
                     probe.sendall(header+payload)
-                    if b' 200 ' in probe.recv(128).split(b'\r\n',1)[0]:return
+                    reply=b''
+                    while len(reply)<65536:
+                        chunk=probe.recv(4096)
+                        if not chunk:break
+                        reply+=chunk
+                    if b' 200 ' in reply.split(b'\r\n',1)[0]:return
             except OSError:time.sleep(.2)
         raise RuntimeError('本机控制服务未就绪，请查看journalctl -u jianwei-lite-control.service')
 
@@ -521,7 +544,7 @@ WantedBy=multi-user.target
         old=set(filter(None,values.get('COMPOSE_PROFILES','').split(',')))
         for name in profiles:
             service,key=mapping[name];image=manifest['images'][service]
-            actual,ref=load_verified_image(Path(assets)/image['archive'])
+            actual,ref=external_image(image) if image.get('external') else load_verified_image(Path(assets)/image['archive'])
             values[key]=actual
         for name in old-profiles-{'tls'}:
             self.compose('--profile',name,'stop',mapping[name][0])
@@ -631,16 +654,40 @@ def serve(manager):
 
 def main():
     parser = argparse.ArgumentParser(description='见微 Lite 离线安装、升级、备份恢复')
-    parser.add_argument('command', choices=['install', 'upgrade', 'components', 'resources', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
+    parser.add_argument('command', choices=['install', 'upgrade', 'components', 'resources', 'fetch-emby', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
     parser.add_argument('--root', default='/opt/jianwei-lite')
     parser.add_argument('--assets', default=str(SOURCE))
     parser.add_argument('--profiles', default='emby')
     parser.add_argument('--no-systemd', action='store_true')
     parser.add_argument('--resource-memory-mib',type=int)
     parser.add_argument('--resource-cpus',type=float)
+    parser.add_argument('--export-emby',help='为本人离线安装导出Emby归档；目标文件必须尚不存在')
     parser.add_argument('--domain')
     parser.add_argument('--email')
     args = parser.parse_args()
+    if args.command=='fetch-emby':
+        manifest=verify_assets(Path(args.assets).resolve())
+        image=manifest['images']['emby'];ref=image['official_digest']
+        if not image.get('external') or not re.fullmatch(r'emby/embyserver@sha256:[0-9a-f]{64}',ref):raise ValueError('Emby摘要无效')
+        run(['docker','pull','--platform','linux/amd64',ref])
+        actual,_=external_image(image)
+        result={'ok':True,'official_digest':ref,'local_id':actual}
+        if args.export_emby:
+            target=Path(args.export_emby).resolve()
+            if target.exists() or target.is_symlink():raise ValueError('不覆盖已有文件')
+            if not re.fullmatch(r'emby/embyserver:[0-9.]+',image['ref']):raise ValueError('Emby官方版本标签无效')
+            run(['docker','tag',actual,image['ref']])
+            with gzip.open(target,'xb',compresslevel=1) as output:
+                proc=subprocess.Popen(['docker','save',image['ref']],stdout=subprocess.PIPE)
+                shutil.copyfileobj(proc.stdout,output)
+                if proc.wait()!=0:raise RuntimeError('个人镜像导出失败')
+            h=hashlib.sha256()
+            with target.open('rb') as f:
+                for chunk in iter(lambda:f.read(1048576),b''):h.update(chunk)
+            write(target.with_suffix(target.suffix+'.sha256'),h.hexdigest()+'  '+target.name+'\n')
+            result.update(export=str(target),bytes=target.stat().st_size,sha256=h.hexdigest())
+        print(json.dumps(result,ensure_ascii=False))
+        return
     manager = Manager(args.root)
     if args.command == 'serve':
         serve(manager)

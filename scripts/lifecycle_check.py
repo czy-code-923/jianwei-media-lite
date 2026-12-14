@@ -89,7 +89,7 @@ USER 10004:10004
         assert proc.wait()==0
     manifest['images']['lite'].update(id=image['Id'],archive=archive,ref=tag)
     for key,value in original['images'].items():
-        if key!='lite':os.link(ASSETS/value['archive'],dest/value['archive'])
+        if key!='lite' and not value.get('external'):os.link(ASSETS/value['archive'],dest/value['archive'])
     (dest/'release.json').write_text(json.dumps(manifest))
     checksums(dest)
     return dest
