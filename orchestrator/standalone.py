@@ -7,7 +7,7 @@ from fastapi import Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from psycopg.types.json import Jsonb
 from . import db, config, workflow, tracking
-from .security import digest, password_hash, password_check, seal
+from .security import digest, password_hash, password_check, seal, unseal
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lite_users(
@@ -26,7 +26,15 @@ def bootstrap():
         db.save_setting('gateway_secret', seal({'token': secrets.token_urlsafe(48)}))
     db.save_setting('sync_worker_stages', ['waiting', 'cancelled'])
     if os.getenv('JW_CLOUD_ENABLED') == '1' and os.getenv('JW_OPENLIST_PASSWORD'):
-        db.save_setting('openlist_admin', seal({'password': os.environ['JW_OPENLIST_PASSWORD']}))
+        password = os.environ['JW_OPENLIST_PASSWORD']
+        stored = unseal(db.setting('openlist_admin', ''))
+        if stored.get('password') != password or not stored.get('token'):
+            # Managed OpenList runs on tmpfs. Its stable API token must survive
+            # either service restarting so existing mount credentials stay valid.
+            db.save_setting('openlist_admin', seal({
+                'password': password,
+                'token': stored.get('token') or secrets.token_urlsafe(40),
+            }))
 
 
 def rate(key, limit=10):
