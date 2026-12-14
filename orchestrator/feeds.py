@@ -126,7 +126,8 @@ class Share115:
     def scan(self,url,cid='0',offset=0):
         u=urlsplit(url);code=u.path.rstrip('/').rsplit('/',1)[-1]
         if not re.fullmatch(r'[A-Za-z0-9]{5,30}',code):raise UpstreamError('115 分享编号无效',permanent=True)
-        password=(parse_qs(u.query).get('password') or parse_qs(u.query).get('receive_code') or [''])[0]
+        query=parse_qs(u.query)
+        password=(query.get('password') or query.get('receive_code') or query.get('pwd') or [''])[0]
         # Different missing episodes may refer to the same collection. Reuse a
         # short encrypted page snapshot, scoped to the receiving account and
         # exact share credentials. Transfer and range filtering remain per-file.

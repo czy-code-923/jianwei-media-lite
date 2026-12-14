@@ -231,6 +231,14 @@ def test_released_source_preserves_unavailable_authorization_error():
     assert '授权' in CloudAuthorizationExpired().safe_message or '登录' in CloudAuthorizationExpired().safe_message
 
 
+def test_dianying_preserves_separate_share_password():
+    from orchestrator.dian_codec import share_url
+    assert share_url('提取码： A123',['https://115cdn.com/s/abcde'])=='https://115cdn.com/s/abcde?password=A123'
+    assert share_url('https://115.com/s/example?receive_code=X123\n提取码：B222')=='https://115.com/s/example?receive_code=X123'
+    with pytest.raises(ValueError,match='多个提取码'):
+        share_url('https://115.com/s/example 提取码：A123 提取码：B222')
+
+
 def test_device_budget_counts_distinct_devices_and_releases_on_stop(household):
     from fastapi import HTTPException
     from orchestrator.lite_emby import active_device

@@ -3,7 +3,7 @@ import asyncio,base64,hashlib,hmac,json,os,re,time
 from urllib.parse import urlsplit
 from fastapi import FastAPI,HTTPException,Request
 from pydantic import BaseModel,Field
-from .dian_codec import route
+from .dian_codec import route,share_url
 from .resource_budget import BROWSER_ARGS
 
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
@@ -123,9 +123,9 @@ async def perform(q):
                 if not q.allow_unlock or not price or int(price[1])>q.max_points:raise ValueError('解锁价格已变化，未扣分')
                 await button.click()
             dialog=page.get_by_role('dialog');await dialog.wait_for()
-            text=await dialog.inner_text();links=re.findall(r'https://(?:115cdn|115)\.com/s/[A-Za-z0-9]+(?:\?[^\s<>]+)?',text)
-            if not links:raise ValueError('已打开详情但没有有效115链接，请人工核对')
-            return {'url':links[0],'candidate':v['id'],'title':title,'paid_points':0 if v['unlocked'] else v['cost']}
+            text=await dialog.inner_text()
+            hrefs=await dialog.locator('a[href]').evaluate_all('elements => elements.map(element => element.href)')
+            return {'url':share_url(text,hrefs),'candidate':v['id'],'title':title,'paid_points':0 if v['unlocked'] else v['cost']}
         finally:await context.close();await browser.close()
 
 @app.post('/collect')
