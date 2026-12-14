@@ -7,6 +7,7 @@ import time
 
 TELEMETRY=Path('/run/jianwei-lite-budget/resources.json')
 LANE=Path('/run/jianwei-lite-heavy/operation.lock')
+BROWSER_ARGS=['--disable-dev-shm-usage','--renderer-process-limit=2']
 
 
 class ResourceBusy(RuntimeError):

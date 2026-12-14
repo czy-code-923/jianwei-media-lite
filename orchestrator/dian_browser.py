@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI,HTTPException,Request
 from pydantic import BaseModel,Field
 from .dian_codec import route
+from .resource_budget import BROWSER_ARGS
 
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
 lock=asyncio.Lock()
@@ -60,7 +61,7 @@ def cached_login_identity(values):
 async def perform(q):
     from playwright.async_api import async_playwright
     async with async_playwright() as p:
-        browser=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=['--disable-dev-shm-usage','--disable-background-networking','--disable-extensions'])
+        browser=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=[*BROWSER_ARGS,'--disable-background-networking','--disable-extensions'])
         context=await browser.new_context(accept_downloads=False,viewport={'width':1280,'height':900})
         try:
             values=normalize_cookies(q.cookies);await context.add_cookies(values)

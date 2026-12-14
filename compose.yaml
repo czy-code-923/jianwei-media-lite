@@ -91,7 +91,7 @@ services:
     image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.0}
     user: '10004:10004'
     networks: [dian]
-    mem_limit: 448m
+    mem_limit: 512m
     cpus: 0.4
     pids_limit: 192
     init: true

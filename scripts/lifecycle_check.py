@@ -174,6 +174,25 @@ def main():
             except Exception:time.sleep(2)
         assert REPORT.get('emby',{}).get('Version')
         REPORT['checks']['emby_native_boot']=True
+        PHASE='bounded_frame'
+        frame="""import subprocess
+from pathlib import Path
+from orchestrator.artwork import _first_frame
+p=Path('/data/staging/isolated-frame.mp4');out=p.with_suffix('.jpg')
+try:
+ subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=320x240:r=1','-frames:v','2','-threads','1','-c:v','mpeg4',str(p)],check=True,timeout=20)
+ assert _first_frame({'path':str(p)},out) and out.stat().st_size>100
+ print('BOUNDED_FRAME_FIXTURE_OK')
+finally:
+ p.unlink(missing_ok=True);out.unlink(missing_ok=True)
+"""
+        try:
+            result=manager.compose('exec','-T','-e','JW_FRAME_DIAGNOSTICS=1','lite','python','-c',frame,capture_output=True,text=True)
+        except subprocess.CalledProcessError as error:
+            print('FRAME_FIXTURE_FAILED',error.stderr[-6000:])
+            raise RuntimeError('bounded frame fixture failed') from None
+        assert 'BOUNDED_FRAME_FIXTURE_OK' in result.stdout
+        REPORT['checks']['bounded_local_frame_fixture']=True
         PHASE='emby_300_movie_index'
         REPORT['emby_library_fixture']=emby_library(manager)
         REPORT['checks']['emby_300_local_movie_index']=True
@@ -185,9 +204,10 @@ def main():
         # paid unlock, website verification or external scraping.
         chromium="""import asyncio
 from playwright.async_api import async_playwright
+from orchestrator.resource_budget import BROWSER_ARGS
 async def main():
  async with async_playwright() as p:
-  b=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=['--disable-dev-shm-usage'])
+  b=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=BROWSER_ARGS)
   page=await b.new_page();await page.set_content('<h1>Lite isolated browser</h1>');assert await page.title()==''
   await asyncio.sleep(4);await b.close()
 asyncio.run(main())
@@ -245,25 +265,6 @@ else:raise RuntimeError('disk guard failed')
 """
         assert 'DISK_BACKPRESSURE_OK' in manager.compose('exec','-T','lite','python','-c',check,capture_output=True,text=True).stdout
         REPORT['checks']['disk_preflight_30g']=True
-        PHASE='bounded_frame'
-        frame="""import subprocess
-from pathlib import Path
-from orchestrator.artwork import _first_frame
-p=Path('/data/staging/isolated-frame.mp4');out=p.with_suffix('.jpg')
-try:
- subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=320x240:r=1','-frames:v','2','-threads','1','-c:v','mpeg4',str(p)],check=True,timeout=20)
- assert _first_frame({'path':str(p)},out) and out.stat().st_size>100
- print('BOUNDED_FRAME_FIXTURE_OK')
-finally:
- p.unlink(missing_ok=True);out.unlink(missing_ok=True)
-"""
-        try:
-            result=manager.compose('exec','-T','-e','JW_FRAME_DIAGNOSTICS=1','lite','python','-c',frame,capture_output=True,text=True)
-        except subprocess.CalledProcessError as error:
-            print('FRAME_FIXTURE_FAILED',error.stderr[-6000:])
-            raise RuntimeError('bounded frame fixture failed') from None
-        assert 'BOUNDED_FRAME_FIXTURE_OK' in result.stdout
-        REPORT['checks']['bounded_local_frame_fixture']=True
         PHASE='backup_restore_upgrade_rollback'
         manager.backup()
         assert not (manager.runtime/'backups/latest.jwbackup').read_bytes().startswith(b'\x1f\x8b')
@@ -328,6 +329,18 @@ finally:
         if monitor.is_alive():monitor.join(10)
         REPORT['cgroup']=cgroup_values()
         REPORT['last_phase']=PHASE
+        try:
+            ids=manager.compose('ps','-q',capture_output=True,text=True).stdout.split()
+            rows=json.loads(run(['docker','inspect',*ids],capture_output=True,text=True).stdout) if ids else []
+            REPORT['container_cgroups']={}
+            for row in rows:
+                pid=row['State']['Pid']
+                if not pid:continue
+                name=row['Name'];location=Path('/proc')/str(pid)/'cgroup'
+                group=next(line[3:] for line in location.read_text().splitlines() if line.startswith('0::'))
+                root=Path('/sys/fs/cgroup')/group.lstrip('/')
+                REPORT['container_cgroups'][name]={key:(root/key).read_text().strip() for key in ('memory.max','memory.peak','memory.events.local') if (root/key).exists()}
+        except (OSError,ValueError,StopIteration):pass
         subprocess.run(['docker','rm','-f','jw-validation-peer'],capture_output=True)
         (ASSETS/'verification.json').write_text(json.dumps(REPORT,ensure_ascii=False,indent=2))
         checksums()
