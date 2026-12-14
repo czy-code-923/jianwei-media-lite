@@ -16,6 +16,10 @@ class Policy(BaseModel):
     release_waiting:bool=False
 
 def install(app,admin):
+    @app.get('/api/tracking/dispatch',dependencies=[Depends(admin)])
+    def current():
+        return tracking.dispatch_policy()
+
     @app.put('/api/tracking/dispatch',dependencies=[Depends(admin)])
     def save(body:Policy):
         if body.hold_unstarted and body.mode!='manual':raise HTTPException(400,'仅等待操作模式可将尚未执行的求片放入等待区')

@@ -423,6 +423,17 @@ def subscriptions(page:int=1,q:str='',state:str='',archived:bool=False):
 def subscription(sid:uuid.UUID,body:Subscription):
     from .operations import storage_policy
     body.policy=storage_policy(body.policy)
+    from . import sources
+    eligible_sources=sources.catalog()
+    if any(source not in eligible_sources or eligible_sources[source]['config'].get('deleted')
+           or eligible_sources[source]['config'].get('deleting') for source in body.policy['site_ids']):
+        raise HTTPException(400,'所选下载来源已移除，请重新选择')
+    first=body.policy.get('start_episode',1)
+    if type(first) is not int or not 1<=first<=10000:
+        raise HTTPException(400,'起始集数需为 1–10000 的整数')
+    body.policy['start_episode']=first
+    if body.policy.get('subscription_mode','episodes') not in ('episodes','collection'):
+        raise HTTPException(400,'请选择逐集追新或指定合集')
     if not 3600<=int(body.policy.get("api_interval_seconds",21600))<=604800:raise HTTPException(400,"令牌检索间隔支持1小时至7天")
     if body.identity.get('source') not in ('tmdb','tvdb') or body.identity.get('media_type') not in ('tv','series'):
         raise HTTPException(400,'自动追新使用 TMDB / TVDB 影视身份；辅助资料请先匹配影视编号')
@@ -432,6 +443,9 @@ def subscription(sid:uuid.UUID,body:Subscription):
         low=int(body.identity.get('episode_start') or 0);high=int(body.identity.get('episode_end') or 0)
         if not body.identity.get('season') or not 1<=low<=high<=10000 or high-low>=2000:raise HTTPException(400,'合集订阅需要明确季数及有效起止集数，一次最多2000集')
         body.policy['collection_only']=True
+    else:
+        body.policy.pop('collection_only',None)
+        for key in ('episode','episode_start','episode_end'):body.identity.pop(key,None)
     with db.tx() as c:
         from .subscription_plan import edit_policy
         old=c.execute('SELECT * FROM subscriptions WHERE id=%s FOR UPDATE',(sid,)).fetchone()
@@ -456,7 +470,8 @@ def subscription_action(sid:uuid.UUID,operation:str):
         else:
             raise HTTPException(400,'未知订阅操作')
         db.audit('subscription','已提交订阅操作：'+operation,sid,conn=c)
-    return {'ok':True,'message':'已排队检查；全局调度暂停时仅检查已播集数，下载等待恢复'}
+    return {'ok':True,'message':{'check':'已排队立即检查。自动下载仍遵守全局调度','pause':'已关闭定时追新，可手动检查',
+                                 'resume':'已开启定时追新','archive':'订阅已归档','restore':'订阅已恢复，定时检查保持关闭'}[operation]}
 
 
 
@@ -510,11 +525,11 @@ def control(action,body=None):
     if not key_path.exists():
         raise HTTPException(503,'主机管理通道缺少控制密钥，请检查主机服务启动与本机目录挂载')
     try:
-        timeout=130 if action=='browser_set' else 30
+        timeout=130 if action in ('browser_set','domain_apply','domain_disable','certificate_delete') else 30
         with httpx.Client(transport=httpx.HTTPTransport(uds=path),timeout=timeout) as client:
             response=client.post('http://localhost/action',headers={'X-Control-Key':key_path.read_text().strip()},json={'action':action,'body':body or {}})
             if response.status_code!=200:
-                if action=='browser_set':
+                if action in ('browser_set','resources_set','domain_apply','domain_disable','certificate_delete','certificate_renew'):
                     message=response.json().get('error')
                     if isinstance(message,str) and message!='BlockingIOError':
                         raise HTTPException(400,message)
@@ -528,13 +543,45 @@ def control(action,body=None):
 def host_status():
     return control('status')
 
+@app.get('/api/system/domain-check',dependencies=[Depends(admin)])
+def domain_check():
+    import http.client
+    import ipaddress
+    import socket
+    import ssl
+    settings=control('status')['domain']
+    results=[]
+    for role,host in (('admin',settings.get('domain')),('playback',settings.get('playback'))):
+        if not host or not settings.get('enabled'):continue
+        try:
+            ip=next(ipaddress.ip_address(entry[4][0]) for entry in socket.getaddrinfo(host,443,family=socket.AF_INET,type=socket.SOCK_STREAM))
+            if not ip.is_global:raise ValueError('需要公网地址')
+            ctx=ssl.create_default_context()
+            def fetch(path, peek=False):
+                # Use the verified DNS answer for the connection, while keeping
+                # the requested host for TLS validation, SNI and HTTP routing.
+                with socket.create_connection((str(ip),443),timeout=4) as raw:
+                    with ctx.wrap_socket(raw,server_hostname=host) as tls:
+                        tls.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\nAccept: application/json\r\n\r\n').encode('ascii'))
+                        with http.client.HTTPResponse(tls) as reply:
+                            reply.begin()
+                            return reply.status, reply.read(512) if peek else b''
+            status, first=fetch('/health',True)
+            healthy=status==200 and json.loads(first)=={'ok':True,'version':config.VERSION}
+            root_status,_=fetch('/')
+            healthy=healthy and root_status==(200 if role=='admin' else 404)
+            results.append({'role':role,'domain':host,'ok':healthy,'message':'证书受信任，入口响应通过' if healthy else '证书可用，入口路由响应不符'})
+        except Exception:
+            results.append({'role':role,'domain':host,'ok':False,'message':'未验证通过，请检查 DNS、证书和反代路由'})
+    return {'items':results}
+
 class HostAction(BaseModel):
     action:str
     body:dict=Field(default_factory=dict)
 
 @app.post('/api/system/action',dependencies=[Depends(admin)])
 def host_action(body:HostAction):
-    if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','credentials','storage_policy','storage_cleanup','browser_set'):
+    if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','credentials','storage_policy','storage_cleanup','browser_set','resources_set'):
         raise HTTPException(400,'未开放的主机操作')
     result=control(body.action,body.body)
     db.audit('host_action','已提交主机操作：'+body.action)

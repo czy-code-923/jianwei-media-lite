@@ -231,6 +231,22 @@ class Manager:
         self.health()
         return {'ok':True,'memory_mib':int(limits['JW_RESOURCE_MEMORY_MIB']),'cpus':float(limits['JW_RESOURCE_CPUS'])}
 
+    def live_resources(self, memory_mib, cpus):
+        if type(memory_mib) is not int or type(cpus) not in (int, float):
+            raise ValueError('请填入整数 MiB 和有效的 CPU 核数')
+        values = self.env()
+        current = int(values.get('JW_RESOURCE_MEMORY_MIB', 1024))
+        if values.get('JW_CGROUP_PARENT') != 'jianwei-lite.slice':
+            raise ValueError('当前实例未使用共享资源组')
+        available = int(next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))) // 1024
+        if memory_mib > current and memory_mib - current > max(0, available - 384):
+            raise ValueError('宿主机可用内存不足，需给其他服务留出至少 384 MiB 余量')
+        if cpus > (os.cpu_count() or 1):
+            raise ValueError('CPU 上限不能超过主机实际核心数')
+        limits = self.resource_limits(memory_mib, cpus)
+        self.save_env(values | limits)
+        return {'ok': True, 'memory_mib': memory_mib, 'cpus': cpus, 'message': '资源上限已实时调整，无需重启容器'}
+
     def compose(self, *args, **kwargs):
         return run(['docker', 'compose', '-p', PROJECT, '--project-directory', self.root,
                     '--env-file', self.envfile, '-f', self.root / 'current/compose.yaml', *args], **kwargs)
@@ -548,19 +564,68 @@ WantedBy=multi-user.target
             self.health()
         return {'ok': True}
 
-    def domain(self, domain, email):
-        if not re.fullmatch(r'(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', domain) or not re.fullmatch(r'[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}', email):
+    def domain(self, domain, email, playback='', mode='managed'):
+        pattern = r'(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+        email_ok = bool(re.fullmatch(r'[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}', email))
+        if not re.fullmatch(pattern, domain) or (playback and (playback == domain or not re.fullmatch(pattern, playback))) or ((email or mode=='managed') and not email_ok):
             raise ValueError('域名或邮箱格式无效')
-        if not self.env().get('CADDY_IMAGE'):
+        if mode not in ('managed', 'external'):
+            raise ValueError('请选择有效的证书管理方式')
+        old = self.env()
+        if mode == 'managed' and not old.get('CADDY_IMAGE'):
             raise ValueError('请先导入本版本的TLS离线镜像')
-        values = self.env()
+        profiles = set(filter(None, old.get('COMPOSE_PROFILES', '').split(',')))
+        if mode == 'external' and 'tls' in profiles:
+            raise ValueError('切换到现有反代前，请先关闭 Lite 托管的 TLS 入口')
+        if mode == 'managed' and 'tls' not in profiles:
+            for port, key in ((80, 'JW_TLS_HTTP_PUBLISH'), (443, 'JW_TLS_HTTPS_PUBLISH')):
+                if old.get(key, str(port)) != str(port):
+                    continue
+                with socket.socket() as check:
+                    try:check.bind(('0.0.0.0', port))
+                    except OSError:
+                        raise ValueError('80/443 已由宿主服务占用，请选择「现有反向代理」以免影响原有站点') from None
+        values = dict(old)
         values['JW_ORIGINS'] = 'http://127.0.0.1:13200,http://localhost:13200,https://' + domain
-        values['COMPOSE_PROFILES'] = ','.join(sorted(set(values.get('COMPOSE_PROFILES', '').split(',')) | {'tls'})).strip(',')
-        self.save_env(values)
-        write(self.runtime / 'Caddyfile', '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n', 0o644)
-        self.compose('up', '-d', 'lite', 'tls')
-        write(self.runtime / 'domain.json', json.dumps({'domain': domain, 'enabled': True, 'renewal': 'Caddy automatic ACME'}))
-        return {'ok': True, 'message': 'TLS申请已提交，证书签发前管理页面不会通过HTTP开放'}
+        if mode == 'external':
+            # A host-local reverse proxy reaches the container via docker-proxy.
+            # Trust only the verified IPv4 bridge gateway, never its subnet.
+            import ipaddress
+            ident = run(['docker', 'network', 'inspect', PROJECT+'_default', '--format', '{{.Id}}'], capture_output=True, text=True).stdout.strip()
+            if not re.fullmatch(r'[0-9a-f]{64}', ident):
+                raise ValueError('无法确定 Lite 本地网桥，请先检查容器网络')
+            links = json.loads(run(['ip', '-j', '-4', 'addr', 'show', 'dev', 'br-'+ident[:12]],capture_output=True,text=True).stdout)
+            addresses = [address['local'] for link in links for address in link['addr_info'] if address['family']=='inet']
+            if len(addresses) != 1:
+                raise ValueError('无法确定本机反代的来源地址')
+            values['JW_TRUSTED_PROXIES'] = '127.0.0.1,'+str(ipaddress.IPv4Address(addresses[0]))
+        else:
+            values.pop('JW_TRUSTED_PROXIES', None)
+        path = self.runtime / 'Caddyfile'
+        prior = path.read_text() if path.exists() else None
+        if mode == 'managed':
+            values['COMPOSE_PROFILES'] = ','.join(sorted(profiles | {'tls'}))
+            config = '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n'
+            if playback:
+                config += playback + ' {\n @playing path /emby/* /health\n handle @playing {\n reverse_proxy lite:8080\n }\n handle {\n respond 404\n }\n}\n'
+            write(path, config, 0o644)
+        try:
+            self.save_env(values)
+            self.compose('up', '-d', *(['lite', 'tls'] if mode == 'managed' else ['lite']))
+            if mode == 'managed' and 'tls' in profiles:
+                self.compose('restart', 'tls')
+            self.health()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            self.save_env(old)
+            if prior is not None:write(path, prior, 0o644)
+            if mode == 'managed' and 'tls' not in profiles:
+                self.compose('--profile', 'tls', 'stop', 'tls')
+                if prior is None:path.unlink(missing_ok=True)
+            self.compose('up', '-d', *(['lite', 'tls'] if 'tls' in profiles else ['lite']))
+            if 'tls' in profiles:self.compose('restart', 'tls')
+            raise ValueError('域名未能应用，已恢复原配置') from None
+        write(self.runtime / 'domain.json', json.dumps({'domain': domain, 'playback': playback, 'email': email, 'enabled': True, 'mode': mode}))
+        return {'ok': True, 'message': '已申请证书，请验证公网访问' if mode=='managed' else '已保存域名。由现有反向代理签发证书并绑定后，使用「验证 HTTPS」'}
 
     def components(self,assets,profiles):
         profiles=set(filter(None,profiles.split(',')))
@@ -648,12 +713,15 @@ WantedBy=multi-user.target
                 'message': '浏览器服务已开启' if enabled else '浏览器服务已停止'}
 
     def domain_disable(self, delete=False):
-        self.compose('--profile', 'tls', 'stop', 'tls')
         values = self.env()
+        if 'tls' in values.get('COMPOSE_PROFILES', '').split(','):
+            self.compose('--profile', 'tls', 'stop', 'tls')
         values['COMPOSE_PROFILES'] = ','.join(x for x in values.get('COMPOSE_PROFILES', '').split(',') if x != 'tls')
         values['JW_ORIGINS'] = 'http://127.0.0.1:13200,http://localhost:13200'
+        values.pop('JW_TRUSTED_PROXIES', None)
         self.save_env(values)
         write(self.runtime / 'domain.json', json.dumps({'enabled': False}))
+        self.compose('up', '-d', 'lite')
         if delete:
             target = child(self.runtime, self.runtime / 'caddy')
             shutil.rmtree(target)
@@ -663,14 +731,25 @@ WantedBy=multi-user.target
 
     def status(self):
         certs = []
+        domain_file = self.runtime / 'domain.json'
+        domain = json.loads(domain_file.read_text()) if domain_file.exists() else {'enabled':False}
         for p in (self.runtime / 'caddy').rglob('*.crt'):
             try:
                 cert = ssl._ssl._test_decode_cert(str(p))
                 certs.append({'domain': p.stem, 'expires': cert['notAfter']})
             except Exception:
                 pass
+        if domain.get('mode')=='external':
+            names = {domain.get('domain'), domain.get('playback')} - {'',None}
+            for p in sorted(Path('/etc/letsencrypt/live').glob('*/fullchain.pem'))[:100]:
+                try:
+                    cert = ssl._ssl._test_decode_cert(str(p))
+                    matching = names & {name for kind,name in cert.get('subjectAltName',()) if kind=='DNS'}
+                    certs.extend({'domain':name,'expires':cert['notAfter']} for name in sorted(matching))
+                except (OSError,ssl.SSLError):
+                    continue
         return {'version': json.loads((self.runtime / 'version.json').read_text()),
-                'domain': json.loads((self.runtime / 'domain.json').read_text()) if (self.runtime / 'domain.json').exists() else {'enabled': False},
+                'domain': domain,
                 'certificates': certs, 'renewal': 'Caddy 自动检查并续期', 'backup_exists': (self.runtime / 'backups/latest.jwbackup').exists(),
                 'browser': self.browser_status()}
 
@@ -679,13 +758,20 @@ WantedBy=multi-user.target
             return self.status()
         if action == 'browser_set':
             return self.set_browser(body.get('enabled'))
+        if action == 'resources_set':
+            return self.live_resources(body.get('memory_mib'), body.get('cpus'))
         if action == 'backup':
             return self.backup()
         if action == 'domain_apply':
-            return self.domain(body.get('domain', '').lower(), body.get('email', ''))
+            return self.domain(body.get('domain', '').lower().strip(), body.get('email', ''),
+                               body.get('playback', '').lower().strip(), body.get('mode', 'managed'))
         if action in ('domain_disable', 'certificate_delete'):
+            if self.status()['domain'].get('mode')=='external':
+                raise ValueError('请先在现有反向代理停用这两个域名或移除其证书。Lite 不修改现有站点。')
             return self.domain_disable(action == 'certificate_delete')
         if action == 'certificate_renew':
+            if self.status()['domain'].get('mode')=='external':
+                raise ValueError('由现有反向代理续签证书，可在 Lite 验证 HTTPS')
             self.compose('--profile', 'tls', 'restart', 'tls')
             return {'ok': True, 'message': '已触发Caddy重新检查；实际签发结果请看证书到期时间'}
         if action == 'check':

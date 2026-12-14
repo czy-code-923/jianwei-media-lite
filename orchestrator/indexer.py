@@ -120,7 +120,13 @@ def subscriptions(manual_only=False):
             fresh=c.execute('SELECT revision,enabled,archived_at FROM subscriptions WHERE id=%s FOR UPDATE',(row['id'],)).fetchone()
             if not fresh or fresh['archived_at'] or fresh['revision']!=row['revision']:
                 c.execute('UPDATE subscriptions SET lease_until=NULL WHERE id=%s',(row['id'],));return True
-            identities=[identity] if row['policy'].get('subscription_mode')=='collection' else [identity | {'season':int(ep['season_number']),'episode':int(ep['episode_number'])} for ep in episodes[:2000]]
+            if row['policy'].get('subscription_mode')=='collection':
+                identities=[identity]
+            else:
+                # Older forms allowed collection bounds on a periodic episode
+                # subscription. Do not inherit them into every episode job.
+                parent={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}
+                identities=[parent | {'season':int(ep['season_number']),'episode':int(ep['episode_number'])} for ep in episodes[:2000]]
             for ident in identities:
                 from . import subscription_plan
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
