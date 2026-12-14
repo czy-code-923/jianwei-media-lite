@@ -23,7 +23,7 @@ from build_release import checksums, hashfile
 SOURCE=Path(__file__).resolve().parents[1]
 ASSETS=SOURCE/'dist'
 ROOT=Path('/mnt/jianwei-lite-ci/instance')
-REPORT={'scope':'isolated Linux CI; all seven service containers share 1CPU/1GiB, no swap; 30GiB data filesystem; host OS, management and Docker layers are outside quota',
+REPORT={'scope':'isolated Linux CI; all seven service containers and the persistent host controller share 1CPU/1GiB, no swap; 30GiB data filesystem; host OS, Docker engine/layers and the CI driver are outside quota',
         'target_1c1g_host_verified':False,'target_2c2g_30g_host_verified':False,'provider_end_to_end':False,'checks':{},'samples':[]}
 CG=Path('/sys/fs/cgroup/jianwei-lite-ci.slice')
 PHASE='install'
@@ -293,8 +293,14 @@ finally:
         assert (manager.runtime/'data/master.key').exists()
         manager.install(good,'emby,cloud,pt,dian',systemd=False)
         manager.health('0.1.3')
+        manager.services()
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['uninstall_keep_data_and_reinstall']=True
+        ids=manager.compose('ps','-q',capture_output=True,text=True).stdout.split()
+        actual=json.loads(run(['docker','inspect',*ids],capture_output=True,text=True).stdout)
+        REPORT['final_services']=[{'name':x['Name'],'running':x['State']['Running'],'oom_killed':x['State']['OOMKilled'],'restarts':x['RestartCount']} for x in actual]
+        assert len(actual)==7 and all(x['State']['Running'] and not x['State']['OOMKilled'] for x in actual)
+        REPORT['checks']['all_seven_services_still_running']=True
         REPORT['data_disk_bytes']=shutil.disk_usage(ROOT)._asdict()
         REPORT['image_sizes_bytes']={k:v['size'] for k,v in json.loads((ASSETS/'release.json').read_text())['images'].items()}
         REPORT['offline_asset_bytes']=sum(p.stat().st_size for p in ASSETS.iterdir() if p.is_file())
