@@ -139,7 +139,7 @@ async def collect(request:Request):
     if lock.locked():raise HTTPException(429,'采集器忙，请稍后重试')
     async with lock:
         try:
-            with heavy_lane(288):return await asyncio.wait_for(perform(q),75)
+            with heavy_lane(416):return await asyncio.wait_for(perform(q),75)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
         except (ValueError,asyncio.TimeoutError) as e:raise HTTPException(409,str(e)[:180] or '页面等待超时，请检查登录或验证') from None
         except Exception:raise HTTPException(409,'页面读取未完成，请检查登录、验证码或站点页面变化；未绕过验证') from None

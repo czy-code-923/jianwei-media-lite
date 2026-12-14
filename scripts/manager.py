@@ -132,6 +132,7 @@ def publish_budget(manager,stop):
     group=run(['systemctl','show',parent,'-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
     root=Path('/sys/fs/cgroup')/group.lstrip('/')
     if not group or not (root/'memory.max').exists():return
+    previous_cpu=None
     while not stop.is_set():
         try:
             maximum=(root/'memory.max').read_text().strip()
@@ -140,11 +141,15 @@ def publish_budget(manager,stop):
             cpu=dict(line.split() for line in (root/'cpu.stat').read_text().splitlines())
             quota,period=(root/'cpu.max').read_text().split()
             host=next(int(line.split()[1])*1024 for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
+            fields=[int(x) for x in Path('/proc/stat').read_text().splitlines()[0].split()[1:9]]
+            total=sum(fields);idle=fields[3]+fields[4]
+            host_busy=bool(previous_cpu and total>previous_cpu[0] and 1-(idle-previous_cpu[1])/(total-previous_cpu[0])>.85)
+            previous_cpu=(total,idle)
             limit=int(maximum) if maximum!='max' else host+current
             reclaimable=min(int(stats.get('inactive_file',0)),limit//4)
             state={'at':time.time(),'memory_limit_bytes':limit,'memory_current_bytes':current,
                 'available_bytes':max(0,min(limit-current+reclaimable-32*1024**2,host-128*1024**2)),
-                'host_available_bytes':host,'cpus':int(quota)/int(period) if quota!='max' else os.cpu_count(),
+                'host_available_bytes':host,'host_cpu_busy':host_busy,'cpus':int(quota)/int(period) if quota!='max' else os.cpu_count(),
                 'cpu_usage_usec':int(cpu.get('usage_usec',0)),'memory_events':(root/'memory.events').read_text().strip()}
             path=Path('/run/jianwei-lite-budget/resources.json')
             write(path,json.dumps(state),0o640)

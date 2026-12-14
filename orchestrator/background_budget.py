@@ -21,7 +21,7 @@ def busy():
             if prior and now>prior[0]:
                 load=(usage-prior[1])/((now-prior[0])*max(.25,state.get('cpus') or 1)*1e6)
                 _busy=load>.8
-        return _busy or (state.get('available_bytes') or 0)<96*1024**2 or io_pressure()
+        return _busy or state.get('host_cpu_busy',False) or (state.get('available_bytes') or 0)<96*1024**2 or io_pressure()
     try:
         with _lock:
             now=time.monotonic()
