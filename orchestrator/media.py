@@ -343,6 +343,10 @@ def _organize(job,files,meta):
     settings=automation.settings()
     rich,covers=settings['rich_metadata'],settings['media_artwork']
     base=libraries.location(identity,meta,folder)
+    context=job.get('context')
+    new_episode_folders=[]
+    if context is not None and identity['media_type']=='tv' and not (base/'tvshow.nfo').is_file():
+        new_episode_folders.append(str(base))
     base.mkdir(parents=True,exist_ok=True)
     paths=[]
     for entry in files:
@@ -352,6 +356,8 @@ def _organize(job,files,meta):
             if not ep or (identity.get('season') and ep[0]!=int(identity['season'])):
                 raise UpstreamError('剧集文件没有明确的季集标记，需人工整理',permanent=True)
         season_dir=base/('Season %02d'%ep[0]) if identity['media_type']=='tv' else base
+        if context is not None and identity['media_type']=='tv' and not season_dir.is_dir() and str(season_dir) not in new_episode_folders:
+            new_episode_folders.append(str(season_dir))
         target=base/filename if (base/filename).exists() or (base/filename).with_suffix('.strm').exists() else season_dir/filename
         with db.tx() as c:saved=c.execute('SELECT labels,emby_item_id,verified_at FROM resources WHERE id=%s',(entry['id'],)).fetchone()
         existing=(saved or {}).get('labels',{}).get('library_path')
@@ -417,6 +423,7 @@ def _organize(job,files,meta):
     atomic_write(manifest,json.dumps({'identity':{k:v for k,v in identity.items() if k!='episode'},'files':list(merged.values())},ensure_ascii=False,indent=2).encode())
     from . import subtitles
     for entry in files:subtitles.enqueue(uuid.UUID(entry['id']))
+    if new_episode_folders:context['new_episode_folders']=new_episode_folders
     return paths
 
 def cleanup(job, source, remote, resource_id, adapter):

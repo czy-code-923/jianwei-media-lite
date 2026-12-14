@@ -21,6 +21,9 @@ def series_for_paths(items,native_paths):
     if len(matches)!=1:raise Deferred('等待 Emby 唯一匹配本次整理路径所在的剧集',retry_after=60)
     return matches[0]
 
+def emby_paths(paths):
+    return list(dict.fromkeys(str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in paths))
+
 def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
     if not identity.get('media_id') or identity.get('source') not in ('tmdb','tvdb','musicbrainz','local_music'):
@@ -443,15 +446,25 @@ def step(job):
                 from . import libraries
                 for entry in ctx['files']:libraries.place_resource(job,entry,meta)
             ctx['organized']=media.organize(job,ctx['files'],meta)
-            emby.changed([x.replace(str(config.ROOT/'library'),'/media/jianwei') for x in ctx['organized']])
+            emby.changed(emby_paths(ctx.pop('new_episode_folders',[])+ctx['organized']))
             transition(job,'importing',90,ctx,30)
             return
         organized=ctx['organized']
         if len(organized)!=len(ctx['files']) or not organized:
             raise Deferred('入库文件与整理路径数量未核实',retry_after=60)
-        native_paths={str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in organized}
+        native_paths=set(emby_paths(organized))
         found=emby.find(identity | {'episode':None} if identity['media_type']=='tv' else identity)
         if not found:
+            if identity['media_type']=='tv' and not ctx.get('series_paths_notified'):
+                parents=[]
+                for path in organized:
+                    folder=Path(path).parent
+                    if folder.name.startswith('Season '):parents.append(str(folder.parent))
+                    parents.append(str(folder))
+                emby.changed(emby_paths(parents+organized))
+                ctx['series_paths_notified']=True
+                transition(job,'importing',job['progress'],ctx,30)
+                return
             raise Deferred('等待 Emby 增量识别',retry_after=60)
         if identity['media_type']=='tv':
             parent=series_for_paths(found,native_paths)

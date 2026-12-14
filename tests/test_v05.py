@@ -62,7 +62,10 @@ def test_duplicate_cloud_basenames_keep_separate_strm_and_manifest(tmp_path):
         rid=uuid.uuid4()
         with db.tx() as c:c.execute("INSERT INTO resources(id,asset_key,connector_id,path,size,identity) VALUES(%s,%s,%s,%s,10,%s)",(rid,media.asset_key(ident),cid,'/drive/'+str(i)+'/S01E02.mkv',Jsonb(ident)))
         entry={'id':str(rid),'connector_id':str(cid),'path':'/drive/'+str(i)+'/S01E02.mkv','name':'S01E02.mkv','size':10}
-        files+=media.organize({'id':uuid.uuid4(),'title':'Fixture','identity':ident},[entry],meta)
+        context={}
+        files+=media.organize({'id':uuid.uuid4(),'title':'Fixture','identity':ident,'context':context},[entry],meta)
+        season=Path(files[-1]).parent
+        assert context.get('new_episode_folders',[])==([str(season.parent),str(season)] if i==0 else [])
     assert len(set(files))==2 and all(Path(p).exists() for p in files)
     manifest=next((config.ROOT/'library').rglob('resource-manifest.json'))
     assert len(json.loads(manifest.read_text())['files'])==2
