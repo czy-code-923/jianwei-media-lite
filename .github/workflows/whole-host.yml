@@ -1,0 +1,26 @@
+name: Whole host resource acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Existing verified draft release tag
+        required: true
+permissions: {contents: read}
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+      - name: Prepare isolated VM tooling
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 qemu-utils genisoimage
+      - name: Download verified build assets
+        env: {GH_TOKEN: '${{ github.token }}', RELEASE: '${{ inputs.release }}'}
+        run: gh release download "$RELEASE" --dir dist
+      - name: Exercise whole 1GiB and 2GiB guests
+        run: sudo --preserve-env=PATH,GITHUB_ACTIONS python3 scripts/whole_host_check.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: whole-host-measurements
+          path: dist/whole-host-verification.json

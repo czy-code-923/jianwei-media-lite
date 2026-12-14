@@ -101,19 +101,21 @@ def qbit(cookie,path,fields=None):
     return http(base+'/api/v2/'+path,body,{'Cookie':cookie,'Referer':base,'Content-Type':'application/x-www-form-urlencoded'})
 
 
-def start_torrent(manager,cookie):
-    folder=manager.runtime/'ci-fixture';folder.mkdir(mode=0o755)
+def start_torrent(manager,cookie,external_peer=None):
+    folder=manager.runtime/'ci-fixture';folder.mkdir(mode=0o755,exist_ok=True)
     (folder/'peer.py').write_text(PEER)
     piece=bytes(range(256))*1024
     info={b'name':b'fixture.bin',b'piece length':len(piece),b'length':64*1024**2,b'pieces':hashlib.sha1(piece).digest()*256,b'private':1}
     key=hashlib.sha1(bencode(info)).hexdigest();torrent=bencode({b'info':info})
-    subprocess.run(['docker','run','-d','--name','jw-validation-peer','--network','jianwei-lite_default','--memory','96m','--cpus','0.2','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges:true','--user','10004:10004','-v',str(folder)+':/fixture:ro','--entrypoint','python',manager.env()['JW_IMAGE'],'/fixture/peer.py',key],check=True,stdout=subprocess.DEVNULL)
-    for _ in range(30):
-        logs=subprocess.run(['docker','logs','jw-validation-peer'],capture_output=True,text=True,check=True)
-        if 'FIXTURE_PEER_READY' in logs.stdout:break
-        time.sleep(.1)
-    else:raise RuntimeError('local peer fixture failed to boot')
-    network=json.loads(subprocess.run(['docker','inspect','jw-validation-peer'],capture_output=True,text=True,check=True).stdout)[0]['NetworkSettings']['Networks']['jianwei-lite_default']['IPAddress']
+    if external_peer is None:
+        subprocess.run(['docker','run','-d','--name','jw-validation-peer','--network','jianwei-lite_default','--memory','96m','--cpus','0.2','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges:true','--user','10004:10004','-v',str(folder)+':/fixture:ro','--entrypoint','python',manager.env()['JW_IMAGE'],'/fixture/peer.py',key],check=True,stdout=subprocess.DEVNULL)
+        for _ in range(30):
+            logs=subprocess.run(['docker','logs','jw-validation-peer'],capture_output=True,text=True,check=True)
+            if 'FIXTURE_PEER_READY' in logs.stdout:break
+            time.sleep(.1)
+        else:raise RuntimeError('local peer fixture failed to boot')
+        peer=json.loads(subprocess.run(['docker','inspect','jw-validation-peer'],capture_output=True,text=True,check=True).stdout)[0]['NetworkSettings']['Networks']['jianwei-lite_default']['IPAddress']+':6881'
+    else:peer=external_peer
     boundary='LiteCI'+secrets.token_hex(8)
     body=b''
     for name,value in {'savepath':'/data/downloads/ci-bt','autoTMM':'false','stopped':'false'}.items():
@@ -121,8 +123,8 @@ def start_torrent(manager,cookie):
     body+=('--'+boundary+'\r\nContent-Disposition: form-data; name="torrents"; filename="fixture.torrent"\r\nContent-Type: application/x-bittorrent\r\n\r\n').encode()+torrent+('\r\n--'+boundary+'--\r\n').encode()
     http('http://127.0.0.1:13201/api/v2/torrents/add',body,{'Cookie':cookie,'Referer':'http://127.0.0.1:13201','Content-Type':'multipart/form-data; boundary='+boundary})
     time.sleep(1)
-    qbit(cookie,'torrents/addPeers',{'hashes':key,'peers':network+':6881'})
-    return {'hash':key,'piece':piece,'started':time.monotonic()}
+    qbit(cookie,'torrents/addPeers',{'hashes':key,'peers':peer})
+    return {'hash':key,'piece':piece,'started':time.monotonic(),'owns_peer':external_peer is None}
 
 
 def finish_torrent(manager,cookie,fixture):
@@ -136,6 +138,6 @@ def finish_torrent(manager,cookie,fixture):
     for _ in range(256):digest.update(fixture['piece'])
     check="import hashlib;from pathlib import Path;p=Path('/data/downloads/ci-bt/fixture.bin');h=hashlib.sha256();f=p.open('rb');\nwhile chunk:=f.read(1024*1024):h.update(chunk)\nassert p.stat().st_size==64*1024**2 and h.hexdigest()=="+repr(digest.hexdigest())+";print('PAYLOAD_VERIFIED')"
     assert 'PAYLOAD_VERIFIED' in manager.compose('exec','-T','lite','python','-c',check,capture_output=True,text=True).stdout
-    subprocess.run(['docker','rm','-f','jw-validation-peer'],check=True,stdout=subprocess.DEVNULL)
+    if fixture.get('owns_peer',True):subprocess.run(['docker','rm','-f','jw-validation-peer'],check=True,stdout=subprocess.DEVNULL)
     return {'bytes':64*1024**2,'sha256_verified':True,'seconds':round(time.monotonic()-fixture['started'],2),'state':state[0]['state'],
         'scope':'real qBittorrent protocol/hash/disk IO against an external local CI peer; no PT-site authorization or real media acquisition'}
