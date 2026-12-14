@@ -100,7 +100,9 @@ async def local_response(row,base,path,params,headers,request,viewer):
             await upstream.aclose();await client.aclose()
             with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
             db.audit('local_stream','本地原文件传输结束，消耗服务器流量',details={'bytes':sent})
-    return StreamingResponse(chunks(),status_code=upstream.status_code,headers={k:v for k,v in upstream.headers.items() if k.lower() in ('content-type','content-length','content-range','accept-ranges')})
+    response_headers = {k: v for k, v in upstream.headers.items() if k in ('content-type', 'content-length', 'content-range', 'accept-ranges')}
+    response_headers['Cache-Control'] = 'private, no-store'
+    return StreamingResponse(chunks(), status_code=upstream.status_code, headers=response_headers)
 
 
 def install(app, admin):
@@ -239,7 +241,7 @@ def install(app, admin):
                         source['SupportsDirectPlay'] = False
                         source['SupportsDirectStream'] = True
                         source['DirectStreamUrl'] = '/emby/Videos/' + path.split('/')[1] + '/stream?' + urlencode({'MediaSourceId': source.get('Id', ''), 'api_key': token})
-                    return Response(json.dumps(data).encode(), media_type='application/json')
+                    return Response(json.dumps(data).encode(), media_type='application/json', headers={'Cache-Control': 'private, no-store'})
                 if path.lower().startswith('sessions/playing') and upstream.status_code < 300 and user:
                     event = json.loads(await request.body())
                     item_id = str(event.get('ItemId', ''))
@@ -248,4 +250,5 @@ def install(app, admin):
                             c.execute('DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s', (viewer, item_id))
                         else:
                             c.execute("UPDATE playback_leases SET state='playing',updated_at=now(),expires_at=now()+interval '120 seconds' WHERE viewer=%s AND item_id=%s", (viewer, item_id))
-                return Response(bytes(body), status_code=upstream.status_code, media_type=kind or 'application/json')
+                return Response(bytes(body), status_code=upstream.status_code, media_type=kind or 'application/json',
+                                headers={'Cache-Control': 'private, no-store'})

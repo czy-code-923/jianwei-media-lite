@@ -192,7 +192,8 @@ def test_local_media_requires_explicit_opt_in_and_shares_bounded_relay(household
     path='/emby/Videos/item/stream?api_key=valid&MediaSourceId=version1'
     assert household.get(path).status_code==409
     db.save_setting('stream_proxy',{'local_enabled':True,'max_transfers':1,'limit_kib':1024})
-    assert household.get(path).content==b'test'
+    response = household.get(path)
+    assert response.content==b'test' and response.headers['Cache-Control']=='private, no-store'
     with db.tx() as c:assert c.execute('SELECT count(*) AS n FROM proxy_transfers').fetchone()['n']==0
 
 
