@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -13,6 +14,15 @@ DIST=ROOT/'dist'
 
 def run(args,**kw):
     return subprocess.run(args,check=True,**kw)
+
+def pull(ref):
+    # Registry throttling is transient; retry the same reference without
+    # changing supplier, version or checksum policy.
+    for attempt in range(3):
+        try:return run(['docker','pull',ref])
+        except subprocess.CalledProcessError:
+            if attempt==2:raise
+            time.sleep(3*(attempt+1))
 
 def hashfile(path):
     h=hashlib.sha256()
@@ -35,7 +45,7 @@ def main():
     manifest={'repository':'czy-code-923/jianwei-media-lite','version':version,'platform':'linux/amd64',
               'source':'jianwei-media-lite-'+version+'-source.tar.gz','images':{},
               'commit':run(['git','rev-parse','HEAD'],capture_output=True,text=True).stdout.strip()}
-    run(['docker','pull','python:3.13-slim'])
+    pull('python:3.13-slim')
     base=run(['docker','image','inspect','python:3.13-slim','--format','{{index .RepoDigests 0}}'],capture_output=True,text=True).stdout.strip()
     manifest['python_base']=base
     for name,dockerfile in [('lite','Dockerfile'),('collector','Dockerfile.collector')]:
@@ -53,7 +63,7 @@ def main():
           'emby':'emby/embyserver:4.10.3.0','openlist':patched,
           'downloader':'lscr.io/linuxserver/qbittorrent:5.1.4','collector':'jianwei-lite-collector:'+version,'tls':'caddy:2.10.2-alpine'}
     for name,ref in refs.items():
-        if name not in ('lite','collector','openlist'):run(['docker','pull',ref])
+        if name not in ('lite','collector','openlist'):pull(ref)
         info=json.loads(run(['docker','image','inspect',ref],capture_output=True,text=True).stdout)[0]
         probe=run(['docker','run','--rm','--network','none','--read-only','--user','0:0','--cap-drop','ALL','--cap-add','DAC_READ_SEARCH','--memory','64m','--cpus','0.25','--entrypoint','/bin/sh',info['Id'],'-c','du -sxk /'],capture_output=True,text=True)
         visible=int(probe.stdout.split()[0])*1024
