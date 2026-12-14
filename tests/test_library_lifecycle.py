@@ -120,6 +120,22 @@ def test_series_mapping_uses_exact_directory_owner():
  with pytest.raises(Deferred):series_for_paths([old,similar,new],{old['Path']+'/E01.strm',new['Path']+'/E02.strm'})
 
 
+def test_incremental_import_refresh_uses_only_own_physical_root_and_has_cooldown():
+ from orchestrator.workflow import refresh_import_root
+ from types import SimpleNamespace
+ root='/media/jianwei/catalog/japanese_tv';paths={root+'/Series/Season 01/Series - S01E03.strm'}
+ calls=[]
+ def api(method,path,**kwargs):
+  calls.append((method,path,kwargs['params']))
+  return SimpleNamespace(json=lambda:{'Items':[{'Id':'elsewhere','Type':'Folder','Path':'/other'}, {'Id':'physical','Type':'Folder','Path':root}]})
+ emby=SimpleNamespace(api=api);library={'id':'virtual','paths':[root]}
+ refresh_import_root(emby,library,paths)
+ assert [(method,path) for method,path,_ in calls]==[('GET','/Items'),('POST','/Items/physical/Refresh')]
+ assert calls[1][2]['ReplaceAllMetadata']=='false'
+ with pytest.raises(Deferred,match='已发出'):refresh_import_root(emby,library,paths)
+ assert len(calls)==2
+
+
 def test_removed_folder_detaches_native_ids_without_deleting_resources():
  old='/media/jianwei/catalog/documentary'
  libraries.record_catalog([{'ItemId':'doc','Name':'纪录片','Locations':[old],'CollectionType':''}])

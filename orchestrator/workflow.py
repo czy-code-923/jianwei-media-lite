@@ -1,5 +1,6 @@
 import json
 import random
+import re
 import shutil
 import socket
 import threading
@@ -23,6 +24,23 @@ def series_for_paths(items,native_paths):
 
 def emby_paths(paths):
     return list(dict.fromkeys(str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in paths))
+
+def refresh_import_root(emby,library,native_paths):
+    from .background_budget import busy
+    if busy():raise Deferred('资源紧张，稍后核对目标媒体库目录',retry_after=60)
+    roots=[p for p in library['paths'] if all(path.startswith(p.rstrip('/')+'/') for path in native_paths)]
+    if len(roots)!=1:raise Deferred('无法核实唯一媒体库根目录，等待 Emby 增量识别',retry_after=120)
+    key='emby_import_refresh:'+str(library['id'])
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,108))',(key,))
+        last=c.execute('SELECT value FROM settings WHERE key=%s',(key,)).fetchone()
+        if last and time.time()-last['value']<900:
+            raise Deferred('目标媒体库正在等待已发出的目录复核',retry_after=120)
+        folders=emby.api('GET','/Items',params={'ParentId':library['id'],'Recursive':'true','IncludeItemTypes':'Folder','Fields':'Path','Limit':20}).json().get('Items',[])
+        matches=[item for item in folders if item.get('Type')=='Folder' and item.get('Path')==roots[0] and re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(item.get('Id','')))]
+        if len(matches)!=1:raise Deferred('Emby 尚未确认独立媒体库目录，暂不刷新其他库',retry_after=120)
+        emby.api('POST','/Items/'+str(matches[0]['Id'])+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'Default','ImageRefreshMode':'Default','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
+        c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,Jsonb(int(time.time()))))
 
 def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
@@ -434,7 +452,7 @@ def step(job):
         meta=media.metadata(identity,job['title'])
         from . import libraries
         libraries.refresh_for_import(emby)
-        libraries.binding(identity,meta)
+        library=libraries.binding(identity,meta)
         from . import duplicates
         if duplicates.before_import(job):
             cleanup_uploaded(job)
@@ -463,6 +481,11 @@ def step(job):
                     parents.append(str(folder))
                 emby.changed(emby_paths(parents+organized))
                 ctx['series_paths_notified']=True
+                transition(job,'importing',job['progress'],ctx,30)
+                return
+            if identity['media_type']=='tv' and library and not ctx.get('library_root_refreshed'):
+                refresh_import_root(emby,library,native_paths)
+                ctx['library_root_refreshed']=True
                 transition(job,'importing',job['progress'],ctx,30)
                 return
             raise Deferred('等待 Emby 增量识别',retry_after=60)
