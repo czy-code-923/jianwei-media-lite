@@ -232,6 +232,7 @@ class Manager:
         if 'pt' in profiles:self.prepare_downloader()
         values = oldenv or {'POSTGRES_PASSWORD': secrets.token_hex(32), 'OPENLIST_ADMIN_PASSWORD': secrets.token_urlsafe(36),
             'JW_BROWSER_TOKEN': secrets.token_urlsafe(40), 'COMPOSE_PROFILES': ','.join(profiles),
+            'JW_CGROUP_PARENT':os.getenv('JW_CGROUP_PARENT',''),
             'JW_CLOUD_ENABLED': '1' if 'cloud' in profiles else '0',
             'JW_ORIGINS': 'http://127.0.0.1:13200,http://localhost:13200'}
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(target)

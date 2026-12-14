@@ -64,13 +64,6 @@ def main():
             if proc.wait()!=0:raise RuntimeError('image export failed')
         manifest['images'][name]={'id':info['Id'],'ref':ref,'digests':info.get('RepoDigests',[]),'size':info['Size'],'archive':archive}
     (DIST/'release.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
-    paths=run(['git','ls-files','-z'],capture_output=True).stdout.decode().split('\0')
-    with tarfile.open(DIST/manifest['source'],'w:gz') as tar:
-        for name in paths:
-            if not name:continue
-            if name.startswith(('.deployment-private/','runtime/','.venv/','.git/')):raise ValueError('private path in tracked source')
-            tar.add(ROOT/name,arcname=name,recursive=False)
-        tar.add(DIST/'release.json',arcname='release.json')
     # Corresponding upstream sources for optional redistributed GPL/AGPL images.
     manifest['upstream_sources']={}
     for name,url in {
@@ -81,6 +74,13 @@ def main():
             while part:=response.read(1048576):out.write(part)
         manifest['upstream_sources'][name]=url
     (DIST/'release.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+    paths=run(['git','ls-files','-z'],capture_output=True).stdout.decode().split('\0')
+    with tarfile.open(DIST/manifest['source'],'w:gz') as tar:
+        for name in paths:
+            if not name:continue
+            if name.startswith(('.deployment-private/','runtime/','.venv/','.git/')):raise ValueError('private path in tracked source')
+            tar.add(ROOT/name,arcname=name,recursive=False)
+        tar.add(DIST/'release.json',arcname='release.json')
     checksums()
     print('RELEASE_IMAGES',json.dumps({k:{'bytes':v['size'],'id':v['id']} for k,v in manifest['images'].items()}))
 

@@ -127,7 +127,7 @@ def _first_frame(entry,target):
                             break
                     else:return False
             else:path=local_path(entry['path'],[config.ROOT/'downloads',config.ROOT/'staging',config.ROOT/'library'])
-            args=[sys.executable,'-m','orchestrator.frame','-nostdin','-v','error','-max_alloc','33554432','-threads','1','-filter_threads','1','-protocol_whitelist','file,pipe','-analyzeduration','5000000','-probesize','5000000','-i',str(path),'-frames:v','1','-an','-vf','scale=960:-2','-f','image2pipe','-vcodec','mjpeg','pipe:1']
+            args=[sys.executable,'-m','orchestrator.frame','-nostdin','-v','error','-max_alloc','33554432','-threads','1','-filter_threads','1','-protocol_whitelist','file,pipe','-analyzeduration','5000000','-probesize','5000000','-i',str(path),'-frames:v','1','-an','-vf','scale=960:-2','-f','image2pipe','-vcodec','mjpeg','-threads:v','1','pipe:1']
             result=subprocess.run(args,capture_output=True,timeout=30)
             if result.returncode and entry.get('connector_id') and b'moov atom not found' in result.stderr:
                 with account_slot(row),httpx.Client(timeout=20,trust_env=False,follow_redirects=False) as client:

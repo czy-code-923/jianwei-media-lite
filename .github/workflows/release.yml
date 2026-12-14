@@ -19,6 +19,16 @@ jobs:
       - run: python scripts/build_release.py
       - name: Exercise isolated lifecycle and record resource use
         run: sudo --preserve-env=PATH,GITHUB_ACTIONS python scripts/lifecycle_check.py
+      - name: Preserve measurements including failed checks
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: isolated-measurements
+          path: |
+            dist/verification.json
+            dist/release.json
+            dist/SHA256SUMS
+            dist/lite-requests-*.png
       - name: Publish verified assets
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |

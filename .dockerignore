@@ -1,0 +1,13 @@
+.git
+.venv
+runtime
+dist
+.test-data
+.pytest_cache
+**/__pycache__
+*.egg-info
+.env
+*.log
+*.key
+*.pem
+.deployment-private

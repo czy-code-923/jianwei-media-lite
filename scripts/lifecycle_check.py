@@ -23,8 +23,14 @@ from build_release import checksums, hashfile
 SOURCE=Path(__file__).resolve().parents[1]
 ASSETS=SOURCE/'dist'
 ROOT=Path('/mnt/jianwei-lite-ci/instance')
-REPORT={'scope':'isolated Linux CI; Docker cgroup quota and 30GiB data filesystem; host OS and Docker layers are outside quota',
-        'target_2c2g_30g_host_verified':False,'provider_end_to_end':False,'checks':{},'samples':[]}
+REPORT={'scope':'isolated Linux CI; all seven service containers share 1CPU/1GiB, no swap; 30GiB data filesystem; host OS, management and Docker layers are outside quota',
+        'target_1c1g_host_verified':False,'target_2c2g_30g_host_verified':False,'provider_end_to_end':False,'checks':{},'samples':[]}
+CG=Path('/sys/fs/cgroup/jianwei-lite-ci.slice')
+PHASE='install'
+
+
+def cgroup_values():
+    return {name:(CG/name).read_text().strip() for name in ('memory.max','memory.current','memory.peak','memory.events','memory.swap.max','cpu.max','cpu.stat','memory.stat') if (CG/name).exists()}
 
 
 def api(path,body=None,cookie='',method=None):
@@ -46,7 +52,7 @@ def api(path,body=None,cookie='',method=None):
 def sample(stop):
     while not stop.wait(2):
         raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
-        REPORT['samples'].append({'at':time.time(),'containers':[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]})
+        REPORT['samples'].append({'at':time.time(),'phase':PHASE,'cgroup':cgroup_values(),'containers':[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]})
 
 
 def variant(version,broken=False):
@@ -89,6 +95,7 @@ USER 10004:10004
 
 
 def main():
+    global PHASE
     if not os.getenv('GITHUB_ACTIONS'):
         raise RuntimeError('This script is restricted to a disposable CI runner')
     run(['truncate','-s','30G','/tmp/jianwei-lite-disk.img'])
@@ -97,7 +104,7 @@ def main():
     run(['mount','-o','loop','/tmp/jianwei-lite-disk.img',str(ROOT.parent)])
     # A real shared hard cap for all own containers; it does not include host OS.
     slice_file=Path('/run/systemd/system/jianwei-lite-ci.slice')
-    slice_file.write_text('[Slice]\nMemoryMax=2G\nCPUQuota=200%\n')
+    slice_file.write_text('[Slice]\nMemoryMax=1G\nMemorySwapMax=0\nCPUQuota=100%\n')
     run(['systemctl','daemon-reload'])
     run(['systemctl','start','jianwei-lite-ci.slice'])
     manager=Manager(ROOT)
@@ -107,16 +114,21 @@ def main():
         # Inject a CI-only cgroup parent into the verified source archive and
         # re-checksum it; shipping compose remains configurable through env.
         os.environ['JW_HEALTH_ATTEMPTS']='12'
+        os.environ['JW_CGROUP_PARENT']='jianwei-lite-ci.slice'
+        monitor.start()
         manager.install(ASSETS,'emby,cloud,pt,dian',systemd=False)
-        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite-ci.slice','JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
+        (manager.runtime/'Caddyfile').write_text('localhost {\n tls internal\n @private path /media/*\n respond @private 404\n reverse_proxy lite:8080\n}\n')
+        (manager.runtime/'Caddyfile').chmod(0o644)
+        values=manager.env()|{'JW_CGROUP_PARENT':'jianwei-lite-ci.slice','COMPOSE_PROFILES':'emby,cloud,pt,dian,tls','JW_ORIGINS':'http://127.0.0.1:13200,http://localhost:13200,http://lite:8080'}
         manager.save_env(values)
         manager.compose('up','-d','--force-recreate')
         manager.health('0.1.0')
-        monitor.start()
         REPORT['checks']['install']=True
+        PHASE='all_services_idle'
         time.sleep(8)
         raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
         REPORT['idle_snapshot']=[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]
+        REPORT['idle_cgroup']=cgroup_values()
         password=(manager.runtime/'data/initial-admin.txt').read_text().strip()
         _,headers=api('lite/login',{'username':'admin','password':password})
         cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_admin='))
@@ -170,6 +182,7 @@ async def main():
   await asyncio.sleep(4);await b.close()
 asyncio.run(main())
 """
+        PHASE='sandbox_browser_and_ui'
         manager.compose('exec','-T','collector','python','-c',chromium)
         REPORT['checks']['sandbox_browser_local_document']=True
         ui=(SOURCE/'scripts/ui_check.py').read_text()
@@ -202,7 +215,6 @@ asyncio.run(main())
         try:urllib.request.urlopen('https://localhost/media/internal/source/invalid',context=context,timeout=5)
         except urllib.error.HTTPError as error:assert error.code==404
         else:raise AssertionError('private source exposed')
-        manager.compose('--profile','tls','stop','tls')
         REPORT['checks']['local_tls_secure_cookie_private_source_boundary']=True
         REPORT['public_acme_verified']=False
         # Database and worker process restart with durable request state.
@@ -220,6 +232,7 @@ else:raise RuntimeError('disk guard failed')
 """
         assert 'DISK_BACKPRESSURE_OK' in manager.compose('exec','-T','lite','python','-c',check,capture_output=True,text=True).stdout
         REPORT['checks']['disk_preflight_30g']=True
+        PHASE='bounded_frame'
         frame="""import subprocess
 from pathlib import Path
 from orchestrator.artwork import _first_frame
@@ -231,8 +244,14 @@ try:
 finally:
  p.unlink(missing_ok=True);out.unlink(missing_ok=True)
 """
-        assert 'BOUNDED_FRAME_FIXTURE_OK' in manager.compose('exec','-T','lite','python','-c',frame,capture_output=True,text=True).stdout
+        try:
+            result=manager.compose('exec','-T','lite','python','-c',frame,capture_output=True,text=True)
+        except subprocess.CalledProcessError as error:
+            print('FRAME_FIXTURE_FAILED',error.stderr[-6000:])
+            raise RuntimeError('bounded frame fixture failed') from None
+        assert 'BOUNDED_FRAME_FIXTURE_OK' in result.stdout
         REPORT['checks']['bounded_local_frame_fixture']=True
+        PHASE='backup_restore_upgrade_rollback'
         manager.backup()
         assert not (manager.runtime/'backups/latest.jwbackup').read_bytes().startswith(b'\x1f\x8b')
         manager.restore(manager.runtime/'backups/latest.jwbackup')
@@ -279,14 +298,17 @@ finally:
         REPORT['offline_asset_bytes']=sum(p.stat().st_size for p in ASSETS.iterdir() if p.is_file())
         group=run(['systemctl','show','jianwei-lite-ci.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
         cg=Path('/sys/fs/cgroup')/group.lstrip('/')
-        REPORT['cgroup']={name:(cg/name).read_text().strip() for name in ('memory.max','memory.peak','memory.events','cpu.max')}
+        REPORT['cgroup']=cgroup_values()
         events=dict(line.split() for line in REPORT['cgroup']['memory.events'].splitlines())
         assert int(events.get('oom_kill',0))==0,events
-        REPORT['checks']['shared_2g_cgroup_no_oom']=True
+        REPORT['checks']['shared_1g_cgroup_no_oom']=True
+        REPORT['lifecycle_passed']=True
         print('LITE_LIFECYCLE_RESULT',json.dumps(REPORT,ensure_ascii=False))
     finally:
         stop.set()
         if monitor.is_alive():monitor.join(10)
+        REPORT['cgroup']=cgroup_values()
+        REPORT['last_phase']=PHASE
         (ASSETS/'verification.json').write_text(json.dumps(REPORT,ensure_ascii=False,indent=2))
         checksums()
         try:
