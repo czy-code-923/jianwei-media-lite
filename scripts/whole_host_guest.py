@@ -30,7 +30,6 @@ def services(manager):
 
 def main():
     if not Path('/etc/jianwei-lite-disposable-vm').exists():raise RuntimeError('Only the marked disposable VM may run this probe')
-    os.environ['JW_HEALTH_ATTEMPTS']='1'
     manager=Manager(ROOT)
     if sys.argv[1]=='prepare':
         manager.install(Path('/srv/assets'),'emby,cloud,pt,dian',systemd=True,resource_memory_mib=1024,resource_cpus=1)
@@ -45,6 +44,7 @@ def main():
         (manager.runtime/'ci-native-token').write_text(token);(manager.runtime/'ci-native-token').chmod(0o600)
         print('VM_PREPARED',fixture['indexed_movies'])
         return
+    os.environ['JW_HEALTH_ATTEMPTS']='1'
     stop=threading.Event();monitor=threading.Thread(target=sample,args=(stop,),daemon=True);monitor.start()
     try:
         REPORT['memory_at_start']=memory()
