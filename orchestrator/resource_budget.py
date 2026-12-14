@@ -78,7 +78,7 @@ def heavy_lane(required_mib, *, reclaim_clean_cache=False):
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise ResourceBusy('另一个浏览器或封面解码任务正在运行，请稍后重试') from None
         # Recheck after acquiring the cross-process lease.
-            state=snapshot(reclaim_clean_cache)
+        state=snapshot(reclaim_clean_cache)
         if state['available_bytes'] is None or state['available_bytes']<required_mib*1024**2:
             raise ResourceBusy('共享内存预算不足，保留任务并等待空闲后重试')
         yield
