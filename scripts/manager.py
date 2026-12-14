@@ -296,15 +296,27 @@ class Manager:
         prepare_budget_dirs()
         if shutil.disk_usage(self.root).free < 5 * 1024**3:
             raise ValueError('安装或升级需要至少5GiB空闲空间')
+        previous = (self.root / 'current').resolve() if (self.root / 'current').exists() else None
+        oldenv = self.env() if self.envfile.exists() else None
+        if previous and not oldenv:
+            raise ValueError('缺少已安装实例的配置，无法确定需保留的组件')
+        saved_profiles = set(filter(None, oldenv.get('COMPOSE_PROFILES', '').split(','))) if oldenv else set()
+        if previous:
+            profiles = sorted(saved_profiles - {'tls'})
+            if not set(profiles) <= {'emby', 'cloud', 'pt', 'dian'}:
+                raise ValueError('已安装实例包含未知组件')
         # Verify first, then load exactly the selected offline images.
-        required = {'lite', 'database'} | set(profiles)
         keys = {'emby': 'emby', 'cloud': 'openlist', 'pt': 'downloader', 'dian': 'collector'}
         required = {'lite', 'database'} | {keys[k] for k in profiles}
         envkeys = {'lite': 'JW_IMAGE', 'database': 'POSTGRES_IMAGE', 'emby': 'EMBY_IMAGE', 'openlist': 'OPENLIST_IMAGE', 'downloader': 'QBIT_IMAGE', 'collector': 'COLLECTOR_IMAGE', 'tls': 'CADDY_IMAGE'}
-        if (assets / manifest['images']['tls']['archive']).exists():
+        if 'tls' in saved_profiles or (assets / manifest['images']['tls']['archive']).exists():
             required.add('tls')
         if (assets / manifest['images']['collector']['archive']).exists():
             required.add('collector')
+        for name in sorted(required):
+            image = manifest['images'][name]
+            if not image.get('external') and not (assets / image['archive']).is_file():
+                raise ValueError('缺少已选组件的同版离线镜像：' + image['archive'])
         loaded = {}
         resolved={}
         previous_resolution=json.loads((self.runtime/'image-resolution.json').read_text()) if (self.runtime/'image-resolution.json').exists() else {}
@@ -313,8 +325,6 @@ class Manager:
             actual,ref=external_image(image) if image.get('external') else load_verified_image(assets/image['archive'])
             loaded[envkeys[name]] = actual
             resolved[name]={'source_id':image['id'],'local_id':actual,'ref':ref}
-        previous = (self.root / 'current').resolve() if (self.root / 'current').exists() else None
-        oldenv = self.env() if self.envfile.exists() else None
         if previous and not upgrade:
             matches=(oldenv or {}).get('JW_IMAGE')==loaded['JW_IMAGE'] or previous_resolution.get('lite',{}).get('source_id')==manifest['images']['lite']['id']
             if previous.name != manifest['version'] or not matches:
@@ -347,8 +357,8 @@ class Manager:
             values=values|self.resource_limits(resource_memory_mib if resource_memory_mib is not None else values.get('JW_RESOURCE_MEMORY_MIB',default_memory),resource_cpus if resource_cpus is not None else values.get('JW_RESOURCE_CPUS',1))
         values=values|{'JW_RESOURCE_SHARED':'1' if values.get('JW_CGROUP_PARENT') else '0'}
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(target)
-        if 'COLLECTOR_IMAGE' not in loaded:
-            values = {k: v for k, v in values.items() if k != 'COLLECTOR_IMAGE'}
+        values = {k: v for k, v in values.items()
+                  if k not in {'COLLECTOR_IMAGE','CADDY_IMAGE'} or k in loaded}
         self.save_env(values | loaded)
         self.publish_browser()
         write(self.runtime/'image-resolution.json',json.dumps(resolved))

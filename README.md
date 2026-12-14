@@ -8,7 +8,7 @@
 
 ## 版本与验收
 
-当前源码版本 `0.1.3`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
+当前源码版本 `0.1.4`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
 
 [交付与验收边界](docs/验收与资源预算.md)区分自动化回归、隔离实测、供应商真实账号和目标硬件验收。没有新授权、真实新域名和客户端时，不能把测试夹具当作网盘转存、付费解锁、首帧或长期播放成功。
 
@@ -95,6 +95,8 @@ sudo sh /opt/jianwei-lite/current/uninstall.sh --root /opt/jianwei-lite
 ```
 
 升级先核验源码及镜像，再备份、切换版本并检查健康接口的**实际版本号**；失败恢复旧源码、镜像配置和数据库。正常保留上一版本以便手动回滚。卸载只停止本项目，保留 runtime 数据；重新启动当前 Compose 即可恢复。自启动由 Docker restart policy 和本项目 systemd 服务共同管理。
+
+升级沿用实例中已经开启的组件和浏览器开关。先备齐这些组件的新版本离线镜像；任一缺失都会在停止现有服务之前报错。组件开关通过网页的浏览器控制或本机 `components` 命令单独修改。
 
 恢复前会核对已认证备份的版本与目标源码；不匹配时在停止服务之前拒绝操作。只保留一份备份意味着后续手工备份或下一次升级会替换早期快照；若上一版已没有匹配快照，手动回滚会明确拒绝，不能把新数据库强行交给旧代码。
 

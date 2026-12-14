@@ -360,7 +360,10 @@ else:raise RuntimeError('disk guard failed')
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['encrypted_backup_restore']=True
         good=variant(NEXT_VERSION)
-        manager.install(good,'emby,cloud,pt,dian',upgrade=True,systemd=False)
+        # Exercise the normal CLI default too: upgrade retains the installed
+        # services, including TLS and the collector selected through the UI.
+        manager.install(good,upgrade=True,systemd=False)
+        assert set(manager.env()['COMPOSE_PROFILES'].split(','))=={'emby','cloud','pt','dian','tls'}
         assert api('lite/me',cookie=member)[0]['version']==NEXT_VERSION
         REPORT['checks']['successful_upgrade']=True
         run([sys.executable,str(SOURCE/'scripts/manager.py'),'rollback','--root',str(ROOT)])

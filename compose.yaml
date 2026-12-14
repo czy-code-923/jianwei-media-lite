@@ -4,6 +4,7 @@ x-logging: &logging
   options: {max-size: 3m, max-file: '2'}
 x-safe: &safe
   restart: unless-stopped
+  pull_policy: never
   cgroup_parent: ${JW_CGROUP_PARENT:-}
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
@@ -90,7 +91,7 @@ services:
   collector:
     <<: *safe
     profiles: [dian]
-    image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.3}
+    image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.4}
     user: '10004:10004'
     networks: [dian]
     mem_limit: 512m
