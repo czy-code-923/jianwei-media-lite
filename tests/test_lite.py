@@ -133,21 +133,40 @@ def test_member_login_rate_limit(household):
 
 
 def test_standalone_playback_auth_and_version_membership(household, monkeypatch):
-    from orchestrator import lite_emby, gateway
+    from orchestrator import lite_emby
     row = {'id': uuid.uuid4(), 'kind': 'emby', 'config': {'url': 'http://emby:8096'}}
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','native',true,'{}')", (row['id'],))
     monkeypatch.setattr(lite_emby, 'connection', lambda: row)
     real_client = httpx.AsyncClient
+    revoked = False
     def upstream(req):
-        if req.headers.get('x-emby-token') != 'good':
+        nonlocal revoked
+        if req.url.path == '/Users/AuthenticateByName':
+            return httpx.Response(200, json={'AccessToken': 'good', 'User': {'Id': 'u1'}})
+        if revoked or req.headers.get('x-emby-token') != 'good':
             return httpx.Response(401)
-        if req.url.path.endswith('/Me'):
+        if req.url.path == '/Users/u1':
             return httpx.Response(200, json={'Id': 'u1', 'Policy': {}})
+        if req.url.path == '/Sessions/Logout':
+            revoked = True
+            return httpx.Response(204)
+        assert req.url.path == '/Users/u1/Items/item'
         return httpx.Response(200, json={'Id': 'item', 'MediaSources': [{'Id': 'version1'}]})
     monkeypatch.setattr(lite_emby.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(upstream)))
     assert household.get('/emby/Videos/item/stream').status_code == 401
     assert household.get('/emby/Videos/item/stream?api_key=bad').status_code == 401
+    assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).status_code == 401
+    login = household.post('/emby/Users/AuthenticateByName', json={'Username': 'user', 'Pw': 'fixture'})
+    assert login.status_code == 200 and login.headers['Cache-Control'] == 'no-store'
+    assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
+    assert household.get('/emby/Users/Me?api_key=bad', headers={'X-Emby-Token': 'good'}).status_code == 401
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=other').status_code == 403
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=version1').status_code == 409
+    assert household.post('/emby/Sessions/Logout', headers={'X-Emby-Token': 'good'}).status_code == 204
+    assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).status_code == 401
+    with db.tx() as c:
+        assert not c.execute('SELECT 1 FROM emby_playback_sessions WHERE connector_id=%s', (row['id'],)).fetchone()
 
 
 def test_released_source_preserves_unavailable_authorization_error():
@@ -164,10 +183,12 @@ def test_local_media_requires_explicit_opt_in_and_shares_bounded_relay(household
     monkeypatch.setattr(lite_emby,'connection',lambda:{'id':cid,'config':{'url':'http://emby:8096'}})
     real=httpx.AsyncClient
     def native(req):
-        if req.url.path=='/Users/Me':return httpx.Response(200,json={'Id':'viewer'})
+        if req.url.path=='/Users/AuthenticateByName':return httpx.Response(200,json={'AccessToken':'valid','User':{'Id':'viewer'}})
+        if req.url.path=='/Users/viewer':return httpx.Response(200,json={'Id':'viewer'})
         if req.url.path.endswith('/Items/item'):return httpx.Response(200,json={'MediaSources':[{'Id':'version1'}]})
         return httpx.Response(200,content=b'test',headers={'Content-Type':'video/mp4','Content-Length':'4'})
     monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real(transport=httpx.MockTransport(native)))
+    assert household.post('/emby/Users/AuthenticateByName',json={'Username':'viewer','Pw':'fixture'}).status_code==200
     path='/emby/Videos/item/stream?api_key=valid&MediaSourceId=version1'
     assert household.get(path).status_code==409
     db.save_setting('stream_proxy',{'local_enabled':True,'max_transfers':1,'limit_kib':1024})

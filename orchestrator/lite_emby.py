@@ -2,6 +2,7 @@
 import re
 import hashlib
 import asyncio
+import json
 import time
 import uuid
 from urllib.parse import urlencode
@@ -18,6 +19,27 @@ def connection():
     if len(rows) != 1:
         raise HTTPException(409, '请配置并启用一个 Emby 连接')
     return rows[0]
+
+
+def playback_session(connector_id, token):
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with db.tx() as c:
+        return c.execute('SELECT user_id FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s AND expires_at>now()',
+                         (connector_id, token_hash)).fetchone()
+
+
+def remember_session(connector_id, body):
+    result = json.loads(body)
+    user_id = result.get('User', {}).get('Id', '')
+    token = result.get('AccessToken', '')
+    if not isinstance(user_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', user_id) or not isinstance(token, str) or not token:
+        raise HTTPException(502, 'Emby 登录响应缺少账户身份')
+    with db.tx() as c:
+        c.execute('DELETE FROM emby_playback_sessions WHERE expires_at<=now()')
+        c.execute("""INSERT INTO emby_playback_sessions(connector_id,token_hash,user_id,expires_at)
+                     VALUES(%s,%s,%s,now()+interval '90 days')
+                     ON CONFLICT(connector_id,token_hash) DO UPDATE SET user_id=excluded.user_id,expires_at=excluded.expires_at""",
+                  (connector_id, hashlib.sha256(token.encode()).hexdigest(), user_id))
 
 
 def apply_policy(values):
@@ -123,27 +145,46 @@ def install(app, admin):
             raise HTTPException(400, '无效 Emby 路径')
         row = connection()
         base = row['config']['url'].rstrip('/')
-        token = request.headers.get('x-emby-token') or request.query_params.get('api_key') or request.query_params.get('X-Emby-Token')
+        path_lower = path.lower()
+        read_only = request.method in ('GET', 'HEAD')
+        login = path_lower == 'users/authenticatebyname' and request.method == 'POST'
+        if path_lower == 'users/public' and read_only:
+            return Response(b'[]', media_type='application/json', headers={'Cache-Control': 'no-store'})
+        public = login or (path_lower == 'system/info/public' and read_only)
         authorization = request.headers.get('x-emby-authorization') or request.headers.get('authorization', '')
-        if not token:
-            match = re.search(r'Token="([^"\r\n]+)"', authorization, re.I)
-            token = match[1] if match else ''
-        public = path.lower() in ('users/authenticatebyname', 'system/info/public')
-        headers = {k: v for k, v in request.headers.items() if k.lower() in ('content-type', 'accept', 'user-agent', 'x-emby-authorization', 'authorization', 'x-emby-client', 'x-emby-device-id', 'x-emby-device-name', 'x-emby-client-version')}
-        headers['X-Emby-Token'] = token or ''
+        embedded = re.search(r'\bToken="([^"\r\n]+)"', authorization, re.I)
+        tokens = {request.headers.get('x-emby-token'), embedded[1] if embedded else None}
+        tokens.update(v for k, v in request.query_params.multi_items() if k.lower() in ('api_key', 'x-emby-token'))
+        tokens.discard(None)
+        tokens.discard('')
+        if len(tokens) > 1:
+            raise HTTPException(401, 'Emby 授权不一致')
+        token = next(iter(tokens), '')
+        headers = {k: v for k, v in request.headers.items() if k in ('content-type', 'accept', 'user-agent', 'x-emby-client', 'x-emby-device-id', 'x-emby-device-name', 'x-emby-client-version')}
+        if authorization:
+            headers['X-Emby-Authorization'] = authorization
+        if token:
+            headers['X-Emby-Token'] = token
         params = [(k, v) for k, v in request.query_params.multi_items() if k.lower() not in ('api_key', 'x-emby-token')]
+        from starlette.concurrency import run_in_threadpool
         async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False) as client:
             user = None
             if not public:
                 if not token:
                     raise HTTPException(401, '需要 Emby 用户授权')
-                verified = await client.get(base + '/Users/Me', headers=headers)
+                session = await run_in_threadpool(playback_session, row['id'], token)
+                if not session:
+                    raise HTTPException(401, '请通过当前播放入口重新登录 Emby')
+                # The user ID comes from a successful Emby login, never from client-supplied data.
+                verified = await client.get(base + '/Users/' + session['user_id'], headers={'X-Emby-Token': token})
                 if verified.status_code != 200:
                     raise HTTPException(401, 'Emby 用户授权无效')
                 user = verified.json()
-                if not user.get('Id') or user.get('Policy', {}).get('IsDisabled'):
+                if user.get('Id') != session['user_id'] or user.get('Policy', {}).get('IsDisabled'):
                     raise HTTPException(403, 'Emby 账号已停用')
-            elif request.method == 'POST':
+                if path_lower == 'users/me' and read_only:
+                    return Response(verified.content, media_type='application/json', headers={'Cache-Control': 'no-store'})
+            elif login:
                 from .standalone import rate
                 rate('emby-login:' + request.client.host)
             viewer = ('emby:' + user['Id'] + ':' + hashlib.sha256((token + request.headers.get('x-emby-device-id', request.query_params.get('DeviceId', ''))).encode()).hexdigest()[:24]) if user else ''
@@ -165,7 +206,6 @@ def install(app, admin):
                     raise HTTPException(409, '该资源尚无 Lite 映射，请完成入库后播放')
                 if mapped['connector_id'] is None:
                     return await local_response(row,base,path,params,headers,request,viewer)
-                from starlette.concurrency import run_in_threadpool
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
                     viewer=viewer, enforce=True, media_source_id=source_id, delivery=True, method=request.method)
                 if result['mode'] == 'proxy':
@@ -184,8 +224,14 @@ def install(app, admin):
                     body.extend(chunk)
                     if len(body) > 16 * 1024 * 1024:
                         raise HTTPException(413, 'Emby 响应超过16MiB限制')
-                if path.lower().endswith('/playbackinfo') and upstream.status_code == 200:
-                    import json
+                if login and upstream.status_code == 200:
+                    await run_in_threadpool(remember_session, row['id'], body)
+                    return Response(bytes(body), media_type='application/json', headers={'Cache-Control': 'no-store'})
+                if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
+                    with db.tx() as c:
+                        c.execute('DELETE FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s',
+                                  (row['id'], hashlib.sha256(token.encode()).hexdigest()))
+                if path_lower.endswith('/playbackinfo') and upstream.status_code == 200:
                     data = json.loads(body)
                     for source in data.get('MediaSources', []):
                         source.pop('TranscodingUrl', None)
@@ -195,7 +241,6 @@ def install(app, admin):
                         source['DirectStreamUrl'] = '/emby/Videos/' + path.split('/')[1] + '/stream?' + urlencode({'MediaSourceId': source.get('Id', ''), 'api_key': token})
                     return Response(json.dumps(data).encode(), media_type='application/json')
                 if path.lower().startswith('sessions/playing') and upstream.status_code < 300 and user:
-                    import json
                     event = json.loads(await request.body())
                     item_id = str(event.get('ItemId', ''))
                     with db.tx() as c:

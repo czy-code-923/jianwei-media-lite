@@ -26,7 +26,7 @@ with sync_playwright() as p:
             assert page.get_by_role('button',name='菜单',exact=True).get_attribute('aria-expanded')=='false'
         if width==360:
             assert page.locator('tbody .cell-label').first.is_visible()
-            assert page.get_by_role('button',name='确认执行',exact=True).first.evaluate(
+            assert page.get_by_role('button',name='选择来源并执行',exact=True).first.evaluate(
                 "(el) => el.scrollWidth <= el.clientWidth")
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
     page.get_by_role('button',name='提交求片',exact=True).click()

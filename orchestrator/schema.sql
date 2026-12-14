@@ -222,3 +222,8 @@ ALTER TABLE feeds ADD COLUMN IF NOT EXISTS owner_instance text;
 ALTER TABLE feeds ALTER COLUMN owner_instance SET DEFAULT nullif(current_setting('jianwei.owner',true),'');
 DROP TRIGGER IF EXISTS jw_owner ON feeds;
 CREATE TRIGGER jw_owner BEFORE INSERT OR UPDATE OF lease_until ON feeds FOR EACH ROW EXECUTE FUNCTION jw_lease_owner();
+
+CREATE TABLE IF NOT EXISTS emby_playback_sessions(
+ connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,
+ token_hash text NOT NULL, user_id text NOT NULL, expires_at timestamptz NOT NULL,
+ PRIMARY KEY(connector_id,token_hash));
