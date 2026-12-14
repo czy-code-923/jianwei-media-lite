@@ -8,6 +8,7 @@ export default defineConfig({
     cssCodeSplit: false,
     rollupOptions: {
       input: 'src/main.tsx',
+      preserveEntrySignatures: 'strict',
       output: { entryFileNames: 'ui.js', assetFileNames: 'ui.[ext]' },
     },
   },

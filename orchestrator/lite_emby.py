@@ -30,10 +30,13 @@ def playback_session(connector_id, token):
 
 def remember_session(connector_id, body):
     result = json.loads(body)
-    user_id = result.get('User', {}).get('Id', '')
+    user=result.get('User') or {}
+    user_id = user.get('Id', '')
     token = result.get('AccessToken', '')
     if not isinstance(user_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', user_id) or not isinstance(token, str) or not token:
         raise HTTPException(502, 'Emby 登录响应缺少账户身份')
+    if user.get('HasConfiguredPassword',user.get('HasPassword')) is False:
+        raise HTTPException(403,'公网播放账号必须先设置密码')
     info=result.get('SessionInfo') or {}
     device_key=hashlib.sha256(str(info.get('DeviceId') or token).encode()).hexdigest()
     name=str(info.get('DeviceName') or info.get('Client') or 'Emby 客户端')[:100]
@@ -166,7 +169,8 @@ def install(app, admin):
             uid=user['Id']
         if not user:raise HTTPException(404,'Emby用户不存在')
         if user.get('Policy',{}).get('IsAdministrator'):raise HTTPException(403,'原生管理员请在Emby管理界面维护')
-        if user['Name']!=body.name:emby.api('POST','/Users/'+uid,json={'Id':uid,'Name':body.name})
+        if user['Name']!=body.name:
+            emby.api('POST','/Users/'+uid,json=user|{'Name':body.name})
         policy=user.get('Policy',{})|{'IsDisabled':True}
         # Password reset has an intermediate empty-password state. Keep the
         # account disabled until both steps succeed; failure leaves it disabled.

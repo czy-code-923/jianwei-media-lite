@@ -406,7 +406,14 @@ if(a==='connector'||a==='metadata-connector'){
       return api('connectors/'+(x.id||uuid()),'PUT',{kind,name:f.get('name'),enabled:f.has('enabled'),config:cfg,credentials:Object.keys(credentials).length?credentials:undefined});
     });
 }
-if(a==='test'){const d=await api('connectors/'+id+'/test','POST',{});return modal('实时测试结果',detail(d))}
+if(a==='test'){
+  const d=await api('connectors/'+id+'/test','POST',{});
+  const caps={search:'检索资源',torrent:'获取种子',instant_transfer:'云端转存',list:'浏览目录',upload:'上传文件',copy:'复制文件',download_link:'获取播放地址',index:'读取媒体库',targeted_refresh:'刷新指定项目'};
+  const rows=[['连接状态',d.ok?'连接正常':'需检查']];
+  if(d.entries!==undefined)rows.push(['检测到的条目',d.entries]);
+  for(const [key,value] of Object.entries(d.capabilities||{}))if(caps[key])rows.push([caps[key],value?'支持':'未启用或不支持']);
+  return modal('实时测试结果',list(rows)+(d.message?'<p class="muted">'+esc(d.message)+'</p>':''));
+}
 if(a==='toggle-connector'){const x=windowConnectors.find(x=>x.id===id);return api('connectors/'+id,'PUT',{kind:x.kind,name:x.name,enabled:!x.enabled,config:x.config})}
 if(a==='metadata-public')return api('metadata/providers/enable-public','POST',{});
 if(a==='metadata-order'){
