@@ -206,12 +206,18 @@ def step(job):
         if ctx.get('dian_feed_id'):
             with db.tx() as c:
                 failed=c.execute("SELECT error FROM feed_entries WHERE feed_id=%s AND state='review' LIMIT 1",(uuid.UUID(ctx['dian_feed_id']),)).fetchone()
+                scan_status=c.execute("SELECT config->>'intake_scan_failure' AS failure,last_error FROM feeds WHERE id=%s",(uuid.UUID(ctx['dian_feed_id']),)).fetchone()
                 missing=c.execute("SELECT 1 FROM feeds f WHERE f.id=%s AND f.config->>'intake_scan_complete'='true' AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id) LIMIT 1",(uuid.UUID(ctx['dian_feed_id']),)).fetchone()
             if failed:raise UpstreamError('癫影分享转存需要处理，请到网盘分享记录查看错误；未重复解锁',permanent=True)
+            failure=(scan_status or {}).get('failure')
+            if failure=='review':raise UpstreamError('癫影分享读取需要核对：'+scan_status['last_error'],permanent=True)
             if missing:
                 # A fully read collection can truthfully lack this episode.
                 # Exclude only this candidate for this job and try other already
                 # authorized sources. Do not retry an uncertain transfer here.
+                if ctx.get('selected_candidate'):
+                    message='所选分享已取消或过期' if failure=='unavailable' else '确认所选合集中没有目标集数'
+                    raise UpstreamError(message+'，请重新选择来源',permanent=True)
                 ctx.setdefault('rejected_candidates',[]).append(__import__('orchestrator.sources',fromlist=['fingerprint']).fingerprint(ctx['candidate']))
                 ctx['rejected_candidates']=ctx['rejected_candidates'][-100:]
                 ctx['source_retry_at']=int(time.time())+21600

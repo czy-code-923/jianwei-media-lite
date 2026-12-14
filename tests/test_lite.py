@@ -239,6 +239,21 @@ def test_dianying_preserves_separate_share_password():
         share_url('https://115.com/s/example 提取码：A123 提取码：B222')
 
 
+def test_confirmed_dead_share_ends_scan_without_transfers(household,monkeypatch):
+    from orchestrator import feeds
+    fid,jid=uuid.uuid4(),uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO feeds(id,name,kind,provider,config,enabled,manual_requested) VALUES(%s,'dead-share','share','115',%s,false,true)",(fid,Jsonb({'intake_job_id':str(jid)})))
+    def rejected(feed):raise feeds.ShareUnavailable()
+    monkeypatch.setattr(feeds,'scan',rejected)
+    assert feeds.one(manual_only=True)
+    with db.tx() as c:
+        row=c.execute('SELECT config,manual_requested,lease_until FROM feeds WHERE id=%s',(fid,)).fetchone()
+        assert row['config']['intake_scan_failure']=='unavailable'
+        assert row['config']['intake_scan_complete'] and not row['manual_requested'] and row['lease_until'] is None
+        assert not c.execute('SELECT 1 FROM feed_entries WHERE feed_id=%s',(fid,)).fetchone()
+
+
 def test_device_budget_counts_distinct_devices_and_releases_on_stop(household):
     from fastapi import HTTPException
     from orchestrator.lite_emby import active_device

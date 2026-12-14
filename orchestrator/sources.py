@@ -45,6 +45,7 @@ def acquired_collections(identity):
           WHERE j.identity->>'source'=%s AND j.identity->>'media_id'=%s
           AND j.identity->>'media_type'=%s AND j.identity->>'season'=%s
           AND f.config->>'deleted' IS DISTINCT FROM 'true'
+          AND NOT (f.config ? 'intake_scan_failure') AND f.config->>'intake_superseded' IS DISTINCT FROM 'true'
           AND j.context->'candidate'->>'kind'='cloud_share'
           ORDER BY j.updated_at DESC LIMIT 100""",(identity.get('source'),str(identity.get('media_id')),identity.get('media_type'),str(identity.get('season',0)))).fetchall()
     return [r['candidate']|{'dian_unlocked':True} for r in rows if media.candidate_scope(r['candidate']).get('pack')]

@@ -83,6 +83,11 @@ def driver_addition(row):
     if not mounted:raise UpstreamError('找不到对应网盘的加密授权快照',permanent=True)
     return json.loads(mounted.get('addition') or '{}')
 
+class ShareUnavailable(UpstreamError):
+    def __init__(self,status=0):
+        super().__init__('115 确认分享已取消或过期',status,600,True)
+
+
 class Share115:
     def __init__(self,row,priority=False):
         self.row=row
@@ -114,6 +119,10 @@ class Share115:
             except ValueError as e:raise UpstreamError('115 返回验证页面，请在账号页处理授权',permanent=True) from e
             if data.get('state') is not True:
                 code=int(data.get('errno') or data.get('errNo') or data.get('code') or 0)
+                if path=='/webapi/share/snap':
+                    message=' '.join(str(data.get(key) or '') for key in ('message','error','msg'))
+                    if any(label in message for label in ('分享已取消','分享已失效','分享已过期','分享不存在','取消了分享','已取消分享')):
+                        raise ShareUnavailable(code)
                 if code==990001:
                     from .adapters import CloudAuthorizationExpired
                     raise CloudAuthorizationExpired()
@@ -485,8 +494,8 @@ def one(manual_only=False):
         with db.tx() as c:
             updated=c.execute('SELECT config FROM feeds WHERE id=%s',(feed['id'],)).fetchone()
             more=bool(updated['config'].get('scan_queue')) and feed['manual_requested']
-            if feed['config'].get('automatic_intake') and not updated['config'].get('scan_queue'):
-                c.execute("UPDATE feeds SET config=config||'{\"intake_scan_complete\":true}'::jsonb WHERE id=%s",(feed['id'],))
+            if feed['config'].get('intake_job_id') and not updated['config'].get('scan_queue'):
+                c.execute("UPDATE feeds SET config=(config-'intake_scan_failure')||'{\"intake_scan_complete\":true}'::jsonb WHERE id=%s",(feed['id'],))
             c.execute("UPDATE feeds SET next_run=now()+%s*interval '1 second',manual_requested=%s,lease_until=NULL,failures=0,last_error='',last_success=now() WHERE id=%s",(delay,more,feed['id']))
     except Deferred as e:
         with db.tx() as c:c.execute("UPDATE feeds SET lease_until=NULL,manual_requested=%s,next_run=now()+%s*interval '1 second',last_error=%s WHERE id=%s",(feed['manual_requested'],max(10,e.retry_after),e.safe_message,feed['id']))
@@ -494,7 +503,11 @@ def one(manual_only=False):
         delay=max(300,getattr(e,'retry_after',0),min(21600,60*2**min(feed['failures']+1,8)))
         with db.tx() as c:
             keep=bool(feed['manual_requested']) and not getattr(e,'permanent',False) and feed['failures']<9
-            c.execute("UPDATE feeds SET next_run=now()+%s*interval '1 second',manual_requested=%s,lease_until=NULL,failures=failures+1,last_error=%s WHERE id=%s",(delay,keep,redacted_error(e),feed['id']))
+            state={}
+            if feed['config'].get('intake_job_id') and (getattr(e,'permanent',False) or feed['failures']>=9):
+                existing=c.execute('SELECT 1 FROM feed_entries WHERE feed_id=%s LIMIT 1',(feed['id'],)).fetchone()
+                state={'intake_scan_complete':True,'intake_scan_failure':'unavailable' if isinstance(e,ShareUnavailable) and not existing else 'review'}
+            c.execute("UPDATE feeds SET next_run=now()+%s*interval '1 second',manual_requested=%s,lease_until=NULL,failures=failures+1,last_error=%s,config=config||%s WHERE id=%s",(delay,keep,redacted_error(e),Jsonb(state),feed['id']))
             db.audit('feed_error',redacted_error(e),feed['id'],conn=c)
     return True
 
