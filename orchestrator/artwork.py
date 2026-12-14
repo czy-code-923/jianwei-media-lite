@@ -1,5 +1,5 @@
 """Role-specific SSD artwork with bounded downloads and optional frame fallback."""
-import base64,io,json,re,shutil,subprocess,sys,tempfile,time,uuid
+import base64,io,json,os,re,shutil,subprocess,sys,tempfile,time,uuid
 from pathlib import Path
 import httpx
 from PIL import Image,ImageDraw,ImageFont,ImageOps,ImageStat
@@ -141,7 +141,9 @@ def _decode_frame(entry,target):
                 with account_slot(row),httpx.Client(timeout=20,trust_env=False,follow_redirects=False) as client:
                     complete=_mp4_tail(client,url,path,int(entry.get('size') or 0))
                 if complete:result=subprocess.run(args,capture_output=True,timeout=30)
-            if result.returncode or not result.stdout or len(result.stdout)>8*1024**2:return False
+            if result.returncode or not result.stdout or len(result.stdout)>8*1024**2:
+                if os.getenv('JW_FRAME_DIAGNOSTICS')=='1':raise RuntimeError('frame decoder '+str(result.returncode)+': '+result.stderr.decode(errors='replace')[-3000:])
+                return False
             raw=jpeg(result.stdout)
             with Image.open(io.BytesIO(raw)) as image:
                 black=max(ImageStat.Stat(image).mean)<8
@@ -153,7 +155,9 @@ def _decode_frame(entry,target):
                 with Image.open(io.BytesIO(raw)) as image:
                     if max(ImageStat.Stat(image).mean)<8:return False
             atomic_write(target,raw);return True
-    except Exception:return False
+    except Exception:
+        if os.getenv('JW_FRAME_DIAGNOSTICS')=='1':raise
+        return False
 
 def prepare(meta,identity,entry=None):
     from .media import atomic_write,asset_key

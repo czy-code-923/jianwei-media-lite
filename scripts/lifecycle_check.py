@@ -247,7 +247,7 @@ finally:
  p.unlink(missing_ok=True);out.unlink(missing_ok=True)
 """
         try:
-            result=manager.compose('exec','-T','lite','python','-c',frame,capture_output=True,text=True)
+            result=manager.compose('exec','-T','-e','JW_FRAME_DIAGNOSTICS=1','lite','python','-c',frame,capture_output=True,text=True)
         except subprocess.CalledProcessError as error:
             print('FRAME_FIXTURE_FAILED',error.stderr[-6000:])
             raise RuntimeError('bounded frame fixture failed') from None
