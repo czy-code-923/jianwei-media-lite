@@ -5,6 +5,7 @@ from . import media,libraries
 from .security import safe_name
 
 DIGITS={c:i for i,c in enumerate('零一二三四五六七八九')}
+PROVIDER_TAG=re.compile(r'[\[{](tmdb|tvdb)(?:id)?[=:-](\d+)[\]}]',re.I)
 def number(text):
     text=unicodedata.normalize('NFKC',text)
     if text.isdigit():return int(text)
@@ -26,7 +27,7 @@ def clean_title(value):
         return next((x for x in candidates if re.search(r'[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]',x)),candidates[0])
     value=unicodedata.normalize('NFKC',value)
     value=re.split(r'(?i)시즌\s*\d+|제?\s*\d+\s*[화회기]|第[零一二三四五六七八九十百千\d]+(?:話|话|期)',value)[0]
-    value=re.sub(r'[\[{](?:tmdb|tvdb)(?:id)?[=:-]\d+[\]}]','',value,flags=re.I)
+    value=PROVIDER_TAG.sub('',value)
     value=re.split(r'(?i)S\d{1,3}[ ._-]*E\d|第[零一二三四五六七八九十百\d]+季|(?:第\s*)?[零一二三四五六七八九十百千\d]+\s*[集话話](?=$|[ ._\-\[【(（])',value)[0]
     value=re.split(r'(?i)(?:\b|[ ._-])(?:\d{3,4}p|[48]K|WEB[- .]?DL|WEBRIP|BluRay|HEVC|AVC|H[ .]?26[45]|X26[45]|AAC|DDP|HDR|DOVI)(?:\b|[ ._-])',value)[0]
     value=re.sub(r'[\[【][^\]】]*[\]】]','',value)
@@ -36,7 +37,7 @@ def clean_title(value):
 def parse(path):
     path=unicodedata.normalize('NFKC',path)
     parts=list(PurePosixPath(path.replace('\\','/')).parts);filename=parts[-1];stem=PurePosixPath(filename).stem
-    if re.search(r'\d{8,}|\d{4}-\d{2}-\d{2}',stem):return {'manual_reason':'文件名包含采集时间戳或随机编号，需手动指定资料'}
+    if re.search(r'\d{8,}|\d{4}-\d{2}-\d{2}',PROVIDER_TAG.sub('',stem)):return {'manual_reason':'文件名包含采集时间戳或随机编号，需手动指定资料'}
     season_values=[];season_ranges=[]
     for component in parts:
         season_range=re.search(r'(?i)(?<![A-Za-z0-9])S(\d{1,3})\s*[-~至到]\s*S(\d{1,3})(?![A-Za-z0-9])',component)
@@ -91,7 +92,7 @@ def parse(path):
             match=re.fullmatch(r'(?i)(\d{1,4})(?:[ ._-]*(?:4K|8K|\d{3,4}p|HEVC|H264|H265))*',stem)
             if match:episode=int(match[1])
     if episode and not 1<=episode<=10000:return {'manual_reason':'集数超出支持范围'}
-    tagged=re.findall(r'(?i)[\[{](tmdb|tvdb)(?:id)?[=:-](\d+)[\]}]',path)
+    tagged=PROVIDER_TAG.findall(path)
     if len(set((s.lower(),int(i)) for s,i in tagged))>1:return {'manual_reason':'路径包含多个不同资料编号，需手动指定'}
     category_map={n:k for k,n,_ in libraries.CATALOG}|{'国产电影':'chinese_movies'}
     category=next((category_map[x] for x in reversed(parts[:-1]) if x in category_map),'')

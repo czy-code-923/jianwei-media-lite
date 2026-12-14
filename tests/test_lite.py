@@ -93,6 +93,13 @@ def test_recognized_local_resource_enters_import_without_a_downloader(household,
     assert job['policy']['mode']=='local' and job['state']=='verifying' and not job['context']['manual_attached']
 
 
+def test_long_tagged_metadata_id_is_not_mistaken_for_a_capture_timestamp():
+    from orchestrator.naming import parse
+    parsed=parse('/downloads/Example Movie (2024) [tmdbid=2065483629].mp4')
+    assert parsed.get('media_id')==2065483629 and not parsed.get('manual_reason')
+    assert parse('/downloads/Example Movie 2065483629.mp4').get('manual_reason')
+
+
 def test_member_cannot_read_or_mutate_admin_resources(household):
     client, _ = member_client(household, 'alice')
     for path in ('connectors', 'resources', 'settings', 'audit', 'lite/users', 'lite/storage', 'system/status'):
