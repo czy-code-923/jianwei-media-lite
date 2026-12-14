@@ -51,10 +51,13 @@ def main():
         REPORT['cpu_count']=os.cpu_count()
         REPORT['checks']['no_swap']=memory()['SwapTotal']==0
         REPORT['checks']['native_service_health']=False
-        for _ in range(120):
+        deadline=time.monotonic()+120
+        while time.monotonic()<deadline:
+            if any(line.startswith('oom_kill ') and int(line.split()[1])>0 for line in Path('/proc/vmstat').read_text().splitlines()):
+                raise RuntimeError('whole guest OOM during cold startup; this memory tier cannot pass')
             try:
                 manager.health('0.1.0')
-                assert http('http://127.0.0.1:13296/emby/System/Info/Public')['Version']=='4.10.3.0'
+                with urllib.request.urlopen('http://127.0.0.1:13296/emby/System/Info/Public',timeout=3) as response:assert json.load(response)['Version']=='4.10.3.0'
                 break
             except Exception:time.sleep(2)
         else:raise RuntimeError('native services not healthy after cold boot')

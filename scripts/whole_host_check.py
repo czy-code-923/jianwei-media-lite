@@ -50,11 +50,12 @@ def main():
         console=(work/'console.log').open('ab')
         def boot(mib):
             proc=subprocess.Popen(['qemu-system-x86_64','-enable-kvm','-cpu','host','-smp','1','-m',str(mib),'-drive','file='+str(disk)+',if=virtio,format=qcow2','-drive','file='+str(seed)+',media=cdrom,readonly=on','-nic','user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:'+str(port)+'-:22','-nographic','-no-reboot'],stdout=console,stderr=console)
-            for _ in range(120):
+            deadline=time.monotonic()+180
+            while time.monotonic()<deadline:
                 if proc.poll() is not None:raise RuntimeError('Disposable VM failed to boot')
                 if subprocess.run(ssh+['true'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0:return proc
                 time.sleep(2)
-            proc.terminate();raise RuntimeError('Disposable VM SSH not ready')
+            proc.terminate();proc.wait(timeout=15);raise RuntimeError('Disposable VM SSH not ready')
         def shutdown(proc):
             subprocess.run(ssh+['sudo poweroff'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20)
             try:proc.wait(timeout=45)
@@ -78,14 +79,14 @@ def main():
             peer_script=work/'peer.py';peer_script.write_text(PEER.replace("('0.0.0.0',6881)","('127.0.0.1',6881)"))
             peer=subprocess.Popen([sys.executable,str(peer_script),hashlib.sha1(bencode(info)).hexdigest()],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             for mib in (1024,1536,2048):
-                vm=boot(mib)
                 try:
+                    vm=boot(mib)
                     run(ssh+['sudo python3 /srv/source/scripts/whole_host_guest.py probe'],timeout=480)
                     path=work/('guest-'+str(mib)+'.json')
                     run(scp+['liteci@127.0.0.1:/tmp/whole-host.json',path],timeout=30)
                     result['runs'][str(mib)]=json.loads(path.read_text())
-                except (subprocess.SubprocessError,OSError):result['runs'][str(mib)]={'passed':False,'error':'guest probe could not complete; no success inferred'}
-                shutdown(vm);vm=None
+                except (subprocess.SubprocessError,OSError,RuntimeError):result['runs'][str(mib)]={'passed':False,'error':'guest probe could not complete; no success inferred'}
+                if vm is not None:shutdown(vm);vm=None
                 (assets/'whole-host-verification.json').write_text(json.dumps(result,indent=2))
             checksums(assets)
             print('WHOLE_VM_RESULTS',json.dumps({k:{'passed':v.get('passed'),'checks':v.get('checks'),'idle_memory':v.get('idle_memory'),'oom_kill_since_boot':v.get('oom_kill_since_boot')} for k,v in result['runs'].items()}))
