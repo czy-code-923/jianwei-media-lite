@@ -223,7 +223,11 @@ class Manager:
               '\n'.join([r'WebUI\Username=admin',r'WebUI\Port=13201',
               r'WebUI\HostHeaderValidation=true',r'WebUI\ServerDomains="localhost;127.0.0.1;downloader"',
               r'WebUI\CSRFProtection=true',r'WebUI\LocalHostAuth=true',
-              r'WebUI\UseUPnP=false',r'Downloads\SavePath=/data/downloads'])+'\n')
+              r'WebUI\UseUPnP=false',r'Downloads\SavePath=/data/downloads'])+'\n'+
+              '[BitTorrent]\n'+'\n'.join([r'Session\AsyncIOThreadsCount=2',r'Session\HashingThreadsCount=1',
+              r'Session\FilePoolSize=32',r'Session\CheckingMemUsageSize=16',r'Session\QueueingSystemEnabled=true',
+              r'Session\MaxActiveDownloads=1',r'Session\MaxActiveUploads=2',r'Session\MaxActiveTorrents=3',
+              r'Session\MaxConnections=80',r'Session\MaxConnectionsPerTorrent=40',r'Session\GlobalDLSpeedLimit=4096'])+'\n')
         os.chown(config.parent,10004,10004)
         os.chown(config,10004,10004)
         write(self.runtime/'downloader-password.txt',password+'\n')
