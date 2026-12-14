@@ -200,7 +200,7 @@ else if(view==='resources'){
     x.available&&!x.emby_item_id?`<input type="checkbox" class="resource-check" value="${esc(x.id)}" aria-label="选择 ${esc(x.path.split('/').pop())}">`:'',
     esc(x.path),bytes(x.size),x.emby_item_id?'已入库':x.available?(x.identity?.media_id?'身份已确认':'待识别'):'待修复',
     btn('位置与详情','resource-detail',x.id)+(x.available?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
-      (!x.emby_item_id&&x.available?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id)
+      (!x.emby_item_id&&x.available?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id)
   ])),btn('本地导入','import-local')+btn('目录增量扫描','resource-scan')+btn('批量识别 / 入库','resource-batch'))+
     card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))+
     card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error)])));
@@ -485,6 +485,12 @@ if(a==='relocate'){
   const x=windowItems.find(row=>row.id===id);
   return modal('修复移动后的网盘路径',`<p>${esc(x.path)}</p>`+field('path','同一网盘内的新完整路径',x.path)+field('confirm','已核对原文件和新位置属于同一版本',false,'checkbox'),
     f=>api('resources/'+id+'/relocate','POST',{path:f.get('path'),confirm_same_version:f.has('confirm')}));
+}
+if(a==='resource-move'){
+  const x=windowItems.find(row=>row.id===id);
+  return modal('在同一网盘移动源文件',`<p>${esc(x.path)}</p>`+field('directory','已存在的目标完整目录',x.labels?.relocation?.target?.split('/').slice(0,-1).join('/')||'')+
+    field('confirm','确认移动此源文件，文件名保持原样',false,'checkbox'),
+    f=>api('resources/'+id+'/move','POST',{directory:f.get('directory'),confirm:f.has('confirm')}));
 }
 if(a==='resource-delete'){
   const x=windowItems.find(row=>row.id===id), name=x.path.split('/').pop();

@@ -21,6 +21,9 @@ def install(app,admin):
             if body.confirm_name!=Path(row['path']).name:raise HTTPException(400,'请输入完整文件名确认永久删除')
             group=c.execute('SELECT * FROM resources WHERE id=%s OR (%s AND asset_key=%s AND emby_item_id=%s AND emby_source_id=%s)',(rid,body.all_copies and bool(row['emby_item_id']),row['asset_key'],row['emby_item_id'],row['emby_source_id'])).fetchall()
             ids=[r['id'] for r in group];keys=[r['asset_key'] for r in group]
+            for item in sorted(group,key=lambda resource:str(resource['id'])):
+                if item['labels'].get('relocation') or not c.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,45)) AS acquired',(str(item['id']),)).fetchone()['acquired']:
+                    raise HTTPException(409,'资源正在移动或等待核对，请先处理路径')
             if c.execute("SELECT 1 FROM jobs WHERE asset_key=ANY(%s) AND state NOT IN ('completed','cancelled','failed','blocked') LIMIT 1",(keys,)).fetchone():raise HTTPException(409,'资源仍有活动任务，请先取消或等待任务结束')
             if c.execute("SELECT 1 FROM replica_tasks WHERE source_id=ANY(%s) AND state NOT IN ('completed','failed','expired') LIMIT 1",(ids,)).fetchone():raise HTTPException(409,'副本仍在复制，请先等待完成')
             pending=c.execute("SELECT id FROM resource_deletions WHERE resource_id=%s AND state<>'completed'",(rid,)).fetchone()

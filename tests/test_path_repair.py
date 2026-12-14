@@ -24,6 +24,35 @@ def fixture(tmp_path,driver='115 Cloud'):
     return rid,task,account,mapping
 
 
+def test_physical_move_refuses_same_size_collision_and_preserves_native_binding(tmp_path,monkeypatch):
+    from orchestrator import media_move
+    rid,_,account,_=fixture(tmp_path)
+    old=row(rid)['path']
+    directory='/drive/new'
+    target=directory+'/'+old.rsplit('/',1)[1]
+    item={'size':row(rid)['size'],'id':'fixture-id','sha1':SHA}
+    objects={old:item,target:item|{'sha1':'b'*40},directory:{'is_dir':True}}
+    moves=[]
+    class Cloud:
+        def __init__(self,account):pass
+        def stat(self,path):
+            if path not in objects:raise CloudObjectMissing()
+            return objects[path]
+        def call(self,action,args):
+            moves.append((action,args))
+            objects[target]=objects.pop(old)
+    monkeypatch.setattr(media_move,'OpenList',Cloud)
+    with pytest.raises(UpstreamError,match='目标已存在'):media_move.move(rid,account,directory)
+    assert not moves and row(rid)['path']==old
+    objects.pop(target)
+    original=row(rid)
+    assert media_move.move(rid,account,directory)==target
+    final=row(rid)
+    assert len(moves)==1 and final['path']==target and final['available']
+    assert final['emby_item_id']==original['emby_item_id'] and final['emby_source_id']==original['emby_source_id']
+    assert media_move.move(rid,account,directory)==target and len(moves)==1
+
+
 def test_error_signals_are_coalesced_and_terminal_cooldown(tmp_path):
     rid,task,account,mapping=fixture(tmp_path)
     assert not repair.enqueue(row(rid))

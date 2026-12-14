@@ -49,8 +49,35 @@ class Relocate(BaseModel):
     path:str=Field(min_length=1,max_length=2048)
     confirm_same_version:bool=False
 
+class MoveMedia(Confirm):
+    directory:str=Field(min_length=1,max_length=2048)
+
 
 def install(app,admin):
+    @app.post('/api/resources/{rid}/move',dependencies=[Depends(admin)])
+    def move_media(rid:uuid.UUID,body:MoveMedia):
+        from .adapters import Deferred,UpstreamError
+        from .media_move import move
+        from .security import GuardError
+        from .task_priority import operation
+        if not body.confirm:raise HTTPException(400,'请确认移动源文件')
+        with db.tx() as c:
+            row=c.execute('SELECT connector_id,available,labels FROM resources WHERE id=%s AND retired_at IS NULL',(rid,)).fetchone()
+        if not row or not row['connector_id'] or not row['available'] and not row['labels'].get('relocation'):
+            raise HTTPException(409,'仅支持移动可用的网盘文件')
+        account=next((x for x in db.connectors('openlist') if x['id']==row['connector_id']),None)
+        if not account or account['config'].get('read_only'):
+            raise HTTPException(409,'请选择可写且已启用的网盘')
+        try:
+            with operation(True):target=move(rid,account,body.directory)
+        except Deferred as error:
+            raise HTTPException(409,error.safe_message) from None
+        except UpstreamError as error:
+            raise HTTPException(409,error.safe_message) from None
+        except GuardError as error:
+            raise HTTPException(400,str(error)) from None
+        return {'ok':True,'path':target,'message':'文件位置已核实，原 Emby 观看记录和版本关联保留'}
+
     @app.post('/api/resources/{rid}/relocate',dependencies=[Depends(admin)])
     def relocate(rid:uuid.UUID,body:Relocate):
         if not body.confirm_same_version:raise HTTPException(400,'请核对为同一媒体同一版本后确认')
@@ -66,6 +93,8 @@ def install(app,admin):
         if (resource['provider_hash'] or resource['provider_file_id']) and not path_repair.matches(resource,info):
             raise HTTPException(409,'新文件的稳定编号或强散列无法证明为原版本，已保留原映射')
         with db.tx() as c:
+            if not c.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,45)) AS acquired',(str(rid),)).fetchone()['acquired']:
+                raise HTTPException(409,'文件正在移动，请稍后再修复路径')
             fresh=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(rid,)).fetchone()
             if not fresh or fresh['retired_at'] or fresh['mapping_version']!=resource['mapping_version']:
                 raise HTTPException(409,'资源已有变化，请刷新后核对新路径')
@@ -75,7 +104,7 @@ def install(app,admin):
                     raise HTTPException(409,'该路径已有资源记录，未证明可安全合并')
                 c.execute('DELETE FROM resources WHERE id=%s',(duplicate['id'],))
             previous=(resource['labels'].get('previous_paths',[])+[resource['path']])[-20:]
-            c.execute('UPDATE resources SET path=%s,available=true,missing_since=NULL,labels=labels||%s,provider_file_id=%s,provider_hash=%s,mapping_version=mapping_version+1,verified_at=now() WHERE id=%s',(path,Jsonb({'previous_paths':previous}),fid or resource['provider_file_id'],hash_value or resource['provider_hash'],rid))
+            c.execute("UPDATE resources SET path=%s,available=true,missing_since=NULL,labels=(labels-'relocation')||%s,provider_file_id=%s,provider_hash=%s,mapping_version=mapping_version+1,verified_at=now() WHERE id=%s",(path,Jsonb({'previous_paths':previous}),fid or resource['provider_file_id'],hash_value or resource['provider_hash'],rid))
             c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
             if fresh['labels'].get('mapping_quarantine') and path_repair.enqueue(fresh,conn=c,cooldown=0):
                 c.execute("UPDATE resource_repairs SET context=context||'{\"applied\":true}'::jsonb WHERE resource_id=%s",(rid,))

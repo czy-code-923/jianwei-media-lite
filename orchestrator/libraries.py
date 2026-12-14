@@ -366,59 +366,12 @@ def ensure_directory(cloud,path):
 
 def place_resource(job,entry,meta):
     if not entry.get('connector_id'):return
-    import uuid
-    from pathlib import Path
-    from psycopg.types.json import Jsonb
-    from .adapters import OpenList,UpstreamError
-    from .security import safe_name
-    account=next(x for x in db.connectors('openlist') if str(x['id'])==entry['connector_id'])
-    cloud=OpenList(account);directory=cloud_directory(account,job['identity'],meta,meta['_title'])
-    old=entry['path'];target=directory+'/'+safe_name(Path(old).name)
-    with db.tx() as c:record=c.execute('SELECT labels FROM resources WHERE id=%s',(entry['id'],)).fetchone()
-    intent=(record or {}).get('labels',{}).get('relocation',{})
-    if intent.get('old')==old:
-        try:info=cloud.stat(intent['target'])
-        except UpstreamError as e:
-            if e.status!=404:raise
-            info={}
-        if int(info.get('size',-1))==entry['size']:
-            target=intent['target']
-            with db.tx() as c:
-                c.execute("UPDATE resources SET path=%s,labels=labels-'relocation',mapping_version=mapping_version+1 WHERE id=%s",(target,entry['id']))
-                c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-            entry['path']=target;return
-    if old==target:return
-    ensure_directory(cloud,directory)
-    try:existing=cloud.stat(target)
-    except UpstreamError as e:
-        if e.status!=404:raise
-        existing=None
-    if existing:
-        target=directory+'/'+Path(old).stem+'.'+str(entry['id'])[:8]+Path(old).suffix
-        try:
-            collision=cloud.stat(target)
-            if collision and int(collision.get('size',-1))!=entry['size']:raise UpstreamError('整理目标冲突，未覆盖已有文件',permanent=True)
-            existing=collision
-        except UpstreamError as e:
-            if e.status!=404:raise
-            existing=None
-    if not existing:
-        if Path(target).name!=Path(old).name:
-            # Move then rename would expose a crash window. A temporary unique
-            # directory keeps colliding user files untouched; retry can resume.
-            directory+='/版本-'+str(entry['id'])[:8];ensure_directory(cloud,directory);target=directory+'/'+Path(old).name
-        with db.tx() as c:c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({'relocation':{'old':old,'target':target}}),entry['id']))
-        cloud.call('move',{'src_dir':str(Path(old).parent).replace('\\','/'),'dst_dir':directory,'names':[Path(old).name]})
-    info=cloud.stat(target)
-    if int(info.get('size',-1))!=entry['size']:raise UpstreamError('分类移动尚未完成，保留旧映射等待核对')
-    with db.tx() as c:
-        duplicate=c.execute('SELECT id,emby_item_id FROM resources WHERE connector_id=%s AND path=%s AND id<>%s',(account['id'],target,entry['id'])).fetchone()
-        if duplicate:
-            if duplicate['emby_item_id']:raise UpstreamError('新路径已关联其他媒体，需人工核对',permanent=True)
-            c.execute('DELETE FROM resources WHERE id=%s',(duplicate['id'],))
-        c.execute("UPDATE resources SET path=%s,labels=(labels-'relocation')||%s,mapping_version=mapping_version+1 WHERE id=%s",(target,Jsonb({'previous_path':old}),entry['id']))
-        c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-    entry['path']=target
+    from .adapters import Deferred
+    from .media_move import move
+    account=next((x for x in db.connectors('openlist') if str(x['id'])==entry['connector_id']),None)
+    if not account:raise Deferred('等待恢复网盘连接后整理文件',retry_after=300)
+    directory=cloud_directory(account,job['identity'],meta,meta['_title'])
+    entry['path']=move(entry['id'],account,directory,create_directory=True,allow_alternate=True)
 
 
 def _sync_one():
