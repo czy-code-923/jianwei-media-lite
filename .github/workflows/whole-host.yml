@@ -5,7 +5,8 @@ on:
       release:
         description: Existing verified draft release tag
         required: true
-permissions: {contents: read}
+# GitHub hides draft release assets from contents:read tokens.
+permissions: {contents: write}
 jobs:
   vm:
     runs-on: ubuntu-latest
