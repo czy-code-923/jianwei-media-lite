@@ -158,7 +158,7 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
     assert household.get('/emby/Videos/item/stream?api_key=bad').status_code == 401
     assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).status_code == 401
     login = household.post('/emby/Users/AuthenticateByName', json={'Username': 'user', 'Pw': 'fixture'})
-    assert login.status_code == 200 and login.headers['Cache-Control'] == 'no-store'
+    assert login.status_code == 200 and login.headers['Cache-Control'] == 'private, no-store'
     assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
     assert household.get('/emby/Users/Me?api_key=bad', headers={'X-Emby-Token': 'good'}).status_code == 401
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=other').status_code == 403

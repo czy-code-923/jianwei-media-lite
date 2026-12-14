@@ -59,7 +59,7 @@ async def protection(request,call_next):
         if (origin and origin not in allowed) or request.headers.get('x-jw-intent')!='admin':
             return JSONResponse({'detail':'请从媒体管家页面提交操作'},403)
     response=await call_next(request)
-    response.headers['Cache-Control']='no-store'
+    response.headers['Cache-Control']='private, no-store' if request.url.path.startswith('/emby/') else 'no-store'
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Referrer-Policy']='no-referrer'
     response.headers['X-Frame-Options']='DENY'
