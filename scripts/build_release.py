@@ -55,12 +55,14 @@ def main():
     for name,ref in refs.items():
         if name not in ('lite','collector','openlist'):run(['docker','pull',ref])
         info=json.loads(run(['docker','image','inspect',ref],capture_output=True,text=True).stdout)[0]
+        probe=run(['docker','run','--rm','--network','none','--read-only','--user','0:0','--cap-drop','ALL','--cap-add','DAC_READ_SEARCH','--memory','64m','--cpus','0.25','--entrypoint','/bin/sh',info['Id'],'-c','du -sxk /'],capture_output=True,text=True)
+        visible=int(probe.stdout.split()[0])*1024
         if name=='emby':
             # Emby is separately licensed: test the official binary, publish
             # its immutable identity/metadata rather than redistributing it.
             manifest['images'][name]={'id':info['Id'],'ref':ref,'digests':info['RepoDigests'],
                 'official_digest':next(x for x in info['RepoDigests'] if x.startswith('emby/embyserver@sha256:')),
-                'size':info['Size'],'external':True,'config':info['Config'],'rootfs_layers':info['RootFS']['Layers'],
+                'size':info['Size'],'rootfs_visible_bytes':visible,'external':True,'config':info['Config'],'rootfs_layers':info['RootFS']['Layers'],
                 'os':info['Os'],'architecture':info['Architecture'],'terms':'https://emby.media/terms.html'}
             continue
         archive='image-'+name+'-'+version+'.tar.gz'
@@ -71,7 +73,7 @@ def main():
                 if not part:break
                 output.write(part)
             if proc.wait()!=0:raise RuntimeError('image export failed')
-        manifest['images'][name]={'id':info['Id'],'ref':ref,'digests':info.get('RepoDigests',[]),'size':info['Size'],'archive':archive}
+        manifest['images'][name]={'id':info['Id'],'ref':ref,'digests':info.get('RepoDigests',[]),'size':info['Size'],'rootfs_visible_bytes':visible,'archive':archive}
     (DIST/'release.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
     # Corresponding upstream sources for optional redistributed GPL/AGPL images.
     manifest['upstream_sources']={}

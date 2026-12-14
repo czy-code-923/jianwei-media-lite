@@ -317,6 +317,7 @@ else:raise RuntimeError('disk guard failed')
         REPORT['checks']['all_seven_services_still_running']=True
         REPORT['data_disk_bytes']=shutil.disk_usage(ROOT)._asdict()
         REPORT['image_sizes_bytes']={k:v['size'] for k,v in json.loads((ASSETS/'release.json').read_text())['images'].items()}
+        REPORT['image_visible_rootfs_bytes']={k:v.get('rootfs_visible_bytes') for k,v in json.loads((ASSETS/'release.json').read_text())['images'].items()}
         REPORT['offline_asset_bytes']=sum(p.stat().st_size for p in ASSETS.iterdir() if p.is_file())
         group=run(['systemctl','show','jianwei-lite.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
         cg=Path('/sys/fs/cgroup')/group.lstrip('/')
