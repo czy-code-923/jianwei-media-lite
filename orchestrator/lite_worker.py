@@ -41,6 +41,7 @@ def run(stop):
         ('auto-import', 60, automation.one, False),
         ('request-inventory', 30, request_inventory.one, True),
         ('resource-delete', 15, resource_delete.one, True),
+        ('deleted-library-folders', 30, libraries.refresh_deleted_directories, True),
         ('source-cleanup', 30, seed_sources.one, True),
         ('mapping', 60, mappings.one, True),
         ('subtitles', 60, subtitles.one, True),

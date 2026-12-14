@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS library_cover_tasks(
  force boolean NOT NULL DEFAULT false, done boolean NOT NULL DEFAULT false,
  attempts integer NOT NULL DEFAULT 0, error text NOT NULL DEFAULT '', next_run timestamptz NOT NULL DEFAULT now());
 ALTER TABLE library_cover_tasks ADD COLUMN IF NOT EXISTS variant text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS library_root_refresh(
+ library_id text NOT NULL, root text NOT NULL, descendant text NOT NULL,
+ revision bigint NOT NULL DEFAULT 1, next_run timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(library_id,root));
 CREATE TABLE IF NOT EXISTS cleanup_receipts(
  job_id uuid NOT NULL REFERENCES jobs(id), path text NOT NULL, proof jsonb NOT NULL,
  state text NOT NULL DEFAULT 'prepared', created_at timestamptz NOT NULL DEFAULT now(),

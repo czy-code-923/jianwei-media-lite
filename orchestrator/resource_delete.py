@@ -73,6 +73,7 @@ def perform(task):
             raise UpstreamError('本地播放传输仍在进行，稍后再删除',retry_after=90)
     accounts={str(r['id']):r for r in db.connectors('openlist')}
     removed_mappings=set()
+    removed_directories=set()
     for resource in rows:
         if resource['id']==plan.get('absent_primary'):
             pass  # Confirmed external deletion: never touch a recycled primary.
@@ -126,10 +127,10 @@ def perform(task):
                     if re.search(r'\[(?:tmdb|tvdb|musicbrainz|local_music)id=[A-Za-z0-9_-]+\]$',title.name,re.I):
                         try:
                             local_path(parent,[config.ROOT/'library'],exists=False).rmdir()
-                        except FileNotFoundError:removed_mappings.add(str(parent))
+                        except FileNotFoundError:removed_directories.add(str(parent))
                         except OSError as error:
                             if error.errno not in (errno.ENOTEMPTY,errno.EEXIST):raise
-                        else:removed_mappings.add(str(parent))
+                        else:removed_directories.add(str(parent))
         with db.tx() as c:
             shared=c.execute('SELECT 1 FROM resources WHERE asset_key=%s AND NOT(id=ANY(%s)) LIMIT 1',(resource['asset_key'],ids)).fetchone()
         if not shared:
@@ -137,7 +138,7 @@ def perform(task):
             if directory.is_dir():shutil.rmtree(local_path(directory,[config.ROOT/'metadata'],exists=False))
     emby_rows=db.connectors('emby')
     if emby_rows:
-        emby=adapter(emby_rows[0]);changed=[str(Path('/media/jianwei')/Path(path).relative_to(config.ROOT/'library')) for path in sorted(removed_mappings)]
+        emby=adapter(emby_rows[0]);changed=[str(Path('/media/jianwei')/Path(path).relative_to(config.ROOT/'library')) for path in sorted(removed_mappings|removed_directories)]
         if changed:emby.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':p,'UpdateType':'Deleted'} for p in changed]})
     with db.tx() as c:
         exclusive=[r['asset_key'] for r in rows if not c.execute('SELECT 1 FROM resources WHERE asset_key=%s AND NOT(id=ANY(%s)) LIMIT 1',(r['asset_key'],ids)).fetchone()]
@@ -152,6 +153,8 @@ def perform(task):
                 path=Path(file.get(key) or '/nonexistent')
                 if path.is_file():local_path(path,[config.ROOT/'downloads'/str(job['id']),config.ROOT/'staging'/str(job['id'])]).unlink()
     with db.tx() as c:
+        from .libraries import schedule_deleted_directories
+        schedule_deleted_directories(c,removed_directories)
         for resource in rows:
             key=digest(str(resource['connector_id'])+'\0'+resource['path'])
             c.execute('INSERT INTO resource_suppressions(key) VALUES(%s) ON CONFLICT DO NOTHING',(key,))

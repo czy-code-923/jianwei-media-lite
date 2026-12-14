@@ -136,6 +136,27 @@ def test_incremental_import_refresh_uses_only_own_physical_root_and_has_cooldown
  assert len(calls)==2
 
 
+def test_deleting_the_last_episode_schedules_one_scoped_root_refresh(monkeypatch):
+ from orchestrator import workflow
+ root='/media/jianwei/catalog/japanese_animation'
+ catalog=[{'id':'animes','name':'日番','type':'tvshows','paths':[root]},
+          {'id':'other','name':'其他','type':'tvshows','paths':['/media/jianwei/catalog/other_tv']}]
+ db.save_setting('library_catalog_live',catalog)
+ folder=config.ROOT/'library/catalog/japanese_animation/Fixture [tmdbid=72]'
+ with db.tx() as c:
+  libraries.schedule_deleted_directories(c,[folder,folder/'Season 01'])
+  queued=c.execute('SELECT * FROM library_root_refresh').fetchall()
+  assert len(queued)==1 and queued[0]['revision']==2
+  c.execute('UPDATE library_root_refresh SET next_run=now()')
+ monkeypatch.setattr(db,'connectors',lambda kind:[{'kind':'emby'}])
+ client=object()
+ monkeypatch.setattr(libraries,'adapter',lambda row:client)
+ seen=[]
+ monkeypatch.setattr(workflow,'refresh_import_root',lambda emby,library,paths:seen.append((emby,library['id'],paths)))
+ assert libraries.refresh_deleted_directories()
+ assert seen==[(client,'animes',{root+'/Fixture [tmdbid=72]/Season 01'})]
+
+
 def test_removed_folder_detaches_native_ids_without_deleting_resources():
  old='/media/jianwei/catalog/documentary'
  libraries.record_catalog([{'ItemId':'doc','Name':'纪录片','Locations':[old],'CollectionType':''}])

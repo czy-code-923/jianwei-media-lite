@@ -176,6 +176,46 @@ def refresh_for_import(emby):
             if not c.execute("SELECT pg_try_advisory_xact_lock(67922172) AS ok").fetchone()['ok']:return
             record_catalog(emby.api('GET','/Library/VirtualFolders').json())
 
+
+def schedule_deleted_directories(conn,directories):
+    if not directories:return
+    from .library_routes import owned_paths
+    catalog=db.setting('library_catalog_live',[])
+    roots=[(row['id'],path) for row in catalog for path in owned_paths(row,catalog)]
+    for folder in directories:
+        descendant=str(Path('/media/jianwei')/Path(folder).relative_to(config.ROOT/'library'))
+        matches=[(lid,root) for lid,root in roots if descendant.startswith(root.rstrip('/')+'/')]
+        if len(matches)!=1:continue
+        lid,root=matches[0]
+        conn.execute("""INSERT INTO library_root_refresh(library_id,root,descendant,next_run)
+          VALUES(%s,%s,%s,now()+interval '30 seconds') ON CONFLICT(library_id,root) DO UPDATE
+          SET descendant=excluded.descendant,revision=library_root_refresh.revision+1,next_run=least(library_root_refresh.next_run,excluded.next_run)""",(lid,root,descendant))
+
+
+def refresh_deleted_directories():
+    from .adapters import UpstreamError
+    from .background_budget import busy
+    from .library_routes import owned_paths
+    from .workflow import refresh_import_root
+    if busy():return False
+    with db.tx() as c:
+        task=c.execute('SELECT * FROM library_root_refresh WHERE next_run<=now() ORDER BY next_run LIMIT 1 FOR UPDATE SKIP LOCKED').fetchone()
+        if not task:return False
+        identity=(task['library_id'],task['root'],task['revision'])
+        c.execute("UPDATE library_root_refresh SET next_run=now()+interval '3 minutes' WHERE library_id=%s AND root=%s AND revision=%s",identity)
+    catalog=db.setting('library_catalog_live',[])
+    row=next((r for r in catalog if r['id']==task['library_id']),None)
+    if row and task['root'] in owned_paths(row,catalog):
+        accounts=db.connectors('emby')
+        if len(accounts)!=1:return False
+        try:refresh_import_root(adapter(accounts[0]),row|{'paths':[task['root']]},{task['descendant']})
+        except UpstreamError as error:
+            with db.tx() as c:
+                c.execute("UPDATE library_root_refresh SET next_run=now()+%s*interval '1 second' WHERE library_id=%s AND root=%s AND revision=%s",(max(30,error.retry_after),*identity))
+            return False
+    with db.tx() as c:c.execute('DELETE FROM library_root_refresh WHERE library_id=%s AND root=%s AND revision=%s',identity)
+    return True
+
 def location(identity,meta,folder):
     target=binding(identity,meta)
     # A known legacy folder stays stable so native IDs / UserData survive.
