@@ -11,7 +11,7 @@ from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel, Field
 from fastapi.responses import Response, RedirectResponse, StreamingResponse
 from . import db, gateway, stream_proxy
-from .adapters import Emby
+from .adapters import Deferred,Emby
 
 
 def connection():
@@ -103,6 +103,18 @@ class HouseholdPasswordAccess(BaseModel):
     otp:str=Field(default='',max_length=10)
 
 
+class HouseholdEmby(Emby):
+    def api(self,method,path,**kwargs):
+        from .mirror_runtime import urgent
+        turn=urgent.set(True)
+        try:
+            return super().api(method,path,**kwargs)
+        except Deferred as error:
+            raise HTTPException(409,'Emby 正在处理其他操作，请稍后重试',headers={'Retry-After':str(error.retry_after)}) from None
+        finally:
+            urgent.reset(turn)
+
+
 def forget_password(connector,uid):
     with db.tx() as c:
         c.execute('DELETE FROM lite_emby_saved_passwords WHERE connector_id=%s AND user_id=%s',(connector,uid))
@@ -164,7 +176,7 @@ async def local_response(row,base,path,params,headers,request,viewer,admit=None)
 def install(app, admin):
     @app.get('/api/lite/emby/users', dependencies=[Depends(admin)])
     def users():
-        connector=connection();emby=Emby(connector)
+        connector=connection();emby=HouseholdEmby(connector)
         with db.tx() as c:
             devices=c.execute('SELECT user_id,device_name,expires_at FROM emby_active_devices WHERE connector_id=%s AND expires_at>now() ORDER BY expires_at DESC',(connector['id'],)).fetchall()
             retrievable={u['user_id'] for u in c.execute('SELECT user_id FROM lite_emby_saved_passwords WHERE connector_id=%s',(connector['id'],))}
@@ -178,7 +190,7 @@ def install(app, admin):
     @app.put('/api/lite/emby/users/{uid}', dependencies=[Depends(admin)])
     def user_save(uid: str, body: HouseholdUser):
         if uid!='new' and not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',uid):raise HTTPException(400,'无效用户编号')
-        connector=connection();emby=Emby(connector)
+        connector=connection();emby=HouseholdEmby(connector)
         body.name=body.name.strip()
         if not body.name or any(ord(x)<32 for x in body.name) or not all(re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(x)) for x in body.libraries):raise HTTPException(400,'账号名称或媒体库编号无效')
         from .admin_accounts import primary
@@ -239,7 +251,7 @@ def install(app, admin):
         if not record or not password_check(body.password,record['password_hash']):raise HTTPException(403,'管理员密码不正确')
         otp=db.setting(totp_key(request),record.get('totp',''))
         if otp and not verify_otp(unseal(otp)['secret'],body.otp):raise HTTPException(403,'请输入有效的管理员动态验证码')
-        connector=connection();emby=Emby(connector)
+        connector=connection();emby=HouseholdEmby(connector)
         current=next((u for u in emby.api('GET','/Users').json() if u['Id']==uid),None)
         if not current or current.get('Policy',{}).get('IsAdministrator'):raise HTTPException(404,'家庭账号不存在')
         with db.tx() as c:
@@ -251,7 +263,7 @@ def install(app, admin):
     @app.post('/api/lite/emby/users/{uid}/delete',dependencies=[Depends(admin)])
     def user_delete(uid:str,body:DeleteHouseholdUser):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',uid):raise HTTPException(400,'无效用户编号')
-        connector=connection();emby=Emby(connector)
+        connector=connection();emby=HouseholdEmby(connector)
         current=next((u for u in emby.api('GET','/Users').json() if u['Id']==uid),None)
         if not current:raise HTTPException(404,'家庭账号不存在')
         if current.get('Policy',{}).get('IsAdministrator'):raise HTTPException(403,'原生管理员不能在 Lite 删除')
