@@ -8,6 +8,7 @@ x-safe: &safe
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
   pids_limit: 96
+  ulimits: {core: 0}
   logging: *logging
 services:
   database:
