@@ -34,6 +34,21 @@ def cgroup_values():
     return {name:(CG/name).read_text().strip() for name in ('memory.max','memory.current','memory.peak','memory.events','memory.events.local','memory.swap.max','cpu.max','cpu.stat','memory.stat') if (CG/name).exists()}
 
 
+def engine_memory():
+    rows=[]
+    raw=run(['ps','-eo','pid=,comm='],capture_output=True,text=True).stdout
+    for line in raw.splitlines():
+        parts=line.split(None,1)
+        if len(parts)!=2:continue
+        pid,name=parts
+        if name not in ('dockerd','containerd') and not name.startswith('containerd-shim'):continue
+        try:
+            fields={k:int(v.split()[0])*1024 for k,v in (line.split(':',1) for line in (Path('/proc')/pid/'smaps_rollup').read_text().splitlines() if ':' in line) if k in ('Rss','Pss')}
+            rows.append({'name':name,'pid':int(pid),'rss_bytes':fields['Rss'],'pss_bytes':fields['Pss']})
+        except (OSError,ValueError,KeyError):pass
+    return {'at':time.time(),'processes':rows,'pss_bytes':sum(row['pss_bytes'] for row in rows),'scope':'shared Docker/containerd daemons and shims outside the Lite quota; excludes host OS and the CI driver'}
+
+
 def api(path,body=None,cookie='',method=None):
     req=urllib.request.Request('http://127.0.0.1:13200/api/'+path,
         data=json.dumps(body).encode() if body is not None else None,
@@ -51,9 +66,13 @@ def api(path,body=None,cookie='',method=None):
 
 
 def sample(stop):
+    tick=0
     while not stop.wait(2):
         raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
-        REPORT['samples'].append({'at':time.time(),'phase':PHASE,'cgroup':cgroup_values(),'containers':[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]})
+        value={'at':time.time(),'phase':PHASE,'cgroup':cgroup_values(),'containers':[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]}
+        if tick%4==0:value['engine_memory']=engine_memory()
+        tick+=1
+        REPORT['samples'].append(value)
 
 
 def variant(version,broken=False):
@@ -129,6 +148,7 @@ def main():
         raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
         REPORT['idle_snapshot']=[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]
         REPORT['idle_cgroup']=cgroup_values()
+        REPORT['idle_engine_memory']=engine_memory()
         password=(manager.runtime/'data/initial-admin.txt').read_text().strip()
         _,headers=api('lite/login',{'username':'admin','password':password})
         cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_admin='))
@@ -201,6 +221,7 @@ finally:
         raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
         REPORT['loaded_library_snapshot']=[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]
         REPORT['loaded_library_cgroup']=cgroup_values()
+        REPORT['loaded_library_engine_memory']=engine_memory()
         torrent_fixture=start_torrent(manager,qcookie)
         # Actual optional Chromium process against a local document, no account,
         # paid unlock, website verification or external scraping.
