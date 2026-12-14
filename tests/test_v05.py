@@ -110,6 +110,7 @@ def test_delete_one_replica_keeps_primary_mapping_and_shared_art(monkeypatch):
     directory=config.ROOT/'metadata'/digest(media.asset_key(ident));directory.mkdir(parents=True);(directory/'poster.jpg').write_bytes(b'x')
     with db.tx() as c:
         for rid,name in [(a,'primary'),(b,'secondary')]:c.execute("INSERT INTO resources(id,asset_key,connector_id,path,size,identity,labels,emby_item_id,emby_source_id) VALUES(%s,%s,%s,%s,10,%s,%s,'native','version')",(rid,media.asset_key(ident),cid,'/drive/'+name+'.mp4',Jsonb(ident),Jsonb({'library_path':str(mapping)})))
+        c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','fixture',true,'{}')",(uuid.uuid4(),))
     class Cloud:
         def __init__(self,row):self.deleted=False
         def stat(self,path):
@@ -119,12 +120,25 @@ def test_delete_one_replica_keeps_primary_mapping_and_shared_art(monkeypatch):
             return {'size':10}
         def call(self,op,body):self.deleted=True
     monkeypatch.setattr(resource_delete,'OpenList',Cloud)
+    from orchestrator import adapters
+    class Emby:
+        def api(self,*args,**kwargs):pytest.fail('Shared STRM must not send a Deleted event to Emby')
+    monkeypatch.setattr(adapters,'adapter',lambda row:Emby())
     with TestClient(app) as client:
         headers={'X-JW-Intent':'admin'};client.post('/api/login',headers=headers,json={'username':'admin','password':(config.ROOT/'initial-admin.txt').read_text().strip()})
         assert client.post('/api/resources/'+str(b)+'/delete',headers=headers,json={'confirm_name':'secondary.mp4','all_copies':False}).status_code==200
     assert resource_delete.one()
     with db.tx() as c:assert c.execute('SELECT id FROM resources').fetchone()['id']==a
     assert mapping.is_file() and directory.is_dir()
+
+
+def test_remote_authorization_error_is_not_evidence_of_a_deleted_file():
+    from orchestrator.adapters import UpstreamError
+    class Cloud:
+        def stat(self,path):raise UpstreamError('authorization expired',401,permanent=True)
+        def call(self,*args):pytest.fail('An authorization failure must not fall back to a potentially stale directory')
+    with pytest.raises(UpstreamError,match='authorization expired'):
+        resource_delete.absent(Cloud(),'/drive/file.mp4')
 
 
 def test_native_mapping_repair_updates_equivalent_copies_without_identity_drift():

@@ -48,10 +48,7 @@ def absent(cloud,path):
     try:return cloud.stat(path)
     except UpstreamError as error:
         if error.status==404:return None
-        parent,name=path.rsplit('/',1);listing=cloud.call('list',{'path':parent,'page':1,'per_page':100,'refresh':True}) or {}
-        entries=listing.get('content') or []
-        if not isinstance(entries,list) or type(listing.get('total')) is not int or listing['total']!=len(entries) or any(e.get('name')==name for e in entries):raise error
-        return None
+        raise
 
 def remove_exclusive_sidecars(mapping):
     """Remove only images named for this file; keep season/series artwork."""
@@ -75,6 +72,7 @@ def perform(task):
         if any(not r['connector_id'] for r in rows) and c.execute("SELECT 1 FROM proxy_transfers WHERE expires_at>now() AND viewer LIKE 'emby:%%' LIMIT 1").fetchone():
             raise UpstreamError('本地播放传输仍在进行，稍后再删除',retry_after=90)
     accounts={str(r['id']):r for r in db.connectors('openlist')}
+    removed_mappings=set()
     for resource in rows:
         if resource['id']==plan.get('absent_primary'):
             pass  # Confirmed external deletion: never touch a recycled primary.
@@ -102,6 +100,7 @@ def perform(task):
         with db.tx() as c:
             shared_mapping=c.execute("SELECT 1 FROM resources WHERE NOT(id=ANY(%s)) AND ((%s<>'' AND emby_item_id=%s AND emby_source_id=%s) OR labels->>'library_path'=%s) LIMIT 1",(ids,resource['emby_item_id'],resource['emby_item_id'],resource['emby_source_id'],mapping or '/none')).fetchone()
         if mapping and not shared_mapping:
+            removed_mappings.add(str(local_path(mapping,[config.ROOT/'library'],exists=False)))
             remove_exclusive_sidecars(mapping)
             with db.tx() as c:
                 latest=c.execute('SELECT labels FROM resources WHERE id=%s',(uuid.UUID(resource['id']),)).fetchone()
@@ -130,7 +129,7 @@ def perform(task):
             if directory.is_dir():shutil.rmtree(local_path(directory,[config.ROOT/'metadata'],exists=False))
     emby_rows=db.connectors('emby')
     if emby_rows:
-        emby=adapter(emby_rows[0]);changed=[r['labels'].get('library_path','').replace(str(config.ROOT/'library'),'/media/jianwei') for r in rows if r['labels'].get('library_path')]
+        emby=adapter(emby_rows[0]);changed=[str(Path('/media/jianwei')/Path(path).relative_to(config.ROOT/'library')) for path in sorted(removed_mappings)]
         if changed:emby.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':p,'UpdateType':'Deleted'} for p in changed]})
     with db.tx() as c:
         exclusive=[r['asset_key'] for r in rows if not c.execute('SELECT 1 FROM resources WHERE asset_key=%s AND NOT(id=ANY(%s)) LIMIT 1',(r['asset_key'],ids)).fetchone()]
