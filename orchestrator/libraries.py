@@ -320,8 +320,11 @@ def retire_empty_basic(emby):
                 retained.append({'name':name,'reason':'SSD目录或映射包含内容'});continue
             reply=emby.api('GET','/Items',params={'ParentId':lid,'Recursive':'true','Limit':2,'Fields':'Path','EnableTotalRecordCount':'true'}).json()
             items=reply.get('Items')
-            # This Emby endpoint includes its own physical root as a Folder.
-            empty=isinstance(items,list) and reply.get('TotalRecordCount')==len(items) and len(items)<=1 and all(item.get('Type')=='Folder' and item.get('Path')==root for item in items)
+            # Emby lists the physical root and may retain deleted folders in
+            # its index. Constrain placeholders to the verified empty root.
+            empty=isinstance(items,list) and reply.get('TotalRecordCount')==len(items) and all(
+                item.get('Type')=='Folder' and '..' not in Path(item.get('Path') or '').parts
+                and (item.get('Path')==root or (item.get('Path') or '').startswith(root+'/')) for item in items)
             if not empty:
                 retained.append({'name':name,'reason':'Emby 库存在条目或暂时无法确认空库'});continue
             emby.api('POST','/Library/VirtualFolders/Delete',json={'Id':lid,'RefreshLibrary':False})

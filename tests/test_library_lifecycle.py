@@ -99,7 +99,8 @@ def test_complete_catalog_only_retires_unbound_empty_generic_views():
    elif path=='/Users':data=[]
    elif path=='/Items':
     assert args['params']['ParentId']=='movies'
-    data={'Items':[{'Id':'mounted-folder','Type':'Folder','Path':'/media/jianwei/basic/movies'}],'TotalRecordCount':1}
+    data={'Items':[{'Type':'Folder','Path':'/media/jianwei/basic/movies'},
+                   {'Type':'Folder','Path':'/media/jianwei/basic/movies/old-empty'}],'TotalRecordCount':2}
    else:
     assert method=='POST' and path=='/Library/VirtualFolders/Delete' and args['json']['Id']=='movies'
     raw[:]=[row for row in raw if row['ItemId']!='movies'];data={}
