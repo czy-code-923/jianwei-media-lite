@@ -332,7 +332,7 @@ function clearOverview(){
 }
 function embyUsers(rows){return table(['账号','状态','密码','同播上限','当前设备','操作'],rows.map(x=>[
   esc(x.name),toggleLabel(x.enabled),x.password_saved?'已加密保存':x.has_password?'已设置':'未设置',x.device_limit?esc(x.device_limit)+' 台':'不限',
-  x.active_devices?.length?x.active_devices.map(d=>esc(d.name)).join('、'):'无活跃设备',x.administrator?'原生管理员':btn('编辑账号','emby-user',x.id)+(x.password_saved?btn('查看密码','emby-user-password',x.id):'')+btn('删除','emby-user-delete',x.id),
+  x.active_devices?.length?x.active_devices.map(d=>esc(d.name)).join('、'):'无活跃设备',x.administrator?btn('原生管理说明','emby-native-admin'):btn('编辑账号','emby-user',x.id)+(x.password_saved?btn('查看密码','emby-user-password',x.id):'')+btn('删除','emby-user-delete',x.id),
 ]));}
 
 const driverLabels={cookie:'登录 Cookie',root_folder_id:'根文件夹 ID',refresh_token:'刷新令牌',access_token:'访问令牌',client_id:'应用 Client ID',client_secret:'应用 Client Secret',link_method:'取源方式'};
@@ -701,6 +701,7 @@ if(a==='user')return modal('家庭求片账号',(id?'<p>账号 '+esc(id)+'</p>':
 if(a==='password')return modal('修改管理员密码',field('username','账号',me.username)+field('password','当前密码','','password')+field('new_password','新密码（至少12位）','','password')+field('otp','当前动态验证码（已启用时）'),f=>api('security/account','PUT',Object.fromEntries(f.entries())));
 if(a==='totp')return modal('准备动态验证码',field('password','当前密码','','password'),async f=>{const d=await api('security/totp/prepare','POST',{password:f.get('password')});setTimeout(()=>modal('绑定验证器',detail(d)+field('password','当前密码','','password')+field('otp','验证器中的验证码'),f=>api('security/totp/enable','POST',{password:f.get('password'),otp:f.get('otp')})),0)});
 if(a==='emby-users'){const d=await api('lite/emby/users');return modal('家庭 Emby 账号',embyUsers(d.items)+btn('创建 Emby 账号','emby-user','new'))}
+if(a==='emby-native-admin')return modal('维护 Emby 原生管理员','<p>请使用 SSH 隧道打开 Emby 原生管理台。进入「设置 → 用户」，选择原生管理员，在「个人资料」修改名称，在「密码」修改密码。</p><p>若按 Lite 的默认端口映射，可在本机打开 <a href="http://127.0.0.1:13296/web/index.html" target="_blank" rel="noopener noreferrer">Emby 原生管理台</a>。</p>');
 if(a==='emby-user'){
   const [d,libraries]=await Promise.all([api('lite/emby/users'),api('libraries')]);
   const x=d.items.find(x=>x.id===id)||{enabled:true,libraries:[]};

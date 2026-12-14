@@ -284,13 +284,19 @@ def install(app, admin):
         from . import playback_lines,playback_regions
         from starlette.concurrency import run_in_threadpool
         line,path,stream_prefix=await run_in_threadpool(playback_lines.match,path,request.url.hostname)
+        # Some clients append the native /emby API prefix even when their
+        # configured base already includes the named playback entry point.
+        if path[:5].lower()=='emby/':
+            path=path[5:]
+            if not path or path.startswith('/'):raise HTTPException(400,'无效 Emby 路径')
         base = row['config']['url'].rstrip('/')
         path_lower = path.lower()
         read_only = request.method in ('GET', 'HEAD')
         login = path_lower == 'users/authenticatebyname' and request.method == 'POST'
         if path_lower == 'users/public' and read_only:
             return Response(b'[]', media_type='application/json', headers={'Cache-Control': 'no-store'})
-        public = login or (path_lower == 'system/info/public' and read_only)
+        public = (login or (path_lower == 'system/info/public' and read_only)
+                  or (path_lower == 'system/ping' and request.method in ('GET','HEAD','POST')))
         authorization = request.headers.get('x-emby-authorization') or request.headers.get('authorization', '')
         embedded = re.search(r'\bToken="([^"\r\n]+)"', authorization, re.I)
         tokens = {request.headers.get('x-emby-token'), embedded[1] if embedded else None}

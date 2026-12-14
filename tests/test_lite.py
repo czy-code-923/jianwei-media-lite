@@ -199,6 +199,10 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
     revoked = False
     def upstream(req):
         nonlocal revoked
+        if req.url.path == '/System/Info/Public':
+            return httpx.Response(200, json={'ServerName': 'Fixture Emby'})
+        if req.url.path == '/System/Ping':
+            return httpx.Response(200, text='Emby Server')
         if req.url.path == '/Users/AuthenticateByName':
             return httpx.Response(200, json={'AccessToken': 'good', 'User': {'Id': 'u1'}})
         if revoked or req.headers.get('x-emby-token') != 'good':
@@ -211,11 +215,21 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
         assert req.url.path == '/Users/u1/Items/item'
         return httpx.Response(200, json={'Id': 'item', 'MediaSources': [{'Id': 'version1'}]})
     monkeypatch.setattr(lite_emby.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(upstream)))
+    db.save_setting('playback_lines', [{'key': 'sichuan', 'enabled': True, 'mode': 'auto'}])
+    app_path = '/emby/line/sichuan/emby'
+    assert household.get(app_path+'/System/Info/Public').json()['ServerName'] == 'Fixture Emby'
+    assert household.get(app_path+'/Users/Public').json() == []
+    assert household.get(app_path+'/System/Ping').text == 'Emby Server'
+    assert household.post(app_path+'/System/Ping').status_code == 200
+    assert household.get(app_path+'/System/Info').status_code == 401
+    assert household.get(app_path+'/Users/Me').status_code == 401
+    assert household.get('/emby/line/unknown/emby/System/Ping').status_code == 404
     assert household.get('/emby/Videos/item/stream').status_code == 401
     assert household.get('/emby/Videos/item/stream?api_key=bad').status_code == 401
     assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).status_code == 401
-    login = household.post('/emby/Users/AuthenticateByName', json={'Username': 'user', 'Pw': 'fixture'})
+    login = household.post(app_path+'/Users/AuthenticateByName', json={'Username': 'user', 'Pw': 'fixture'})
     assert login.status_code == 200 and login.headers['Cache-Control'] == 'private, no-store'
+    assert household.get(app_path+'/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
     assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
     assert household.get('/emby/Users/Me?api_key=bad', headers={'X-Emby-Token': 'good'}).status_code == 401
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=other').status_code == 403
