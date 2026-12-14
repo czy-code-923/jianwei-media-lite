@@ -107,6 +107,16 @@ asyncio.run(main())
         REPORT['checks']['real_64mib_bt_hash']=REPORT['bt_fixture']['sha256_verified']
         REPORT['final_services']=services(manager)
         REPORT['checks']['all_seven_running']=len(REPORT['final_services'])==7 and all(x['running'] and not x['oom_killed'] and x['restarts']==0 for x in REPORT['final_services'])
+        if memory()['MemTotal']<1100*1024**2 and hasattr(manager,'set_browser'):
+            before=memory()
+            manager.set_browser(False)
+            time.sleep(8)
+            after=memory()
+            active=manager.compose('ps','--services','--status','running',capture_output=True,text=True).stdout.split()
+            assert set(active)=={'lite','emby','database','openlist','downloader','tls'},active
+            manager.health(version)
+            REPORT['collector_off']={'before':before,'after':after,'running':active}
+            manager.set_browser(True)
     except Exception as error:
         # Do not include raw authenticated requests or native tokens in artifacts.
         REPORT['error_type']=type(error).__name__

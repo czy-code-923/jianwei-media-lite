@@ -34,6 +34,9 @@ def cookies(secret):
 
 class Dianying(Adapter):
     def browser(self,action,identity=None,**kwargs):
+        from .resource_budget import browser_enabled
+        if not browser_enabled():
+            raise Deferred('癫影浏览器服务已关闭，可在后台的域名与维护开启',retry_after=300)
         token=os.getenv('JW_BROWSER_TOKEN','')
         if len(token)<32:raise UpstreamError('隔离采集器尚未初始化，请检查采集器健康',permanent=True)
         ident=identity or {'media_type':'tv','media_id':1}
@@ -43,6 +46,7 @@ class Dianying(Adapter):
             try:r=client.post('http://collector:8087/collect',headers={'Authorization':'Bearer '+token},json=body)
             except httpx.HTTPError:raise Deferred('网页采集暂未完成；未重复解锁',retry_after=120) from None
         if r.status_code==429:raise Deferred('网页采集器忙，已合并等待',retry_after=30)
+        if r.status_code==503:raise Deferred('癫影浏览器服务正在关闭，请稍后重试',retry_after=300)
         if r.status_code!=200:
             try:message=str(r.json().get('detail','页面读取失败'))[:180]
             except ValueError:message='页面读取失败，请检查登录或采集器'

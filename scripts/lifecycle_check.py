@@ -201,6 +201,24 @@ def main():
         api('lite/users',{'username':'household','password':'isolated-household-test-password'},cookie,method='PUT')
         _,headers=api('lite/login',{'username':'household','password':'isolated-household-test-password'})
         member=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_member='))
+        PHASE='collector_switch'
+        def service_ids():
+            return {service:manager.compose('ps','-q',service,capture_output=True,text=True).stdout.strip()
+                    for service in ('lite','database','emby','openlist','downloader','tls')}
+        other_ids=service_ids()
+        assert all(other_ids.values())
+        try:api('system/action',{'action':'browser_set','body':{'enabled':False}},member)
+        except urllib.error.HTTPError as error:assert error.code==401
+        else:raise AssertionError('household account could switch the collector')
+        assert api('system/action',{'action':'browser_set','body':{'enabled':False}},cookie)[0]['browser']['state']=='off'
+        assert not manager.compose('--profile','dian','ps','-q','collector',capture_output=True,text=True).stdout.strip()
+        assert service_ids()==other_ids and 'dian' not in manager.env()['COMPOSE_PROFILES'].split(',')
+        run(['systemctl','restart','jianwei-lite.service'])
+        assert api('system/status',cookie=cookie)[0]['browser']['state']=='off'
+        assert service_ids()==other_ids
+        assert api('system/action',{'action':'browser_set','body':{'enabled':True}},cookie)[0]['browser']['state']=='running'
+        assert service_ids()==other_ids and 'dian' in manager.env()['COMPOSE_PROFILES'].split(',')
+        REPORT['checks']['admin_browser_switch_stops_service_and_preserves_other_services']=True
         request={'title':'隔离求片夹具','source':'tmdb','media_type':'movie','media_id':123,'idempotency_key':str(uuid.uuid4())}
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             jobs=list(pool.map(lambda _:api('lite/requests',request,member)[0]['job_id'],range(8)))
@@ -285,6 +303,9 @@ asyncio.run(main())
             # Docker cp does not expose tmpfs contents on every daemon.
             raw=manager.compose('exec','-T','collector','python','-c',"import sys;from pathlib import Path;sys.stdout.buffer.write(Path('/tmp/lite-requests-"+str(width)+".png').read_bytes())",capture_output=True).stdout
             (ASSETS/('lite-requests-'+str(width)+'.png')).write_bytes(raw)
+        for name in ('lite-overview-1440.png','lite-browser-settings-1440.png'):
+            raw=manager.compose('exec','-T','collector','python','-c',"import sys;from pathlib import Path;sys.stdout.buffer.write(Path('/tmp/"+name+"').read_bytes())",capture_output=True).stdout
+            (ASSETS/name).write_bytes(raw)
         REPORT['checks']['responsive_ui_and_request_journey']=True
         # Local internal CA exercises TLS termination and trusted forwarding;
         # this is not a public DNS/ACME issuance or renewal test.

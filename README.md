@@ -8,7 +8,7 @@
 
 ## 版本与验收
 
-当前源码版本 `0.1.1`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
+当前源码版本 `0.1.2`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
 
 [交付与验收边界](docs/验收与资源预算.md)区分自动化回归、隔离实测、供应商真实账号和目标硬件验收。没有新授权、真实新域名和客户端时，不能把测试夹具当作网盘转存、付费解锁、首帧或长期播放成功。
 
@@ -42,6 +42,8 @@ sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads 
 已安装后切换可选组件可用 `manager.py components --root /opt/jianwei-lite --assets /path/to/release-downloads --profiles emby,cloud`；只加载当前版本选中的镜像并停止取消选择的本项目组件。
 
 新安装同时选择本机Emby和采集器时，默认服务组预算1536MiB/1CPU；其它新安装默认1024MiB/1CPU。显式参数和已保存的配额优先。已有1024MiB实例要加入完整采集功能时，先用下文`resources`命令调整预算，再启用组件；程序不会偷偷提高用户已设的限额。
+
+管理员可在 **域名与维护 → 癫影浏览器** 开启或关闭采集器。这项开关只操作采集容器，保存后重启仍生效。关闭会停止接收新的癫影操作，正在处理的操作有时间正常收尾。站点凭据、待办任务和现有已入库媒体继续保留。没有计划使用癫影时，安装命令可省略 `dian`，也可省略采集镜像。若希望以后直接网页开启，在安装或升级资产目录保留同版本的 `image-collector-*`，安装器会先校验并导入，省略 `dian` 时暂不启动它。若当初未导入，可用上文 `components` 命令加上 `dian` 和当前已启用的组件，将同版本镜像导入并启动。
 
 只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选开源组件离线镜像或本人取得的匹配Emby镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256，再将已核验归档导入后的本地不可变镜像 ID 写入实例配置。Docker旧镜像库与containerd镜像库可能显示不同ID，来源ID与本地ID的映射保存到runtime/image-resolution.json；不会退回在线拉取。正式安装不需要在线 pip、npm 或 apt。
 
@@ -125,6 +127,8 @@ sudo python3 /opt/jianwei-lite/current/scripts/manager.py resources --root /opt/
 降低限额前会检查现有工作集；不满足安全余量时拒绝降低。这个限额只作用于Lite，不会调整其它项目。你的2核2G主机还需给系统、Docker和已有服务保留空间；不把未测量的其它服务视为零开销。
 
 应用元数据（不含视频）默认预算1536MiB、可再生图片缓存128MiB、审计30天、已投递本地事件7天；Docker日志每服务最多2×3MiB；只保留一份备份。Emby自己的元数据与缓存、OS、镜像及回滚镜像均须计入磁盘和内存，不被这些应用预算覆盖。低配全组件同时峰值、真实媒体下载、全部网盘和客户端播放仍以验收报告的实际覆盖为准。
+
+页面布局参考 [Tabler](https://github.com/tabler/tabler) 的分组导航、表单和表格，以及 [shadcn/ui Dashboard](https://github.com/shadcn-ui/ui/blob/main/apps/v4/app/%28app%29/examples/dashboard/page.tsx) 的响应式工作区。前端使用本地 CSS 和 JavaScript，离线安装无需 UI 框架或 CDN。
 
 保留的剧集封面降级逻辑使用 FFmpeg 只解码一张静态图，子进程单线程、192MiB数据限制、2MiB线程栈限制、20秒CPU限制；不会因此启用服务器视频转码或remux。正式镜像包含该解码工具，大小计入镜像预算。
 

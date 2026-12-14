@@ -20,6 +20,10 @@ with sync_playwright() as p:
         page.goto('http://lite:8080/#requests')
         page.get_by_role('button',name='提交求片',exact=True).wait_for()
         assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth'),f'horizontal overflow {width}'
+        if width<=900:
+            page.get_by_role('button',name='菜单',exact=True).click()
+            page.get_by_role('navigation',name='主导航').get_by_role('link',name='求片',exact=True).click()
+            assert page.get_by_role('button',name='菜单',exact=True).get_attribute('aria-expanded')=='false'
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
     page.get_by_role('button',name='提交求片',exact=True).click()
     page.locator('#editor [name=title]').fill('界面测试电影')
@@ -27,10 +31,20 @@ with sync_playwright() as p:
     page.locator('#save').click()
     page.locator('#dialog').wait_for(state='hidden')
     page.get_by_text('界面测试电影',exact=True).wait_for()
-    for name in ('overview','sites','drives','jobs','storage','security','users','automation'):
+    for name in ('overview','sites','drives','jobs','storage','security','users','automation','emby',
+                 'downloaders','feeds','subscriptions','search','resources','shares','metadata','gateway',
+                 'libraries','audit','system'):
         page.goto('http://lite:8080/#'+name)
-        page.locator('#content[aria-busy=true]').wait_for(state='detached')
-        assert '操作未完成，请查看告警' not in page.locator('#content').inner_text()
+        page.wait_for_function("() => !document.querySelector('#content').hasAttribute('aria-busy')")
+        assert '暂未完成' not in page.locator('#content').inner_text(),name
+        if name=='overview':
+            page.screenshot(path='/tmp/lite-overview-1440.png',full_page=True)
+    page.get_by_role('heading',name='癫影浏览器',exact=True).wait_for()
+    page.get_by_role('button',name='关闭浏览器',exact=True).wait_for()
+    page.screenshot(path='/tmp/lite-browser-settings-1440.png',full_page=True)
+    page.get_by_role('button',name='关闭浏览器',exact=True).click()
+    page.get_by_role('dialog').get_by_text('停止接收新采集。',exact=False).wait_for()
+    page.locator('#cancel').click()
     assert not failures,failures
     browser.close()
 print('UI_RESPONSIVE_AND_REQUEST_FLOW_OK')

@@ -6,12 +6,22 @@ from pathlib import Path
 import time
 
 TELEMETRY=Path('/run/jianwei-lite-budget/resources.json')
+BROWSER_SWITCH=TELEMETRY.with_name('browser-state')
 LANE=Path('/run/jianwei-lite-heavy/operation.lock')
 BROWSER_ARGS=['--disable-dev-shm-usage','--renderer-process-limit=2']
 
 
 class ResourceBusy(RuntimeError):
     pass
+
+def browser_enabled():
+    try:
+        return BROWSER_SWITCH.read_text().strip() != 'off'
+    except FileNotFoundError:
+        # Older/manual Compose deployments had no marker.
+        return True
+    except OSError:
+        return False
 
 
 def snapshot():

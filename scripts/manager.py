@@ -144,6 +144,11 @@ def prepare_budget_dirs():
         os.chown(path,owner,10004)
 
 
+def publish_browser_switch(enabled):
+    path = Path('/run/jianwei-lite-budget/browser-state')
+    write(path, 'on\n' if enabled else 'off\n', 0o644)
+
+
 def publish_budget(manager,stop):
     parent=manager.env().get('JW_CGROUP_PARENT','')
     if not re.fullmatch(r'jianwei(?:-[a-z0-9]+)*\.slice',parent):return
@@ -191,6 +196,10 @@ class Manager:
         if any('\n' in str(v) or '\r' in str(v) for v in values.values()):
             raise ValueError('配置值不允许换行')
         write(self.envfile, ''.join(k + '=' + str(v) + '\n' for k, v in sorted(values.items())))
+
+    def publish_browser(self, values=None):
+        values = self.env() if values is None else values
+        publish_browser_switch('dian' in values.get('COMPOSE_PROFILES', '').split(','))
 
     def resource_limits(self,memory_mib=1024,cpus=1):
         memory_mib=int(memory_mib);cpus=float(cpus)
@@ -294,6 +303,8 @@ class Manager:
         envkeys = {'lite': 'JW_IMAGE', 'database': 'POSTGRES_IMAGE', 'emby': 'EMBY_IMAGE', 'openlist': 'OPENLIST_IMAGE', 'downloader': 'QBIT_IMAGE', 'collector': 'COLLECTOR_IMAGE', 'tls': 'CADDY_IMAGE'}
         if (assets / manifest['images']['tls']['archive']).exists():
             required.add('tls')
+        if (assets / manifest['images']['collector']['archive']).exists():
+            required.add('collector')
         loaded = {}
         resolved={}
         previous_resolution=json.loads((self.runtime/'image-resolution.json').read_text()) if (self.runtime/'image-resolution.json').exists() else {}
@@ -309,6 +320,7 @@ class Manager:
             if previous.name != manifest['version'] or not matches:
                 raise ValueError('已有不同版本实例，请使用 upgrade')
             self.save_env(oldenv|loaded)
+            self.publish_browser()
             write(self.runtime/'image-resolution.json',json.dumps(resolved))
             self.compose('up','-d')
             self.health(manifest['version'])
@@ -335,7 +347,10 @@ class Manager:
             values=values|self.resource_limits(resource_memory_mib if resource_memory_mib is not None else values.get('JW_RESOURCE_MEMORY_MIB',default_memory),resource_cpus if resource_cpus is not None else values.get('JW_RESOURCE_CPUS',1))
         values=values|{'JW_RESOURCE_SHARED':'1' if values.get('JW_CGROUP_PARENT') else '0'}
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(target)
+        if 'COLLECTOR_IMAGE' not in loaded:
+            values = {k: v for k, v in values.items() if k != 'COLLECTOR_IMAGE'}
         self.save_env(values | loaded)
+        self.publish_browser()
         write(self.runtime/'image-resolution.json',json.dumps(resolved))
         self.activate(target)
         try:
@@ -345,6 +360,7 @@ class Manager:
             if previous:
                 self.activate(previous)
                 self.save_env(oldenv)
+                self.publish_browser()
                 self.restore(self.runtime / 'backups/latest.jwbackup', restart=False)
                 self.compose('up', '-d')
                 self.health()
@@ -356,6 +372,7 @@ class Manager:
 
     def services(self):
         prepare_budget_dirs()
+        self.publish_browser()
         socketdir = Path('/run/jianwei-lite')
         socketdir.mkdir(mode=0o750, exist_ok=True)
         os.chown(socketdir, 0, 10004)
@@ -504,6 +521,7 @@ WantedBy=multi-user.target
             if target_release:self.activate(release)
             if restore_env:
                 write(self.envfile, (temp / 'instance.env').read_text())
+                self.publish_browser()
             with (temp / 'database.dump').open('rb') as f:
                 self.compose('exec', '-T', 'database', 'pg_restore', '--single-transaction', '--exit-on-error', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
             for name in ('data', 'emby', 'qbittorrent', 'caddy'):
@@ -548,15 +566,76 @@ WantedBy=multi-user.target
             actual,ref=external_image(image) if image.get('external') else load_verified_image(Path(assets)/image['archive'])
             values[key]=actual
         for name in old-profiles-{'tls'}:
-            self.compose('--profile',name,'stop',mapping[name][0])
+            if name == 'dian':
+                self.set_browser(False)
+            else:
+                self.compose('--profile',name,'stop',mapping[name][0])
         values['COMPOSE_PROFILES']=','.join(sorted(profiles|(old&{'tls'})))
         values['JW_CLOUD_ENABLED']='1' if 'cloud' in profiles else '0'
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(self.root/'current')
         if 'pt' in profiles:self.prepare_downloader()
         self.save_env(values)
         self.compose('up','-d')
+        self.publish_browser(values)
         self.health()
         return {'ok':True,'components':sorted(profiles)}
+
+    def browser_status(self, values=None):
+        values = self.env() if values is None else values
+        image = values.get('COLLECTOR_IMAGE', '')
+        enabled = 'dian' in values.get('COMPOSE_PROFILES', '').split(',')
+        result = {'enabled': enabled, 'available': bool(re.fullmatch(r'sha256:[0-9a-f]{64}', image))}
+        if not enabled:
+            return result | {'state': 'off'}
+        try:
+            report = self.compose('--profile', 'dian', 'ps', '-q', 'collector',
+                                  capture_output=True, text=True, timeout=4).stdout.strip()
+            running = bool(report)
+        except (subprocess.SubprocessError, OSError):
+            return result | {'state': 'unknown'}
+        return result | {'state': 'running' if running else 'stopped'}
+
+    def set_browser(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('请选择开启或关闭浏览器服务')
+        old = self.env()
+        profiles = set(filter(None, old.get('COMPOSE_PROFILES', '').split(',')))
+        args = ('--profile', 'dian')
+        if enabled:
+            if not self.browser_status(old)['available']:
+                raise ValueError('当前版本尚未导入浏览器离线镜像，请按安装说明导入后再开启')
+            try:
+                run(['docker', 'image', 'inspect', old['COLLECTOR_IMAGE']], capture_output=True, timeout=5)
+            except (subprocess.SubprocessError, OSError):
+                raise ValueError('本机缺少已校验的浏览器镜像，请重新导入本版本离线镜像') from None
+        updated = old | {'COMPOSE_PROFILES': ','.join(sorted(
+            profiles | {'dian'} if enabled else profiles - {'dian'}))}
+        if enabled:
+            updated['JW_BROWSER_APPARMOR'] = self.browser_profile(self.root / 'current')
+        else:
+            # Reject new collection work immediately and let an admitted
+            # request, including any active unlock, finish on graceful stop.
+            publish_browser_switch(False)
+        try:
+            if enabled:
+                self.save_env(updated)
+                self.compose(*args, 'up', '-d', '--no-deps', '--pull', 'never',
+                             '--wait', '--wait-timeout', '18', 'collector', timeout=25)
+                self.publish_browser(updated)
+            else:
+                self.compose(*args, 'stop', 'collector', timeout=100)
+                self.save_env(updated)
+        except (subprocess.SubprocessError, OSError):
+            self.save_env(old)
+            self.publish_browser(old)
+            if enabled and 'dian' not in profiles:
+                try:
+                    self.compose(*args, 'stop', 'collector', timeout=95)
+                except (subprocess.SubprocessError, OSError):
+                    raise ValueError('浏览器开启未通过，配置已恢复为关闭，请在主机检查采集器状态') from None
+            raise ValueError('浏览器服务切换未完成，已恢复原开关设置，请检查本机管理服务') from None
+        return {'ok': True, 'browser': self.browser_status(updated),
+                'message': '浏览器服务已开启' if enabled else '浏览器服务已停止'}
 
     def domain_disable(self, delete=False):
         self.compose('--profile', 'tls', 'stop', 'tls')
@@ -582,11 +661,14 @@ WantedBy=multi-user.target
                 pass
         return {'version': json.loads((self.runtime / 'version.json').read_text()),
                 'domain': json.loads((self.runtime / 'domain.json').read_text()) if (self.runtime / 'domain.json').exists() else {'enabled': False},
-                'certificates': certs, 'renewal': 'Caddy 自动检查并续期', 'backup_exists': (self.runtime / 'backups/latest.jwbackup').exists()}
+                'certificates': certs, 'renewal': 'Caddy 自动检查并续期', 'backup_exists': (self.runtime / 'backups/latest.jwbackup').exists(),
+                'browser': self.browser_status()}
 
     def action(self, action, body):
         if action == 'status':
             return self.status()
+        if action == 'browser_set':
+            return self.set_browser(body.get('enabled'))
         if action == 'backup':
             return self.backup()
         if action == 'domain_apply':

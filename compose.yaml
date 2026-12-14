@@ -90,18 +90,24 @@ services:
   collector:
     <<: *safe
     profiles: [dian]
-    image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.1}
+    image: ${COLLECTOR_IMAGE:-jianwei-lite-collector:0.1.2}
     user: '10004:10004'
     networks: [dian]
     mem_limit: 512m
     cpus: 0.4
     pids_limit: 192
     init: true
+    stop_grace_period: 90s
     read_only: true
     environment: {JW_BROWSER_TOKEN: '${JW_BROWSER_TOKEN}', JW_RESOURCE_SHARED: '${JW_RESOURCE_SHARED:-1}', TZ: Asia/Shanghai, DISPLAY: ':99'}
     tmpfs: ["/tmp:size=100663296,mode=1777"]
     security_opt: [no-new-privileges:true, 'seccomp:./current/deploy/chromium-seccomp.json', 'apparmor:${JW_BROWSER_APPARMOR:-docker-default}']
     volumes: [/run/jianwei-lite-budget:/run/jianwei-lite-budget:ro, /run/jianwei-lite-heavy:/run/jianwei-lite-heavy]
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request;assert json.load(urllib.request.urlopen('http://127.0.0.1:8087/health',timeout=2))['ok']"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
   tls:
     <<: *safe
     profiles: [tls]

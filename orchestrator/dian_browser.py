@@ -132,12 +132,14 @@ async def perform(q):
 async def collect(request:Request):
     expected=os.getenv('JW_BROWSER_TOKEN','')
     if len(expected)<32 or not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+expected):raise HTTPException(401,'采集器鉴权失败')
-    from .resource_budget import heavy_lane,ResourceBusy
+    from .resource_budget import browser_enabled,heavy_lane,ResourceBusy
+    if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
     raw=await request.body()
     if len(raw)>65536:raise HTTPException(413,'请求过大')
     q=Query.model_validate_json(raw)
     if lock.locked():raise HTTPException(429,'采集器忙，请稍后重试')
     async with lock:
+        if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
         try:
             with heavy_lane(416):return await asyncio.wait_for(perform(q),75)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
@@ -155,5 +157,5 @@ if __name__=='__main__':
             if Path('/tmp/.X11-unix/X99').exists():break
             if display.poll() is not None:raise RuntimeError('Browser display startup failed')
             time.sleep(.1)
-        uvicorn.run(app,host='0.0.0.0',port=8087,access_log=False)
+        uvicorn.run(app,host='0.0.0.0',port=8087,access_log=False,timeout_graceful_shutdown=78)
     finally:display.terminate();display.wait(timeout=5)

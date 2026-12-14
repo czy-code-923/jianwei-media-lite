@@ -510,9 +510,15 @@ def control(action,body=None):
     if not key_path.exists():
         raise HTTPException(503,'主机管理通道缺少控制密钥，请检查主机服务启动与本机目录挂载')
     try:
-        with httpx.Client(transport=httpx.HTTPTransport(uds=path),timeout=30) as client:
+        timeout=130 if action=='browser_set' else 30
+        with httpx.Client(transport=httpx.HTTPTransport(uds=path),timeout=timeout) as client:
             response=client.post('http://localhost/action',headers={'X-Control-Key':key_path.read_text().strip()},json={'action':action,'body':body or {}})
             if response.status_code!=200:
+                if action=='browser_set':
+                    message=response.json().get('error')
+                    if isinstance(message,str) and message!='BlockingIOError':
+                        raise HTTPException(400,message)
+                    raise HTTPException(409,'本机正处理另一项维护操作，请稍后重试')
                 raise HTTPException(400,'主机操作未完成，请查看系统更新状态')
             return response.json()
     except httpx.TransportError:
@@ -528,7 +534,7 @@ class HostAction(BaseModel):
 
 @app.post('/api/system/action',dependencies=[Depends(admin)])
 def host_action(body:HostAction):
-    if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','credentials','storage_policy','storage_cleanup'):
+    if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','credentials','storage_policy','storage_cleanup','browser_set'):
         raise HTTPException(400,'未开放的主机操作')
     result=control(body.action,body.body)
     db.audit('host_action','已提交主机操作：'+body.action)

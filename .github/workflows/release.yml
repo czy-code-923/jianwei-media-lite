@@ -33,7 +33,7 @@ jobs:
             dist/whole-host-verification.json
             dist/release.json
             dist/SHA256SUMS
-            dist/lite-requests-*.png
+            dist/lite-*.png
       - name: Publish verified assets
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
