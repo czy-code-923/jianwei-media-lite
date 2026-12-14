@@ -3,7 +3,8 @@ from orchestrator import config,library_art
 from test_workflow import isolated
 
 def test_category_covers_do_not_depend_on_resources_and_keep_roles():
-    assert set(library_art.TITLES)=={key for key,_,_ in __import__('orchestrator.libraries',fromlist=['CATALOG']).CATALOG}
+    from orchestrator.libraries import BASIC_LIBRARIES,CATALOG
+    assert set(library_art.TITLES)=={entry[0] for entry in CATALOG+BASIC_LIBRARIES}
     signatures=set()
     for key in library_art.TITLES:
         path=library_art.cover(key)

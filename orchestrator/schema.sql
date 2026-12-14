@@ -247,3 +247,6 @@ CREATE TABLE IF NOT EXISTS lite_emby_members(
 CREATE TABLE IF NOT EXISTS lite_emby_member_sessions(
  token_hash text PRIMARY KEY, owner_key text NOT NULL REFERENCES lite_emby_members(owner_key) ON DELETE CASCADE,
  expires_at timestamptz NOT NULL, checked_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS lite_emby_saved_passwords(
+ connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE, user_id text NOT NULL,
+ encrypted text NOT NULL, PRIMARY KEY(connector_id,user_id));

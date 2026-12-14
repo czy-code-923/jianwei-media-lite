@@ -91,10 +91,21 @@ class HouseholdUser(BaseModel):
     all_libraries: bool = False
     libraries: list[str] = Field(default_factory=list, max_length=100)
     device_limit: int | None = Field(default=None,ge=0,le=30)
+    store_password: bool | None = None
 
 
 class DeleteHouseholdUser(BaseModel):
     name:str=Field(min_length=1,max_length=64)
+
+
+class HouseholdPasswordAccess(BaseModel):
+    password:str=Field(min_length=1,max_length=200)
+    otp:str=Field(default='',max_length=10)
+
+
+def forget_password(connector,uid):
+    with db.tx() as c:
+        c.execute('DELETE FROM lite_emby_saved_passwords WHERE connector_id=%s AND user_id=%s',(connector,uid))
 
 
 def clear_user_sessions(connector,uid,name=None):
@@ -156,9 +167,11 @@ def install(app, admin):
         connector=connection();emby=Emby(connector)
         with db.tx() as c:
             devices=c.execute('SELECT user_id,device_name,expires_at FROM emby_active_devices WHERE connector_id=%s AND expires_at>now() ORDER BY expires_at DESC',(connector['id'],)).fetchall()
+            retrievable={u['user_id'] for u in c.execute('SELECT user_id FROM lite_emby_saved_passwords WHERE connector_id=%s',(connector['id'],))}
         return {'items': [{'id':u['Id'],'name':u['Name'],'enabled':not u.get('Policy',{}).get('IsDisabled'),
             'administrator':u.get('Policy',{}).get('IsAdministrator',False),'all_libraries':u.get('Policy',{}).get('EnableAllFolders',False),
             'libraries':u.get('Policy',{}).get('EnabledFolders',[]),'has_password':bool(u.get('HasConfiguredPassword',u.get('HasPassword'))),
+            'password_saved':u['Id'] in retrievable and not u.get('Policy',{}).get('IsAdministrator'),
             'device_limit':int(u.get('Policy',{}).get('SimultaneousStreamLimit') or 0),
             'active_devices':[{'name':d['device_name'],'expires_at':d['expires_at']} for d in devices if d['user_id']==u['Id']]} for u in emby.api('GET','/Users').json()]}
 
@@ -193,18 +206,47 @@ def install(app, admin):
         # account disabled until both steps succeed; failure leaves it disabled.
         if body.password:
             emby.api('POST','/Users/'+uid+'/Policy',json=policy)
+            forget_password(connector['id'],uid)
             emby.api('POST','/Users/'+uid+'/Password',json={'ResetPassword':True})
             emby.api('POST','/Users/'+uid+'/Password',json={'CurrentPw':'','NewPw':body.password})
         policy.update(IsDisabled=not body.enabled,EnableAllFolders=body.all_libraries,EnabledFolders=body.libraries,
             EnableVideoPlaybackTranscoding=False,EnableAudioPlaybackTranscoding=False,EnablePlaybackRemuxing=False)
         if body.device_limit is not None:policy['SimultaneousStreamLimit']=body.device_limit
         emby.api('POST','/Users/'+uid+'/Policy',json=policy)
+        if body.store_password and body.password:
+            from .security import seal
+            with db.tx() as c:
+                c.execute('INSERT INTO lite_emby_saved_passwords VALUES(%s,%s,%s) ON CONFLICT(connector_id,user_id) DO UPDATE SET encrypted=excluded.encrypted',
+                          (connector['id'],uid,seal({'password':body.password})))
+        elif body.store_password is False and not body.password:
+            forget_password(connector['id'],uid)
         if body.password or not body.enabled:clear_user_sessions(connector['id'],uid,body.name)
         elif user['Name']!=body.name:
             from .household_access import owner
             with db.tx() as c:c.execute('UPDATE lite_emby_members SET username=%s WHERE owner_key=%s',(body.name,owner(connector['id'],uid)))
         db.audit('emby_user','Emby家庭账号已维护',uid)
         return {'ok':True,'id':uid}
+
+    @app.post('/api/lite/emby/users/{uid}/password',dependencies=[Depends(admin)])
+    def user_password(uid:str,body:HouseholdPasswordAccess,request:Request):
+        from .admin_accounts import current_name,credential,totp_key
+        from .management import verify_otp
+        from .security import password_check,unseal
+        from .standalone import rate
+        name=current_name(request)
+        rate('family-password:'+name,8)
+        record=credential(name)
+        if not record or not password_check(body.password,record['password_hash']):raise HTTPException(403,'管理员密码不正确')
+        otp=db.setting(totp_key(request),record.get('totp',''))
+        if otp and not verify_otp(unseal(otp)['secret'],body.otp):raise HTTPException(403,'请输入有效的管理员动态验证码')
+        connector=connection();emby=Emby(connector)
+        current=next((u for u in emby.api('GET','/Users').json() if u['Id']==uid),None)
+        if not current or current.get('Policy',{}).get('IsAdministrator'):raise HTTPException(404,'家庭账号不存在')
+        with db.tx() as c:
+            saved=c.execute('SELECT encrypted FROM lite_emby_saved_passwords WHERE connector_id=%s AND user_id=%s',(connector['id'],uid)).fetchone()
+        if not saved:raise HTTPException(404,'没有保存可查看的密码，可重设后选择保存')
+        db.audit('emby_user','管理员查看了家庭账号保存的密码',uid,{'administrator':name})
+        return {'password':unseal(saved['encrypted'])['password']}
 
     @app.post('/api/lite/emby/users/{uid}/delete',dependencies=[Depends(admin)])
     def user_delete(uid:str,body:DeleteHouseholdUser):
@@ -217,6 +259,7 @@ def install(app, admin):
         emby.api('POST','/Users/'+uid+'/Policy',json=current.get('Policy',{})|{'IsDisabled':True})
         clear_user_sessions(connector['id'],uid)
         emby.api('DELETE','/Users/'+uid)
+        forget_password(connector['id'],uid)
         clear_user_sessions(connector['id'],uid)
         db.audit('emby_user','已删除共享家庭账号，保留其历史求片记录',uid)
         return {'ok':True,'message':'家庭账号已删除'}

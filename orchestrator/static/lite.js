@@ -158,6 +158,7 @@ async function api(path,method='GET',body){const r=await fetch('/api/'+path,{met
 function modal(title,html,fn){$('#dialog-title').textContent=title;$('#fields').innerHTML=html;$('#form-error').textContent='';$('#save').hidden=!fn;callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
 $('#cancel').onclick=()=>$('#dialog').close();
 $('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault()});
+$('#dialog').addEventListener('close',()=>{if(!$('#dialog').open)$('#revealed-family-password')?.remove()});
 $('#editor').onsubmit=async e=>{
   e.preventDefault();
   if(!callback||$('#save').disabled)return;
@@ -165,6 +166,11 @@ $('#editor').onsubmit=async e=>{
   try{
     const result=await callback(new FormData(e.target));
     $('#dialog').close();
+    if(result?.family_password){
+      modal('已保存的家庭密码','<p>20 秒后隐藏。若在 Emby 原生界面改过密码，这里仍是 Lite 最后保存的版本。</p><p id="revealed-family-password"><code>'+esc(result.family_password)+'</code></p>');
+      const revealed=$('#revealed-family-password');setTimeout(()=>revealed.textContent='密码已隐藏',20000);
+      return;
+    }
     await load();
     if(result?.recovery_code)modal('请保存恢复码',`<p>恢复码只显示这一次；找回密码后会轮换。</p>${detail(result.recovery_code)}`);
     else toast(result?.message||'已保存');
@@ -324,8 +330,8 @@ function clearOverview(){
   if($('#content').hasAttribute('data-react-overview')){window.JianweiUI.clearOverview();$('#content').removeAttribute('data-react-overview');}
 }
 function embyUsers(rows){return table(['账号','状态','密码','同播上限','当前设备','操作'],rows.map(x=>[
-  esc(x.name),toggleLabel(x.enabled),x.has_password?'已设置':'未设置',x.device_limit?esc(x.device_limit)+' 台':'不限',
-  x.active_devices?.length?x.active_devices.map(d=>esc(d.name)).join('、'):'无活跃设备',x.administrator?'原生管理员':btn('编辑账号','emby-user',x.id)+btn('删除','emby-user-delete',x.id),
+  esc(x.name),toggleLabel(x.enabled),x.password_saved?'已加密保存':x.has_password?'已设置':'未设置',x.device_limit?esc(x.device_limit)+' 台':'不限',
+  x.active_devices?.length?x.active_devices.map(d=>esc(d.name)).join('、'):'无活跃设备',x.administrator?'原生管理员':btn('编辑账号','emby-user',x.id)+(x.password_saved?btn('查看密码','emby-user-password',x.id):'')+btn('删除','emby-user-delete',x.id),
 ]));}
 
 const driverLabels={cookie:'登录 Cookie',root_folder_id:'根文件夹 ID',refresh_token:'刷新令牌',access_token:'访问令牌',client_id:'应用 Client ID',client_secret:'应用 Client Secret',link_method:'取源方式'};
@@ -693,12 +699,15 @@ if(a==='emby-user'){
   const [d,libraries]=await Promise.all([api('lite/emby/users'),api('libraries')]);
   const x=d.items.find(x=>x.id===id)||{enabled:true,libraries:[]};
   const known=libraries.emby.map(lib=>field('libraries',lib.name,x.libraries.includes(lib.id),'checkbox'));
-  return modal('共享家庭账号',field('name','账号名称',x.name||'')+field('password','新密码（至少12位）','','password',id==='new'?'用于 Lite 后台和 Emby 播放':'留空保留原密码。已有密码以哈希保存。')+
+  return modal('共享家庭账号',field('name','账号名称',x.name||'')+field('password','新密码（至少12位）','','password',id==='new'?'用于 Lite 后台和 Emby 播放':'留空保留现有账号密码。')+
     field('show_household_password','显示本次输入的密码',false,'checkbox')+
+    field('store_password','加密保存密码，允许管理员日后查看',x.password_saved||false,'checkbox','只可保存本次设置的密码。取消勾选会清除已保存副本。')+
     field('device_limit','同时播放设备上限',x.device_limit??0,'number','0 表示不限，范围 0–30')+field('enabled','启用账号',x.enabled,'checkbox')+
     box('媒体库权限',field('all_libraries','允许全部媒体库',x.all_libraries,'checkbox')+(known.join('')||'<p class="muted">尚无媒体库。</p>')),
-    f=>api('lite/emby/users/'+id,'PUT',{name:f.get('name'),password:f.get('password'),device_limit:Number(f.get('device_limit')),enabled:f.has('enabled'),all_libraries:f.has('all_libraries'),libraries:f.getAll('libraries')}));
+    f=>api('lite/emby/users/'+id,'PUT',{name:f.get('name'),password:f.get('password'),store_password:f.has('store_password'),device_limit:Number(f.get('device_limit')),enabled:f.has('enabled'),all_libraries:f.has('all_libraries'),libraries:f.getAll('libraries')}));
 }
+if(a==='emby-user-password')return modal('验证管理员身份',field('password','当前管理员密码','','password')+field('otp','动态验证码（已启用时）'),
+  async f=>({family_password:(await api('lite/emby/users/'+id+'/password','POST',Object.fromEntries(f.entries()))).password}));
 if(a==='emby-user-delete'){
   const d=await api('lite/emby/users'),x=d.items.find(user=>user.id===id);
   if(!x||x.administrator)throw Error('家庭账号不存在，或原生管理员不能删除。');
