@@ -102,6 +102,14 @@ def _mp4_tail(client,url,path,total):
     return False
 
 def _first_frame(entry,target):
+    from .resource_budget import heavy_lane,ResourceBusy
+    from .adapters import Deferred
+    try:
+        with heavy_lane(160):return _decode_frame(entry,target)
+    except ResourceBusy as error:raise Deferred(str(error),retry_after=60) from None
+
+
+def _decode_frame(entry,target):
     """Decode one frame from at most 24 MiB; no video encoding or remux output."""
     from .adapters import OpenList,account_slot
     from .media import atomic_write

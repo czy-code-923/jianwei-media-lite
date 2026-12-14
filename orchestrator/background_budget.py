@@ -1,7 +1,7 @@
 """Cheap host CPU samples: postpone optional work instead of starving requests."""
 import os,time,threading
 from pathlib import Path
-_lock=threading.Lock();_last=None;_busy=False
+_lock=threading.Lock();_last=None;_busy=False;_shared_last=None
 
 def io_pressure():
     try:
@@ -10,8 +10,18 @@ def io_pressure():
     except (OSError,ValueError,KeyError):return False
 
 def busy():
-    global _last,_busy
+    global _last,_busy,_shared_last
     if os.environ.get('JW_TEST_MODE')=='disposable':return False
+    from .resource_budget import snapshot
+    state=snapshot()
+    if state.get('shared_ready'):
+        now=time.monotonic();usage=state.get('cpu_usage_usec',0);prior=_shared_last
+        if prior is None or now-prior[0]>=2:
+            _shared_last=(now,usage)
+            if prior and now>prior[0]:
+                load=(usage-prior[1])/((now-prior[0])*max(.25,state.get('cpus') or 1)*1e6)
+                _busy=load>.8
+        return _busy or (state.get('available_bytes') or 0)<96*1024**2 or io_pressure()
     try:
         with _lock:
             now=time.monotonic()

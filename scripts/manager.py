@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -116,6 +117,42 @@ def verify_assets(assets):
     return manifest
 
 
+def prepare_budget_dirs():
+    for name,owner,mode in (('jianwei-lite-budget',0,0o750),('jianwei-lite-heavy',10004,0o700)):
+        path=Path('/run')/name
+        if path.is_symlink():raise ValueError('资源调度目录不允许符号链接')
+        path.mkdir(exist_ok=True)
+        path.chmod(mode)
+        os.chown(path,owner,10004)
+
+
+def publish_budget(manager,stop):
+    parent=manager.env().get('JW_CGROUP_PARENT','')
+    if not re.fullmatch(r'jianwei(?:-[a-z0-9]+)*\.slice',parent):return
+    group=run(['systemctl','show',parent,'-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
+    root=Path('/sys/fs/cgroup')/group.lstrip('/')
+    if not group or not (root/'memory.max').exists():return
+    while not stop.is_set():
+        try:
+            maximum=(root/'memory.max').read_text().strip()
+            current=int((root/'memory.current').read_text())
+            stats=dict(line.split() for line in (root/'memory.stat').read_text().splitlines())
+            cpu=dict(line.split() for line in (root/'cpu.stat').read_text().splitlines())
+            quota,period=(root/'cpu.max').read_text().split()
+            host=next(int(line.split()[1])*1024 for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
+            limit=int(maximum) if maximum!='max' else host+current
+            reclaimable=min(int(stats.get('inactive_file',0)),limit//4)
+            state={'at':time.time(),'memory_limit_bytes':limit,'memory_current_bytes':current,
+                'available_bytes':max(0,min(limit-current+reclaimable-32*1024**2,host-128*1024**2)),
+                'host_available_bytes':host,'cpus':int(quota)/int(period) if quota!='max' else os.cpu_count(),
+                'cpu_usage_usec':int(cpu.get('usage_usec',0)),'memory_events':(root/'memory.events').read_text().strip()}
+            path=Path('/run/jianwei-lite-budget/resources.json')
+            write(path,json.dumps(state),0o640)
+            os.chown(path,0,10004)
+        except (OSError,ValueError,StopIteration):pass
+        stop.wait(2)
+
+
 class Manager:
     def __init__(self, root):
         self.root = Path(root).absolute()
@@ -131,6 +168,15 @@ class Manager:
         if any('\n' in str(v) or '\r' in str(v) for v in values.values()):
             raise ValueError('配置值不允许换行')
         write(self.envfile, ''.join(k + '=' + str(v) + '\n' for k, v in sorted(values.items())))
+
+    def resource_limits(self,memory_mib=1024,cpus=1):
+        memory_mib=int(memory_mib);cpus=float(cpus)
+        if not 512<=memory_mib<=8192 or not .25<=cpus<=8:raise ValueError('资源限额超出允许范围')
+        parent='jianwei-lite.slice'
+        write(Path('/etc/systemd/system')/(parent),'[Slice]\nMemoryMax='+str(memory_mib)+'M\nMemorySwapMax=0\nCPUQuota='+str(cpus*100)+'%\n',0o644)
+        run(['systemctl','daemon-reload'])
+        run(['systemctl','start',parent])
+        return {'JW_CGROUP_PARENT':parent,'JW_RESOURCE_MEMORY_MIB':str(memory_mib),'JW_RESOURCE_CPUS':str(cpus)}
 
     def compose(self, *args, **kwargs):
         return run(['docker', 'compose', '-p', PROJECT, '--project-directory', self.root,
@@ -182,7 +228,7 @@ class Manager:
         os.chown(config,10004,10004)
         write(self.runtime/'downloader-password.txt',password+'\n')
 
-    def install(self, assets, profiles='emby', upgrade=False, systemd=True):
+    def install(self, assets, profiles='emby', upgrade=False, systemd=True, resource_memory_mib=None, resource_cpus=None):
         assets = Path(assets).resolve()
         manifest = verify_assets(assets)
         profiles = [v for v in profiles.split(',') if v]
@@ -190,6 +236,7 @@ class Manager:
             raise ValueError('未知组件')
         self.root.mkdir(parents=True, exist_ok=True)
         self.runtime.mkdir(exist_ok=True, mode=0o700)
+        prepare_budget_dirs()
         if shutil.disk_usage(self.root).free < 5 * 1024**3:
             raise ValueError('安装或升级需要至少5GiB空闲空间')
         # Verify first, then load exactly the selected offline images.
@@ -235,6 +282,9 @@ class Manager:
             'JW_CGROUP_PARENT':os.getenv('JW_CGROUP_PARENT',''),
             'JW_CLOUD_ENABLED': '1' if 'cloud' in profiles else '0',
             'JW_ORIGINS': 'http://127.0.0.1:13200,http://localhost:13200'}
+        if systemd:
+            values=values|self.resource_limits(resource_memory_mib or values.get('JW_RESOURCE_MEMORY_MIB',1024),resource_cpus or values.get('JW_RESOURCE_CPUS',1))
+        values=values|{'JW_RESOURCE_SHARED':'1' if values.get('JW_CGROUP_PARENT') else '0'}
         if 'dian' in profiles:values['JW_BROWSER_APPARMOR']=self.browser_profile(target)
         self.save_env(values | loaded)
         write(self.runtime/'image-resolution.json',json.dumps(resolved))
@@ -256,6 +306,7 @@ class Manager:
         return {'ok': True, 'version': manifest['version'], 'url': 'http://127.0.0.1:13200', 'initial_password_file': str(self.runtime / 'data/initial-admin.txt')}
 
     def services(self):
+        prepare_budget_dirs()
         socketdir = Path('/run/jianwei-lite')
         socketdir.mkdir(mode=0o750, exist_ok=True)
         os.chown(socketdir, 0, 10004)
@@ -263,11 +314,14 @@ class Manager:
             write(socketdir / 'control.key', secrets.token_urlsafe(48) + '\n', 0o640)
         os.chown(socketdir / 'control.key', 0, 10004)
         script = self.root / 'current/scripts/manager.py'
+        parent=self.env().get('JW_CGROUP_PARENT','')
+        slice_line='Slice='+parent+'\n' if re.fullmatch(r'jianwei(?:-[a-z0-9]+)*\.slice',parent) else ''
         write(Path('/etc/systemd/system/jianwei-lite-control.service'), f'''[Unit]
 Description=Jianwei Lite local manager
 After=docker.service
 Requires=docker.service
 [Service]
+{slice_line}Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 {script} serve --root {self.root}
 Restart=on-failure
 RestartSec=5
@@ -493,6 +547,10 @@ WantedBy=multi-user.target
 
 
 def serve(manager):
+    prepare_budget_dirs()
+    stop=threading.Event()
+    monitor=threading.Thread(target=publish_budget,args=(manager,stop),daemon=True)
+    monitor.start()
     path = Path('/run/jianwei-lite/control.sock')
     path.unlink(missing_ok=True)
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -533,7 +591,9 @@ def serve(manager):
     with socketserver.UnixStreamServer(str(path), Handler) as server:
         path.chmod(0o660)
         os.chown(path, 0, 10004)
-        server.serve_forever()
+        try:server.serve_forever()
+        finally:
+            stop.set();monitor.join(3)
 
 
 def main():
@@ -543,6 +603,8 @@ def main():
     parser.add_argument('--assets', default=str(SOURCE))
     parser.add_argument('--profiles', default='emby')
     parser.add_argument('--no-systemd', action='store_true')
+    parser.add_argument('--resource-memory-mib',type=int)
+    parser.add_argument('--resource-cpus',type=float)
     parser.add_argument('--domain')
     parser.add_argument('--email')
     args = parser.parse_args()
@@ -554,7 +616,7 @@ def main():
     lock=(manager.runtime/'manager.lock').open('a')
     if args.command!='status':fcntl.flock(lock,fcntl.LOCK_EX)
     if args.command in ('install', 'upgrade'):
-        result = manager.install(args.assets, args.profiles, args.command == 'upgrade', not args.no_systemd)
+        result = manager.install(args.assets, args.profiles, args.command == 'upgrade', not args.no_systemd,args.resource_memory_mib,args.resource_cpus)
     elif args.command=='components':
         result=manager.components(args.assets,args.profiles)
     elif args.command == 'backup':

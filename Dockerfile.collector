@@ -6,7 +6,7 @@ COPY requirements-collector.lock ./
 RUN pip install --no-cache-dir --require-hashes -r requirements-collector.lock && useradd -u 10004 -m collector
 COPY LICENSE NOTICE ./
 COPY LICENSES ./LICENSES
-COPY orchestrator/dian_browser.py orchestrator/dian_codec.py ./orchestrator/
+COPY orchestrator/dian_browser.py orchestrator/dian_codec.py orchestrator/resource_budget.py ./orchestrator/
 USER 10004:10004
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp XDG_CONFIG_HOME=/tmp/chromium-config XDG_CACHE_HOME=/tmp/chromium-cache
 CMD ["python","-m","orchestrator.dian_browser"]

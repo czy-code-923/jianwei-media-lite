@@ -38,9 +38,10 @@ services:
       JW_BROWSER_TOKEN: ${JW_BROWSER_TOKEN}
       JW_CLOUD_ENABLED: ${JW_CLOUD_ENABLED:-0}
       JW_OPENLIST_PASSWORD: ${OPENLIST_ADMIN_PASSWORD}
+      JW_RESOURCE_SHARED: ${JW_RESOURCE_SHARED:-1}
       TZ: Asia/Shanghai
     ports: [127.0.0.1:13200:8080]
-    volumes: [./runtime/data:/data, /run/jianwei-lite:/run/jianwei-lite:ro]
+    volumes: [./runtime/data:/data, /run/jianwei-lite:/run/jianwei-lite:ro, /run/jianwei-lite-budget:/run/jianwei-lite-budget:ro, /run/jianwei-lite-heavy:/run/jianwei-lite-heavy]
     depends_on: {database: {condition: service_healthy}}
     healthcheck: {test: [CMD, python, -c, "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=3)"], interval: 10s, timeout: 5s, retries: 15}
   emby:
@@ -95,10 +96,10 @@ services:
     pids_limit: 192
     init: true
     read_only: true
-    environment: {JW_BROWSER_TOKEN: '${JW_BROWSER_TOKEN}', TZ: Asia/Shanghai, DISPLAY: ':99'}
+    environment: {JW_BROWSER_TOKEN: '${JW_BROWSER_TOKEN}', JW_RESOURCE_SHARED: '${JW_RESOURCE_SHARED:-1}', TZ: Asia/Shanghai, DISPLAY: ':99'}
     tmpfs: ["/tmp:size=100663296,mode=1777"]
     security_opt: [no-new-privileges:true, 'seccomp:./current/deploy/chromium-seccomp.json', 'apparmor:${JW_BROWSER_APPARMOR:-docker-default}']
-    volumes: []
+    volumes: [/run/jianwei-lite-budget:/run/jianwei-lite-budget:ro, /run/jianwei-lite-heavy:/run/jianwei-lite-heavy]
   tls:
     <<: *safe
     profiles: [tls]

@@ -235,7 +235,9 @@ def install(app, admin):
     @app.get('/api/lite/status', dependencies=[Depends(admin)])
     def status():
         from .capacity import status as disk
+        from .resource_budget import snapshot
         return {'version': config.VERSION, 'worker_seen': db.setting('worker_seen', 0), 'disk': disk(),
+            'resource_budget':snapshot(),
             'worker': 'single persistent serial lane', 'database': 'PostgreSQL',
             'target_hardware_verified': False, 'source': 'https://github.com/czy-code-923/jianwei-media-lite'}
 

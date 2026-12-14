@@ -95,7 +95,7 @@ USER 10004:10004
 
 
 def main():
-    global PHASE
+    global PHASE,CG
     if not os.getenv('GITHUB_ACTIONS'):
         raise RuntimeError('This script is restricted to a disposable CI runner')
     run(['truncate','-s','30G','/tmp/jianwei-lite-disk.img'])
@@ -107,6 +107,8 @@ def main():
     slice_file.write_text('[Slice]\nMemoryMax=1G\nMemorySwapMax=0\nCPUQuota=100%\n')
     run(['systemctl','daemon-reload'])
     run(['systemctl','start','jianwei-lite-ci.slice'])
+    group=run(['systemctl','show','jianwei-lite-ci.slice','-p','ControlGroup','--value'],capture_output=True,text=True).stdout.strip()
+    CG=Path('/sys/fs/cgroup')/group.lstrip('/')
     manager=Manager(ROOT)
     stop=threading.Event()
     monitor=threading.Thread(target=sample,args=(stop,),daemon=True)

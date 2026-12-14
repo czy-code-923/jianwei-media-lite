@@ -131,17 +131,15 @@ async def perform(q):
 async def collect(request:Request):
     expected=os.getenv('JW_BROWSER_TOKEN','')
     if len(expected)<32 or not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+expected):raise HTTPException(401,'采集器鉴权失败')
-    from pathlib import Path
-    try:
-        available=next(int(line.split()[1])*1024 for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
-    except (OSError,ValueError,StopIteration):available=None
-    if available is not None and available<384*1024**2:raise HTTPException(429,'可用内存不足，等待空闲后再启动浏览器',headers={'Retry-After':'60'})
+    from .resource_budget import heavy_lane,ResourceBusy
     raw=await request.body()
     if len(raw)>65536:raise HTTPException(413,'请求过大')
     q=Query.model_validate_json(raw)
     if lock.locked():raise HTTPException(429,'采集器忙，请稍后重试')
     async with lock:
-        try:return await asyncio.wait_for(perform(q),75)
+        try:
+            with heavy_lane(288):return await asyncio.wait_for(perform(q),75)
+        except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
         except (ValueError,asyncio.TimeoutError) as e:raise HTTPException(409,str(e)[:180] or '页面等待超时，请检查登录或验证') from None
         except Exception:raise HTTPException(409,'页面读取未完成，请检查登录、验证码或站点页面变化；未绕过验证') from None
 
