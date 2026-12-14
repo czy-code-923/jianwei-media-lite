@@ -24,6 +24,10 @@ with sync_playwright() as p:
             page.get_by_role('button',name='菜单',exact=True).click()
             page.get_by_role('navigation',name='主导航').get_by_role('link',name='求片',exact=True).click()
             assert page.get_by_role('button',name='菜单',exact=True).get_attribute('aria-expanded')=='false'
+        if width==360:
+            assert page.locator('tbody .cell-label').first.is_visible()
+            assert page.get_by_role('button',name='确认执行',exact=True).first.evaluate(
+                "(el) => el.scrollWidth <= el.clientWidth")
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
     page.get_by_role('button',name='提交求片',exact=True).click()
     page.locator('#editor [name=title]').fill('界面测试电影')
