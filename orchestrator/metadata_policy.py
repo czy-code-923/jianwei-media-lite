@@ -93,9 +93,10 @@ def match(parsed,source=''):
             if len(found)>1:return None,'资料源 '+source+' 返回同名多部，请手动指定，未使用后续资料源猜测'
             if not found:continue
             if source in ('tmdb','tvdb'):return {'source':source,'media_id':int(found[0]['id'])},''
-            resolved=catalog.resolve_aux(source,found[0]['id'],parsed['media_type'])['items']
+            candidates=catalog.resolve_aux(source,found[0]['id'],parsed['media_type'])
+            resolved=candidates['items']
             if not resolved:continue
-            canonical=resolved[0]['source']
+            canonical=resolved[0].get('source',candidates.get('source','tmdb'))
             found_canonical=exact(resolved,parsed,canonical)
             if len(found_canonical)==1:return {'source':canonical,'media_id':int(found_canonical[0]['id']),'metadata_links':{source:str(found[0]['id'])}},''
             if len(found_canonical)>1:return None,'辅助资料对应多个影视身份，请手动指定'

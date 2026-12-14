@@ -455,19 +455,32 @@ def step(job):
                 mapped=episodes
         else:
             mapped=found
+        organized=ctx['organized']
+        if len(organized)!=len(ctx['files']):
+            raise Deferred('入库文件与整理路径数量未核实',retry_after=60)
+        native_paths={str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in organized}
+        by_path={}
+        for item in mapped:
+            paths={item.get('Path')}|{source.get('Path') for source in item.get('MediaSources') or []}
+            for path in paths & native_paths:
+                if path in by_path and by_path[path]['Id']!=item['Id']:
+                    raise Deferred('同一入库路径对应多个 Emby 条目，等待完成对账',retry_after=60)
+                by_path[path]=item
+        if len(by_path)!=len(native_paths):
+            raise Deferred('等待 Emby 识别已整理文件的准确路径',retry_after=60)
+        imported=[]
         with db.tx() as c:
-            for index,f in enumerate(ctx['files']):
-                organized=ctx.get('organized') or []
-                stem=Path(organized[index]).stem if index<len(organized) else Path(f['name']).stem
-                match=next((x for x in mapped if Path(x.get('Path','')).stem==stem),None)
-                if not match:raise Deferred('等待 Emby 识别已整理文件的准确季集与路径',retry_after=60)
-                if match:
-                    if identity['media_type']=='movie' and index==0:parent=match
-                    sources=match.get('MediaSources') or []
-                    source=next((s for s in sources if f['id'] in s.get('Path','')),sources[0] if len(sources)==1 else {})
-                    probe=match|{'MediaSources':[source],'MediaStreams':source.get('MediaStreams',[])} if source else match
-                    labels=media.native_labels(media.quality(f['name']),probe)|{'primary_source':bool(source and sources and source.get('Id')==sources[0].get('Id'))}
-                    c.execute("UPDATE resources SET emby_item_id=%s,emby_source_id=%s,labels=(labels-'library_detached')||%s,mapping_version=mapping_version+1 WHERE id=%s",(str(match['Id']),str(source.get('Id') or ''),Jsonb(labels),f['id']))
+            for f,path in zip(ctx['files'],organized):
+                native=str(Path('/media/jianwei')/Path(path).relative_to(config.ROOT/'library'))
+                match=by_path[native]
+                if identity['media_type']=='movie' and not imported:parent=match
+                imported.append(match)
+                sources=match.get('MediaSources') or []
+                source=next((s for s in sources if s.get('Path')==native or str(f['id']) in (s.get('Path') or '')),sources[0] if len(sources)==1 else {})
+                if len(sources)>1 and not source:raise Deferred('Emby 已识别媒体但版本路径尚未核实',retry_after=60)
+                probe=match|{'MediaSources':[source],'MediaStreams':source.get('MediaStreams',[])} if source else match
+                labels=media.native_labels(media.quality(f['name']),probe)|{'primary_source':bool(source and sources and source.get('Id')==sources[0].get('Id'))}
+                c.execute("UPDATE resources SET emby_item_id=%s,emby_source_id=%s,labels=(labels-'library_detached')||%s,mapping_version=mapping_version+1 WHERE id=%s",(str(match['Id']),str(source.get('Id') or ''),Jsonb(labels),f['id']))
         ctx['emby_id']=str(parent['Id'])
         if identity['media_type']=='tv' and not ctx.get('season_covers_synced'):
             media.sync_season_covers(emby,parent['Id'],identity)
@@ -475,7 +488,7 @@ def step(job):
         if not ctx.get('mapping_refreshed'):
             # STRM probing can precede its Emby ID mapping. Refresh only mapped
             # items once after committing the mapping, then await recognition.
-            for item in mapped[:100]:
+            for item in imported[:100]:
                 emby.api('POST','/Items/'+str(item['Id'])+'/Refresh',params={'Recursive':'false','MetadataRefreshMode':'FullRefresh','ImageRefreshMode':'Default','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
             ctx['mapping_refreshed']=True
             transition(job,'importing',95,ctx,30)

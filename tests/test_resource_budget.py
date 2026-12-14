@@ -8,6 +8,30 @@ from fastapi.testclient import TestClient
 from orchestrator import resource_budget as budget
 
 
+def test_cloudflare_dns_dry_run_keeps_existing_token_and_limits_lineage(tmp_path,monkeypatch):
+    pytest.importorskip('fcntl')
+    from scripts import manager
+    instance=manager.Manager(tmp_path)
+    instance.runtime.mkdir()
+    path=instance.runtime/'cloudflare-dns.ini'
+    previous='dns_cloudflare_api_token = previous_fixture_value\n'
+    temporary='temporary_fixture_for_testing'
+    manager.write(path,previous)
+    monkeypatch.setattr(instance,'status',lambda:{'domain':{'enabled':True,'mode':'external','domain':'admin.example.net',
+        'playback':'media.example.net'},'dns_certificate':{'available':True,'configured':True,'lineage':'jianwei-lite-rn'}})
+    calls=[]
+    def test_run(command,**kwargs):
+        calls.append(command)
+        assert path.read_text()=='dns_cloudflare_api_token = '+temporary+'\n'
+        assert path.stat().st_mode&0o777==0o600
+    monkeypatch.setattr(manager,'run',test_run)
+    assert instance.cloudflare_certificate({'operation':'test','token':temporary})['ok']
+    assert len(calls)==1
+    assert calls[0][:3]==['certbot','certonly','--dry-run']
+    assert 'jianwei-lite-rn' in calls[0] and 'admin.example.net' in calls[0] and 'media.example.net' in calls[0]
+    assert temporary not in calls[0] and path.read_text()==previous
+
+
 @pytest.fixture
 def resource_state(tmp_path,monkeypatch):
     pytest.importorskip('fcntl')

@@ -26,6 +26,12 @@ def install(app,admin):
             pending=c.execute("SELECT id FROM resource_deletions WHERE resource_id=%s AND state<>'completed'",(rid,)).fetchone()
             if pending:return {'ok':True,'id':str(pending['id'])}
             token=uuid.uuid4();plan=json.loads(json.dumps(group,default=str))
+            for item in plan:
+                if item['connector_id']:continue
+                path=Path(item['path'])
+                if not path.exists():continue
+                local=local_path(path,[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging']).stat()
+                item['local_proof']=[local.st_dev,local.st_ino,local.st_mtime_ns]
             c.execute('INSERT INTO resource_deletions(id,resource_id,secret) VALUES(%s,%s,%s)',(token,rid,seal({'resources':plan})))
             c.execute('UPDATE resources SET available=false,retired_at=now(),mapping_version=mapping_version+1 WHERE id=ANY(%s)',(ids,))
             c.execute('DELETE FROM link_cache WHERE connector_id=ANY(%s)',([r['connector_id'] for r in group if r['connector_id']],))
@@ -63,6 +69,8 @@ def perform(task):
     plan=unseal(task['secret']);rows=plan['resources'];ids=[uuid.UUID(r['id']) for r in rows]
     with db.tx() as c:
         if c.execute('SELECT 1 FROM playback_leases WHERE item_id=ANY(%s) AND expires_at>now() LIMIT 1',([r['emby_item_id'] for r in rows if r['emby_item_id']],)).fetchone():raise UpstreamError('仍有活动播放，等待播放结束后删除',retry_after=180)
+        if any(not r['connector_id'] for r in rows) and c.execute("SELECT 1 FROM proxy_transfers WHERE expires_at>now() AND viewer LIKE 'emby:%%' LIMIT 1").fetchone():
+            raise UpstreamError('本地播放传输仍在进行，稍后再删除',retry_after=90)
     accounts={str(r['id']):r for r in db.connectors('openlist')}
     for resource in rows:
         if resource['id']==plan.get('absent_primary'):
@@ -82,8 +90,10 @@ def perform(task):
             path=Path(resource['path'])
             if path.exists():
                 target=local_path(path,[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging'])
-                if not target.is_file() or target.stat().st_size!=resource['size']:
-                    raise UpstreamError('本地源大小已变化，已停止永久删除',permanent=True)
+                observed=target.stat()
+                fresh_proof=[observed.st_dev,observed.st_ino,observed.st_mtime_ns]
+                if observed.st_size!=resource['size'] or resource.get('local_proof',fresh_proof)!=fresh_proof:
+                    raise UpstreamError('本地源已被修改或替换，已停止永久删除',permanent=True)
                 target.unlink()
         mapping=resource['labels'].get('library_path')
         with db.tx() as c:

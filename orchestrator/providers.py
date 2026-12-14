@@ -57,7 +57,7 @@ REGISTRY={'bangumi':Bangumi,'tvmaze':TVMaze,'openlibrary':OpenLibrary}
 
 def public_defaults():
     from psycopg.types.json import Jsonb
-    for kind in REGISTRY:
+    for kind in (*REGISTRY,'musicbrainz'):
         with db.tx() as c:
             if not c.execute('SELECT 1 FROM connectors WHERE kind=%s',(kind,)).fetchone():
                 c.execute('INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,%s,%s,true,%s)',(uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-public:'+kind),kind,CATALOG[kind]['name'],Jsonb({'url':CATALOG[kind]['url'],'concurrency':1,'interval_seconds':5})))

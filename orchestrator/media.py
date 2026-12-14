@@ -154,7 +154,10 @@ class TMDB(Adapter):
 
     def metadata(self, identity):
         kind='movie' if identity['media_type']=='movie' else 'tv'
-        data=self.get(kind+'/'+str(identity['media_id']),append_to_response='external_ids,credits')
+        from .automation import settings
+        policy=settings()
+        includes='external_ids,credits' if policy['rich_metadata'] or policy['people_images'] else 'external_ids'
+        data=self.get(kind+'/'+str(identity['media_id']),append_to_response=includes)
         english=self.get(kind+'/'+str(identity['media_id']),language='en-US')
         data['_aliases']=list(dict.fromkeys(x for x in (english.get('title'),english.get('name'),english.get('original_title'),english.get('original_name')) if x))
         if kind=='tv':
@@ -261,7 +264,8 @@ def expected_episodes(meta, identity):
 def sync_season_covers(emby,series_id,identity,force=False):
     """Virtual seasons have no folder; explicitly attach persisted local art."""
     import base64
-    if identity.get('media_type')!='tv':return 0
+    from .automation import settings
+    if identity.get('media_type')!='tv' or not settings()['media_artwork']:return 0
     directory=config.ROOT/'metadata'/digest(asset_key(identity))
     seasons=emby.api('GET','/Shows/'+str(series_id)+'/Seasons',params={'Fields':'ImageTags'}).json().get('Items',[])
     count=0

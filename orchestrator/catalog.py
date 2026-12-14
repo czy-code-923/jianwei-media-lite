@@ -65,5 +65,5 @@ def resolve_aux(source,mid,kind='tv'):
     if not rows:raise HTTPException(409,'辅助资料源尚未启用')
     data=providers.REGISTRY[source](rows[0]).metadata({'media_id':mid})
     result=canonical_search(data.get('title',''),kind)
-    return {'items':[x|{'metadata_links':{source:str(mid)}} for x in result['items']],
+    return {'source':result['source'],'items':[x|{'metadata_links':{source:str(mid)}} for x in result['items']],
             'message':'请选择对应影视身份；辅助资料编号仅用于补充海报和简介'}

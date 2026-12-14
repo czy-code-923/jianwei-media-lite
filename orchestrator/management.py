@@ -266,7 +266,7 @@ def install(app,admin):
     @app.post('/api/metadata/providers/enable-public',dependencies=[Depends(admin)])
     def enable_public_metadata():
         from .providers import public_defaults
-        public_defaults();db.audit('metadata_config','已启用公开 Bangumi、TVmaze 与 Open Library；无需登录凭据')
+        public_defaults();db.audit('metadata_config','已开启公开 Bangumi、TVmaze、Open Library 与 MusicBrainz')
         return {'ok':True}
 
     @app.post('/api/search/execute',dependencies=[Depends(admin)])
