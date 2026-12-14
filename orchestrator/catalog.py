@@ -38,11 +38,32 @@ def search(q,kind='tv',source='tmdb'):
     with db.tx() as c:c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+interval '6 hours') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(result)))
     return result
 
+def canonical_search(q,kind='tv',source='auto'):
+    from .metadata_policy import order
+    from .adapters import UpstreamError, Deferred
+    configured={row['kind'] for row in db.connectors()}
+    candidates=[item for item in order() if item in ('tmdb','tvdb') and item in configured]
+    if source!='auto':
+        if source not in ('tmdb','tvdb'):raise HTTPException(400,'请选择 TMDB、TVDB 或自动选择')
+        return search(q,kind,source)
+    if not candidates:raise HTTPException(409,'请先配置 TMDB 或 TheTVDB 影视资料源')
+    last_error=None;has_response=False
+    for item in candidates:
+        try:
+            result=search(q,kind,item)
+            has_response=True
+            if result['items']:return result
+        except (UpstreamError, Deferred) as error:
+            last_error=error
+    if not has_response and last_error:raise last_error
+    return {'items':[],'source':'auto'}
+
+
 def resolve_aux(source,mid,kind='tv'):
     if source not in providers.REGISTRY:raise HTTPException(400,'请先选择辅助资料条目')
     rows=db.connectors(source)
     if not rows:raise HTTPException(409,'辅助资料源尚未启用')
     data=providers.REGISTRY[source](rows[0]).metadata({'media_id':mid})
-    result=search(data.get('title',''),kind,'tmdb')
+    result=canonical_search(data.get('title',''),kind)
     return {'items':[x|{'metadata_links':{source:str(mid)}} for x in result['items']],
             'message':'请选择对应影视身份；辅助资料编号仅用于补充海报和简介'}

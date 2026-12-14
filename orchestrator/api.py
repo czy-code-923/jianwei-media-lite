@@ -343,14 +343,17 @@ class ImportFile(BaseModel):
 @app.post('/api/resources/import-local',dependencies=[Depends(admin)])
 def import_local(body:ImportFile):
     p=local_path(body.path,[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging'])
-    if p.suffix.lower() not in media.VIDEO:
+    if p.suffix.lower() not in media.VIDEO or not p.is_file():
         raise HTTPException(400,'不是支持的视频文件')
-    job=workflow.create_job(body.title,body.identity)
-    if job['state'] not in ('searching','blocked'):
-        raise HTTPException(409,'同媒体已有任务，请等待或取消后重试')
-    ctx=job['context'] | {'manual_files':[{'name':p.name,'path':str(p),'size':p.stat().st_size}]}
+    size=p.stat().st_size
+    if size<=0:raise HTTPException(400,'媒体文件为空')
     with db.tx() as c:
-        c.execute("UPDATE jobs SET context=%s,state='searching',next_run=now(),last_error='' WHERE id=%s",(Jsonb(ctx),job['id']))
+        try:job=workflow.create_job(body.title,body.identity,{'mode':'local','delete_after_upload':False},conn=c)
+        except (ValueError,TypeError):raise HTTPException(400,'请确认有效的作品和季集') from None
+        files=[{'name':p.name,'path':str(p),'size':size}]
+        if job['context'].get('manual_files')==files:return {'ok':True,'id':job['id'],'message':'此文件已提交，继续使用原任务'}
+        row=c.execute("UPDATE jobs SET context=%s,state='searching',next_run=now(),last_error='' WHERE id=%s AND state='searching' AND context='{}' AND policy->>'mode'='local' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now()) RETURNING id",(Jsonb({'manual_files':files,'manual_run':True}),job['id'])).fetchone()
+        if not row:raise HTTPException(409,'同媒体已有任务，请等待或取消后重试')
     return {'ok':True,'id':job['id']}
 
 class Match(BaseModel):
@@ -434,7 +437,9 @@ def subscription(sid:uuid.UUID,body:Subscription):
     body.policy['start_episode']=first
     if body.policy.get('subscription_mode','episodes') not in ('episodes','collection'):
         raise HTTPException(400,'请选择逐集追新或指定合集')
-    if not 3600<=int(body.policy.get("api_interval_seconds",21600))<=604800:raise HTTPException(400,"令牌检索间隔支持1小时至7天")
+    api_interval=body.policy.get('api_interval_seconds')
+    if api_interval is not None and (type(api_interval) is not int or not 3600<=api_interval<=604800):
+        raise HTTPException(400,'资料源刷新间隔支持1小时至7天')
     if body.identity.get('source') not in ('tmdb','tvdb') or body.identity.get('media_type') not in ('tv','series'):
         raise HTTPException(400,'自动追新使用 TMDB / TVDB 影视身份；辅助资料请先匹配影视编号')
     if int(body.identity.get('media_id',0))<=0 or not 0<=int(body.identity.get('season',0))<=1000:
@@ -512,6 +517,8 @@ def settings_save(body:Settings):
             raise HTTPException(400,'容量设置超出范围')
         if not 1<=int(policy.get('max_active',1))<=4 or not 1<=float(policy.get('local_max_file_gb',100))<=10000:
             raise HTTPException(400,'本地任务并发支持1–4，单文件预算支持1–10000GB；实际仍受SSD准入限制')
+        if policy.get('quality') not in ('2160p','1080p','720p','any') or any(type(policy[k]) is not int or not 1<=policy[k]<=1024*1024 for k in ('download_limit_kib','upload_limit_kib') if k in policy):
+            raise HTTPException(400,'请选择支持的画质；限速必须为正整数 KiB/s')
         from .operations import storage_policy
         db.save_setting('policy',storage_policy(policy))
         from .automation import settings as automation_settings
@@ -525,11 +532,11 @@ def control(action,body=None):
     if not key_path.exists():
         raise HTTPException(503,'主机管理通道缺少控制密钥，请检查主机服务启动与本机目录挂载')
     try:
-        timeout=130 if action in ('browser_set','domain_apply','domain_disable','certificate_delete') else 30
+        timeout=130 if action in ('browser_set','domain_apply','domain_disable','certificate_delete','certificate_cloudflare') else 30
         with httpx.Client(transport=httpx.HTTPTransport(uds=path),timeout=timeout) as client:
             response=client.post('http://localhost/action',headers={'X-Control-Key':key_path.read_text().strip()},json={'action':action,'body':body or {}})
             if response.status_code!=200:
-                if action in ('browser_set','resources_set','domain_apply','domain_disable','certificate_delete','certificate_renew'):
+                if action in ('browser_set','resources_set','domain_apply','domain_disable','certificate_delete','certificate_renew','certificate_cloudflare'):
                     message=response.json().get('error')
                     if isinstance(message,str) and message!='BlockingIOError':
                         raise HTTPException(400,message)
@@ -581,7 +588,7 @@ class HostAction(BaseModel):
 
 @app.post('/api/system/action',dependencies=[Depends(admin)])
 def host_action(body:HostAction):
-    if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','credentials','storage_policy','storage_cleanup','browser_set','resources_set'):
+    if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','certificate_cloudflare','credentials','storage_policy','storage_cleanup','browser_set','resources_set'):
         raise HTTPException(400,'未开放的主机操作')
     result=control(body.action,body.body)
     db.audit('host_action','已提交主机操作：'+body.action)

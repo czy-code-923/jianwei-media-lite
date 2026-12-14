@@ -209,6 +209,15 @@ progress::-webkit-progress-value { background: linear-gradient(90deg,#5e69df,#88
 .domain-links > div { display: grid; gap: 3px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; background: #f8f9fe; overflow-wrap: anywhere; }
 .domain-links a { font-weight: 600; }
 .field-box { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; display: grid; gap: 10px; margin: 0; }
+.dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.dashboard-grid > :last-child { grid-column: 1 / -1; }
+.pipeline { margin: 0 0 14px; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 6px; }
+.pipeline li { min-width: 0; padding: 9px 5px; text-align: center; border-radius: 9px; background: var(--soft); display: grid; gap: 3px; }
+.pipeline span { color: var(--muted); font-size: .8rem; }
+.pipeline strong { font-variant-numeric: tabular-nums; }
+.cell-value progress { min-width: 50px; margin-bottom: 3px; }
+.card-header .actions a { color: var(--accent); align-self: center; margin-inline-start: 4px; font-size: .88rem; }
+@media (max-width: 1150px) { .dashboard-grid { grid-template-columns: minmax(0,1fr); } }
 .field-box legend { padding-inline: 5px; font-weight: 700; }
 .field-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; }
 [data-connector-credentials], [data-episode-fields], [data-source-choices] { display: grid; gap: 8px; }

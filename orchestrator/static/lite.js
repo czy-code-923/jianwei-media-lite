@@ -3,9 +3,11 @@ function uuid(){const b=crypto.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15
 const $=s=>document.querySelector(s), esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pages={overview:'总览',requests:'求片',search:'资源检索',subscriptions:'追新入库',shares:'分享入库',feeds:'RSS',resources:'资源与映射',libraries:'媒体库与目录',drives:'网盘连接',sites:'下载来源',emby:'Emby',downloaders:'下载与保种',jobs:'任务',storage:'存储策略',automation:'自动化',metadata:'刮削资料源',gateway:'播放调度',users:'家庭账号',security:'账号安全',system:'域名与维护',audit:'错误与记录'};
 const navGroups = [
-  ['工作台', ['overview', 'requests', 'search', 'subscriptions', 'shares', 'feeds']],
-  ['媒体与来源', ['resources', 'libraries', 'drives', 'sites', 'emby', 'downloaders', 'metadata']],
-  ['运行与维护', ['jobs', 'automation', 'storage', 'gateway', 'users', 'security', 'system', 'audit']],
+  ['工作台', ['overview']],
+  ['发现与获取', ['requests', 'search', 'subscriptions', 'shares', 'feeds', 'sites', 'downloaders']],
+  ['媒体管理', ['resources', 'libraries', 'emby', 'metadata', 'drives', 'storage', 'gateway']],
+  ['自动任务', ['automation', 'jobs', 'audit']],
+  ['系统', ['users', 'security', 'system']],
 ];
 const descriptions = {
   overview: '查看媒体库、任务和主机预算。', requests: '提交求片，跟踪进度和处理结果。',
@@ -97,6 +99,7 @@ function browserCard(browser) {
 }
 let connectorDraft=null, lookupTarget='request';
 let me, page='overview', pageNo=1, windowItems=[], callback, loading=0, windowConnectors=[], searchItems=[], metadataItems=[], driveSchemas={}, authSchema=null,gatewayRows=[],statePage='';
+let torrentRows=[], lookupQuery='', searchOptions={};
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const field=(name,label,value='',type='text',help='')=>{
@@ -111,6 +114,14 @@ const table=(headers,rows)=>rows.length?`<div class="table-wrap"><table role="ta
 const card=(title,content,actions='')=>`<section class="card"><div class="card-header"><h2>${esc(title)}</h2><div class="actions">${actions}</div></div>${content}</section>`;
 const detail=x=>`<pre>${esc(JSON.stringify(x,null,2))}</pre>`;
 const date=x=>x?new Date(x).toLocaleString('zh-CN'):'—';
+const bytes=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GiB':(Number(n||0)/1048576).toFixed(1)+' MiB';
+const storageModes={cloud_direct:'优先云端直存',local:'本地保留',upload_then_delete:'先下后传'};
+const qualityOptions=[['','沿用默认'],['any','不限'],['2160p','2160p'],['1080p','1080p'],['720p','720p']];
+const torrentStates={downloading:'下载中',stalledDL:'等待连接',queuedDL:'下载排队',stoppedDL:'已暂停',pausedDL:'已暂停',uploading:'保种中',stalledUP:'等待上传',stoppedUP:'已停止保种',pausedUP:'已停止保种',queuedUP:'保种排队',checkingDL:'校验中',checkingUP:'校验中',error:'下载错误',missingFiles:'文件缺失'};
+const processStates={queued:'待处理',running:'处理中',pending:'待处理',detached:'正在清理',completed:'已完成',failed:'需处理',unmatched:'待确认',recognized:'已识别',submitted:'已提交',review:'待核对',skipped:'已跳过'};
+Object.assign(processStates,{matched:'身份已确认',manual:'需要人工确认',waiting:'延后重试',merged:'已与现有媒体合并',cancelled:'已取消'});
+const libraryTypes={movies:'电影',tvshows:'剧集',music:'音乐','':'混合媒体',mixed:'混合媒体'};
+const progress=value=>`<progress max="100" value="${Math.min(100,Math.max(0,Number(value)||0))}"></progress> ${Number(value)||0}%`;
 function toast(msg){$('#toast').textContent=msg;$('#toast').hidden=false;setTimeout(()=>$('#toast').hidden=true,7000)}
 async function api(path,method='GET',body){const r=await fetch('/api/'+path,{method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});let d;try{d=await r.json()}catch{throw Error('服务未返回有效响应')}if(!r.ok){if(r.status===401){$('#shell').hidden=true;$('#login').hidden=false}throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'))}return d}
 function modal(title,html,fn){$('#dialog-title').textContent=title;$('#fields').innerHTML=html;$('#form-error').textContent='';$('#save').hidden=!fn;callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
@@ -134,13 +145,42 @@ function identity(f){const x={source:f.get('source'),media_id:Number(f.get('medi
 function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&state='+encodeURIComponent(state):page==='requests'?'&status='+encodeURIComponent(state):page==='resources'?'&status='+encodeURIComponent(state||'all'):'';return path+(path.includes('?')?'&':'?')+'page='+pageNo+'&q='+encodeURIComponent($('#query').value)+extra}
 async function load(){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!['requests'].includes(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!['jobs','requests','resources','audit','subscriptions'].includes(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});$('#content').setAttribute('aria-busy','true');try{let html='',items=[],connectors=windowConnectors;
 if(view==='overview'){
-  const [d,r]=await Promise.all([api('overview'),api('lite/status')]);
+  const [d,r,connections]=await Promise.all([api('overview'),api('lite/status'),api('connectors')]);
+  const links=connections.items.filter(x=>x.enabled&&['emby','tmdb','tvdb','qbittorrent','openlist'].includes(x.kind));
   html=`<section class="dashboard-banner"><div><small>媒体工作台</small><h2>媒体库与入库进度</h2><p>${d.system.paused?'自动调度已暂停，仍可手动处理。':'自动调度正在运行。'}<span>工作器 ${d.worker_seen?date(d.worker_seen*1000):'等待启动'}</span></p></div><div class="actions">${btn('创建求片','request')}${btn(d.system.paused?'恢复自动任务':'暂停自动任务','pause')}</div></section>`+
     `<div class="stats">${[['已入库资源',d.resources],['可用空间',d.free_gb+' GiB'],['今日完成',d.completed_today],['自动任务',d.system.paused?'已暂停':'运行中']].map(([k,v])=>`<div class="stat card"><span>${k}</span><strong>${esc(v)}</strong></div>`).join('')}</div>`+
-    resourceCard(r.resource_budget||{})+card('最近任务',table(['内容','状态','进度'],d.recent_jobs.map(x=>[esc(x.title),esc(stateNames[x.state]||x.state),x.progress+'%'])));
+    resourceCard(r.resource_budget||{})+`<div class="dashboard-grid">`+
+    card('任务流水线',`<ol class="pipeline">${[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>`<li><span>${label}</span><strong>${d.counts[key]||0}</strong></li>`).join('')}</ol>`+
+      table(['任务','状态','进度'],d.recent_jobs.map(x=>[esc(x.title),x.awaiting_dispatch?'等待确认':esc(stateNames[x.state]||x.state),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
+    card('近期追新',table(['剧集','最近入库或检查','状态'],d.subscriptions.map(x=>[esc(x.title),esc(x.latest_episode?`S${x.latest_season}E${x.latest_episode}`:x.last_checked?date(x.last_checked):'待检查'),esc(x.last_error?'需处理':x.enabled?'定时检查':'仅手动') ])),`<a href="#subscriptions">查看追新</a>`)+
+    card('连接与刮削',table(['服务','状态','最后检测'],links.map(x=>[esc(x.name),esc(x.health?.ok?'连接正常':x.last_test?'需检查':'待检测'),date(x.last_test)]))+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
 else if(view==='requests'){const d=await api(payload('lite/requests'));items=d.items;html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',btn('详情','detail',x.require_key)+(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):'')+(['accepted','downloading'].includes(x.status)?btn('取消','cancel-request',x.require_key):'')+(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')])),btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
-else if(view==='search'){html=card('按明确身份检索',`<p class="muted">先核对现库和已解锁资源。检索不执行付费解锁或下载；选择结果后单独确认。</p>`,btn('检索资源','resource-search'))}
+else if(view==='search'){html=card('资源检索',`<p class="muted">按片名查找资料，再按指定季集、合集、画质和来源检索。找到已有同版本时，优先使用已入库或已解锁的资源。</p>`,btn('按片名查找','search-by-name')+btn('按资料编号检索','resource-search'))}
+else if(view==='downloaders'){
+  const [d,c]=await Promise.all([api('downloads'),api('connectors')]);
+  connectors=c.items; torrentRows=d.items;
+  html=card('下载与保种',list([['新任务继续保种',toggleLabel(d.seed_enabled)],['保留下载源',toggleLabel(d.retain_source)]])+
+    table(['种子','状态 / 进度','下载 / 上传','分享率','操作'],d.items.map(x=>{
+      const key=x.connector_id+'/'+x.hash;
+      return [esc(x.name)+'<br><small>'+bytes(x.size)+'</small>',esc(torrentStates[x.state]||'等待处理')+'<br>'+progress(Math.round((x.progress||0)*100)),
+        esc(bytes(x.dlspeed)+'/s · '+bytes(x.upspeed)+'/s'),esc(Number(x.ratio||0).toFixed(2)),x.owned&&x.job_id?
+          btn('开始','torrent-start',key)+btn('暂停','torrent-stop',key)+btn('保种设置','torrent-policy',key)+btn('清理选项','torrent-clean',key):'只读'];
+    })),btn('存储与保种设置','storage')+btn('应用 PT 私有站连接设置','pt-settings'))+
+    card('下载历史',table(['任务','状态','进度','更新时间','信息'],d.history.map(x=>[esc(x.title),esc(stateNames[x.state]||x.state),progress(x.progress),date(x.updated_at),esc(x.last_error)])))+
+    card('本地源清理记录',table(['种子','操作','状态','说明'],d.cleanups.map(x=>[esc(x.name),esc(({keep:'删除种子、保留文件',auto:'凭证核验清理',all:'删除本地源'})[x.mode]),esc(processStates[x.state]||x.state),esc(x.error)+(x.state==='failed'?btn('核验后重试','torrent-clean-retry',x.id):'')])))+
+    card('下载器连接',table(['名称','状态','操作'],connectors.filter(x=>x.kind==='qbittorrent').map(x=>[esc(x.name),toggleLabel(x.enabled),btn('设置','connector',x.id)+btn('测试','test',x.id)])),btn('添加连接','connector'));
+}
+else if(view==='metadata'){
+  const [p,c,a]=await Promise.all([api('metadata/providers'),api('connectors'),api('automation')]);
+  connectors=c.items;
+  html=card('刮削资料源',table(['资料源','授权要求','状态','操作'],p.items.map(x=>{
+    const row=x.connections[0];
+    return [esc(x.name),esc(x.credentials),row?(row.health?.ok?'验证通过':row.enabled?'已启用 · 待检测':'已停用'):'待配置',
+      row?btn('配置','connector',row.id)+btn('实时检查','test',row.id)+btn(row.enabled?'停用':'启用','toggle-connector',row.id):btn('配置','metadata-connector',x.kind)];
+  })),btn('启用公开资料源','metadata-public')+btn('调整优先级','metadata-order'))+
+  card('封面、角色图片与资料',list([['片库封面与剧照',toggleLabel(a.settings.media_artwork)],['演职员头像',toggleLabel(a.settings.people_images)],['丰富的 NFO 资料',toggleLabel(a.settings.rich_metadata)]]),btn('设置刮削范围','metadata-assets'));
+}
 else if(['sites','emby','downloaders','metadata','drives'].includes(view)){connectors=(await api('connectors')).items;const availableBrowser=view==='sites'?(await api('system/status').catch(()=>({}))).browser?.enabled:false;const kinds={sites:['mteam','torznab','rss',...(availableBrowser?['dianying']:[])],emby:['emby'],downloaders:['qbittorrent'],metadata:['tmdb','tvdb','musicbrainz','bangumi','tvmaze','openlibrary'],drives:['openlist']}[view];items=connectors.filter(x=>kinds.includes(x.kind));html=card(pages[view],table(['名称','类型','状态','操作'],items.map(x=>[esc(x.name),esc(x.config.driver||x.kind),x.enabled?'已启用':'已停用',btn('设置','connector',x.id)+btn('实时测试','test',x.id)+btn('停用 / 启用','toggle-connector',x.id)+(view==='drives'?btn('浏览目录','browse',x.id)+btn('播放能力测试','drive-probe',x.id)+(['Quark','UC'].includes(x.config.driver)?btn('配对TV读取','tv-pair',x.id):'')+btn('更新凭据','credentials',x.id)+btn('删除连接','remove-drive',x.id):'')])),btn('添加连接','connector')+(view==='drives'?btn('托管网盘驱动','mount-drive'):'')+(view==='emby'?btn('家庭Emby账号','emby-users')+btn('应用默认转码策略','server-policy'):''));if(view==='drives')html+=card('授权与能力',`<p class="muted">115 优先。其他网盘由 OpenList 驱动接入；Cookie、OAuth、扫码以驱动实际能力为准。实时测试失败后不会使用旧缓存冒充正常。托管驱动需先启用 OpenList 可选组件。</p>`,btn('扫码 / OAuth','drive-auth'));if(view==='sites'&&availableBrowser)html+=card('癫影与 PT','<p>癫影使用正常站方登录。付费解锁默认关闭，次数与积分分别限额；馒头使用访问令牌。</p><p><a href="#system">前往浏览器服务设置</a></p>')}
 else if(view==='jobs'){const d=await api(payload('jobs'));items=d.items;html=card('持久任务',table(['选择','内容','状态','进度','错误','操作'],items.map(x=>[`<input type="checkbox" class="job-check" value="${esc(x.id)}" aria-label="选择${esc(x.title)}">`,esc(x.title),esc(stateNames[x.state]||x.state),x.progress+'%',esc(x.last_error),btn('详情','job-detail',x.id)+btn('取消','cancel-job',x.id)+btn('重试','retry-job',x.id)+(['completed','failed','cancelled'].includes(x.state)?btn('归档','archive-job',x.id):'')])),btn('批量取消','batch-cancel'))}
 else if(view==='subscriptions'){
@@ -148,23 +188,46 @@ else if(view==='subscriptions'){
   html=card('追新订阅',table(['作品','检查方式','起始集','下载方式','状态','操作'],items.map(x=>[
     esc(x.title),x.enabled?'自动追新':'仅手动检查',esc(x.policy.start_episode||1),
     esc(x.policy.execution_mode==='manual'?'找到后待确认':x.policy.execution_mode==='auto'?'自动下载':'沿用默认'),
-    esc(x.last_error?x.last_error:x.manual_requested?'等待检查':x.enabled?'下次 '+date(x.next_run):'由你触发'),
-    btn('编辑','subscription',x.id)+btn('立即追新','check-subscription',x.id)+btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)
+    esc(x.last_error?x.last_error:x.manual_requested?'等待检查':x.enabled?'下次 '+date(x.next_run):x.last_checked?'上次 '+date(x.last_checked):'由你触发'),
+    btn('编辑','subscription',x.id)+btn('立即追新','check-subscription',x.id)+btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id)
   ])),btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'));
 }
 else if(view==='shares'){items=(await api('feeds?kind=share')).items;html=card('分享即时入库',table(['名称','状态','错误'],items.map(x=>[esc(x.name),x.enabled?'持续检查':'仅本次',esc(x.last_error)])),btn('粘贴分享','share'))}
 else if(view==='feeds'){items=(await api('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
-else if(view==='resources'){items=(await api(payload('resources'))).items;html=card('资源与映射',table(['名称 / 路径','大小','映射','操作'],items.map(x=>[esc(x.path),Math.round(x.size/1048576)+' MiB',esc(x.emby_item_id||'待入库'),btn('详情','detail',x.id)+btn('识别入库','organize',x.id)])),btn('本地导入','import-local'))}
-else if(view==='libraries'){const d=await api('libraries');items=d.items;html=card('媒体库分类',table(['分类','本地目录','原生库'],items.map(x=>[esc(x.name||x.title||x.category||x.key),esc(x.path||x.ssd_path),esc(x.emby_id||x.library_id)])),btn('创建缺少的媒体库','provision')+btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'))+card('Emby 原生库',detail(d.emby))}
-else if(view==='storage'){const d=await api('settings'),s=await api('storage/status');html=card('存储与空间',`<p>可用 ${(s.usable/1073741824).toFixed(2)} GiB · 保底 ${(s.reserve/1073741824).toFixed(2)} GiB</p><p class="muted">超大影片优先云端转存。本地下载会预留源文件、独立上传暂存和安全空间；只有远端大小、入库和元数据凭证齐全才允许清理。</p>`+detail(d.policy),btn('修改策略','storage')+btn('海报与缓存预算','storage-budget'))}
+else if(view==='resources'){
+  const [d,b,removals]=await Promise.all([api(payload('resources')),api('resources/automation'),api('resources/deletions/list')]);
+  items=d.items;html=card('资源与映射',table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>[
+    x.available&&!x.emby_item_id?`<input type="checkbox" class="resource-check" value="${esc(x.id)}" aria-label="选择 ${esc(x.path.split('/').pop())}">`:'',
+    esc(x.path),bytes(x.size),x.emby_item_id?'已入库':x.available?(x.identity?.media_id?'身份已确认':'待识别'):'待修复',
+    btn('位置与详情','resource-detail',x.id)+(x.available?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
+      (!x.emby_item_id&&x.available?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id)
+  ])),btn('本地导入','import-local')+btn('目录增量扫描','resource-scan')+btn('批量识别 / 入库','resource-batch'))+
+    card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))+
+    card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error)])));
+}
+else if(view==='libraries'){
+  const d=await api('libraries');items=d.items;
+  html=card('Emby 原生库',table(['名称','类型','目录'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>')])),
+    btn('创建基础媒体库','provision')+btn('新建媒体库','library-new')+btn('同步分类目录','library-sync')+btn('同步显示顺序','library-order'))+
+    card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),esc(x.library_name||'未绑定')])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'));
+}
+else if(view==='storage'){
+  const [d,s,i,c]=await Promise.all([api('settings'),api('storage/status'),api('storage/inventory'),api('connectors')]);
+  const names=new Map(c.items.map(x=>[x.id,x.name])), p=d.policy;
+  html=card('存储与空间',list([['可用于新任务',bytes(s.usable)],['磁盘保底',bytes(s.reserve)],['入库方式',storageModes[p.mode]],['主盘',names.get(p.primary_account||p.account_ids?.[0])||'未指定'],['副盘',p.secondary_accounts?.map(x=>(names.get(x.account_id)||'已移除')+' · '+(x.retention_days?x.retention_days+' 天':'永久')).join('、')||'未设置'],['本地单文件上限',p.local_max_file_gb+' GiB'],['继续保种',toggleLabel(p.seed_enabled)],['保留下载源',toggleLabel(p.retain_seeding)]]),btn('修改存储策略','storage')+btn('海报与缓存预算','storage-budget'))+
+    card('实际占用',list(Object.entries(i.areas).map(([key,value])=>[({downloads:'下载源',staging:'上传暂存',metadata:'图片与元数据'})[key]||key,`${bytes(value.allocated)} · ${value.files} 个文件`]))+
+      table(['内容','状态','已占用','保留原因'],i.downloads.map(x=>[esc(x.title),esc(stateNames[x.state]||x.state),bytes(x.allocated),esc(x.reason)])))+
+    card('失败副本的暂存',table(['内容','大小','检查结果','操作'],i.failed_replicas.map(x=>[esc(x.media_id),bytes(x.bytes),esc(x.reason),x.complete?btn('核验并清理','storage-replica-clean',x.id):'保留断点'])));
+}
 else if(view==='automation'){
   const d=await api('automation'), a=d.settings;
   const hour=n=>String(n).padStart(2,'0')+':00';
   html=card('自动任务',list([['全局调度',d.paused?'已暂停':'运行中'],['网盘增量扫描',toggleLabel(a.scan_enabled)],
     ['确认身份后自动入库',toggleLabel(a.auto_import)],['每日允许时段',a.window_enabled?hour(a.scan_window_start)+'–'+hour(a.scan_window_end):'全天'],
-    ['目录重访',a.scan_seconds/3600+' 小时'],['RSS',a.rss_seconds+' 秒'],['站点检索',a.api_seconds/3600+' 小时'],['人物头像抓取',toggleLabel(a.people_images)]]),
+    ['目录重访',a.scan_seconds/3600+' 小时'],['RSS',a.rss_seconds+' 秒'],['资料检查',a.api_seconds/3600+' 小时'],['人物头像抓取',toggleLabel(a.people_images)],['片库封面与剧照',toggleLabel(a.media_artwork)]]),
     btn('编辑自动化','automation')+btn(d.paused?'恢复自动任务':'暂停自动任务','pause'))+
-    card('目录检查',table(['网盘','目录数','最近成功','异常目录'],d.accounts.map(x=>[esc(x.name),esc(x.directories),date(x.last_success),esc(x.failed)])));
+    card('目录检查',table(['网盘','目录数','最近成功','异常目录'],d.accounts.map(x=>[esc(x.name),esc(x.directories),date(x.last_success),esc(x.failed)])),btn('增量扫描','resource-scan'))+
+    card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
 }
 else if(view==='gateway'){
   const [d,r,h,connections]=await Promise.all([api('gateway/status'),api('playback/relay'),api('system/status'),api('connectors')]);
@@ -184,10 +247,11 @@ else if(view==='system'){
   const d=await api('system/status');
   const certs=d.certificates || [];
   const certificates=certs.length ? table(['域名','到期时间'],certs.map(x=>[esc(x.domain),esc(x.expires)])) : '<p class="muted">暂无托管证书。</p>';
-  const domain=domainLinks(d)+list([['证书方式',d.domain?.mode==='external'?'现有反向代理 / Certbot':'Lite 托管 / Caddy']]);
+  const domain=domainLinks(d)+list([['证书方式',d.domain?.mode==='external'?'现有反向代理 / Certbot':'Lite 托管 / Caddy'],
+    ['Cloudflare DNS 验证',d.dns_certificate?.configured?'已配置':d.dns_certificate?.available?'可配置':'需安装主机 Certbot DNS 插件']]);
   html=browserCard(d.browser||{})+card('域名与证书',domain+certificates,
     btn('配置域名 / TLS','domain')+(d.domain?.enabled?btn('验证 HTTPS','domain-test'):'')+(d.domain?.enabled&&d.domain.mode!=='external' ? btn('刷新续期检查','certificate-renew')+btn('关闭公网入口','domain-disable') : '')+
-    (certs.length&&d.domain?.mode!=='external' ? btn('删除证书','certificate-delete') : ''))+
+    (certs.length&&d.domain?.mode!=='external' ? btn('删除证书','certificate-delete') : '')+(d.dns_certificate?.available?btn('Cloudflare DNS 验证','cloudflare-certificate'):''))+
     card('版本与数据','<dl class="settings-list"><dt>已安装版本</dt><dd>'+esc(d.version?.version)+'</dd><dt>加密备份</dt><dd>'+
       (d.backup_exists?'已有可用记录':'尚未创建')+'</dd></dl><p class="muted">升级使用同版本校验清单与离线安装包。只保留一份加密备份。</p>',btn('检查新版本','check-update')+btn('备份','backup'))
 }
@@ -204,6 +268,7 @@ function renderConnectorCredentials(){
   if(kind==='qbittorrent')region.innerHTML=pair(field('username','下载器账号'),field('password','下载器密码','','password'));
   else if(kind==='dianying')region.innerHTML=field('cookie','癫影登录 Cookie','','password','仅浏览器已启用时可配置。留空保留此前凭据。');
   else if(kind==='openlist')region.innerHTML=field('root','挂载目录',x.config.root||'/')+field('token','OpenList 令牌','','password');
+  else if(kind==='tvdb')region.innerHTML=field('token','TheTVDB 项目 API Key','','password','留空保留此前凭据')+field('pin','订阅 PIN（项目密钥一般留空）','','password');
   else if(['bangumi','musicbrainz','tvmaze','openlibrary','rss'].includes(kind))region.innerHTML='';
   else region.innerHTML=field('token','访问令牌 / API Key','','password','留空保留此前凭据');
 }
@@ -215,19 +280,34 @@ if(a==='detail'){const x=windowItems.find(x=>(x.require_key||x.id)===id);return 
 if(a==='request'){
   lookupTarget='request';
   const key=uuid(), x=id?metadataItems[Number(id)]:{};
+  lookupQuery=x?.title||'';
   return modal('提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+
     '<p class="muted">相同作品和集数会合并处理，不会重复下载。</p>',
     f=>api('lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key}));
 }
-if(a==='metadata-lookup')return modal('按作品名查找',field('q','作品名')+select('kind','类型',lookupTarget==='subscription-new'?[['tv','剧集']]:[['movie','电影'],['tv','剧集']],lookupTarget==='subscription-new'?'tv':'movie'),async f=>{const d=await api('lite/metadata-search?q='+encodeURIComponent(f.get('q'))+'&kind='+f.get('kind'));metadataItems=d.items.map(x=>({title:x.title||x.name,source:x.source||'tmdb',media_id:x.id,media_type:f.get('kind'),year:Number((x.release_date||x.first_air_date||'').slice(0,4))||undefined}));setTimeout(()=>modal('请选择准确的作品',table(['作品','年份','操作'],metadataItems.map((x,i)=>[esc(x.title),esc(x.year),btn('选择',lookupTarget,String(i))]))),0)});
+if(a==='search-by-name'){lookupTarget='resource-search-picked';lookupQuery='';return action('metadata-lookup')}
+if(a==='metadata-lookup'){
+  const target=lookupTarget, tvOnly=target==='subscription-new';
+  const q=$('#editor [name=title]')?.value||lookupQuery;
+  return modal('按作品名查找',field('q','作品名',q)+select('kind','类型',tvOnly?[['tv','剧集']]:[['movie','电影'],['tv','剧集']],tvOnly?'tv':$('#editor [name=media_type]')?.value||'movie')+
+    select('lookup_source','资料源',[['auto','按优先级自动选择'],['tmdb','TMDB'],['tvdb','TheTVDB']],'auto'),async f=>{
+      const q=f.get('q').trim(),kind=f.get('kind'),source=f.get('lookup_source');
+      const d=await api('lite/metadata-search?'+new URLSearchParams({q,kind,source}));
+      lookupQuery=q;
+      metadataItems=d.items.map(x=>({title:x.title||x.name,original:x.original_title||x.original_name,source:x.source||d.source,media_id:x.id,media_type:kind,year:Number(String(x.release_date||x.first_air_date||x.year||'').slice(0,4))||undefined}));
+      setTimeout(()=>modal('确认作品身份',table(['作品','年份','资料源','操作'],metadataItems.map((x,i)=>[esc(x.title)+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':''),esc(x.year),esc(x.source.toUpperCase()),btn('使用这部作品',target,String(i))]))+btn('重新查找','metadata-lookup')),0);
+    });
+}
 
 if(a==='archive-request')return api('lite/requests/'+id+'/archive','POST',{});
 if(a==='cancel-request')return api('lite/requests/'+id+'/cancel','POST',{});
 if(a==='request-rules'){
   const [policy,rows]=await Promise.all([api('tracking/dispatch'),downloadSources()]);
   return modal('求片规则',select('mode','新求片如何处理',[['manual','先等管理员确认'],['auto','自动匹配并获取']],policy.mode)+
-    sourceSelection(policy,rows)+'<p class="muted">更新规则只影响新求片。已有求片可打开记录单独选择来源。</p>',
-    f=>api('tracking/dispatch','PUT',{...policy,...readSources(f),mode:f.get('mode')}));
+    sourceSelection(policy,rows)+box('先查已入库资源',field('reconcile_enabled','匹配已入库的同版资源',policy.reconcile_enabled,'checkbox')+
+    field('reconcile_seconds','现库检查间隔（秒）',policy.reconcile_seconds,'number'))+field('apply_unstarted','同时更新尚未选源且未下单的旧求片',false,'checkbox'),
+    f=>api('tracking/dispatch','PUT',{...readSources(f),mode:f.get('mode'),reconcile_enabled:f.has('reconcile_enabled'),
+      reconcile_seconds:Number(f.get('reconcile_seconds')),apply_unstarted:f.has('apply_unstarted')}));
 }
 if(a==='request-execute'){
   const [policy,rows]=await Promise.all([api('tracking/dispatch'),downloadSources()]);
@@ -236,28 +316,87 @@ if(a==='request-execute'){
 }
 if(a==='execute')return api('jobs/'+id+'/execute','POST',{});
 if(a==='pause'){const d=await api('settings');return api('settings','PUT',{system:{paused:!d.system.paused}})}
-if(a==='resource-search')return modal('检索资源',identityFields(),async f=>{const d=await api('search/resources','POST',{title:f.get('title'),identity:identity(f),quality:'any'});searchItems=d.items;setTimeout(()=>modal('检索结果',table(['内容','来源 / 大小','操作'],d.items.map(x=>[esc(x.title),esc(x.site)+' / '+(x.size/1073741824).toFixed(2)+' GiB',x.download_blocked?esc(x.download_blocked):btn('确认获取','search-execute',x.id)]))),0)});
-if(a==='search-execute'){const x=searchItems.find(x=>x.id===id);return modal('确认获取资源',`<p>${esc(x.title)}</p><p>将按存储策略获取这份资源，收费来源仍受预算限制。</p>`+field('subscribe','同时追新',false,'checkbox')+field('collection_only','只处理这一份合集范围',false,'checkbox'),f=>api('search/execute','POST',{result_id:id,subscribe:f.has('subscribe'),collection_only:f.has('collection_only')}))}
-if(a==='connector'){
+if(a==='resource-search'||a==='resource-search-picked'){
+  const x=a==='resource-search-picked'?metadataItems[Number(id)]:{},rows=await downloadSources();
+  lookupTarget='resource-search-picked';lookupQuery=x.title||'';
+  return modal('检索资源',btn('按片名查找','metadata-lookup')+identityFields(x)+
+    pair(select('quality','画质',qualityOptions.slice(1),'any'),select('scope','检索范围',[['any','合集与单集'],['collection','仅合集'],['episode','仅单集']],'any'))+
+    sourceSelection({},rows)+field('upgrade','已有媒体时也检索替代版本',false,'checkbox'),async f=>{
+      const quality=f.get('quality'),scope=f.get('scope'),policy={...readSources(f),upgrade:f.has('upgrade')};
+      const d=await api('search/resources','POST',{title:f.get('title'),identity:identity(f),quality,scope,policy});
+      searchItems=d.items;searchOptions=policy;
+      const note=d.message|| (d.inventory?`现库已覆盖 ${d.inventory.covered}/${d.inventory.expected} 个文件。`:'');
+      setTimeout(()=>modal('检索结果',(note?`<p class="notice">${esc(note)}</p>`:'')+table(['内容','来源','大小 / 做种','操作'],d.items.map(x=>[
+        esc(x.title)+(x.collection?'<br><small>合集</small>':''),esc(x.site),esc(bytes(x.size)+' · '+(x.seeders||0)+' 做种'),x.download_blocked?esc(x.download_blocked):btn('确认获取','search-execute',x.id)
+      ]))),0);
+    });
+}
+if(a==='search-execute'){
+  const x=searchItems.find(x=>x.id===id);
+  return modal('确认获取资源',`<p>${esc(x.title)}</p>`+
+    select('mode','存储方式',[['','沿用全局'],...Object.entries(storageModes)],'')+field('subscribe','同时开启追新（剧集需指定季）',false,'checkbox')+
+    (x.collection?field('collection_only','只处理这一份合集范围',false,'checkbox'):''),
+    f=>api('search/execute','POST',{result_id:id,upgrade:searchOptions.upgrade,subscribe:f.has('subscribe'),collection_only:f.has('collection_only'),policy:f.get('mode')?{mode:f.get('mode')}: {}}));
+}
+if(a==='connector'||a==='metadata-connector'){
   const x=windowConnectors.find(x=>x.id===id)||{config:{},enabled:false};
   const browser=page==='sites'?(await api('system/status').catch(()=>({}))).browser?.enabled:false;
   const options={sites:[['mteam','馒头'],['torznab','Torznab'],...(browser?[['dianying','癫影']]:[])],emby:[['emby','Emby']],drives:[['openlist','已有 OpenList 挂载']],downloaders:[['qbittorrent','qBittorrent']],metadata:[['tmdb','TMDB'],['tvdb','TVDB'],['musicbrainz','MusicBrainz'],['tvmaze','TVmaze'],['bangumi','Bangumi'],['openlibrary','OpenLibrary']]}[page];
   if(x.kind==='dianying'&&!browser)throw Error('请先在「域名与维护」开启癫影浏览器');
   connectorDraft=x;
-  return modal('配置连接',select('kind','类型',x.kind?[[x.kind,x.kind]]:options,x.kind)+field('name','名称',x.name)+
+  const official={tmdb:'https://api.themoviedb.org',tvdb:'https://api4.thetvdb.com',bangumi:'https://api.bgm.tv',tvmaze:'https://api.tvmaze.com',openlibrary:'https://openlibrary.org',musicbrainz:'https://musicbrainz.org'};
+  const requested=a==='metadata-connector'?id:'';
+  return modal('配置连接',select('kind','类型',x.kind?[[x.kind,x.kind]]:options,x.kind||requested)+field('name','名称',x.name||options.find(([key])=>key===requested)?.[1]||'')+
     field('url','服务地址',x.config.url||'','url')+'<div data-connector-credentials></div>'+
-    pair(field('interval_seconds','请求间隔（秒）',x.config.interval_seconds||30,'number'),field('enabled','启用连接',x.enabled,'checkbox'))+
+    pair(field('interval_seconds','请求间隔（秒）',x.config.interval_seconds||30,'number'),field('enabled','启用连接',x.enabled||!!requested,'checkbox'))+
     field('allow_private','允许连接可信内网服务',x.config.allow_private,'checkbox'),
     f=>{
       const kind=f.get('kind'), credentials={};
-      for(const k of ['token','username','password','cookie'])if(f.get(k))credentials[k]=f.get(k);
-      const cfg={...x.config,url:kind==='dianying'?'https://m.dian115.com':f.get('url'),interval_seconds:Number(f.get('interval_seconds')),allow_private:kind!=='dianying'&&f.has('allow_private')};
+      for(const k of ['token','username','password','cookie','pin'])if(f.get(k))credentials[k]=f.get(k);
+      const cfg={...x.config,url:kind==='dianying'?'https://m.dian115.com':f.get('url')||official[kind]||'',interval_seconds:Number(f.get('interval_seconds')),allow_private:kind!=='dianying'&&f.has('allow_private')};
       if(kind==='openlist'&&f.has('root'))cfg.root=f.get('root')||'/';
-      return api('connectors/'+(id||uuid()),'PUT',{kind,name:f.get('name'),enabled:f.has('enabled'),config:cfg,credentials:Object.keys(credentials).length?credentials:undefined});
+      return api('connectors/'+(x.id||uuid()),'PUT',{kind,name:f.get('name'),enabled:f.has('enabled'),config:cfg,credentials:Object.keys(credentials).length?credentials:undefined});
     });
 }
 if(a==='test'){const d=await api('connectors/'+id+'/test','POST',{});return modal('实时测试结果',detail(d))}
 if(a==='toggle-connector'){const x=windowConnectors.find(x=>x.id===id);return api('connectors/'+id,'PUT',{kind:x.kind,name:x.name,enabled:!x.enabled,config:x.config})}
+if(a==='metadata-public')return api('metadata/providers/enable-public','POST',{});
+if(a==='metadata-order'){
+  const d=await api('metadata/policy'), names=new Map(d.sources.map(x=>[x.id,x.name]));
+  return modal('资料源匹配优先级',d.priority.map((key,i)=>field('order_'+key,names.get(key)||key,i+1,'number')).join('')+
+    '<p>序号越小越先尝试。辅助资料必须核实影视身份，存在多部同名作品时进入人工确认。</p>',
+    f=>api('metadata/policy','PUT',{priority:[...d.priority].sort((a,b)=>Number(f.get('order_'+a))-Number(f.get('order_'+b)))}));
+}
+if(a==='metadata-assets'){
+  const d=(await api('automation')).settings;
+  return modal('封面、角色图片与元数据',field('media_artwork','自动生成海报、背景和剧照',d.media_artwork,'checkbox')+
+    field('people_images','自动下载演职员头像',d.people_images,'checkbox')+field('rich_metadata','写入简介、演职员和厂牌等丰富资料',d.rich_metadata,'checkbox')+
+    field('people_budget_mib','角色图片预算（MiB）',d.people_budget_mib,'number')+
+    '<p>关闭只控制后续生成。现有图片与资料保留，标题、编号和季集等 Emby 识别必需信息继续写入。</p>',
+    f=>api('automation','PUT',{...d,media_artwork:f.has('media_artwork'),people_images:f.has('people_images'),rich_metadata:f.has('rich_metadata'),people_budget_mib:Number(f.get('people_budget_mib'))}));
+}
+if(a==='pt-settings')return modal('应用 PT 私有站连接设置','<p>关闭下载器的 DHT、PeX 和 LSD，并保留本站保种规则。</p>'+field('confirm','确认应用',false,'checkbox'),f=>{
+  if(!f.has('confirm'))throw Error('请确认后应用');
+  return api('downloads/pt-settings','POST',{});
+});
+if(['torrent-start','torrent-stop'].includes(a))return api('downloads/'+id+'/'+(a==='torrent-start'?'start':'stop'),'POST',{});
+if(a==='torrent-policy'){
+  const x=torrentRows.find(row=>row.connector_id+'/'+row.hash===id);
+  const opts=[['','沿用全局'],['yes','开启'],['no','关闭']], value=v=>v==null?'':v?'yes':'no';
+  return modal('单个种子的保种策略',`<p>${esc(x.name)}</p>`+select('seed','继续保种',opts,value(x.seed_override))+select('retain','保留下载源',opts,value(x.retain_override)),f=>{
+    const read=name=>f.get(name)?f.get(name)==='yes':null;
+    return api('downloads/'+id+'/policy','POST',{seed_enabled:read('seed'),retain_source:read('retain')});
+  });
+}
+if(a==='torrent-clean'){
+  const x=torrentRows.find(row=>row.connector_id+'/'+row.hash===id);
+  return modal('处理种子和本地源',`<p>${esc(x.name)}</p>`+
+    select('kind','处理方式',[['delete','删除种子，保留本地文件'],['cleanup','满足入库与远端校验后清理'],['delete-all','永久删除种子和本地源']],'delete')+
+    field('confirm_name','永久删除时输入完整种子名称')+field('confirm','确认所选操作',false,'checkbox'),
+    f=>api('downloads/'+id+'/'+f.get('kind'),'POST',{confirm:f.has('confirm'),confirm_name:f.get('confirm_name')}));
+}
+if(a==='torrent-clean-retry'||a==='storage-replica-clean')return modal('核验后处理暂存',field('confirm','确认仅处理该记录对应的暂存或原凭证范围',false,'checkbox'),
+  f=>api(a==='torrent-clean-retry'?'download-cleanup/'+id+'/retry':'storage/replicas/'+id+'/cleanup','POST',{confirm:f.has('confirm')}));
 if(a==='mount-drive'){const d=await api('cloud/drivers');driveSchemas=d.drivers;const driver=driveSchemas['115 Cloud']?'115 Cloud':Object.keys(d.drivers)[0];return modal('添加托管网盘',field('name','名称')+select('driver','驱动',Object.keys(d.drivers).map(x=>[x,x]),driver)+field('mount_path','挂载目录','/115')+`<div id="driver-fields">${driverFields(driver)}</div>`,f=>{const addition={};for(const x of driveSchemas[f.get('driver')]?.additional||[]){const value=f.get('drive_'+x.name);if(x.type==='bool')addition[x.name]=f.has('drive_'+x.name);else if(value!==null&&value!=='')addition[x.name]=x.type==='number'?Number(value):value}return api('cloud/accounts','POST',{name:f.get('name'),driver:f.get('driver'),mount_path:f.get('mount_path'),addition})})}
 if(a==='drive-auth')return modal('添加网盘授权',select('provider','方式',[['115','115 App 扫码'],['aliyun','阿里云盘扫码'],['google','Google OAuth'],['onedrive','OneDrive OAuth'],['quarktv','夸克TV扫码（只读）'],['uctv','UC TV扫码（只读）']],'115')+field('name','账号显示名称')+field('mount_path','挂载目录','/115')+field('client_id','OAuth Client ID（Google/OneDrive）')+field('client_secret','OAuth Client Secret（Google/OneDrive）','','password')+field('redirect_uri','OAuth 回调 URL（与官方应用登记一致）',location.origin+'/api/cloud/oauth/callback')+field('accept_exchange','接受所选驱动声明的公共授权或兑换服务',false,'checkbox','阿里云盘公共应用、夸克TV和UC TV需要此选择；也可使用驱动配置填写自己的令牌。TV驱动仅用于读取与播放。'),async f=>{const provider=f.get('provider'),d=await api(provider==='115'?'cloud/auth/115/start':['quarktv','uctv'].includes(provider)?'cloud/auth/driver/start':'cloud/oauth/start','POST',{provider,driver:provider==='quarktv'?'QuarkTV':'UCTV',accept_driver_exchange:f.has('accept_exchange'),online_app:f.has('accept_exchange'),name:f.get('name'),mount_path:f.get('mount_path'),client_id:f.get('client_id'),client_secret:f.get('client_secret'),callback_uri:f.get('redirect_uri')});setTimeout(()=>modal('请完成官方授权',`<p>${esc(d.message||'请用对应官方 App 扫码并确认')}</p>`+(d.image?`<img alt="授权二维码" src="${esc(d.image)}" width="240">`:'')+(d.authorize_url?`<a href="${esc(d.authorize_url)}" target="_blank" rel="noopener noreferrer">打开官方授权页</a>`:'')+btn('已确认，检查授权','auth-check',provider+':'+(d.id||d.connector_id))),0)});
 if(a==='auth-check'){const [provider,sid]=id.split(':'),d=await api(provider==='115'?'cloud/auth/115/'+sid+'/check':['quarktv','uctv'].includes(provider)?'cloud/auth/driver/'+sid+'/finish':'cloud/oauth/'+sid,'POST',{accept_driver_exchange:['quarktv','uctv'].includes(provider)});if(d.state==='ready'||d.stage==='ready'){$('#dialog').close();await load()}return toast(d.message||d.state)}
@@ -275,7 +414,7 @@ if(a==='subscription'||a==='subscription-new'){
   const picked=a==='subscription-new'?metadataItems[Number(id)]:null;
   const x=(!picked&&windowItems.find(x=>x.id===id))||{title:picked?.title||'',identity:{source:picked?.source||'tmdb',media_type:'tv',media_id:picked?.media_id,season:1},policy:{},enabled:true};
   const d=x.policy, y=x.identity, rows=await downloadSources(), sid=x.id||uuid();
-  lookupTarget='subscription-new';
+  lookupTarget='subscription-new';lookupQuery=x.title||'';
   return modal(x.id?'编辑追新':'新建追新',(!x.id?btn('按剧名查找','metadata-lookup'):'')+
     box('剧集资料',field('title','剧名',x.title)+pair(select('source','资料来源',[['tmdb','TMDB'],['tvdb','TVDB']],y.source),field('media_id','资料编号',y.media_id,'number'))+
     pair(field('season','季数（留空表示全部季）',y.season,'number'),field('start_episode','从第几集开始',d.start_episode||1,'number')))+
@@ -284,7 +423,7 @@ if(a==='subscription'||a==='subscription-new'){
     field('enabled','开启自动追新',x.enabled,'checkbox','关闭后仍可手动点「立即追新」')+
     pair(field('check_hours','每隔几小时检查',Math.round((x.interval_seconds||21600)/3600*100)/100,'number'),
     select('execution_mode','匹配到资源后',[['','沿用全局默认'],['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.execution_mode||'')))+
-    box('下载来源',sourceSelection(d,rows)),
+    box('下载来源',pair(select('quality','画质',qualityOptions,d.quality||''),field('api_hours','资料刷新（小时）',d.api_interval_seconds?d.api_interval_seconds/3600:'','number','留空使用自动化页面的默认间隔'))+sourceSelection(d,rows)),
     f=>{
       const info={source:f.get('source'),media_type:'tv',media_id:Number(f.get('media_id'))};
       const season=Number(f.get('season')),first=Number(f.get('start_episode')),interval=Math.round(Number(f.get('check_hours'))*3600);
@@ -293,8 +432,10 @@ if(a==='subscription'||a==='subscription-new'){
       if(season)info.season=season;
       const mode=f.get('subscription_mode');
       if(mode==='collection'){info.episode_start=Number(f.get('episode_start'));info.episode_end=Number(f.get('episode_end'));}
-      return api('subscriptions/'+sid,'PUT',{title:f.get('title').trim(),identity:info,
-        enabled:f.has('enabled'),interval_seconds:interval,policy:{...d,...readSources(f),start_episode:first,subscription_mode:mode,execution_mode:f.get('execution_mode')||null}});
+      const p={...d,...readSources(f),start_episode:first,subscription_mode:mode,execution_mode:f.get('execution_mode')||null};
+      if(f.get('quality'))p.quality=f.get('quality');else delete p.quality;
+      if(f.get('api_hours'))p.api_interval_seconds=Math.round(Number(f.get('api_hours'))*3600);else delete p.api_interval_seconds;
+      return api('subscriptions/'+sid,'PUT',{title:f.get('title').trim(),identity:info,enabled:f.has('enabled'),interval_seconds:interval,policy:p});
     });
 }
 if(a==='subscription-rules'){
@@ -302,17 +443,89 @@ if(a==='subscription-rules'){
   return modal('追新默认下载方式',select('mode','匹配到资源后',[['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.mode),f=>api('subscriptions/dispatch-policy','PUT',{mode:f.get('mode')}));
 }
 if(a==='check-subscription'||a==='toggle-subscription'){const x=windowItems.find(x=>x.id===id);return api('subscriptions/'+id+'/'+(a==='check-subscription'?'check':x.enabled?'pause':'resume'),'POST',{})}
+if(a==='archive-subscription')return api('subscriptions/'+id+'/archive','POST',{});
 if(a==='share'){const d=await api('shares/accounts'),all=(await api('connectors')).items.filter(x=>x.kind==='openlist'&&x.enabled);return modal('分享即时入库',field('url','分享链接及提取码','','password')+select('account_id','接收网盘',d.items.map(x=>[x.id,x.name]),d.items[0]?.id)+field('path','目标目录（留空使用 Inbox）')+field('title_hint','作品名提示')+field('season_hint','季数提示','','number')+field('watch','持续检查此分享',false,'checkbox')+`<details><summary>非原生分享的来源挂载</summary>`+select('source_account','已授权的分享来源挂载',[['','不使用'],...all.map(x=>[x.id,x.name])],'')+field('source_path','来源挂载内的目录')+field('allow_server_copy','明确允许可能消耗服务器流量的复制',false,'checkbox')+'</details>',f=>api('shares','POST',{url:f.get('url'),account_id:f.get('account_id'),path:f.get('path'),title_hint:f.get('title_hint'),season_hint:f.get('season_hint')?Number(f.get('season_hint')):null,watch:f.has('watch'),source_account:f.get('source_account')||null,source_path:f.get('source_path'),allow_server_copy:f.has('allow_server_copy')}))}
 if(a==='feed'){const x=windowItems.find(x=>x.id===id)||{config:{},enabled:false};return modal('RSS 订阅',field('name','名称',x.name)+field('url','RSS 地址（编辑时留空保留）','','password')+field('enabled','启用',x.enabled,'checkbox')+field('config','白名单与存储规则',x.config,'textarea','rules 数组或已启用追新订阅控制接收范围；未匹配作品不会自动下载。'),f=>api('feeds/'+(id||uuid()),'PUT',{name:f.get('name'),url:f.get('url'),enabled:f.has('enabled'),config:JSON.parse(f.get('config')||'{}')}))}
 if(a==='check-feed')return api('feeds/'+id+'/check','POST',{});
-if(a==='organize')return api('resources/'+id+'/organize','POST',{});
+if(a==='organize')return api('resources/auto-organize','POST',{ids:[id],organize:true});
+if(a==='resource-detail'){
+  const x=windowItems.find(row=>row.id===id), l=x.labels||{}, art=x.artwork||{};
+  return modal('资源位置与识别结果',list([['源文件',x.path],['存储账号',x.account||'本地'],['SSD 媒体入口',l.library_path||'尚未入库'],['元数据目录',l.metadata_path||'尚未生成'],['Emby 媒体 / 版本',[x.emby_item_id,x.emby_source_id].filter(Boolean).join(' / ')||'待识别'],['文件识别',l.recognition?.reason||'等待识别结果'],['副盘到期',date(x.expires_at)],...Object.entries(art).map(([key,source])=>[({poster:'竖版海报',backdrop:'横版背景',season:'季海报',episode:'单集图'})[key]||key,source]) ]));
+}
+if(a==='resource-match'||a==='rescrape'){
+  const x=windowItems.find(row=>row.id===id), name=x.labels?.title||x.path.split('/').pop();
+  if(a==='rescrape')return modal('刷新已入库媒体资料',`<p>${esc(name)}</p>`+field('confirm','确认刷新当前作品和季集的资料',false,'checkbox'),f=>{
+    if(!f.has('confirm'))throw Error('请确认刷新范围');
+    return api('metadata/rescrape','POST',{title:name,identity:x.identity,force:true});
+  });
+  return modal('为文件指定资料',identityFields({...x.identity,title:name}),f=>api('resources/'+id+'/match','POST',{identity:identity(f)}));
+}
+if(a==='resource-scan')return api('resources/scan','POST',{});
+if(a==='resource-batch'){
+  const ids=[...document.querySelectorAll('.resource-check:checked')].map(x=>x.value);
+  const query=$('#query').value.trim();
+  return modal('批量识别与入库',`<p>已勾选 ${ids.length} 项。也可按当前关键字选取待处理资源。</p>`+
+    field('all_pending','处理所有符合当前关键字的待处理项',!ids.length,'checkbox')+field('organize','识别通过后自动入库',true,'checkbox')+
+    select('source','匹配资料源',[['','按现有优先级'],['tmdb','只用 TMDB'],['tvdb','只用 TheTVDB'],['tvmaze','TVmaze 辅助确认'],['bangumi','Bangumi 辅助确认']],'')+
+    field('confirm','确认提交此批次',false,'checkbox'),f=>{
+      if(!f.has('confirm')||(!f.has('all_pending')&&!ids.length))throw Error('请选择处理范围并确认');
+      return api('resources/auto-organize','POST',{ids,all_pending:f.has('all_pending'),organize:f.has('organize'),source:f.get('source'),q:query});
+    });
+}
+if(a==='resource-batch-result'){
+  const [batch,page='1']=id.split('/');
+  const result=await api('resources/automation/'+batch+'?page='+page);
+  return modal('自动识别与入库结果',list([['处理进度',`${result.cursor}/${result.total}`],['结果数',result.result_total]])+
+    table(['文件','结果','说明'],result.items.map(x=>[esc(x.path),esc(processStates[x.state]||x.state),esc(x.reason)]))+
+    (result.page>1?btn('上一页','resource-batch-result',batch+'/'+(result.page-1)):'')+
+    (result.page*result.page_size<result.result_total?btn('下一页','resource-batch-result',batch+'/'+(result.page+1)):''));
+}
+if(a==='resource-batch-cancel')return api('resources/automation/'+id+'/cancel','POST',{});
+if(a==='relocate'){
+  const x=windowItems.find(row=>row.id===id);
+  return modal('修复移动后的网盘路径',`<p>${esc(x.path)}</p>`+field('path','同一网盘内的新完整路径',x.path)+field('confirm','已核对原文件和新位置属于同一版本',false,'checkbox'),
+    f=>api('resources/'+id+'/relocate','POST',{path:f.get('path'),confirm_same_version:f.has('confirm')}));
+}
+if(a==='resource-delete'){
+  const x=windowItems.find(row=>row.id===id), name=x.path.split('/').pop();
+  return modal('永久删除媒体资源',`<p class="notice">确认后会排队删除实际文件及其独占映射和资料，正在播放时等待结束。操作不可撤销。</p><p>${esc(name)}</p>`+
+    field('name','输入完整文件名确认')+field('all_copies','同时删除同版本的所有副本',false,'checkbox'),f=>api('resources/'+id+'/delete','POST',{confirm_name:f.get('name'),all_copies:f.has('all_copies')}));
+}
 if(a==='import-local')return modal('导入本地媒体',field('path','应用 downloads 目录内的绝对文件路径')+identityFields(),f=>api('resources/import-local','POST',{path:f.get('path'),title:f.get('title'),identity:identity(f)}));
-if(a==='provision')return api('libraries/provision','POST',{});
+if(a==='provision')return modal('创建基础媒体库','<p>建立电影、剧集、动画、纪录片、综艺和音乐目录。已有的分类绑定优先保留。</p>'+field('confirmed','确认创建基础媒体库',false,'checkbox'),f=>{
+  if(!f.has('confirmed'))throw Error('请确认创建');
+  return api('libraries/provision','POST',{basic:true});
+});
+if(a==='library-new')return modal('新建 Emby 媒体库',field('name','媒体库名称')+select('kind','内容类型',Object.entries(libraryTypes).filter(([key])=>key),'movies')+
+  '<p>系统为新库建立独立 SSD 目录。创建后可将媒体分类或指定网盘目录绑定到它。</p>',f=>api('libraries/custom','POST',{name:f.get('name'),kind:f.get('kind')}));
+if(a==='library-sync'||a==='library-order')return api('libraries/'+(a==='library-sync'?'tracking':'order'),'POST',{});
 if(a==='bindings'){const d=await api('libraries');return modal('分类绑定到原生库',select('category','分类',d.items.map(x=>[x.key||x.category,x.name]),d.items[0]?.key||d.items[0]?.category)+select('library_id','Emby媒体库',[['','解除绑定'],...d.emby.map(x=>[x.id,x.name])],''),f=>api('libraries/bindings','PUT',{category:f.get('category'),library_id:f.get('library_id')}))}
 if(a==='folder-routes'){const d=await api('libraries/folder-routes'),c=(await api('connectors')).items.filter(x=>x.kind==='openlist');return modal('添加专属目录绑定',select('account_id','网盘',c.map(x=>[x.id,x.name]),c[0]?.id)+field('path','网盘目录','/')+select('library_id','目标专属媒体库',d.libraries.map(x=>[x.id,x.name]),d.libraries[0]?.id)+field('prepare','为目标库添加独占SSD目录',false,'checkbox')+'<p>旧规则保留；同一网盘目录不能重复。不会扩大该库的观看权限。</p>',async f=>{if(f.has('prepare'))await api('libraries/'+f.get('library_id')+'/ssd-directory','POST',{});return api('libraries/folder-routes','PUT',{items:[...d.items,{account_id:f.get('account_id'),path:f.get('path'),library_id:f.get('library_id'),enabled:true}]})})}
 
 if(a==='storage-budget'){const d=await api('lite/storage');return modal('海报与缓存预算',field('metadata_budget_mib','SSD元数据总预算 MiB',d.metadata_budget_mib,'number')+field('image_cache_mib','可再生图片缓存 MiB',d.image_cache_mib,'number')+'<p>预算不足会暂停新增；不自动删除已有NFO、STRM或封面。Emby自身缓存不在这个预算内。</p>',f=>api('lite/storage','PUT',{metadata_budget_mib:Number(f.get('metadata_budget_mib')),image_cache_mib:Number(f.get('image_cache_mib'))}))}
-if(a==='storage'){const d=await api('settings'),accounts=(await api('connectors')).items.filter(x=>x.kind==='openlist');return modal('存储策略',select('mode','方式',[['cloud_direct','优先云端直存'],['local','本地保留'],['upload_then_delete','先下后传（空间预检）']],d.policy.mode)+select('primary_account','主盘',[['','未指定'],...accounts.map(x=>[x.id,x.name])],d.policy.primary_account||d.policy.account_ids?.[0]||'')+field('min_free_gb','磁盘保底 GiB',d.policy.min_free_gb,'number')+field('local_max_file_gb','本地单文件上限 GiB',d.policy.local_max_file_gb||4,'number')+field('seed_enabled','继续保种',d.policy.seed_enabled,'checkbox')+field('retain_seeding','保留下载源',d.policy.retain_seeding,'checkbox')+`<details><summary>副盘与独立保存期</summary>${accounts.map(x=>{const existing=(d.policy.secondary_accounts||[]).find(r=>r.account_id===x.id);return field('mirror_'+x.id,x.name,!!existing,'checkbox')+field('days_'+x.id,'保存天数（0为永久）',existing?.retention_days||0,'number')}).join('')}</details>`+field('advanced','其他高级策略',d.policy,'textarea'),f=>{const primary=f.get('primary_account'),secondary_accounts=accounts.filter(x=>x.id!==primary&&f.has('mirror_'+x.id)).map(x=>({account_id:x.id,retention_days:Number(f.get('days_'+x.id))}));if(secondary_accounts.length&&!primary)throw Error('配置副盘前请选择主盘');return api('settings','PUT',{policy:{...JSON.parse(f.get('advanced')),mode:f.get('mode'),primary_account:primary||null,account_ids:primary?[primary]:[],secondary_accounts,min_free_gb:Number(f.get('min_free_gb')),local_max_file_gb:Number(f.get('local_max_file_gb')),max_active:1,seed_enabled:f.has('seed_enabled'),retain_seeding:f.has('retain_seeding')}})})}
+if(a==='storage'){
+  const [d,c]=await Promise.all([api('settings'),api('connectors')]), p=d.policy;
+  const accounts=c.items.filter(x=>x.kind==='openlist');
+  const numeric=[['min_free_gb','磁盘保底（GiB）',5],['local_max_file_gb','本地单文件上限（GiB）',4],
+    ['max_size_gb','单任务容量上限（GiB）',1000],['max_active','同时下载任务（1–4）',1],
+    ['download_limit_kib','下载限速（KiB/s）',4096],['upload_limit_kib','上传限速（KiB/s）',p.download_limit_kib||4096]];
+  const mirrors=accounts.map(x=>{
+    const copy=(p.secondary_accounts||[]).find(row=>row.account_id===x.id);
+    return pair(field('mirror_'+x.id,x.name,!!copy,'checkbox'),field('days_'+x.id,'保存天数（0 为永久）',copy?.retention_days??0,'number'));
+  }).join('');
+  return modal('存储策略',box('入库位置',select('mode','方式',Object.entries(storageModes),p.mode)+
+    select('primary_account','主盘',[['','未指定'],...accounts.map(x=>[x.id,x.name])],p.primary_account||p.account_ids?.[0]||'')+mirrors)+
+    box('空间与传输',numeric.map(([key,label,value])=>field(key,label,p[key]??value,'number')).join('')+select('quality','默认画质',qualityOptions.slice(1),p.quality))+
+    box('保种和源文件',field('seed_enabled','继续保种',p.seed_enabled,'checkbox')+field('retain_seeding','保留本地下载源',p.retain_seeding,'checkbox')),
+    f=>{
+      const primary=f.get('primary_account');
+      const secondary_accounts=accounts.filter(x=>x.id!==primary&&f.has('mirror_'+x.id)).map(x=>({account_id:x.id,retention_days:Number(f.get('days_'+x.id))}));
+      if(secondary_accounts.length&&!primary)throw Error('配置副盘前请选择主盘');
+      return api('settings','PUT',{policy:{...Object.fromEntries(numeric.map(([key])=>[key,Number(f.get(key))])),mode:f.get('mode'),quality:f.get('quality'),
+        primary_account:primary||null,account_ids:primary?[primary]:[],secondary_accounts,delete_after_upload:f.get('mode')==='upload_then_delete',
+        seed_enabled:f.has('seed_enabled'),retain_seeding:f.has('retain_seeding')}});
+    });
+}
 
 if(a==='automation'){
   const d=(await api('automation')).settings;
@@ -358,6 +571,16 @@ if(a==='domain'){
 if(a==='domain-test'){
   const d=await api('system/domain-check');
   return modal('公网 HTTPS 验证',table(['入口','域名','结果'],d.items.map(x=>[x.role==='admin'?'管理后台':'播放',esc(x.domain),esc(x.message)])));
+}
+if(a==='cloudflare-certificate'){
+  const d=await api('system/status');
+  const operations=[['test','测试 DNS 签发'],['apply',d.dns_certificate?.lineage?'改用 DNS 验证并保存续期':'申请证书']];
+  if(d.dns_certificate?.configured)operations.push(['renew','按续期窗口检查并续签']);
+  return modal('Cloudflare DNS 证书',select('operation','操作',operations,'test')+
+    field('token','限当前区域的 Cloudflare API Token','','password','测试可使用临时令牌。已保存时留空沿用。')+
+    field('email','首次签发的联系邮箱',d.domain?.email||'','email')+
+    '<p>DNS 验证只创建并清理 ACME TXT 记录。Certbot 处理验证和续期，现有反代继续使用自身配置。</p>',
+    f=>api('system/action','POST',{action:'certificate_cloudflare',body:{operation:f.get('operation'),token:f.get('token'),email:f.get('email')}}));
 }
 if(a==='browser-on'||a==='browser-off'){
   const enabled=a==='browser-on';

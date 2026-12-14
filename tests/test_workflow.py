@@ -122,8 +122,9 @@ def test_subscription_manual_and_daily_dedup(monkeypatch):
     monkeypatch.setattr(media,'metadata',lambda *a,**k:{'_season':{'episodes':[{'episode_number':1,'air_date':'2020-01-01'},{'episode_number':2,'air_date':'2020-01-02'},{'episode_number':3,'air_date':'2099-01-01'}]}})
     assert indexer.subscriptions(manual_only=True)
     with db.tx() as c:
-        job=c.execute('SELECT identity FROM jobs').fetchone()
+        job=c.execute('SELECT identity,policy,context FROM jobs').fetchone()
         assert job['identity']['episode']==2
+        assert job['policy']['execution_mode']=='manual' and job['context']['manual_run']
         c.execute('UPDATE subscriptions SET manual_requested=true,next_run=now()')
     assert indexer.subscriptions(manual_only=True)
     with db.tx() as c:assert c.execute('SELECT count(*) AS n FROM jobs').fetchone()['n']==1

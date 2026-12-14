@@ -313,9 +313,11 @@ def step(job):
                 ctx['accounting']=pt_accounting.admit(job,row,ctx['candidate'],actual_size)
                 directory.mkdir(parents=True,exist_ok=True)
                 qb.add(torrent,tag,str(directory),int(job['policy'].get('download_limit_kib',4096)))
+                ctx['downloader_seen']=True
                 transition(job,'downloading',10,ctx,30)
                 return
         tor=torrents[0]
+        ctx['downloader_seen']=True
         if float(tor.get('progress',0))<1 and ctx.get('candidate',{}).get('discount_until'):
             from . import pt_accounting,sources
             billing_rows=sources.catalog()

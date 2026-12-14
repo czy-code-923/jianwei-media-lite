@@ -81,6 +81,13 @@ class GatewaySettings(BaseModel):
     concurrency:int|None=Field(default=None,ge=1,le=8)
 
 def content_search(body):
+    from . import request_inventory
+    if not media.valid_identity(body.identity) or body.identity.get('media_type') not in ('movie','tv'):
+        raise HTTPException(400,'请先确认电影或剧集的资料身份')
+    with db.tx() as c:
+        inventory=request_inventory.match(c,{'id':uuid.uuid4(),'identity':body.identity,'policy':body.policy})
+    if inventory and inventory['complete'] and not body.policy.get('upgrade'):
+        return {'items':[],'inventory':inventory,'message':'所选范围已入库，未发起下载来源检索'}
     meta=media.metadata(body.identity,body.title)
     titles=[body.title,meta.get('_title',''),meta.get('original_name',''),meta.get('original_title',''),*meta.get('_aliases',[])]
     results=[]
@@ -104,7 +111,7 @@ def content_search(body):
                 c.execute("INSERT INTO search_results(id,secret,expires_at) VALUES(%s,%s,now()+interval '30 minutes')",(rid,seal(payload)))
             results.append({'id':str(rid),'title':candidate['title'],'size':candidate['size'],'seeders':candidate['seeders'],'quality':quality,'site':source['name'],'accounting':accounting,'download_blocked':pt_accounting.blocked_reason(billed,candidate),'collection':scope if scope.get('pack') else None,'_rank':next(i for i,x in enumerate(candidates) if x==candidate)})
     results.sort(key=lambda r:r.pop('_rank'))
-    return {'items':results[:100]}
+    return {'items':results[:100],'inventory':inventory}
 
 def attach(jid,body):
     row=next((x for x in db.connectors('openlist') if x['id']==body.connector_id),None)

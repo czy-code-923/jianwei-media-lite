@@ -94,8 +94,10 @@ def match(parsed,source=''):
             if not found:continue
             if source in ('tmdb','tvdb'):return {'source':source,'media_id':int(found[0]['id'])},''
             resolved=catalog.resolve_aux(source,found[0]['id'],parsed['media_type'])['items']
-            found_canonical=exact(resolved,parsed,'tmdb')
-            if len(found_canonical)==1:return {'source':'tmdb','media_id':int(found_canonical[0]['id']),'metadata_links':{source:str(found[0]['id'])}},''
+            if not resolved:continue
+            canonical=resolved[0]['source']
+            found_canonical=exact(resolved,parsed,canonical)
+            if len(found_canonical)==1:return {'source':canonical,'media_id':int(found_canonical[0]['id']),'metadata_links':{source:str(found[0]['id'])}},''
             if len(found_canonical)>1:return None,'辅助资料对应多个影视身份，请手动指定'
         except Deferred:
             # Local concurrency/spacing is not a failed metadata provider. Keep

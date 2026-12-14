@@ -729,6 +729,86 @@ WantedBy=multi-user.target
             os.chown(target,10004,10004)
         return {'ok': True}
 
+    def certbot_lineage(self, domain):
+        names = {domain.get('domain'), domain.get('playback')} - {'', None}
+        for name in ('jianwei-lite', 'jianwei-lite-rn'):
+            path = Path('/etc/letsencrypt/live') / name / 'fullchain.pem'
+            if not path.exists():
+                continue
+            try:cert = ssl._ssl._test_decode_cert(str(path))
+            except (OSError, ssl.SSLError, ValueError):continue
+            if names and names == {value for kind, value in cert.get('subjectAltName', ()) if kind == 'DNS'}:
+                return name
+        return ''
+
+    def cloudflare_certificate(self, body):
+        # Certbot can only reconfigure or renew this Lite instance's own lineage.
+        status = self.status()
+        domain = status['domain']
+        dns = status['dns_certificate']
+        if not dns['available'] or not domain.get('enabled') or domain.get('mode') != 'external':
+            raise ValueError('请先安装 Certbot 的 DNS Cloudflare 插件并启用现有反代域名')
+        operation = body.get('operation')
+        if operation not in ('test', 'apply', 'renew'):
+            raise ValueError('请选择测试、申请或续期')
+        hosts = [host for host in (domain.get('domain'), domain.get('playback')) if host]
+        if not hosts or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]{1,251})[a-z0-9]', host) for host in hosts):
+            raise ValueError('请先保存有效域名')
+        credential = self.runtime / 'cloudflare-dns.ini'
+        token = body.get('token', '')
+        if not isinstance(token, str) or (token and not re.fullmatch(r'[A-Za-z0-9_-]{16,200}', token)):
+            raise ValueError('Cloudflare API Token 格式无效')
+        if not token and not credential.is_file():
+            raise ValueError('请填写限定目标区域的 Cloudflare DNS API Token')
+        lineage = dns['lineage'] or 'jianwei-lite'
+        if not dns['lineage'] and (Path('/etc/letsencrypt/renewal') / f'{lineage}.conf').exists():
+            raise ValueError('同名证书的域名与当前设置不同，请在主机核对后继续')
+        old = credential.read_text() if credential.is_file() else None
+        options = ['--non-interactive', '--no-directory-hooks', '--cert-name', lineage]
+        auth = ['--dns-cloudflare', '--dns-cloudflare-credentials', str(credential),'--dns-cloudflare-propagation-seconds','30']
+        domains = [arg for host in hosts for arg in ('-d', host)]
+        email = (body.get('email') or domain.get('email') or '').strip()
+        if operation == 'apply' and not dns['lineage'] and not re.fullmatch(r'[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}', email):
+            raise ValueError('第一次申请需要填写证书联系人邮箱')
+        if operation == 'renew' and (not dns['configured'] or not dns['lineage'] or token):
+            raise ValueError('请先保存 DNS 验证配置，再使用已配置的令牌续期')
+        if token:
+            write(credential, 'dns_cloudflare_api_token = '+token+'\n', 0o600)
+        def restore_token():
+            if token and old is None:credential.unlink(missing_ok=True)
+            elif token:write(credential,old,0o600)
+        command = ['certbot']
+        live = Path('/etc/letsencrypt/live')/lineage
+        chain = live/'fullchain.pem'
+        before = chain.resolve() if chain.is_file() else None
+        if operation == 'test':
+            command += ['certonly', '--dry-run']+options+auth+domains
+            if email:command += ['--email',email,'--agree-tos']
+        elif operation == 'apply' and dns['lineage']:
+            command += ['reconfigure']+options+auth
+        elif operation == 'apply':
+            command += ['certonly','--agree-tos','--email',email]+options+auth+domains
+        else:
+            command += ['renew']+options
+        try:
+            run(command,capture_output=True,text=True,timeout=105)
+        except (OSError, subprocess.SubprocessError):
+            restore_token()
+            raise ValueError('DNS 验证或签发失败，请检查令牌区域权限、DNS 解析和本机 Certbot 日志') from None
+        if operation == 'test':
+            restore_token()
+            return {'ok':True,'message':'DNS 测试签发成功，线上证书与续期设置保持当前状态'}
+        write(self.runtime/'cloudflare-dns.json',json.dumps({'lineage':lineage,'hosts':hosts}))
+        if operation == 'renew':
+            if before == chain.resolve():return {'ok':True,'message':'已检查续期窗口，证书当前无需更新'}
+            hook = Path('/etc/letsencrypt/renewal-hooks/deploy/50-jianwei-lite-rn-nginx')
+            if lineage=='jianwei-lite-rn' and hook.is_file():
+                try:run([hook],env=os.environ|{'RENEWED_LINEAGE':str(live)},timeout=10,capture_output=True)
+                except (OSError,subprocess.SubprocessError):return {'ok':True,'message':'证书已续签，反向代理未能重新载入，请检查 Nginx'}
+                return {'ok':True,'message':'证书已续签，已重新加载 Lite 站点使用的 Nginx'}
+            return {'ok':True,'message':'证书已续签，请让现有反向代理重新加载证书'}
+        return {'ok':True,'message':'已保存 Cloudflare DNS 验证与续期配置'}
+
     def status(self):
         certs = []
         domain_file = self.runtime / 'domain.json'
@@ -748,9 +828,17 @@ WantedBy=multi-user.target
                     certs.extend({'domain':name,'expires':cert['notAfter']} for name in sorted(matching))
                 except (OSError,ssl.SSLError):
                     continue
+        lineage = self.certbot_lineage(domain) if domain.get('mode')=='external' else ''
+        dns_file = self.runtime/'cloudflare-dns.json'
+        dns_config = json.loads(dns_file.read_text()) if dns_file.is_file() else {}
+        from importlib.util import find_spec
+        dns_certificate = {'available': bool(shutil.which('certbot') and find_spec('certbot_dns_cloudflare')) and domain.get('mode')=='external',
+                           'configured': bool(lineage and dns_config.get('lineage')==lineage and (self.runtime/'cloudflare-dns.ini').is_file()),
+                           'lineage':lineage}
         return {'version': json.loads((self.runtime / 'version.json').read_text()),
                 'domain': domain,
-                'certificates': certs, 'renewal': 'Caddy 自动检查并续期', 'backup_exists': (self.runtime / 'backups/latest.jwbackup').exists(),
+                'certificates': certs, 'renewal': 'Certbot' if domain.get('mode')=='external' else 'Caddy',
+                'dns_certificate':dns_certificate,'backup_exists': (self.runtime / 'backups/latest.jwbackup').exists(),
                 'browser': self.browser_status()}
 
     def action(self, action, body):
@@ -765,6 +853,8 @@ WantedBy=multi-user.target
         if action == 'domain_apply':
             return self.domain(body.get('domain', '').lower().strip(), body.get('email', ''),
                                body.get('playback', '').lower().strip(), body.get('mode', 'managed'))
+        if action == 'certificate_cloudflare':
+            return self.cloudflare_certificate(body)
         if action in ('domain_disable', 'certificate_delete'):
             if self.status()['domain'].get('mode')=='external':
                 raise ValueError('请先在现有反向代理停用这两个域名或移除其证书。Lite 不修改现有站点。')
@@ -823,7 +913,8 @@ def serve(manager):
             self.wfile.write(raw)
         def log_message(self, *args):
             pass
-    with socketserver.UnixStreamServer(str(path), Handler) as server:
+    with socketserver.ThreadingUnixStreamServer(str(path), Handler) as server:
+        server.daemon_threads = True
         path.chmod(0o660)
         os.chown(path, 0, 10004)
         try:server.serve_forever()

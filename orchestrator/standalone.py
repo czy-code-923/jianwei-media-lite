@@ -211,12 +211,12 @@ def install(app, admin):
         return {'items': items}
 
     @app.get('/api/lite/metadata-search')
-    def metadata_search(request:Request,q:str='',kind:str='movie'):
+    def metadata_search(request:Request,q:str='',kind:str='movie',source:str='auto'):
         info=me(request)
         rate('metadata-search:'+info['username'],30)
         if kind not in ('movie','tv') or not 1<=len(q.strip())<=100:raise HTTPException(400,'请输入作品名和正确类型')
-        from .catalog import search
-        return search(q.strip(),kind,'tmdb')
+        from .catalog import canonical_search
+        return canonical_search(q.strip(),kind,source)
 
     @app.post('/api/lite/requests/{key}/cancel')
     def cancel(key: uuid.UUID, request: Request):

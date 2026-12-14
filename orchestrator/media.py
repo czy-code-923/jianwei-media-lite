@@ -276,35 +276,35 @@ def sync_season_covers(emby,series_id,identity,force=False):
         count+=1
     return count
 
-def nfo(meta, identity, filename=None,size=0):
+def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True):
     kind='album' if identity.get('media_type')=='music' else 'movie' if identity.get('media_type')=='movie' else 'episodedetails' if filename else 'tvshow'
     root=ET.Element(kind)
     episode=episode_number(filename) if filename else None
     season_meta=meta.get('_season') or next((s for s in meta.get('_seasons',[]) if episode and s.get('season_number')==episode[0]),{})
     episode_meta=next((x for x in season_meta.get('episodes',[]) if episode and int(x.get('episode_number',0))==episode[1]),{})
     ET.SubElement(root,'title').text=episode_meta.get('name') or (meta['_title']+' 第'+str(episode[1])+'集' if episode else meta['_title'])
-    ET.SubElement(root,'plot').text=episode_meta.get('overview') or meta.get('overview','')
+    if rich:ET.SubElement(root,'plot').text=episode_meta.get('overview') or meta.get('overview','')
     original=meta.get('original_title') or meta.get('original_name')
     if original:ET.SubElement(root,'originaltitle').text=original
     date=episode_meta.get('air_date') or meta.get('release_date') or meta.get('first_air_date') or ''
     if date:
         ET.SubElement(root,'year').text=date[:4]
         ET.SubElement(root,'aired' if filename else 'premiered').text=date
-    if meta.get('vote_average') is not None:
+    if rich and meta.get('vote_average') is not None:
         ET.SubElement(root,'rating').text=str(meta['vote_average'])
         ET.SubElement(root,'votes').text=str(meta.get('vote_count',0))
-    for genre in meta.get('genres',[]):
+    for genre in meta.get('genres',[]) if rich else ():
         if genre.get('name'):ET.SubElement(root,'genre').text=genre['name']
-    for company in meta.get('production_companies',[])[:8]:
+    for company in meta.get('production_companies',[])[:8] if rich else ():
         if company.get('name'):ET.SubElement(root,'studio').text=company['name']
-    for country in meta.get('production_countries',[]):
+    for country in meta.get('production_countries',[]) if rich else ():
         if country.get('name'):ET.SubElement(root,'country').text=country['name']
     if size>0:ET.SubElement(root,'filesize').text=str(int(size))
-    for person in (meta.get('credits') or {}).get('cast',[])[:30]:
+    for person in (meta.get('credits') or {}).get('cast',[])[:30] if rich else ():
         if not person.get('name'):continue
         actor=ET.SubElement(root,'actor');ET.SubElement(actor,'name').text=person['name'];ET.SubElement(actor,'role').text=person.get('character','')
         if person.get('id'):ET.SubElement(actor,'tmdbid').text=str(person['id'])
-    if not filename:
+    if not filename and covers:
         ET.SubElement(root,'thumb',aspect='poster').text='poster.jpg'
         art=ET.SubElement(root,'fanart');ET.SubElement(art,'thumb').text='backdrop.jpg'
     provider_id=episode_meta.get('id') if filename else identity['media_id']
@@ -335,7 +335,9 @@ def organize(job, files, meta):
 def _organize(job,files,meta):
     identity=job['identity']
     folder=safe_name(meta['_title'])+' ['+identity.get('source','tmdb')+'id='+str(identity['media_id'])+']'
-    from . import libraries
+    from . import libraries,artwork,automation
+    settings=automation.settings()
+    rich,covers=settings['rich_metadata'],settings['media_artwork']
     base=libraries.location(identity,meta,folder)
     base.mkdir(parents=True,exist_ok=True)
     paths=[]
@@ -372,37 +374,38 @@ def _organize(job,files,meta):
             target.parent.mkdir(parents=True,exist_ok=True)
             if source!=target and not target.exists():
                 os.link(source,target)  # 保种源保留；上传后删除只针对独立暂存副本。
-        atomic_write(target.with_suffix('.nfo'),nfo(meta,identity,filename if identity['media_type']=='tv' else None,int(entry.get('size',0))))
-        from . import artwork
+        atomic_write(target.with_suffix('.nfo'),nfo(meta,identity,filename if identity['media_type']=='tv' else None,int(entry.get('size',0)),rich=rich,covers=covers))
         art_identity=dict(identity)
         if identity['media_type']=='tv':
             for key in ('episode_start','episode_end'):art_identity.pop(key,None)
             art_identity.update(season=ep[0],episode=ep[1])
         art=artwork.prepare(meta,art_identity,entry)
-        if identity['media_type']=='movie':
+        if covers and identity['media_type']=='movie':
             # Emby ignores folder-wide art for some multi-movie directories.
             for role,suffix in [('poster','-poster.jpg'),('backdrop','-fanart.jpg'),('backdrop','-landscape.jpg')]:
                 if (art/(role+'.jpg')).is_file():atomic_write(target.with_name(target.stem+suffix),(art/(role+'.jpg')).read_bytes())
-        if identity['media_type']=='tv':
+        if covers and identity['media_type']=='tv':
             still=art/('S%02dE%04d.jpg'%ep)
             if still.is_file():atomic_write(target.with_name(target.stem+'-thumb.jpg'),still.read_bytes())
         backdrop=art/'backdrop.jpg'
-        if backdrop.is_file():atomic_write(base/'backdrop.jpg',backdrop.read_bytes());atomic_write(base/'thumb.jpg',backdrop.read_bytes())
+        if covers and backdrop.is_file():atomic_write(base/'backdrop.jpg',backdrop.read_bytes());atomic_write(base/'thumb.jpg',backdrop.read_bytes())
         paths.append(str(target))
         with db.tx() as c:
             c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(__import__('psycopg.types.json',fromlist=['Jsonb']).Jsonb({'library_path':str(target),'metadata_path':str(art),'category':libraries.classify(identity,meta)}),entry['id']))
-    atomic_write(base/('album.nfo' if identity['media_type']=='music' else 'movie.nfo' if identity['media_type']=='movie' else 'tvshow.nfo'),nfo(meta,identity,size=sum(int(f['size']) for f in files) if identity['media_type']=='movie' else 0))
+    atomic_write(base/('album.nfo' if identity['media_type']=='music' else 'movie.nfo' if identity['media_type']=='movie' else 'tvshow.nfo'),nfo(meta,identity,size=sum(int(f['size']) for f in files) if identity['media_type']=='movie' else 0,rich=rich,covers=covers))
     poster=config.ROOT/'metadata'/digest(asset_key(identity))/'poster.jpg'
-    if poster.exists():
+    if covers and poster.is_file():
         atomic_write(base/'poster.jpg',poster.read_bytes())
     for season in ([meta['_season']] if meta.get('_season') else meta.get('_seasons',[])):
         number=int(season.get('season_number',0));saved=config.ROOT/'metadata'/digest(asset_key(identity))/('season%02d-poster.jpg'%number)
-        if saved.is_file():
+        if covers and saved.is_file():
             atomic_write(base/('season%02d-poster.jpg'%number),saved.read_bytes())
             season_folder=base/('Season %02d'%number)
             if season_folder.is_dir():
                 atomic_write(season_folder/'poster.jpg',saved.read_bytes())
-                detail=ET.Element('season');ET.SubElement(detail,'title').text=season.get('name') or '第'+str(number)+'季';ET.SubElement(detail,'seasonnumber').text=str(number);ET.SubElement(detail,'plot').text=season.get('overview') or meta.get('overview','');ET.SubElement(detail,'thumb',aspect='poster').text='poster.jpg'
+                detail=ET.Element('season');ET.SubElement(detail,'title').text=season.get('name') or '第'+str(number)+'季';ET.SubElement(detail,'seasonnumber').text=str(number)
+                if rich:ET.SubElement(detail,'plot').text=season.get('overview') or meta.get('overview','')
+                ET.SubElement(detail,'thumb',aspect='poster').text='poster.jpg'
                 atomic_write(season_folder/'season.nfo',ET.tostring(detail,encoding='utf-8',xml_declaration=True))
     manifest=base/'resource-manifest.json';previous=json.loads(manifest.read_text(encoding='utf-8')).get('files',[]) if manifest.is_file() else []
     merged={f.get('id') or f['name']:f for f in previous}

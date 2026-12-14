@@ -108,7 +108,8 @@ def subscriptions(manual_only=False):
         c.execute("UPDATE subscriptions SET lease_until=now()+interval '5 minutes',manual_requested=false WHERE id=%s",(row['id'],))
     try:
         identity=row['identity']
-        api_interval=int(row['policy'].get('api_interval_seconds',21600))
+        from .automation import settings
+        api_interval=int(row['policy'].get('api_interval_seconds') or settings()['api_seconds'])
         refresh=time.time()-float(row['policy'].get('_metadata_checked',0))>=api_interval
         meta=media.metadata(identity,row['title'],force=refresh)
         today=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
@@ -127,13 +128,14 @@ def subscriptions(manual_only=False):
                 # subscription. Do not inherit them into every episode job.
                 parent={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}
                 identities=[parent | {'season':int(ep['season_number']),'episode':int(ep['episode_number'])} for ep in episodes[:2000]]
+            from . import subscription_dispatch
+            execution=subscription_dispatch.mode(row['policy'])
             for ident in identities:
                 from . import subscription_plan
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
                 if last and last['state']=='cancelled' and subscription_plan.cancelled_is_current(last,row):continue
                 policy=dict(row['policy'])|{'_subscription_id':str(row['id'])}
-                from . import subscription_dispatch
-                policy['execution_mode']=subscription_dispatch.mode(row['policy'])
+                policy['execution_mode']='manual' if manual_only and row['manual_requested'] else execution
                 versions=subscription_plan.mapped_versions(c,ident)
                 if subscription_plan.sufficient(versions,policy):continue
                 if policy.get('upgrade_quality'):
@@ -145,6 +147,8 @@ def subscriptions(manual_only=False):
                     # whose media was removed. Routine polling cannot re-add it.
                     policy['upgrade']=True
                 created=workflow.create_job(row['title'],ident,policy,conn=c)
+                if row['manual_requested']:
+                    c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND policy->>'execution_mode'='manual' AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now())",(created['id'],str(row['id'])))
                 c.execute("UPDATE jobs SET next_run=now() WHERE id=%s AND state='searching' AND context->>'_waiting_sources'='true'",(created['id'],))
             if refresh:c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb({'_metadata_checked':int(time.time())}),row['id']))
             c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE now()+interval_seconds*interval '1 second' END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(len(episodes),row['id']))

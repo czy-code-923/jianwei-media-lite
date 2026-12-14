@@ -10,7 +10,7 @@ from .security import seal,unseal,digest,local_path,cloud_path,redacted_error
 
 class Delete(BaseModel):
     confirm_name:str
-    all_copies:bool=True
+    all_copies:bool=False
 
 def install(app,admin):
     @app.post('/api/resources/{rid}/delete',dependencies=[Depends(admin)])
@@ -73,11 +73,18 @@ def perform(task):
             cloud=OpenList(account);path=cloud_path(resource['path'],account['config']['root']);info=absent(cloud,path)
             if info:
                 if info.get('is_dir') or int(info.get('size',-1))!=resource['size']:raise UpstreamError('文件发生变化，已停止永久删除，请管理员核对',permanent=True)
+                from .path_repair import matches
+                if (resource.get('provider_hash') or resource.get('provider_file_id')) and not matches(resource,info):
+                    raise UpstreamError('文件稳定编号或强散列已变化，已停止永久删除',permanent=True)
                 cloud.call('remove',{'dir':path.rsplit('/',1)[0],'names':[path.rsplit('/',1)[1]]})
                 if absent(cloud,path):raise UpstreamError('等待网盘确认删除完成',retry_after=30)
         else:
             path=Path(resource['path'])
-            if path.exists():local_path(path,[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging']).unlink()
+            if path.exists():
+                target=local_path(path,[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging'])
+                if not target.is_file() or target.stat().st_size!=resource['size']:
+                    raise UpstreamError('本地源大小已变化，已停止永久删除',permanent=True)
+                target.unlink()
         mapping=resource['labels'].get('library_path')
         with db.tx() as c:
             shared_mapping=c.execute("SELECT 1 FROM resources WHERE NOT(id=ANY(%s)) AND ((%s<>'' AND emby_item_id=%s AND emby_source_id=%s) OR labels->>'library_path'=%s) LIMIT 1",(ids,resource['emby_item_id'],resource['emby_item_id'],resource['emby_source_id'],mapping or '/none')).fetchone()

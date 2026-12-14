@@ -43,6 +43,40 @@ def test_no_external_control_or_message_routes(household):
     assert household.get('/api/lite/me').json()['role'] == 'admin'
 
 
+def test_lookup_uses_configured_canonical_source_and_media_identity_survives_light_scrape(household,monkeypatch):
+    from orchestrator import artwork,catalog,media
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'tvdb','TVDB',true,'{}')",(uuid.uuid4(),))
+    calls=[]
+    def lookup(title,kind,source):
+        calls.append((title,kind,source))
+        return {'source':source,'items':[{'id':123,'source':source,'name':'示例'}]}
+    monkeypatch.setattr(catalog,'search',lookup)
+    assert household.get('/api/lite/metadata-search?q=example&kind=tv').json()['source']=='tvdb'
+    assert calls==[('example','tv','tvdb')]
+    db.save_setting('automation',{'media_artwork':False,'rich_metadata':False,'people_images':False})
+    identity={'source':'tvdb','media_type':'movie','media_id':123}
+    details={'_title':'Example','overview':'Private test plot','credits':{'cast':[{'id':1,'name':'Example Actor'}]}}
+    monkeypatch.setattr(artwork,'fetch',lambda *_:pytest.fail('artwork disabled'))
+    assert not artwork.prepare(details,identity).is_dir()
+    nfo=media.nfo(details,identity,rich=False,covers=False)
+    assert b'<uniqueid type="tvdb" default="true">123</uniqueid>' in nfo
+    assert not any(tag in nfo for tag in (b'<plot',b'<actor',b'<thumb',b'<fanart'))
+
+
+def test_manual_local_import_preserves_policy_and_is_idempotent_while_paused(household):
+    source=config.ROOT/'downloads'/'sample.mp4'
+    source.write_bytes(b'fixture')
+    payload={'title':'Isolated movie','identity':{'source':'tmdb','media_type':'movie','media_id':123},'path':str(source)}
+    first=household.post('/api/resources/import-local',json=payload)
+    assert first.status_code==200
+    again=household.post('/api/resources/import-local',json=payload)
+    assert again.status_code==200 and again.json()['id']==first.json()['id']
+    job=workflow.claim('fixture',manual_only=True)
+    assert job['context']['manual_run'] and job['policy']['mode']=='local' and not job['policy']['delete_after_upload']
+    assert db.setting('policy',{}).get('mode','cloud_direct')=='cloud_direct'
+
+
 def test_member_cannot_read_or_mutate_admin_resources(household):
     client, _ = member_client(household, 'alice')
     for path in ('connectors', 'resources', 'settings', 'audit', 'lite/users', 'lite/storage', 'system/status'):

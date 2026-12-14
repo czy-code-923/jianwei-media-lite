@@ -219,6 +219,14 @@ def install(app,admin):
             total=c.execute('SELECT count(*) AS n FROM resource_automation CROSS JOIN LATERAL jsonb_array_elements(results) WHERE '+where,args).fetchone()['n']
         return row|{'items':[x['value'] for x in rows],'result_total':total,'page':page,'page_size':30}
 
+    @app.post('/api/resources/automation/{bid}/cancel',dependencies=[Depends(admin)])
+    def cancel(bid:uuid.UUID):
+        with db.tx() as c:
+            updated=c.execute("UPDATE resource_automation SET state='cancelled',updated_at=now() WHERE id=%s AND state IN ('queued','running') AND (lease_until IS NULL OR lease_until<now()) RETURNING id",(bid,)).fetchone()
+            if not updated:raise HTTPException(409,'批次已结束或正在处理一个文件，请等待本项处理结束')
+            db.audit('recognition','已取消该批次剩余操作；已生成的入库任务可在任务页管理',bid,conn=c)
+        return {'ok':True,'message':'已取消该批次剩余识别'}
+
 def one(manual_only=False):
     import threading
     with db.tx() as c:

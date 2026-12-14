@@ -29,6 +29,20 @@ class LibraryBinding(BaseModel):
     category:str=Field(max_length=100)
     library_id:str=Field(default='',max_length=128)
 
+class NewLibrary(BaseModel):
+    name:str=Field(min_length=1,max_length=60)
+    kind:str=Field(pattern='^(movies|tvshows|music|mixed)$')
+
+class ProvisionLibraries(BaseModel):
+    basic:bool=False
+
+BASIC_LIBRARIES=[
+    ('movies','电影','movies',('chinese_movies','western_movies','asian_movies','other_movies','concerts')),
+    ('tv','剧集','tvshows',('chinese_tv','western_tv','korean_tv','japanese_tv','other_tv')),
+    ('animation','动画','tvshows',('chinese_animation','japanese_animation','other_animation')),
+    ('documentary','纪录片','',('documentary',)),('variety','综艺','tvshows',('variety',)),
+    ('music','音乐','music',('music',))]
+
 def classify(identity,meta=None):
     from .adapters import UpstreamError
     meta=meta or {};chosen=identity.get('category','');kind=identity.get('media_type')
@@ -177,22 +191,46 @@ def apply_order(emby):
     db.audit('library_order','已按国内到国外同步显示顺序；没有改名、移动文件或扩大库权限')
     return {'ok':True,'order':[x['Name'] for x in ordered(native)]}
 
-def provision():
+def create_native(emby,item,existing):
+    from .security import local_path
+    if any(item['emby_path'] in x.get('Locations',[]) for x in existing):return False
+    if any(x['Name'].casefold()==item['name'].casefold() for x in existing):
+        raise HTTPException(409,'同名媒体库已存在，请先手动绑定目录：'+item['name'])
+    root=config.ROOT/'library'
+    directory=local_path(root/Path(item['emby_path']).relative_to('/media/jianwei'),[root],exists=False)
+    directory.mkdir(parents=True,exist_ok=True)
+    kind=item['type']
+    types={'movies':('Movie',),'tvshows':('Series','Season','Episode'),'music':('MusicAlbum','MusicArtist','Audio')}
+    opts={'ContentType':kind,'PreferredMetadataLanguage':'zh','MetadataCountryCode':'CN',
+          'EnableRealtimeMonitor':False,'EnableChapterImageExtraction':False,'ExtractChapterImagesDuringLibraryScan':False,
+          'EnableMarkerDetection':False,'EnableMarkerDetectionDuringLibraryScan':False,'AutoGenerateChapters':False,
+          'SaveLocalThumbnailSets':False,'ThumbnailImagesIntervalSeconds':-1,'SaveLocalMetadata':False,
+          'PathInfos':[{'Path':item['emby_path']}],'EnableAutomaticSeriesGrouping':True,
+          'TypeOptions':[{'Type':t,'MetadataFetchers':[],'ImageFetchers':[],'MetadataFetcherOrder':[],'ImageFetcherOrder':[]}
+                         for t in types.get(kind,('Movie','Series','Season','Episode'))]}
+    emby.api('POST','/Library/VirtualFolders',json={'Name':item['name'],'CollectionType':kind,'RefreshLibrary':False,'Paths':[item['emby_path']],'LibraryOptions':opts})
+    return True
+
+def provision(basic=False):
     rows=db.connectors('emby')
     if not rows:raise HTTPException(409,'请先连接 Emby')
     emby=adapter(rows[0]);existing=emby.api('GET','/Library/VirtualFolders').json();made=[]
-    for item in definitions():
-        Path(item['local_path']).mkdir(parents=True,exist_ok=True)
-        if any(item['emby_path'] in x.get('Locations',[]) for x in existing):continue
-        if any(x['Name']==item['name'] for x in existing):raise HTTPException(409,'同名媒体库已存在，请先手动绑定目录：'+item['name'])
-        opts={'ContentType':item['type'],'PreferredMetadataLanguage':'zh','MetadataCountryCode':'CN',
-              'EnableRealtimeMonitor':False,'EnableChapterImageExtraction':False,'ExtractChapterImagesDuringLibraryScan':False,
-              'EnableMarkerDetection':False,'EnableMarkerDetectionDuringLibraryScan':False,'AutoGenerateChapters':False,'SaveLocalThumbnailSets':False,'ThumbnailImagesIntervalSeconds':-1,
-              'SaveLocalMetadata':False,'PathInfos':[{'Path':item['emby_path']}],'EnableAutomaticSeriesGrouping':True}
-        emby.api('POST','/Library/VirtualFolders',json={'Name':item['name'],'CollectionType':item['type'],'RefreshLibrary':False,'Paths':[item['emby_path']],'LibraryOptions':opts})
-        made.append(item['name'])
+    items=([{'key':key,'name':name,'type':kind,'emby_path':'/media/jianwei/basic/'+key} for key,name,kind,_ in BASIC_LIBRARIES]
+           if basic else definitions())
+    for item in items:
+        if create_native(emby,item,existing):made.append(item['name'])
     db.audit('libraries','分类媒体库已按独立目录建立，已有媒体文件未搬移',details={'created':made})
-    record_catalog(emby.api('GET','/Library/VirtualFolders').json())
+    actual=record_catalog(emby.api('GET','/Library/VirtualFolders').json())
+    if basic:
+        paths={path:row['id'] for row in actual for path in row['paths']}
+        existing_paths={row['key']:row['emby_path'] for row in definitions()}
+        bindings=db.setting('library_bindings',{})
+        for key,_,_,categories in BASIC_LIBRARIES:
+            native=paths.get('/media/jianwei/basic/'+key)
+            if not native:raise HTTPException(409,'请刷新后确认 Emby 是否接收了新增媒体库')
+            for category in categories:
+                if existing_paths[category] not in paths:bindings.setdefault(category,native)
+        db.save_setting('library_bindings',bindings)
     return {'ok':True,'created':made}
 
 def install(app,admin):
@@ -244,7 +282,25 @@ def install(app,admin):
         if not rows:raise HTTPException(409,'请先连接 Emby')
         return apply_order(adapter(rows[0]))
     @app.post('/api/libraries/provision',dependencies=[Depends(admin)])
-    def create():return provision()
+    def create(body:ProvisionLibraries|None=None):return provision(bool(body and body.basic))
+    @app.post('/api/libraries/custom',dependencies=[Depends(admin)])
+    def custom(body:NewLibrary):
+        from .security import digest
+        name=' '.join(body.name.split())
+        if not name or any(x in name for x in ('/','\\','\x00')):raise HTTPException(400,'请输入不含路径符号的媒体库名称')
+        rows=db.connectors('emby')
+        if len(rows)!=1:raise HTTPException(409,'请先启用一个 Emby 连接')
+        emby=adapter(rows[0]);path='/media/jianwei/custom/'+digest(name.casefold())[:20]
+        item={'name':name,'type':'' if body.kind=='mixed' else body.kind,'emby_path':path}
+        with db.tx() as c:
+            c.execute('SELECT pg_advisory_xact_lock(67922516)')
+            existing=emby.api('GET','/Library/VirtualFolders').json()
+            create_native(emby,item,existing)
+        catalog=record_catalog(emby.api('GET','/Library/VirtualFolders').json())
+        result=next((row for row in catalog if path in row['paths']),None)
+        if not result:raise HTTPException(409,'Emby 暂未返回新媒体库，请刷新目录')
+        db.audit('library_custom','已创建独立媒体库目录',result['id'])
+        return {'ok':True,'library':result,'message':'已新增媒体库，可在媒体库与目录中绑定分类或网盘目录'}
     @app.post('/api/libraries/covers',dependencies=[Depends(admin)])
     def covers():
         from .library_art import apply

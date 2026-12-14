@@ -161,7 +161,10 @@ def _decode_frame(entry,target):
 
 def prepare(meta,identity,entry=None):
     from .media import atomic_write,asset_key
-    directory=config.ROOT/'metadata'/digest(asset_key(identity));directory.mkdir(parents=True,exist_ok=True)
+    from .automation import settings
+    directory=config.ROOT/'metadata'/digest(asset_key(identity))
+    if not settings()['media_artwork']:return directory
+    directory.mkdir(parents=True,exist_ok=True)
     manifest=directory/'artwork.json';saved=json.loads(manifest.read_text()) if manifest.is_file() else {}
     roles={}
     for role,key in [('poster','poster_path'),('backdrop','backdrop_path')]:
@@ -270,8 +273,12 @@ def require_primary(emby,item_id,portrait=True):
     except Exception:raise Deferred('封面读取尚未通过，保留入库任务并稍后重试',retry_after=60) from None
 
 def tracking(emby,series_id,identity,files,meta,force=False):
-    from .media import asset_key
+    from . import automation,people
+    policy=automation.settings()
     directory=prepare(meta,identity,files[0] if len(files)==1 else None)
+    if not policy['media_artwork']:
+        if identity.get('media_type') in ('movie','tv'):people.enqueue(series_id,meta)
+        return {'ok':True,'directory':str(directory)}
     sync_item(emby,series_id,{'Primary':directory/'poster.jpg','Backdrop':directory/'backdrop.jpg','Thumb':directory/'backdrop.jpg'},force)
     if identity.get('media_type')=='movie':
         # Multiple versions can be separate native items in the same folder.
@@ -287,7 +294,7 @@ def tracking(emby,series_id,identity,files,meta,force=False):
             if identity.get('season') and n!=int(identity['season']):continue
             sync_item(emby,season['Id'],{'Primary':directory/('season%02d-poster.jpg'%n),'Backdrop':directory/'backdrop.jpg','Thumb':directory/'backdrop.jpg'},force)
             season_meta=meta.get('_season') or next((s for s in meta.get('_seasons',[]) if int(s.get('season_number',0))==n),{})
-            sync_missing_overview(emby,season['Id'],season_meta.get('overview') or meta.get('overview',''))
+            if policy['rich_metadata']:sync_missing_overview(emby,season['Id'],season_meta.get('overview') or meta.get('overview',''))
         for entry in files:
             with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s',(entry['id'],)).fetchone()
             if not resource or not resource['emby_item_id']:continue
@@ -296,7 +303,6 @@ def tracking(emby,series_id,identity,files,meta,force=False):
             sync_item(emby,resource['emby_item_id'],{'Primary':still,'Thumb':still,'Backdrop':still},force)
     if identity.get('media_type') in ('movie','tv'):
         require_primary(emby,series_id)
-        from . import people
         people.enqueue(series_id,meta)
         if identity.get('media_type')=='movie':
             for item_id in ids:

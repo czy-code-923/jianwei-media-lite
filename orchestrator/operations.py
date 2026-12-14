@@ -56,17 +56,29 @@ def install(app,admin):
         if not body.confirm_same_version:raise HTTPException(400,'请核对为同一媒体同一版本后确认')
         with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s',(rid,)).fetchone()
         if not resource or not resource['connector_id'] or resource['retired_at']:raise HTTPException(409,'仅支持当前有效网盘资源的路径修复')
-        account=next(x for x in db.connectors('openlist') if x['id']==resource['connector_id'])
+        account=next((x for x in db.connectors('openlist') if x['id']==resource['connector_id']),None)
+        if not account:raise HTTPException(409,'请先恢复该网盘连接，再核对新路径')
         path=cloud_path(body.path,account['config']['root']);info=OpenList(account).stat(path)
         if info.get('is_dir') or int(info.get('size',-1))!=resource['size']:raise HTTPException(409,'新文件大小不一致，不能沿用原版本映射')
+        from . import path_repair
+        from .reconcile import fingerprint
+        fid,hash_value=fingerprint(info)
+        if (resource['provider_hash'] or resource['provider_file_id']) and not path_repair.matches(resource,info):
+            raise HTTPException(409,'新文件的稳定编号或强散列无法证明为原版本，已保留原映射')
         with db.tx() as c:
+            fresh=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(rid,)).fetchone()
+            if not fresh or fresh['retired_at'] or fresh['mapping_version']!=resource['mapping_version']:
+                raise HTTPException(409,'资源已有变化，请刷新后核对新路径')
             duplicate=c.execute('SELECT * FROM resources WHERE connector_id=%s AND path=%s AND id<>%s FOR UPDATE',(account['id'],path,rid)).fetchone()
             if duplicate:
-                if duplicate['emby_item_id'] or c.execute('SELECT 1 FROM replica_tasks WHERE source_id=%s',(duplicate['id'],)).fetchone():raise HTTPException(409,'该路径已关联其他媒体或副本任务，不能合并')
+                if duplicate['retired_at'] or duplicate['emby_item_id'] or not path_repair.matches(resource,info) or c.execute("SELECT 1 FROM jobs WHERE state NOT IN ('completed','cancelled','failed') AND context::text LIKE %s UNION ALL SELECT 1 FROM replica_tasks WHERE source_id=%s LIMIT 1",('%'+str(duplicate['id'])+'%',duplicate['id'])).fetchone():
+                    raise HTTPException(409,'该路径已有资源记录，未证明可安全合并')
                 c.execute('DELETE FROM resources WHERE id=%s',(duplicate['id'],))
             previous=(resource['labels'].get('previous_paths',[])+[resource['path']])[-20:]
-            c.execute('UPDATE resources SET path=%s,available=true,missing_since=NULL,labels=labels||%s,mapping_version=mapping_version+1,verified_at=now() WHERE id=%s',(path,Jsonb({'previous_paths':previous}),rid))
+            c.execute('UPDATE resources SET path=%s,available=true,missing_since=NULL,labels=labels||%s,provider_file_id=%s,provider_hash=%s,mapping_version=mapping_version+1,verified_at=now() WHERE id=%s',(path,Jsonb({'previous_paths':previous}),fid or resource['provider_file_id'],hash_value or resource['provider_hash'],rid))
             c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
+            if fresh['labels'].get('mapping_quarantine') and path_repair.enqueue(fresh,conn=c,cooldown=0):
+                c.execute("UPDATE resource_repairs SET context=context||'{\"applied\":true}'::jsonb WHERE resource_id=%s",(rid,))
             db.audit('resource_relocate','管理员核对同媒体版本后修复网盘路径，原生媒体 ID 保持',rid,conn=c)
         return {'ok':True}
     class Bulk(BaseModel):
@@ -108,7 +120,9 @@ def install(app,admin):
                 items.append({k:torrent.get(k) for k in ['hash','name','state','size','progress','ratio','seeding_time','dlspeed','upspeed','save_path','tags']}|{'connector_id':str(row['id']),'owned':owned,'job_id':str(job['id']) if job else None,'job_state':job['state'] if job else None,'source_policy':seed_sources.effective(job) if job else None,'seed_override':job['policy'].get('seed_override') if job else None,'retain_override':job['policy'].get('retain_source_override') if job else None})
             p=qb.api('GET','app/preferences').json();prefs.append({'id':str(row['id']),'dht':p.get('dht'),'pex':p.get('pex'),'lsd':p.get('lsd'),'max_ratio':p.get('max_ratio'),'max_seeding_time':p.get('max_seeding_time')})
         with db.tx() as c:cleanups=c.execute('SELECT id,name,mode,state,error,updated_at FROM download_deletions ORDER BY updated_at DESC LIMIT 20').fetchall()
-        return {'items':items,'preferences':prefs,'seed_enabled':db.setting('policy',{}).get('seed_enabled',True),'retain_source':db.setting('policy',{}).get('retain_seeding',True),'cleanups':cleanups}
+        with db.tx() as c:
+            history=c.execute("SELECT id,title,state,progress,last_error,updated_at FROM jobs WHERE context ? 'downloader_seen' OR context ? 'accounting' OR policy->>'mode' IN ('local','upload_then_delete') AND state='downloading' ORDER BY updated_at DESC LIMIT 30").fetchall()
+        return {'items':items,'preferences':prefs,'seed_enabled':db.setting('policy',{}).get('seed_enabled',True),'retain_source':db.setting('policy',{}).get('retain_seeding',True),'cleanups':cleanups,'history':history}
 
     @app.post('/api/downloads/{cid}/{torrent_hash}/{action}',dependencies=[Depends(admin)])
     def torrent_action(cid:uuid.UUID,torrent_hash:str,action:str,body:TorrentAction):
