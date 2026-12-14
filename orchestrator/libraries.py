@@ -217,14 +217,23 @@ def create_native(emby,item,existing):
 def provision(basic=False,switch_default_bindings=False,cover=True):
     rows=db.connectors('emby')
     if not rows:raise HTTPException(409,'请先连接 Emby')
-    emby=adapter(rows[0]);made=[]
+    emby=adapter(rows[0]);made=[];conflicts=[];target_paths={}
     items=([{'key':key,'name':name,'type':kind,'emby_path':'/media/jianwei/basic/'+key} for key,name,kind,_ in BASIC_LIBRARIES]
            if basic else definitions())
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922516)')
         existing=emby.api('GET','/Library/VirtualFolders').json()
         for item in items:
+            twin=next((x for x in existing if x['Name'].casefold()==item['name'].casefold()),None)
+            if twin and item['emby_path'] not in twin.get('Locations',[]):
+                prefix='/media/jianwei/catalog/' if basic else '/media/jianwei/basic/'
+                alternative=prefix+item['key']
+                if alternative in twin.get('Locations',[]) and (twin.get('CollectionType') or '')==item['type']:
+                    target_paths[item['key']]=alternative
+                else:conflicts.append(item['name'])
+                continue
             if create_native(emby,item,existing):made.append(item['name'])
+            target_paths[item['key']]=item['emby_path']
     db.audit('libraries','分类媒体库已按独立目录建立，已有媒体文件未搬移',details={'created':made})
     actual=record_catalog(emby.api('GET','/Library/VirtualFolders').json())
     paths={path:row['id'] for row in actual for path in row['paths']}
@@ -232,8 +241,8 @@ def provision(basic=False,switch_default_bindings=False,cover=True):
     bindings=db.setting('library_bindings',{})
     if basic:
         for key,_,_,categories in BASIC_LIBRARIES:
-            native=paths.get('/media/jianwei/basic/'+key)
-            if not native:raise HTTPException(409,'请刷新后确认 Emby 是否接收了新增媒体库')
+            native=paths.get(target_paths.get(key))
+            if not native:continue
             for category in categories:
                 if existing_paths[category] not in paths:bindings.setdefault(category,native)
         db.save_setting('library_bindings',bindings)
@@ -247,12 +256,13 @@ def provision(basic=False,switch_default_bindings=False,cover=True):
                 if target and bindings.get(category)==generic:
                     bindings.pop(category);switched+=1
         db.save_setting('library_bindings',bindings)
-    jobs=[(paths[item['emby_path']],item['key'],'') for item in items if item['emby_path'] in paths]
+    jobs=[(paths[path],key,'') for key,path in target_paths.items() if path in paths]
     if cover:
         from . import library_art
         library_art.queue(jobs)
-    return {'ok':True,'created':made,'available':len(jobs),'switched':switched,'cover_queued':len(jobs) if cover else 0,
-            'message':f'已核对 {len(jobs)} 个媒体库，新建 {len(made)} 个'+(f'，已安排 {len(jobs)} 个封面' if cover else '')}
+    return {'ok':True,'created':made,'available':len(jobs),'switched':switched,'cover_queued':len(jobs) if cover else 0,'conflicts':conflicts,
+            'message':f'已核对 {len(jobs)} 个媒体库，新建 {len(made)} 个'+(f'，已安排 {len(jobs)} 个封面' if cover else '')+
+                ('。同名库需手动绑定：'+'、'.join(conflicts) if conflicts else '')}
 
 def install(app,admin):
     @app.get('/api/libraries',dependencies=[Depends(admin)])

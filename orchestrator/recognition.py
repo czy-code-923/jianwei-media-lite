@@ -8,6 +8,7 @@ from . import db,media,workflow,naming,catalog,libraries
 from .adapters import OpenList,Deferred,UpstreamError
 from .security import digest,redacted_error
 
+RECOGNITION_VERSION=9
 def mark(resource,state,reason,**details):
     result={'state':state,'reason':reason,**details}
     with db.tx() as c:
@@ -116,7 +117,7 @@ def alias_one():
         db.audit('resource_alias_retry',redacted_error(error),row['id'])
     return True
 
-def queue_resource(rid,merge_only=False):
+def queue_resource(rid,merge_only=False,automatic=False):
     with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
     if not resource:raise HTTPException(404,'资源不存在、不可用或已移除')
     from .library_routes import require_active
@@ -162,6 +163,7 @@ def queue_resource(rid,merge_only=False):
     if merge_only:raise HTTPException(409,'等价源已变化，等待下一次低频核对，不创建下载任务')
     title=resource['labels'].get('title') or Path(resource['path']).stem
     meta=media.metadata(identity,title)
+    library=libraries.binding(identity,meta)
     entry=workflow.resource_entry(resource)
     entry['name']=naming.standard_name(meta,identity,entry['name']) or media.entry_name(entry['name'],identity,title)
     with db.tx() as c:
@@ -169,12 +171,13 @@ def queue_resource(rid,merge_only=False):
         job=workflow.create_job(title,identity,policy,resource_id=rid,conn=c)
         fresh=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(job['id'],)).fetchone()
         if fresh['state'] not in ('searching','blocked','failed') or fresh.get('lease_until') and fresh['lease_until'].timestamp()>time.time():return {'ok':True,'id':str(job['id']),'skipped':True,'message':'该资源已有入库任务，未重复提交'}
-        c.execute("UPDATE jobs SET state='verifying',context=%s,attempt=0,last_error='',cancel_requested=false,next_run=now() WHERE id=%s",(Jsonb({'files':[entry],'manual_attached':not local,'manual_run':True}),job['id']))
+        context={'files':[entry],'manual_attached':not local,'automatic_origin':True} if automatic else {'files':[entry],'manual_attached':not local,'manual_run':True}
+        c.execute("UPDATE jobs SET state='verifying',context=%s,attempt=0,last_error='',cancel_requested=false,next_run=now() WHERE id=%s",(Jsonb(context),job['id']))
         from .security import unseal
         for feed in c.execute("SELECT id,secret FROM feed_entries WHERE state IN ('transferred','review') LIMIT 1000").fetchall():
             saved=unseal(feed['secret'])
             if saved.get('remote_path')==resource['path'] and saved.get('account')==str(resource['connector_id']):c.execute("UPDATE feed_entries SET job_id=%s,state='importing',identity=%s WHERE id=%s",(job['id'],Jsonb(identity),feed['id']))
-    return {'ok':True,'id':str(job['id']),'message':'已提交校验、刮削与增量入库'}
+    return {'ok':True,'id':str(job['id']),'message':'已提交校验、刮削与增量入库'+(' · '+library['name'] if library else '')}
 
 class AutoOrganize(BaseModel):
     ids:list[uuid.UUID]=Field(default_factory=list,max_length=100)
@@ -255,15 +258,14 @@ def one(manual_only=False):
             options=batch.get('options') or {}
             result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
             if result['state']=='matched' and batch['organize']:
-                queued=queue_resource(rid);result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
-                if options.get('automatic') and queued.get('id') and not queued.get('skipped'):
-                    with db.tx() as c:c.execute("UPDATE jobs SET context=(context-'manual_run')||%s WHERE id=%s",(Jsonb({'automatic_origin':True}),queued['id']))
+                queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
+                result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
         if result['state']=='manual':
             from . import title_identity
             title_identity.notice(resource,result['reason'])
         result.update(id=str(rid),path=resource['path'] if resource else '')
         if resource:
-            with db.tx() as c:c.execute("UPDATE resources SET labels=labels||jsonb_build_object('automation_snapshot',jsonb_build_array(path,size,provider_hash,identity,8)) WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s",(rid,resource['path'],resource['size'],resource['provider_hash']))
+            with db.tx() as c:c.execute("UPDATE resources SET labels=labels||jsonb_build_object('automation_snapshot',jsonb_build_array(path,size,provider_hash,identity,%s::int)) WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s",(RECOGNITION_VERSION,rid,resource['path'],resource['size'],resource['provider_hash']))
         with db.tx() as c:
             next_cursor=batch['cursor']+1
             c.execute("UPDATE resource_automation SET cursor=%s,results=results||%s,state=%s,lease_until=NULL,attempts=0,last_error='',updated_at=now() WHERE id=%s AND cursor=%s",(next_cursor,Jsonb([result]),'completed' if next_cursor==len(batch['ids']) else 'running',batch['id'],batch['cursor']))
