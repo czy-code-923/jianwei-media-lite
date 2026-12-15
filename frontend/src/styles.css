@@ -82,8 +82,9 @@ body:has(.modern-ui) { background: var(--page); }
 .modern-ui .card-header .actions button[data-action=playback-line],
 .modern-ui .card-header .actions button[data-action=emby-user],
 .modern-ui .card-header .actions button[data-action=request],
-.modern-ui .card-header .actions button[data-action=subscription-new],
-.modern-ui .card-header .actions button[data-action=resource-search] { color: white; background: var(--primary); border-color: var(--primary); }
+.modern-ui .card-header .actions button[data-action=subscription],
+.modern-ui .card-header .actions button[data-action=search-by-name],
+.modern-ui .card-header .actions button[data-action=library-new] { color: white; background: var(--primary); border-color: var(--primary); }
 .modern-ui td button { white-space: normal; }
 .modern-ui .action-cell { vertical-align: middle; }
 .modern-ui .row-actions { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex-wrap: wrap; }
@@ -179,8 +180,7 @@ body:has(.modern-ui) { background: var(--page); }
   .queue-chart { min-width: 335px; }
   .overview-grid { gap: 9px; }
   .modern-ui .card-header > .actions { width: 100%; justify-content: flex-start; }
-  .modern-ui .card-header > .actions > button { min-height: 42px; }
-  .modern-ui .action-cell .row-actions > button { min-height: 42px; }
+  .modern-ui #content .actions > button, .modern-ui #content .row-actions > button { min-height: 42px; }
   .domain-alias { grid-template-columns: minmax(0,1fr) auto; }
   .domain-alias > label:first-child { grid-column: 1 / -1; }
   .modern-ui td button { min-height: 36px; }
