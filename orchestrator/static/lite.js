@@ -295,7 +295,7 @@ else if(view==='resources'){
     x.available&&!x.emby_item_id?`<input type="checkbox" class="resource-check" value="${esc(x.id)}" aria-label="选择 ${esc(x.path.split('/').pop())}">`:'',
     esc(x.path),bytes(x.size),x.emby_item_id?'已入库':x.available?(x.identity?.media_id?'身份已确认':'待识别'):'待修复',
     btn('位置与详情','resource-detail',x.id)+(x.available?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
-      (!x.emby_item_id&&x.available?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id)
+      more((!x.emby_item_id&&x.available?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id))
   ])),btn('本地导入','import-local')+btn('扫描目录','resource-scan')+btn('批量识别 / 入库','resource-batch'))+
     card('网盘扫描限流',`<p class="muted scan-zone">预计时间按 ${esc(scan.timezone==='Asia/Shanghai'?'北京时间（UTC+8）':scan.timezone||'后台时区')} 显示。播放优先、账号退避或扫描窗口会影响实际开始时间。</p>`+
       table(['网盘','扫描状态','最短分页间隔','最近一小时','重访间隔','下次预计扫描','操作'],scan.items.map(x=>[esc(x.name),toggleLabel(scan.enabled&&x.effective.enabled),esc(x.effective.spacing_seconds)+' 秒',`<span data-scan-used>${esc(x.used)} / ${esc(x.effective.pages_per_hour)} 页</span>`,esc(x.effective.revisit_seconds/3600)+' 小时',`<span class="scan-next" data-scan-next="${esc(x.id)}"><time></time><small></small></span>`,btn('编辑限流','resource-scan-limit',x.id)])))+

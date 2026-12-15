@@ -88,7 +88,7 @@ body:has(.modern-ui) { background: var(--page); }
 .modern-ui td button { white-space: normal; }
 .modern-ui th.action-column { width: 1%; text-align: right; }
 .modern-ui .action-cell { vertical-align: middle; }
-.modern-ui .row-actions { display: flex; align-items: flex-start; justify-content: flex-end; gap: 6px; }
+.modern-ui .row-actions { display: flex; align-items: flex-start; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
 .modern-ui .row-actions > button, .modern-ui .row-more summary { min-height: 34px; margin: 0; padding: 5px 9px; white-space: nowrap; }
 .modern-ui .row-more { position: relative; flex: 0 0 auto; }
 .modern-ui .row-more summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 4px; border: 1px solid var(--control); background: var(--white); border-radius: 7px; }
@@ -209,5 +209,5 @@ body:has(.modern-ui) { background: var(--page); }
   .modern-ui .cell-label { display: block; color: var(--muted); font-size: .78rem; }
   .modern-ui .table-wrap .action-cell { grid-template-columns: minmax(0,1fr); border-top: 1px solid var(--line); margin-top: 5px; padding-top: 8px; }
   .modern-ui .action-cell .cell-label { display: none; }
-  .modern-ui .row-actions { justify-content: flex-start; flex-wrap: wrap; }
+  .modern-ui .row-actions { justify-content: flex-start; }
 }
