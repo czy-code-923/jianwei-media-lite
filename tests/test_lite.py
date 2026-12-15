@@ -110,6 +110,7 @@ def test_torrent_share_limit_only_updates_owned_task_when_action_is_stop(househo
     monkeypatch.setattr(operations,'adapter',lambda *_:Downloader())
     path=f"/api/downloads/{cid}/{torrent['hash']}/ratio"
     assert household.post(path,json={'ratio_limit':1.25}).status_code==409 and not writes
+    with db.tx() as c:c.execute("UPDATE operation_leases SET expires_at=now()-interval '1 second' WHERE key=%s",('action:download:'+path.rsplit('/',1)[0],))
     preference['max_ratio_act']=0
     assert household.post(path,json={'ratio_limit':1.25}).status_code==200
     assert writes==[('torrents/setShareLimits',{'hashes':torrent['hash'],'ratioLimit':1.25,'seedingTimeLimit':60,'inactiveSeedingTimeLimit':-2})]
@@ -121,6 +122,7 @@ def test_scan_estimate_uses_persisted_utc_backoff_and_shanghai_window(household,
     cid=source('openlist',root='/drive')
     now=datetime(2026,12,15,0,0,tzinfo=timezone.utc)
     monkeypatch.setattr(scan_schedule.time,'time',lambda:now.timestamp())
+    db.save_setting('system',{'paused':False})
     db.save_setting('automation',{'scan_window_start':9,'scan_window_end':16,'scan_spacing_seconds':60,'scan_pages_per_hour':1})
     db.save_setting('scan_account_budget',{str(cid):{'turns':[int(now.timestamp())-5],'next':int(now.timestamp())+30}})
     with db.tx() as c:c.execute("INSERT INTO index_cursors(connector_id,path,next_run) VALUES(%s,'/drive',%s)",(cid,now))

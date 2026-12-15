@@ -134,6 +134,9 @@ let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
+const connectionFields=(kind,config)=>kind==='dianying'
+  ?Object.fromEntries(Object.entries(config).filter(([key])=>!['allow_unlock','daily_unlocks','daily_points','max_unlock_points'].includes(key)))
+  :config;
 const field=(name,label,value='',type='text',help='')=>{
   const key=esc(name), text=esc(label);
   if(type==='checkbox')return `<label class="settings-toggle"><span>${text}${help?`<small>${esc(help)}</small>`:''}</span><input name="${key}" type="checkbox" ${value?'checked':''}></label>`;
@@ -476,7 +479,7 @@ if(a==='connector'||a==='metadata-connector'){
     f=>{
       const kind=f.get('kind'), credentials={};
       for(const k of ['token','username','password','cookie','pin'])if(f.get(k))credentials[k]=f.get(k);
-      const cfg={...x.config,url:kind==='dianying'?'https://m.dian115.com':f.get('url')||official[kind]||'',interval_seconds:Number(f.get('interval_seconds')),allow_private:kind!=='dianying'&&f.has('allow_private')};
+      const cfg={...connectionFields(kind,x.config),url:kind==='dianying'?'https://m.dian115.com':f.get('url')||official[kind]||'',interval_seconds:Number(f.get('interval_seconds')),allow_private:kind!=='dianying'&&f.has('allow_private')};
       if(kind==='mteam')cfg.search_only=f.has('search_only');
       if(kind==='openlist'&&f.has('root'))cfg.root=f.get('root')||'/';
       return api('connectors/'+(x.id||uuid()),'PUT',{kind,name:f.get('name'),enabled:f.has('enabled'),config:cfg,credentials:Object.keys(credentials).length?credentials:undefined});
@@ -490,7 +493,7 @@ if(a==='test'){
   for(const [key,value] of Object.entries(d.capabilities||{}))if(caps[key])rows.push([caps[key],value?'支持':'未启用或不支持']);
   return modal('实时测试结果',list(rows)+(d.message?'<p class="muted">'+esc(d.message)+'</p>':''));
 }
-if(a==='toggle-connector'){const x=windowConnectors.find(x=>x.id===id);return api('connectors/'+id,'PUT',{kind:x.kind,name:x.name,enabled:!x.enabled,config:x.config})}
+if(a==='toggle-connector'){const x=windowConnectors.find(x=>x.id===id);return api('connectors/'+id,'PUT',{kind:x.kind,name:x.name,enabled:!x.enabled,config:connectionFields(x.kind,x.config)})}
 if(a==='metadata-public')return api('metadata/providers/enable-public','POST',{});
 if(a==='metadata-order'){
   const d=await api('metadata/policy'), names=new Map(d.sources.map(x=>[x.id,x.name]));

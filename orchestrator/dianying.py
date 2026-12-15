@@ -187,7 +187,7 @@ def budget(row):
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
     with db.tx() as c:
         counts=c.execute("SELECT count(*) FILTER(WHERE state='complete') completed,count(*) FILTER(WHERE state='intent') pending,coalesce(sum(cost) FILTER(WHERE state IN ('intent','complete')),0) points FROM dian_unlocks WHERE connector_id=%s AND day=%s",(row['id'],day)).fetchone()
-    return counts|{'day':day,**{k:row['config'].get(k,f.default) for k,f in Budget.model_fields.items()}}
+    return counts|{'day':day,'max_daily_unlocks':1000000,**{k:row['config'].get(k,f.default) for k,f in Budget.model_fields.items()}}
 
 def signin_one():
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()

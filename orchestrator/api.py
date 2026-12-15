@@ -16,6 +16,7 @@ from psycopg.types.json import Jsonb
 from . import config, db, media, workflow
 from . import cloud
 from .adapters import CAPABILITIES, REGISTRY, adapter, ConfirmationRejected
+from .dianying import Budget as DianBudget
 from .media import TMDB, TVDB
 from .music import MusicBrainz
 from .security import GuardError, digest, endpoint, local_path, password_check, password_hash, redacted_error, seal, unseal
@@ -195,8 +196,6 @@ def dian_budget(cid:uuid.UUID):
     if not row:raise HTTPException(404,'未找到癫影连接')
     return budget(row)
 
-from .dianying import Budget as DianBudget
-
 @app.put('/api/connectors/{cid}/dian-budget',dependencies=[Depends(admin)])
 def save_dian_budget(cid:uuid.UUID,body:DianBudget):
     with db.tx() as c:
@@ -242,6 +241,9 @@ def save_connector(cid:uuid.UUID,body:Connector):
         encrypted=seal(unseal(old['secret']) | body.credentials if old else body.credentials) if body.credentials is not None else old['secret'] if old else ''
         if old and old['kind']!=body.kind:
             raise HTTPException(409,'已有连接不可修改类型')
+        if old and body.kind=='dianying':
+            for key,field in DianBudget.model_fields.items():
+                if key not in body.config:cfg[key]=old['config'].get(key,field.default)
         c.execute('INSERT INTO connectors(id,kind,name,enabled,config,secret) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,config=excluded.config,secret=excluded.secret,failures=0,circuit_until=NULL,next_allowed=now()',
                    (cid,body.kind,body.name,body.enabled,Jsonb(cfg),encrypted))
         c.execute('DELETE FROM link_cache WHERE connector_id=%s',(cid,))
