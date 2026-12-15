@@ -39,6 +39,7 @@ def maintain():
         c.execute('DELETE FROM mirror_demands WHERE expires_at<now()')
         c.execute("DELETE FROM rate_limits WHERE reset_at<now()-interval '1 day'")
         c.execute('DELETE FROM link_cache WHERE expires_at<now()')
+        c.execute('DELETE FROM source_search_cache WHERE expires_at<now()')
         c.execute('DELETE FROM playback_demands WHERE expires_at<now()')
         c.execute('DELETE FROM account_task_waiters WHERE expires_at<now()')
         c.execute('DELETE FROM operation_leases WHERE expires_at<now()')

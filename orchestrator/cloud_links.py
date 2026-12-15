@@ -5,6 +5,7 @@ anonymous Range verification is mandatory before any URL reaches a player.
 """
 import json,os,posixpath,re,time
 import httpx
+from cryptography.fernet import InvalidToken
 from psycopg.types.json import Jsonb
 from . import db
 from .adapters import UpstreamError,CloudObjectMissing,DirectFileDenied,account_slot,anonymous_media_link
@@ -89,7 +90,8 @@ def prepared(resource,account,ua,priority=True):
     with db.tx() as c:
         cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',
             ('native-proof:'+hint_scope(resource,account),)).fetchone()
-    hint=unseal(cached['value']) if cached else {}
+    try:hint=unseal(cached['value']) if cached else {}
+    except (InvalidToken,ValueError):return None
     if not hint or str(resource.get('provider_file_id') or hint['file'])!=hint['file']:
         return None
     return download(account,hint['file'],hint['pickcode'],posixpath.basename(resource['path']),resource['size'],ua,priority=priority)
