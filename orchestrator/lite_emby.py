@@ -443,9 +443,15 @@ def install(app, admin):
                     source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
                     connector_id=uuid.UUID(connector_id) if connector_id else None, route_mode=route_mode)
                 if result['mode'] == 'proxy':
-                    return await run_in_threadpool(stream_proxy.response,stream_proxy.Request(ticket=result['ticket'], method=request.method,
+                    relay = await run_in_threadpool(stream_proxy.response,stream_proxy.Request(ticket=result['ticket'], method=request.method,
                         range=request.headers.get('range', ''), if_range=request.headers.get('if-range', ''),
                         viewer=viewer, ua=request.headers.get('user-agent', ''), ip=request.client.host),admit=admit)
+                    if isinstance(relay,stream_proxy.RelayResponse) and await request.is_disconnected():
+                        # An abandoned seek may disappear before the relay is
+                        # called as an ASGI response, including before headers.
+                        await run_in_threadpool(relay.finish)
+                        return Response(status_code=499)
+                    return relay
                 if result['mode']=='metadata':
                     return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})
                 if admit:await run_in_threadpool(admit)

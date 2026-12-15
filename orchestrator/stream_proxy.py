@@ -54,7 +54,9 @@ def response(body,admit=None):
     if ticket.get('mode')!='proxy' or ticket.get('expires',0)<time.time() or any(ticket.get(k,'')!=getattr(body,k) for k in ('viewer','ua','ip')):raise HTTPException(403,'代理凭证过期或会话不匹配')
     if body.range and not re.fullmatch(r'bytes=(?:\d+-\d*|-\d+)',body.range):raise HTTPException(416,'仅支持单段字节范围')
     lease=uuid.uuid4();cfg=settings()
-    deadline=time.monotonic()+1.25
+    # A rapid drag can replace a request while OpenList is still opening it.
+    # Give this same player's Range a short handoff window without overbooking.
+    deadline=time.monotonic()+4
     while True:
         row,seeking=try_transfer(body,ticket,lease,int(cfg['max_transfers']))
         if row:break
