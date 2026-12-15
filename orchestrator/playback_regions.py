@@ -10,22 +10,26 @@ from pydantic import BaseModel,Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config,db
+from .region_format import MAGIC
 
 PROVINCES=tuple(json.loads(Path(__file__).with_name('playback_provinces.json').read_text(encoding='utf-8')))
 VERSION='ip2region-v3.15.0'
-MAGIC=b'JWIP1\0'
 
 
 class RegionPolicy(BaseModel):
     enabled:bool=False
     apply_to_default:bool=False
     provinces:list[str]=Field(default_factory=list,max_length=len(PROVINCES))
+    auto_update:bool=True
 
 
 def paths():
     # Installed data is optional and can be delivered with this deployment or
     # built from the fixed source with scripts/build_playback_regions.py.
-    roots=(config.ROOT/'geo',Path(__file__).with_name('geo'))
+    from .region_update import manifest
+    geo=config.ROOT/'geo'
+    current=manifest().get('directory')
+    roots=((geo/current,) if current else ())+(geo,Path(__file__).with_name('geo'))
     return tuple(next((f for root in roots if (f:=root/f'{VERSION}-v{family}.bin').is_file()),roots[0]/f'{VERSION}-v{family}.bin') for family in (4,6))
 
 
@@ -69,21 +73,32 @@ def policy():return RegionPolicy().model_dump()|db.setting('playback_regions',{}
 def mode_for(mode, line, ip):
     if mode!='auto':return mode
     overrides=(line or {}).get('provinces')
-    if overrides:return 'auto' if identify(ip) in overrides else 'proxy'
+    allowed='direct' if (line or {}).get('regional_direct_only') else 'auto'
+    if overrides:return allowed if identify(ip) in overrides else 'proxy'
     if not line or line.get('regional'):
         settings=policy()
         if settings['enabled'] and (line or settings['apply_to_default']):
-            return 'auto' if identify(ip) in settings['provinces'] else 'proxy'
+            return allowed if identify(ip) in settings['provinces'] else 'proxy'
+        if line and line.get('regional_direct_only'):return 'proxy'
     return mode
 
 
 def install(app, admin):
     def status():
-        return {'settings':policy(),'provinces':PROVINCES,'ipv4':bool(_data(paths()[0],4)),
-                'ipv6':bool(_data(paths()[1],16)),'data_version':VERSION}
+        from .region_update import manifest
+        paths4,paths6=paths()
+        return {'settings':policy(),'provinces':PROVINCES,'ipv4':bool(_data(paths4,4)),
+                'ipv6':bool(_data(paths6,16)),'data_version':VERSION,'dataset':manifest(),
+                'update':db.setting('region_update_status',{}),'requested_at':db.setting('region_update_requested',0)}
 
     @app.get('/api/playback/regions',dependencies=[Depends(admin)])
     def view():return status()
+
+    @app.post('/api/playback/regions/update',dependencies=[Depends(admin)])
+    def request_update():
+        import time
+        db.save_setting('region_update_requested',int(time.time()))
+        return {'ok':True,'message':'已排队更新 IPv4 / IPv6。更新期间继续使用当前数据。'}
 
     @app.put('/api/playback/regions',dependencies=[Depends(admin)])
     def save(body:RegionPolicy):
@@ -101,10 +116,8 @@ def install(app, admin):
         # media access still requires Emby authorization on every route.
         ip=request.client.host
         province=await run_in_threadpool(identify,ip)
-        if not line:
-            settings=await run_in_threadpool(policy)
-            return {'province':province,'regional_mode':'auto' if province in settings['provinces'] else 'proxy'}
         from .playback_lines import match
-        route,_,_=await run_in_threadpool(match,'line/'+line+'/route-status',request.url.hostname)
-        decision=await run_in_threadpool(mode_for,route['mode'],route,ip)
-        return {'province':province,'regional_mode':decision,'line':line,'dataset':VERSION}
+        route,_,_=await run_in_threadpool(match,'line/'+line+'/route-status' if line else 'route-status',request.url.hostname)
+        decision=await run_in_threadpool(mode_for,route['mode'] if route else 'auto',route,ip)
+        return {'province':province,'regional_mode':decision,'line':route['key'] if route else '',
+                'dataset':VERSION,'description':{'direct':'仅302直链','proxy':'仅服务器代理','auto':'302优先，允许已启用的代理兜底'}[decision]}

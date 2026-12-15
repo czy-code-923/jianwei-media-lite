@@ -15,7 +15,7 @@ def transport(kind):
     # without sharing any account or viewer session state.
     with _lock:
         if kind not in _transports:
-            _transports[kind]=httpx.HTTPTransport(trust_env=False,limits=httpx.Limits(max_connections=16,max_keepalive_connections=8,keepalive_expiry=30))
+            _transports[kind]=httpx.HTTPTransport(trust_env=False,limits=httpx.Limits(max_connections=64 if kind=='relay' else 16,max_keepalive_connections=8,keepalive_expiry=30))
         return _transports[kind]
 
 @contextmanager
@@ -50,3 +50,9 @@ def provider_client():
 @atexit.register
 def close():
     for client in _clients:client.close()
+    for value in _transports.values():value.close()
+
+
+class RelayTransport(httpx.BaseTransport):
+    def handle_request(self,request):
+        return transport('relay').handle_request(request)

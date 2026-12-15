@@ -479,23 +479,27 @@ else if(view==='automation'){
     card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
 }
 else if(view==='gateway'){
-  const [d,r,h,connections,lines,region]=await Promise.all([api('gateway/status'),api('playback/relay'),api('system/status'),api('connectors'),api('playback/lines'),api('playback/regions')]);
+  const [d,r,h,connections,lines,region,startup]=await Promise.all([api('gateway/status'),api('playback/relay'),api('system/status'),api('connectors'),api('playback/lines'),api('playback/regions'),api('playback/startup')]);
   const names=new Map(connections.items.map(x=>[x.id,x.name]));
   const titles={...lineModes,auto:'双持 · 302 优先',off:'不参与播放'};
   const host=h.domain?.enabled&&validHost(h.domain?.playback)?h.domain.playback:'';
   const aliases=h.domain?.enabled?h.domain.playback_aliases||[]:[];
-  html=card('播放入口',domainLinks(h),btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test'))+
+  const defaultLine=lines.items.find(x=>x.key===startup.default_line);
+  html=card('播放入口',domainLinks(h)+list([['只填主播放域名',defaultLine?.name||(region.settings.enabled&&region.settings.apply_to_default?'依全局地区规则':'自动选择 · 302 优先')]]),
+    btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+(host?btn('检测当前网络线路','playback-route-check',host):''))+
+    card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],['源站与 CDN','播放接口、鉴权和视频请求不缓存'],['网盘链接缓存','已验证的取源引用在 Lite 内复用']]),
+      btn('起播与默认线路','playback-startup')+btn('Cloudflare 播放缓存','playback-cloudflare'))+
     card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],lines.items.map(x=>{
       const path='/emby/line/'+x.key;
       const link=host?'https://'+host+path:path;
       const links=[link,...aliases.filter(a=>validHost(a.host)&&(!a.line||a.line===x.key)).map(a=>'https://'+a.host+(a.line?'/emby':path))];
-      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(x.regional?(x.provinces?.join('、')||'全局地区规则'):lineModes[x.mode]),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),links.map(value=>'<div><code class="playback-url">'+esc(value)+'</code>'+btn('复制','copy-playback-line',value)+'</div>').join(''),btn('编辑','playback-line',x.key)+btn('移除','remove-line',x.key)];
+      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(x.regional?((x.provinces?.join('、')||'全局地区规则')+(x.regional_direct_only?' · 省内仅 302':'')):lineModes[x.mode]),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),links.map(value=>'<div><code class="playback-url">'+esc(value)+'</code>'+btn('复制','copy-playback-line',value)+'</div>').join(''),btn('编辑','playback-line',x.key)+btn('移除','remove-line',x.key)];
     })),btn('新建线路','playback-line'))+
-    card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入']]),btn('编辑地区规则','playback-regions'))+
-    card('传输方式',list([['网盘代理流量','视频原文件经过服务器'],['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',r.max_transfers+' 路'],['每路传输限速',rateMbps(r.limit_kib)+' Mbps'],['拥挤时等待',d.settings.retry_after+' 秒']]),btn('代理与本地传输','relay-settings'))+
-    card('网盘分配',table(['网盘','取源策略','近期播放启动','后台任务','探测','操作'],d.account_load.map(x=>{
+    card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入'],['IPv4 / IPv6 数据日期',Object.values(region.dataset?.source_dates||{}).map(x=>date(x)).join(' / ')||'安装包内置快照'],['更新状态',region.requested_at>(region.update?.checked_at||0)?'已排队':({current:'已确认最新',failed:'上次检查失败，继续使用当前数据'}[region.update?.status]||'待检查')],['自动更新',region.settings.auto_update?'每 30 天检查':'已关闭']]),btn('编辑地区规则','playback-regions')+btn('检查数据更新','playback-region-update'))+
+    card('传输方式',list([['网盘代理流量','视频原文件经过服务器'],['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',(d.active_transfers||0)+' / '+r.max_transfers+' 路'],['每路传输限速',rateMbps(r.limit_kib)+' Mbps'],['同设备拖动等待',r.seek_wait_seconds+' 秒']]),btn('代理与本地传输','relay-settings'))+
+    card('网盘分配',table(['网盘','取源策略','代理传输','近期启动','后台任务','探测','操作'],d.account_load.map(x=>{
       const row=connections.items.find(cx=>cx.id===x.id);
-      return [esc(names.get(x.id)||'已移除网盘'),esc(titles[row?.config.delivery_mode||'off']),esc(x.starts),esc(x.downloads),esc(x.probes),btn('调整','gateway',x.id)];
+      return [esc(names.get(x.id)||'已移除网盘'),esc(titles[row?.config.delivery_mode||'off']),esc(x.transfers+' / '+(row?.config.relay_max_transfers||row?.config.playback_limit||2)),esc(x.starts),esc(x.downloads),esc(x.probes),btn('调整','gateway',x.id)];
     })),connections.items.some(x=>x.kind==='openlist')?btn('调整账号预算','gateway'):'')+
     card('当前播放',d.leases.length?list([['活跃资源组',d.leases.length],['正在播放人数',d.hot.reduce((sum,x)=>sum+Number(x.viewers||0),0)]]):'<p class="muted">当前没有播放会话。</p>');
 }
@@ -937,10 +941,51 @@ if(a==='automation'){
 if(a==='relay-settings'){
   const d=await api('playback/relay');
   return modal('服务器媒体传输',field('local_enabled','允许本地文件通过公网播放',d.local_enabled,'checkbox')+
-    field('max_transfers','全局传输并发（1–2）',d.max_transfers,'number')+field('limit_mbps','每路代理限速（Mbps）',rateMbps(d.limit_kib),'number','约 2.1–10000。1 Gbps 填 1000，10 Gbps 填 10000。实际速度取决于主机、网盘和播放器。'),
-    f=>api('playback/relay','PUT',{local_enabled:f.has('local_enabled'),max_transfers:Number(f.get('max_transfers')),limit_kib:Math.round(Number(f.get('limit_mbps'))*1000000/8192)}));
+    pair(field('max_transfers','全局传输并发（1–64）',d.max_transfers,'number','降低时已有传输继续，新的连接按新上限排队。'),
+      field('seek_wait_seconds','同设备拖动等待（0–10 秒）',d.seek_wait_seconds,'number'))+
+    field('limit_mbps','每路代理限速（Mbps）',rateMbps(d.limit_kib),'number','1 Gbps 填 1000，10 Gbps 填 10000；网盘有单独速率时取较低值。'),
+    f=>api('playback/relay','PUT',{local_enabled:f.has('local_enabled'),max_transfers:Number(f.get('max_transfers')),seek_wait_seconds:Number(f.get('seek_wait_seconds')),limit_kib:Math.round(Number(f.get('limit_mbps'))*1000000/8192)}));
 }
-if(a==='gateway'){gatewayRows=(await api('connectors')).items.filter(x=>x.kind==='openlist'&&!x.config.playback_helper_for);const c=(gatewayRows.find(x=>x.id===id)||gatewayRows[0])?.config||{};return modal('网盘播放与并发',select('gateway_id','网盘',gatewayRows.map(x=>[x.id,x.name]),(id||gatewayRows[0]?.id))+field('max_concurrent','总槽位',c.play_max_concurrent||2,'number')+field('playback_limit','播放上限',c.playback_limit||2,'number')+field('background_limit','后台上限',c.background_limit||1,'number')+field('probe_limit','探测上限',c.probe_limit??1,'number')+select('delivery_mode','传输方式',[['off','不参与播放'],['direct','仅 302 直链'],['proxy','仅服务器代理（消耗流量）'],['auto','双持 · 302 优先，代理备选']],c.delivery_mode||'off')+'<p>302 需先用样本验证。代理受全局并发和限速约束。</p>',f=>api('gateway/accounts/'+f.get('gateway_id'),'PUT',{max_concurrent:Number(f.get('max_concurrent')),reserved_slots:0,background_reserved_slots:0,playback_limit:Number(f.get('playback_limit')),background_limit:Number(f.get('background_limit')),probe_limit:Number(f.get('probe_limit')),delivery_mode:f.get('delivery_mode')}))}
+if(a==='playback-startup'){
+  const [p,lines]=await Promise.all([api('playback/startup'),api('playback/lines')]);
+  return modal('起播与默认线路',select('default_line','只填主播放域名时走这条线路',[['','自动选择（应用已开启的全局地区规则）'],...lines.items.filter(x=>x.enabled).map(x=>[x.key,x.name])],p.default_line)+
+    field('warm_links','播放时提前解析网盘链接',p.warm_links,'checkbox','在确认播放意图后尝试预热，播放权限和并发仍在正式取流时检查。')+
+    field('warm_seconds','预热最长等待（2–12 秒）',p.warm_seconds,'number'),
+    f=>api('playback/startup','PUT',{default_line:f.get('default_line'),warm_links:f.has('warm_links'),warm_seconds:Number(f.get('warm_seconds'))}));
+}
+if(a==='playback-route-check'&&validHost(id)){window.open('https://'+id+'/emby/route-status','_blank','noopener,noreferrer');return;}
+if(a==='playback-cloudflare'){
+  const value=await api('playback/cloudflare');
+  return modal('Cloudflare 播放缓存',value.hosts.length?
+    '<p class="muted">为单个播放域名配置绕过缓存，让播放器的 HEAD 和 Range 直接传到源站。令牌在本次验证或保存后清除。</p>'+
+    select('host','播放域名',value.hosts.map(x=>[x,x]),value.hosts[0])+
+    field('zone_id','Cloudflare 区域 ID','','text','在对应网站的 Cloudflare 概览中查看。')+
+    field('token','区域 Cache Rules 编辑令牌','','password')+
+    select('operation','操作',[['check','检查现有规则'],['apply','保存缓存旁路']],'check'):
+    '<p>请先配置播放域名。</p>',value.hosts.length?async f=>{
+      const result=await api('playback/cloudflare/'+f.get('operation'),'POST',{host:f.get('host'),zone_id:f.get('zone_id').trim(),token:f.get('token').trim()});
+      return {...result,message:result.configured?(result.last?'播放域名已启用缓存旁路':'已找到旁路规则，仍有更靠后的规则'):'尚未设置 Lite 播放缓存旁路'};
+    }:undefined);
+}
+if(a==='gateway'){
+  gatewayRows=(await api('connectors')).items.filter(x=>x.kind==='openlist'&&!x.config.playback_helper_for);
+  const c=(gatewayRows.find(x=>x.id===id)||gatewayRows[0])?.config||{};
+  return modal('网盘播放与并发',select('gateway_id','网盘',gatewayRows.map(x=>[x.id,x.name]),id||gatewayRows[0]?.id)+
+    pair(field('max_concurrent','总槽位（1–100）',c.play_max_concurrent||2,'number'),field('playback_limit','播放会话上限',c.playback_limit||2,'number'))+
+    pair(field('background_limit','后台上限',c.background_limit||1,'number'),field('probe_limit','探测上限',c.probe_limit??1,'number'))+
+    pair(field('relay_max_transfers','代理连接上限（0–64）',c.relay_max_transfers??0,'number','0 沿用播放会话上限。'),
+      field('relay_limit_mbps','代理每路限速（Mbps）',rateMbps(c.relay_limit_kib||0),'number','0 沿用全局速率。'))+
+    pair(field('max_starts','起播次数上限',c.play_max_starts??10,'number'),field('window_seconds','起播计数周期（秒）',c.play_window_seconds??60,'number'))+
+    field('link_ttl','网盘链接缓存时间（秒）',c.link_ttl??180,'number','已知签名到期时间优先。')+
+    select('delivery_mode','传输方式',[['off','不参与播放'],['direct','仅 302 直链'],['proxy','仅服务器代理'],['auto','双持 · 302 优先，代理备选']],c.delivery_mode||'off'),f=>{
+      const current=gatewayRows.find(x=>x.id===f.get('gateway_id'))?.config||{};
+      return api('gateway/accounts/'+f.get('gateway_id'),'PUT',{
+        ...Object.fromEntries(['max_concurrent','playback_limit','background_limit','probe_limit','relay_max_transfers','max_starts','window_seconds','link_ttl'].map(k=>[k,Number(f.get(k))])),
+        reserved_slots:current.play_reserved_slots??0,background_reserved_slots:current.background_reserved_slots??1,
+        mirror_trigger:current.mirror_trigger??0,weight:current.weight??1,
+        relay_limit_kib:Math.round(Number(f.get('relay_limit_mbps'))*1000000/8192),delivery_mode:f.get('delivery_mode')});
+    });
+}
 if(a==='playback-line'){
   const [lines,connections,regions]=await Promise.all([api('playback/lines'),api('connectors'),api('playback/regions')]);
   const row=lines.items.find(x=>x.key===id)||{};
@@ -949,13 +994,14 @@ if(a==='playback-line'){
     (id?'':field('key','线路标识','','text','使用小写英文字母开头，可包含数字和连字符，例如 home-direct'))+
     select('mode','取源方式',Object.entries(lineModes),row.mode||'auto')+
     field('regional','自动线路使用地区规则',row.regional,'checkbox','只在自动选择时可用；其他地区与无法识别的 IP 走代理')+
+    field('regional_direct_only','选定省份仅使用 302',row.regional_direct_only,'checkbox','开启后，选定省份遇到直链不可用会提示切换线路。')+
     field('custom_regions','单独为这条线路选择省份',!!row.provinces,'checkbox','留空沿用全局地区规则')+
     '<div data-line-provinces>'+box('此线路允许直连的省份','<div class="province-choices">'+regions.provinces.map(x=>field('provinces',x,row.provinces?.includes(x),'checkbox')).join('')+'</div>')+'</div>'+
     select('connector_id','限定网盘',[['','使用所有符合条件的网盘'],...drives.map(x=>[x.id,x.name])],row.connector_id||'')+
     field('enabled','启用线路',row.enabled??true,'checkbox'),f=>{
       const key=id||f.get('key').trim().toLowerCase();
       const regional=f.has('regional')&&f.get('mode')==='auto';
-      return api('playback/lines/'+encodeURIComponent(key),'PUT',{key,name:f.get('name'),mode:f.get('mode'),regional,provinces:regional&&f.has('custom_regions')?f.getAll('provinces'):null,connector_id:f.get('connector_id')||null,enabled:f.has('enabled')});
+      return api('playback/lines/'+encodeURIComponent(key),'PUT',{key,name:f.get('name'),mode:f.get('mode'),regional,regional_direct_only:regional&&f.has('regional_direct_only'),provinces:regional&&f.has('custom_regions')?f.getAll('provinces'):null,connector_id:f.get('connector_id')||null,enabled:f.has('enabled')});
     });
 }
 if(a==='copy-playback-line'){
@@ -966,11 +1012,13 @@ if(a==='copy-playback-line'){
 if(a==='playback-regions'){
   const d=await api('playback/regions'),p=d.settings;
   return modal('播放地区规则',field('enabled','开启地区分流',p.enabled,'checkbox')+
+    field('auto_update','自动检查离线 IP 数据',p.auto_update,'checkbox','每 30 天向上游检查一次；下载或校验失败时沿用当前数据。')+
     field('apply_to_default','同时用于默认播放入口',p.apply_to_default,'checkbox','开启后默认入口也只允许选中的省份走 302')+
     '<p class="muted">选中的省份优先用 302，不可用时可走已开启的代理。其余地区只允许代理。以客户端当前公网 IP 的归属地为准。</p>'+
     box('允许直连的省份','<div class="province-choices">'+d.provinces.map(x=>field('provinces',x,p.provinces.includes(x),'checkbox')).join('')+'</div>'),
-    f=>api('playback/regions','PUT',{enabled:f.has('enabled'),apply_to_default:f.has('apply_to_default'),provinces:f.getAll('provinces')}));
+    f=>api('playback/regions','PUT',{enabled:f.has('enabled'),apply_to_default:f.has('apply_to_default'),auto_update:f.has('auto_update'),provinces:f.getAll('provinces')}));
 }
+if(a==='playback-region-update')return api('playback/regions/update','POST',{});
 if(a==='remove-line')return modal('移除这条播放线路','<p>使用这条地址的客户端需要切换到其他线路。</p>',()=>api('playback/lines/'+encodeURIComponent(id),'DELETE'));
 
 if(a==='user')return modal('家庭求片账号',(id?'<p>账号 '+esc(id)+'</p>':field('username','账号'))+field('password','新密码（至少12位）','','password',id?'留空保留原密码':'新账号必填')+field('enabled','启用账号',windowItems.find(x=>x.username===id)?.enabled??true,'checkbox'),f=>api('lite/users','PUT',{username:id||f.get('username'),password:f.get('password'),enabled:f.has('enabled')}));
@@ -1048,7 +1096,7 @@ if(a==='browser-on'||a==='browser-off'){
 }
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }
-document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','custom_regions','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
+document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','custom_regions','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{b.disabled=false}});
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
 $('#recover').onclick=()=>modal('通过一次性恢复码找回',field('username','账号')+field('recovery_code','恢复码','','password')+field('new_password','新密码（至少12位）','','password')+'<p>管理员也可在服务器使用 lite-manager reset-admin 通过本机恢复。</p>',f=>api('lite/recover','POST',Object.fromEntries(f.entries())));

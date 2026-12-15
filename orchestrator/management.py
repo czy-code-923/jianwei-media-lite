@@ -77,6 +77,8 @@ class GatewaySettings(BaseModel):
     max_starts:int=Field(default=10,ge=1,le=1000)
     weight:float=Field(default=1,ge=.1,le=100)
     link_ttl:int=Field(default=180,ge=5,le=600)
+    relay_max_transfers:int|None=Field(default=None,ge=0,le=64)
+    relay_limit_kib:int|None=Field(default=None,ge=0,le=1220704)
     interval_seconds:int|None=Field(default=None,ge=1,le=3600)
     concurrency:int|None=Field(default=None,ge=1,le=8)
 
@@ -433,10 +435,11 @@ def install(app,admin):
             leases=c.execute("SELECT connector_id,item_id,state,count(*) AS viewers,max(expires_at) AS expires_at FROM playback_leases WHERE expires_at>now() GROUP BY connector_id,item_id,state").fetchall()
             hot=c.execute("SELECT item_id,count(DISTINCT viewer) AS viewers FROM playback_leases WHERE expires_at>now() AND state='playing' GROUP BY item_id ORDER BY viewers DESC LIMIT 20").fetchall()
         with db.tx() as c:
-            loads=c.execute("SELECT c.id,(SELECT count(*) FROM playback_starts s WHERE s.connector_id=c.id AND s.created_at>now()-coalesce((c.config->>'play_window_seconds')::int,60)*interval '1 second') AS starts,(SELECT count(*) FROM account_leases a WHERE a.connector_id=c.id AND a.scope='download' AND a.expires_at>now()) AS downloads,(SELECT count(*) FROM account_leases a WHERE a.connector_id=c.id AND a.scope LIKE 'probe:%%' AND a.expires_at>now()) AS probes FROM connectors c WHERE c.kind='openlist'").fetchall()
+            loads=c.execute("SELECT c.id,(SELECT count(*) FROM playback_starts s WHERE s.connector_id=c.id AND s.created_at>now()-coalesce((c.config->>'play_window_seconds')::int,60)*interval '1 second') AS starts,(SELECT count(*) FROM account_leases a WHERE a.connector_id=c.id AND a.scope='download' AND a.expires_at>now()) AS downloads,(SELECT count(*) FROM account_leases a WHERE a.connector_id=c.id AND a.scope LIKE 'probe:%%' AND a.expires_at>now()) AS probes,(SELECT count(*) FROM proxy_transfers t WHERE t.connector_id=c.id AND t.expires_at>now()) AS transfers FROM connectors c WHERE c.kind='openlist'").fetchall()
+            active_transfers=c.execute('SELECT count(*) AS count FROM proxy_transfers WHERE expires_at>now()').fetchone()['count']
         from .scheduling import PROFILES,profile
         from .mirror_directories import snapshot
-        return {'directory_pool':snapshot(),'account_load':loads,'leases':leases,'hot':hot,'profiles':[profile(k) for k in PROFILES],'settings':db.setting('gateway_policy',{'overflow':'retry','retry_after':10,'hot_threshold':3,'max_replicas':3,'auto_replicate':False})}
+        return {'directory_pool':snapshot(),'account_load':loads,'active_transfers':active_transfers,'leases':leases,'hot':hot,'profiles':[profile(k) for k in PROFILES],'settings':db.setting('gateway_policy',{'overflow':'retry','retry_after':10,'hot_threshold':3,'max_replicas':3,'auto_replicate':False})}
 
     @app.put('/api/gateway/accounts/{cid}',dependencies=[Depends(admin)])
     def gateway_account(cid:uuid.UUID,body:GatewaySettings):
@@ -453,7 +456,7 @@ def install(app,admin):
             raise HTTPException(409,'请先用该账号的样本完成302直链验证，再选择包含直链的策略')
         if body.delivery_mode is not None:body.stream_proxy_enabled=body.delivery_mode in ('proxy','auto')
         proxy_result={}
-        if body.stream_proxy_enabled is not None:
+        if body.stream_proxy_enabled is not None and body.stream_proxy_enabled!=bool(current['config'].get('stream_proxy_enabled')):
             from . import cloud
             try:proxy_result=cloud.sync_stream_proxy(cid,body.stream_proxy_enabled)
             except Exception:raise HTTPException(409,'未能同步挂载的原生代理能力，账号开关未保存；请检查授权和挂载') from None
@@ -462,6 +465,10 @@ def install(app,admin):
         cfg|={'playback_limit':body.playback_limit or min(total,int(current['config'].get('playback_limit',total))),'background_limit':body.background_limit or min(total,int(current['config'].get('background_limit',1)))}
         if body.probe_limit is not None:cfg['probe_limit']=body.probe_limit
         if body.native_id_links is not None:cfg['native_id_links']=body.native_id_links
+        if body.relay_max_transfers is not None:cfg['relay_max_transfers']=body.relay_max_transfers
+        if body.relay_limit_kib is not None:
+            if 0<body.relay_limit_kib<256:raise HTTPException(400,'网盘每路限速至少2.1 Mbps，或填0沿用全局')
+            cfg['relay_limit_kib']=body.relay_limit_kib
         for key in ('interval_seconds','concurrency'):
             if getattr(body,key) is not None:cfg[key]=getattr(body,key)
         if body.stream_proxy_enabled is not None:cfg['stream_proxy_enabled']=body.stream_proxy_enabled
@@ -469,6 +476,7 @@ def install(app,admin):
         elif body.stream_proxy_enabled is not None:cfg['delivery_mode']='proxy' if body.stream_proxy_enabled else 'direct' if current['config'].get('redirect_compatible') else 'off'
         with db.tx() as c:
             if not c.execute("UPDATE connectors SET config=config||%s WHERE id=%s AND kind='openlist' RETURNING id",(Jsonb(cfg),cid)).fetchone():raise HTTPException(404,'网盘账号不存在')
-            c.execute('DELETE FROM link_cache WHERE connector_id=%s',(cid,))
+            if any(cfg.get(key,current['config'].get(key))!=current['config'].get(key) for key in ('delivery_mode','stream_proxy_enabled','native_id_links','link_ttl')):
+                c.execute('DELETE FROM link_cache WHERE connector_id=%s',(cid,))
             db.audit('gateway_config','已更新账号播放槽位、时间窗口与权重；不改变驱动接口并发',cid,conn=c)
         return {'ok':True,**proxy_result}

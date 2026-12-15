@@ -6,7 +6,8 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse,Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel,Field
-from . import db
+from . import db, play_capacity
+from .network_pool import RelayTransport
 from .security import unseal,endpoint
 
 class Request(BaseModel):
@@ -18,7 +19,10 @@ class Request(BaseModel):
     ua:str=Field(default='',max_length=1000)
     ip:str=Field(default='',max_length=100)
 
-def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False}|db.setting('stream_proxy',{})
+def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False,'seek_wait_seconds':4}|db.setting('stream_proxy',{})
+
+def rate_limit(account,global_limit):
+    return min(global_limit,int(account.get('relay_limit_kib') or global_limit))
 
 class RelayResponse(StreamingResponse):
     def __init__(self,body,finish,**kwargs):
@@ -40,9 +44,11 @@ def try_transfer(body,ticket,lease,limit):
         row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
         if not row or not row['enabled'] or not row['available'] or row['retired_at'] or not row['config'].get('stream_proxy_enabled',False) or row['config'].get('deleting') or row['mapping_version']!=ticket['mapping_version'] or row['expires_at'] and row['expires_at'].timestamp()<=time.time():raise HTTPException(409,'该副本或流式代理已停用，请重新请求播放')
         if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():raise HTTPException(403,'播放租约已失效')
-        active=c.execute("""SELECT count(*) AS n,bool_or(viewer=%s AND connector_id=%s) AS seeking
-            FROM proxy_transfers WHERE expires_at>now()""",(body.viewer,ticket['connector'])).fetchone()
-        if active['n']>=limit:
+        active=c.execute("""SELECT count(*) AS n,count(*) FILTER (WHERE connector_id=%s) AS account,
+            bool_or(viewer=%s AND connector_id=%s) AS seeking
+            FROM proxy_transfers WHERE expires_at>now()""",(ticket['connector'],body.viewer,ticket['connector'])).fetchone()
+        account_limit=int(row['config'].get('relay_max_transfers') or play_capacity.limits(row['config'])[1])
+        if active['n']>=limit or active['account']>=account_limit:
             return None,active['seeking'] and bool(body.range) and not ticket.get('system_probe')
         c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '60 seconds')",(lease,ticket['connector'],body.viewer))
         return row,False
@@ -56,13 +62,14 @@ def response(body,admit=None):
     lease=uuid.uuid4();cfg=settings()
     # A rapid drag can replace a request while OpenList is still opening it.
     # Give this same player's Range a short handoff window without overbooking.
-    deadline=time.monotonic()+4
+    deadline=time.monotonic()+cfg['seek_wait_seconds']
     while True:
         row,seeking=try_transfer(body,ticket,lease,int(cfg['max_transfers']))
         if row:break
         if not seeking or time.monotonic()>=deadline:
             raise HTTPException(429,'服务器流式代理并发已满',headers={'Retry-After':'2' if seeking else '10'})
         time.sleep(.08)
+        cfg=settings()
     client=None;upstream=None
     closed=False;lock=threading.Lock();sent=0
     def cleanup():
@@ -86,7 +93,7 @@ def response(body,admit=None):
         if body.range:headers['Range']=body.range
         elif body.method=='HEAD':headers['Range']='bytes=0-0'
         if body.if_range:headers['If-Range']=body.if_range
-        client=httpx.Client(timeout=httpx.Timeout(20,read=45),follow_redirects=False,trust_env=False)
+        client=httpx.Client(transport=RelayTransport(),timeout=httpx.Timeout(20,read=45),follow_redirects=False,trust_env=False)
         upstream=client.send(client.build_request(body.method,target,headers=headers),stream=True)
         if upstream.status_code not in (200,206,416):raise HTTPException(503,'网盘代理暂不可用，请稍后重试')
         if body.range and body.range!='bytes=0-' and upstream.status_code==200 and not body.if_range:raise HTTPException(503,'上游未正确响应Range，已停止代理以避免整片误传')
@@ -108,7 +115,9 @@ def response(body,admit=None):
         if admit:admit()
         def chunks():
             nonlocal sent
-            start=last=time.monotonic()
+            last=time.monotonic()
+            rate=rate_limit(row['config'],cfg['limit_kib'])
+            next_byte=last
             for data in upstream.iter_raw(chunk_size=65536):
                 now=time.monotonic()
                 if now-last>=10:
@@ -117,10 +126,12 @@ def response(body,admit=None):
                         if not active or not active['enabled'] or not active['config'].get('stream_proxy_enabled'):break
                         if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():break
                         c.execute("UPDATE proxy_transfers SET expires_at=now()+interval '60 seconds',bytes=%s WHERE id=%s",(sent,lease))
+                    rate=rate_limit(active['config'],settings()['limit_kib'])
                     last=now
                 sent+=len(data)
-                delay=sent/(max(256,int(cfg['limit_kib']))*1024)-(time.monotonic()-start)
-                if delay>0:time.sleep(min(delay,1))
+                next_byte=max(next_byte,now)+len(data)/(rate*1024)
+                delay=next_byte-time.monotonic()
+                if delay>0:time.sleep(delay)
                 yield data
         def finish():
             cleanup()

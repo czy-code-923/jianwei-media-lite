@@ -8,7 +8,7 @@ RUN npm run build
 
 FROM ${PYTHON_IMAGE} AS regional-data
 WORKDIR /build
-COPY orchestrator/playback_provinces.json ./orchestrator/
+COPY orchestrator/playback_provinces.json orchestrator/region_format.py ./orchestrator/
 COPY scripts/build_playback_regions.py ./scripts/
 RUN python scripts/build_playback_regions.py --output /geo
 

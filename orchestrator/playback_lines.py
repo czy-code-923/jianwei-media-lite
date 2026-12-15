@@ -16,12 +16,15 @@ class Line(BaseModel):
     connector_id:UUID|None=None
     enabled:bool=True
     regional:bool=False
+    regional_direct_only:bool=False
     provinces:list[str]|None=Field(default=None,min_length=1,max_length=31)
 
 
 def match(path,host=None):
     domain=db.setting('domain',{}) if host else {}
     pinned=next((item['line'] for item in domain.get('playback_aliases',[]) if item['host']==host),'') if domain.get('enabled') else ''
+    if not path.startswith('line/') and not pinned and host and domain.get('enabled') and domain.get('playback')==host:
+        pinned=db.setting('playback_startup',{}).get('default_line','')
     if not path.startswith('line/') and not pinned:return None,path,'/emby/'
     if not path.startswith('line/'):
         label=pinned;prefix='/emby/'
@@ -55,6 +58,9 @@ def install(app,admin):
         line.name=line.name.strip()
         if key!=line.key or not line.name:raise HTTPException(400,'请填写有效的线路标识和名称')
         if line.regional and line.mode!='auto':raise HTTPException(400,'地区策略需选择自动线路')
+        if line.regional_direct_only and not line.regional:raise HTTPException(400,'仅地区线路可设置省内严格直链')
+        if not line.enabled and db.setting('playback_startup',{}).get('default_line')==key:
+            raise HTTPException(409,'请先解除默认入口绑定')
         if line.provinces is not None:
             from .playback_regions import PROVINCES
             if not line.regional or set(line.provinces)-set(PROVINCES):raise HTTPException(400,'请选择有效的线路省份')
@@ -81,6 +87,7 @@ def install(app,admin):
 
     @app.delete('/api/playback/lines/{key}',dependencies=[Depends(admin)])
     def remove(key:str):
+        if db.setting('playback_startup',{}).get('default_line')==key:raise HTTPException(409,'请先解除默认入口绑定')
         if any(x['line']==key for x in db.setting('domain',{}).get('playback_aliases',[])):raise HTTPException(409,'此线路已绑定播放域名，请先解除绑定')
         with db.tx() as conn:
             items=select_locked(conn)

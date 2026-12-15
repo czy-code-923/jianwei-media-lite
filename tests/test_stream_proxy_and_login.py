@@ -108,6 +108,24 @@ def test_range_seek_waits_for_same_player_to_close_without_overbooking(monkeypat
     assert response.status_code==206
     response.finish()
 
+
+def test_relay_account_and_global_limits_take_effect_on_new_connections(monkeypatch):
+    cid,rid=setup_proxy(monkeypatch)
+    ticket={'resource':str(rid),'connector':str(cid),'system_probe':True,'mapping_version':0}
+    with db.tx() as c:
+        row=c.execute('SELECT mapping_version FROM resources WHERE id=%s',(rid,)).fetchone()
+        ticket['mapping_version']=row['mapping_version']
+        c.execute("""UPDATE connectors SET config=config||'{"relay_max_transfers":12}' WHERE id=%s""",(cid,))
+    probe=type('Probe',(),{'viewer':'a','range':''})()
+    leases=[uuid.uuid4() for _ in range(12)]
+    for lease in leases:
+        assert stream_proxy.try_transfer(probe,ticket,lease,24)[0]
+    assert not stream_proxy.try_transfer(probe,ticket,uuid.uuid4(),24)[0]
+    with db.tx() as c:
+        c.execute("""UPDATE connectors SET config=config||'{"relay_max_transfers":24}' WHERE id=%s""",(cid,))
+    assert not stream_proxy.try_transfer(probe,ticket,uuid.uuid4(),12)[0]
+    assert stream_proxy.try_transfer(probe,ticket,uuid.uuid4(),13)[0]
+
 def test_cookie_guide_never_reads_existing_credentials_and_preserves_driver(monkeypatch):
     cid=source('openlist');saved=[]
     with db.tx() as c:c.execute('UPDATE connectors SET config=%s WHERE id=%s',(Jsonb({'root':'/quark','managed_cloud':True,'driver':'Quark','read_only':False}),cid))

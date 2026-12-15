@@ -18,7 +18,7 @@ from .adapters import Deferred,Emby
 _playback_warming=threading.Lock()
 
 
-def warm_playback(item,source,viewer,ua,ip,line):
+def warm_playback(item,source,viewer,ua,ip,line,seconds):
     if not _playback_warming.acquire(blocking=False):
         return
     try:
@@ -28,7 +28,7 @@ def warm_playback(item,source,viewer,ua,ip,line):
             return
         connector=(line or {}).get('connector_id')
         mode=playback_regions.mode_for((line or {}).get('mode','auto'),line,ip)
-        with play_deadline.budget(8):
+        with play_deadline.budget(seconds):
             gateway.choose(item,ua,ip,viewer,enforce=False,media_source_id=source,delivery=True,
                            connector_id=uuid.UUID(connector) if connector else None,route_mode=mode,
                            source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item else '',warming=True)
@@ -507,8 +507,10 @@ def install(app, admin):
                             requested=play_options.get('MediaSourceId') or emby_streams.query_source(request)
                             available=[s['Id'] for s in sources if s.get('Id') and (not requested or s['Id']==requested)]
                             if len(available)==1:
-                                background=BackgroundTask(warm_playback,item,available[0],viewer,
-                                    request.headers.get('user-agent',''),request.client.host,line)
+                                startup=await run_in_threadpool(db.setting,'playback_startup',{})
+                                if startup.get('warm_links',True):
+                                    background=BackgroundTask(warm_playback,item,available[0],viewer,
+                                        request.headers.get('user-agent',''),request.client.host,line,startup.get('warm_seconds',8))
                     data=emby_streams.project(data,request,stream_prefix,token,requested=item,playback=True,tracks=tracks)
                     return Response(json.dumps(data).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)

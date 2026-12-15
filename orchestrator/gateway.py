@@ -210,7 +210,10 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 dynamic_mirrors.request([x for x in rows if x['config'].get('redirect_compatible') and drive_capabilities.mode(x['config']) in ('direct','auto')],viewer,urgent=True,client={'ua':ua,'ip':ip,'item_id':item_id})
             continue
         # 缓存隔离至账号、资源、UA、客户端 IP 和映射版本。
-        key=digest(str(r['id'])+'\0'+viewer+'\0'+ua+'\0'+ip+'\0'+str(r['mapping_version'])+'\0'+mode)
+        # OpenList proxy references are server-side and never leave Lite. The
+        # viewer still receives a separate bound ticket after normal admission.
+        scope=(ua,) if mode=='proxy' else (viewer,ua,ip)
+        key=digest('\0'.join((str(r['id']),str(r['mapping_version']),mode,*scope)))
         def result(value):
             if not delivery:return value['url']
             if mode=='redirect':return {'mode':'redirect','url':value['url'],'ttl':30}

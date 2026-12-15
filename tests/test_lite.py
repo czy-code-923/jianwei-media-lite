@@ -598,6 +598,28 @@ def test_named_host_pins_policy_and_allows_10_gigabit_cap(household):
     assert household.delete('/api/playback/lines/house').status_code==409
     assert household.put('/api/playback/relay',json={'limit_kib':1220704}).status_code==200
     assert household.get('/api/playback/relay').json()['limit_kib']==1220704
+    assert household.put('/api/playback/relay',json={'max_transfers':24,'seek_wait_seconds':8}).status_code==200
+    assert household.get('/api/playback/relay').json()['max_transfers']==24
+    assert household.put('/api/playback/relay',json={'max_transfers':65}).status_code==422
+
+
+def test_default_host_and_explicit_playback_lines_use_independent_policies(household,monkeypatch):
+    from orchestrator import playback_regions
+    db.save_setting('domain',{'enabled':True,'playback':'testserver','playback_aliases':[]})
+    db.save_setting('playback_lines',[
+        {'key':'sichuan','enabled':True,'mode':'auto','regional':True,'regional_direct_only':True,'provinces':['四川']},
+        {'key':'relay','enabled':True,'mode':'proxy'},
+    ])
+    monkeypatch.setattr(playback_regions,'identify',lambda ip:'四川')
+    assert household.get('/emby/route-status').json()['regional_mode']=='auto'
+    assert household.put('/api/playback/startup',json={'default_line':'sichuan'}).status_code==200
+    payload=household.get('/emby/route-status')
+    assert payload.json()['regional_mode']=='direct'
+    assert payload.headers['cloudflare-cdn-cache-control']=='no-store'
+    assert household.get('/emby/route-status?line=relay').json()['regional_mode']=='proxy'
+    assert household.delete('/api/playback/lines/sichuan').status_code==409
+    monkeypatch.setattr(playback_regions,'identify',lambda ip:'')
+    assert household.get('/emby/route-status').json()['regional_mode']=='proxy'
 
 
 def test_emby_member_login_and_request_ownership_follow_user_id(household,monkeypatch):

@@ -5,8 +5,14 @@ from . import db, stream_proxy
 
 class Relay(BaseModel):
     local_enabled: bool = False
-    max_transfers: int = Field(default=1, ge=1, le=2)
+    max_transfers: int = Field(default=1, ge=1, le=64)
     limit_kib: int = Field(default=4096, ge=256, le=1220704)
+    seek_wait_seconds: int = Field(default=4, ge=0, le=10)
+
+class Startup(BaseModel):
+    warm_links: bool = True
+    warm_seconds: int = Field(default=8, ge=2, le=12)
+    default_line: str = Field(default='',pattern=r'^(?:[a-z][a-z0-9-]{1,29})?$')
 
 class Server(BaseModel):
     video: bool = False
@@ -23,6 +29,17 @@ def install(app, admin):
     def save_relay(body: Relay):
         db.save_setting('stream_proxy', body.model_dump())
         return {'ok': True}
+
+    @app.get('/api/playback/startup', dependencies=[Depends(admin)])
+    def startup(): return Startup().model_dump()|db.setting('playback_startup',{})
+
+    @app.put('/api/playback/startup', dependencies=[Depends(admin)])
+    def save_startup(body: Startup):
+        if body.default_line and not any(line['key']==body.default_line and line['enabled']
+                for line in db.setting('playback_lines',[])):
+            raise HTTPException(400,'默认入口只能绑定已启用的线路')
+        db.save_setting('playback_startup',body.model_dump())
+        return {'ok':True}
 
     @app.get('/api/playback/server', dependencies=[Depends(admin)])
     def server(): return db.setting('server_playback', {'video': False, 'audio': False, 'remux': False, 'hardware': False})

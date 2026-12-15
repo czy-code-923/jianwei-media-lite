@@ -49,6 +49,8 @@ async def lifespan(app):
         thread.join(timeout=10)
 
 app=FastAPI(title='见微 · 媒体管家 Lite',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+from . import playback_edge
+app.add_middleware(playback_edge.PrivatePlaybackCache)
 
 @app.middleware('http')
 async def protection(request,call_next):
@@ -687,6 +689,7 @@ scan_schedule.install(app,admin)
 from . import cloud_login,playback_settings,playback_lines,playback_regions
 cloud_login.install(app,admin)
 playback_settings.install(app,admin)
+playback_edge.install(app,admin)
 playback_lines.install(app,admin)
 playback_regions.install(app,admin)
 from . import drive_capabilities
