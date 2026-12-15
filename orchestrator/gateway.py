@@ -140,7 +140,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     if connector_id is not None:rows=[r for r in rows if r['connector_id']==connector_id]
     if not media_source_id and any(r['labels'].get('primary_source') for r in rows):
         rows=[r for r in rows if r['labels'].get('primary_source')]
-    if method!='HEAD':
+    if method!='HEAD' and enforce:
         from . import primary_lifecycle
         primary_lifecycle.touch(rows)
     prepare_after_link=False

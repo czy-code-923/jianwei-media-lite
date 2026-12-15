@@ -4,6 +4,7 @@ import time
 from urllib.parse import urlencode,urlsplit
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
+from . import db
 from .security import seal,unseal
 
 ITEM=r'[A-Za-z0-9_-]{1,100}'
@@ -11,6 +12,42 @@ EXTENSIONS=('mkv','mp4','m4v','avi','mov','ts','m2ts','webm','mpg','mpeg','wmv',
 AUDIO=frozenset(('flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape'))
 ORIGINAL=re.compile(r'(Videos|Audio)/('+ITEM+r')/(?:stream|original)(?:\.('+'|'.join(EXTENSIONS)+r'))?|Items/('+ITEM+r')/Download|Audio/('+ITEM+r')/universal',re.I)
 PLAYBACK_INFO=re.compile(r'Items/('+ITEM+r')/PlaybackInfo',re.I)
+STREAM_FIELDS=frozenset(('Type','Index','Codec','Profile','Level','Language','DisplayTitle','Title',
+    'Width','Height','BitRate','BitDepth','PixelFormat','ColorSpace','ColorTransfer','ColorPrimaries',
+    'RealFrameRate','AverageFrameRate','VideoRange','VideoRangeType','AspectRatio','IsInterlaced',
+    'Channels','ChannelLayout','SampleRate','IsDefault','IsForced','IsExternal','IsTextSubtitleStream'))
+
+
+def verified_probe(source,resource):
+    """Keep bounded, portable track data from a successful native probe."""
+    if source.get('Size') and source['Size']!=resource['size']:
+        return {}
+    streams=[]
+    for row in (source.get('MediaStreams') or [])[:64]:
+        if (row.get('IsExternal') or row.get('Type') not in ('Video','Audio','Subtitle')
+                or not isinstance(row.get('Index'),int) or not row.get('Codec')):
+            continue
+        streams.append({key:value for key,value in row.items() if key in STREAM_FIELDS
+                        and isinstance(value,(str,int,float,bool)) and len(str(value))<=256})
+    if not any(x['Type'] in ('Video','Audio') for x in streams):
+        return {}
+    return {'source':str(source['Id']),'bytes':resource['size'],'hash':resource['provider_hash'] or '',
+            'streams':streams}
+
+
+def stored_tracks(item,sources):
+    if not item or not sources:
+        return {}
+    with db.tx() as c:
+        rows=c.execute("""SELECT emby_source_id,labels->'playback_tracks' AS probe
+          FROM resources WHERE emby_item_id=%s AND emby_source_id=ANY(%s)
+            AND available AND verified_at IS NOT NULL AND retired_at IS NULL
+            AND (expires_at IS NULL OR expires_at>now()) AND labels?'playback_tracks'
+            AND labels#>>'{playback_tracks,source}'=emby_source_id
+            AND labels#>>'{playback_tracks,bytes}'=size::text
+            AND labels#>>'{playback_tracks,hash}'=coalesce(provider_hash,'')
+          ORDER BY updated_at""",(item,list(sources))).fetchall()
+    return {row['emby_source_id']:row['probe']['streams'] for row in rows}
 
 
 def private_path(value):
@@ -57,7 +94,7 @@ def query_source(request):
     return next(iter(values),'')
 
 
-def project(data,request,prefix,token,requested='',playback=False):
+def project(data,request,prefix,token,requested='',playback=False,tracks=None):
     """Keep native IDs and media metadata, replacing internal stream addresses."""
     def walk(value):
         if isinstance(value,list):
@@ -77,6 +114,8 @@ def project(data,request,prefix,token,requested='',playback=False):
             if public:
                 source.update(Path=public,DirectStreamUrl=public,Protocol='Http',IsRemote=True,
                               SupportsDirectPlay=True,SupportsDirectStream=True)
+                if tracks and not source.get('MediaStreams') and source.get('Id') in tracks:
+                    source['MediaStreams']=tracks[source['Id']]
             else:
                 source.pop('DirectStreamUrl',None)
                 source.pop('Path',None)

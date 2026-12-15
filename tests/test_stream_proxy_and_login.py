@@ -85,6 +85,29 @@ def test_proxy_transfer_is_released_when_client_disconnects_before_body(monkeypa
     with db.tx() as c:
         assert c.execute('SELECT count(*) AS n FROM proxy_transfers WHERE connector_id=%s',(cid,)).fetchone()['n']==0
 
+
+def test_range_seek_waits_for_same_player_to_close_without_overbooking(monkeypatch):
+    cid,_=setup_proxy(monkeypatch)
+    original_client=httpx.Client
+    monkeypatch.setattr(stream_proxy.httpx,'Client',lambda **k:original_client(transport=httpx.MockTransport(
+        lambda req:httpx.Response(206,headers={'Content-Range':'bytes 3-3/10'},stream=httpx.ByteStream(b'd')))))
+    viewer='a'*64
+    ticket=gateway.choose('native','Player','ip',viewer,media_source_id='version',delivery=True)['ticket']
+    old=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '1 minute')",(old,cid,viewer))
+
+    def close_after_seek_started(_delay):
+        with db.tx() as c:
+            assert c.execute('SELECT id FROM proxy_transfers').fetchone()['id']==old
+            c.execute('DELETE FROM proxy_transfers WHERE id=%s',(old,))
+
+    monkeypatch.setattr(stream_proxy.time,'sleep',close_after_seek_started)
+    body=stream_proxy.Request(ticket=ticket,viewer=viewer,ua='Player',ip='ip',range='bytes=3-3')
+    response=stream_proxy.response(body)
+    assert response.status_code==206
+    response.finish()
+
 def test_cookie_guide_never_reads_existing_credentials_and_preserves_driver(monkeypatch):
     cid=source('openlist');saved=[]
     with db.tx() as c:c.execute('UPDATE connectors SET config=%s WHERE id=%s',(Jsonb({'root':'/quark','managed_cloud':True,'driver':'Quark','read_only':False}),cid))

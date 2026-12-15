@@ -580,7 +580,7 @@ def step(job):
             return
         for f in ctx['files']:
             if f['id'] in ctx.get('native_probed',[]):continue
-            with db.tx() as c:resource=c.execute('SELECT emby_item_id,emby_source_id,labels FROM resources WHERE id=%s',(f['id'],)).fetchone()
+            with db.tx() as c:resource=c.execute('SELECT emby_item_id,emby_source_id,labels,size,provider_hash FROM resources WHERE id=%s',(f['id'],)).fetchone()
             if not resource or not resource['emby_item_id']:raise Deferred('等待文件映射提交后再探测媒体',retry_after=60)
             info=emby.probe(resource['emby_item_id'],resource['emby_source_id'])
             source=next((s for s in info['MediaSources'] if s.get('Id')==resource['emby_source_id'] and s.get('MediaStreams')),None)
@@ -591,6 +591,9 @@ def step(job):
                 if len(exact)==1:source=exact[0]
             if not source or not source.get('MediaStreams'):raise Deferred('原生媒体版本仍在更新，等待重新探测',retry_after=60)
             labels=media.native_labels(resource['labels'],{'MediaSources':[source]})
+            from .emby_streams import verified_probe
+            probe=verified_probe(source,resource)
+            if probe:labels['playback_tracks']=probe
             new_source=str(source.get('Id') or resource['emby_source_id'])
             with db.tx() as c:
                 c.execute('UPDATE resources SET labels=labels||%s,emby_source_id=%s WHERE id=%s',(Jsonb(labels),new_source,f['id']))

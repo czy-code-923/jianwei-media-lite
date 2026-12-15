@@ -5,12 +5,36 @@ import asyncio
 import json
 import time
 import uuid
+import threading
 import httpx
 from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel, Field
 from fastapi.responses import Response, RedirectResponse, StreamingResponse, FileResponse
+from starlette.background import BackgroundTask
 from . import db, emby_images, emby_streams, gateway, stream_proxy
 from .adapters import Deferred,Emby
+
+
+_playback_warming=threading.Lock()
+
+
+def warm_playback(item,source,viewer,ua,ip,line):
+    if not _playback_warming.acquire(blocking=False):
+        return
+    try:
+        from . import playback_regions,play_deadline
+        mapped=mapped_source(item,source)
+        if not mapped or not mapped['connector_id']:
+            return
+        connector=(line or {}).get('connector_id')
+        mode=playback_regions.mode_for((line or {}).get('mode','auto'),line,ip)
+        with play_deadline.budget(5):
+            gateway.choose(item,ua,ip,viewer,enforce=False,media_source_id=source,delivery=True,
+                           connector_id=uuid.UUID(connector) if connector else None,route_mode=mode)
+    except (HTTPException,Deferred):
+        pass  # The real GET still follows the normal authorization and error path.
+    finally:
+        _playback_warming.release()
 
 
 def connection():
@@ -426,7 +450,8 @@ def install(app, admin):
                 return RedirectResponse(result['url'], 302, headers={'Cache-Control': 'no-store'})
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
                 raise HTTPException(409, 'Lite 入口仅提供原文件播放，请使用支持302的客户端')
-            async with client.stream(request.method, base + '/' + path, params=params, headers=headers, content=await request.body()) as upstream:
+            request_body=await request.body()
+            async with client.stream(request.method, base + '/' + path, params=params, headers=headers, content=request_body) as upstream:
                 kind = upstream.headers.get('content-type', '')
                 if kind.startswith(('video/', 'audio/')) or 'application/octet-stream' in kind:
                     raise HTTPException(409, '媒体字节必须通过已授权的播放映射')
@@ -449,7 +474,10 @@ def install(app, admin):
                     if secret:
                         image_secret=secret if expose_people else secret+':cast-off'
                         emby_images.image_tags(data,image_secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
-                    data=emby_streams.project(data,request,stream_prefix,token)
+                    item=data.get('Id') if isinstance(data,dict) else None
+                    missing={s['Id'] for s in (data.get('MediaSources') or []) if s.get('Id') and not s.get('MediaStreams')} if item else set()
+                    tracks=await run_in_threadpool(emby_streams.stored_tracks,str(item),missing) if missing else {}
+                    data=emby_streams.project(data,request,stream_prefix,token,tracks=tracks)
                     return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json',headers={'Cache-Control':'private, no-store'})
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
                     await run_in_threadpool(active_device,row['id'],user,session,'',stop=True)
@@ -459,8 +487,23 @@ def install(app, admin):
                 playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
                 if playback_info and upstream.status_code == 200:
                     data = json.loads(body)
-                    data=emby_streams.project(data,request,stream_prefix,token,requested=playback_info[1],playback=True)
-                    return Response(json.dumps(data).encode(),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+                    item=playback_info[1]
+                    sources=data.get('MediaSources') or []
+                    missing={s['Id'] for s in sources if s.get('Id') and not s.get('MediaStreams')}
+                    tracks=await run_in_threadpool(emby_streams.stored_tracks,item,missing) if missing else {}
+                    background=None
+                    if request.method=='POST' and 0<len(request_body)<=65536 and user:
+                        try:play_options=json.loads(request_body)
+                        except (UnicodeError,ValueError):play_options={}
+                        if isinstance(play_options,dict) and play_options.get('IsPlayback') is True:
+                            requested=play_options.get('MediaSourceId') or emby_streams.query_source(request)
+                            available=[s['Id'] for s in sources if s.get('Id') and (not requested or s['Id']==requested)]
+                            if len(available)==1:
+                                background=BackgroundTask(warm_playback,item,available[0],viewer,
+                                    request.headers.get('user-agent',''),request.client.host,line)
+                    data=emby_streams.project(data,request,stream_prefix,token,requested=item,playback=True,tracks=tracks)
+                    return Response(json.dumps(data).encode(),media_type='application/json',
+                        headers={'Cache-Control':'private, no-store'},background=background)
                 if path.lower().startswith('sessions/playing') and upstream.status_code < 300 and user:
                     event = json.loads(await request.body())
                     item_id = str(event.get('ItemId', ''))

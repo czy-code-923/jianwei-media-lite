@@ -446,8 +446,13 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     cloud_id=source('openlist',root='/drive')
     db.save_setting('playback_lines',[{'key':'phone','enabled':True,'mode':'auto'}])
     original={'Id':'media1','Path':'http://lite:8080/media/internal/source/secret.mkv?sig=private-secret','Container':'mkv','TranscodingUrl':'/hls','ProbePath':'internal'}
+    rid=uuid.uuid4()
+    from orchestrator import emby_streams
+    track={'Type':'Video','Codec':'hevc','Index':0,'Width':3840,'Path':'/private/name.mkv'}
+    recorded=emby_streams.verified_probe(original|{'Size':128,'MediaStreams':[track]}, {'size':128,'provider_hash':'hash'})
     with db.tx() as c:
-        c.execute("INSERT INTO resources(id,path,connector_id,size,asset_key,emby_item_id,emby_source_id,verified_at) VALUES(%s,'/drive/play.mkv',%s,128,'episode','77','media1',now())",(uuid.uuid4(),cloud_id))
+        c.execute("INSERT INTO resources(id,path,connector_id,size,asset_key,emby_item_id,emby_source_id,verified_at,provider_hash,labels) VALUES(%s,'/drive/play.mkv',%s,128,'episode','77','media1',now(),'hash',%s)",
+                  (rid,cloud_id,Jsonb({'playback_tracks':recorded})))
     real_client=httpx.AsyncClient
     def native(req):
         path=req.url.path
@@ -467,19 +472,24 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     login=household.post(prefix+'/Users/AuthenticateByName',json={'Username':'sample','Pw':'sample'})
     assert login.status_code==200
     headers={'X-Emby-Token':login.json()['AccessToken']}
-    result=household.post(prefix+'/Items/77/PlaybackInfo',json={},headers=headers)
+    result=household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers)
     assert result.status_code==200 and 'fake-emby-token' not in result.text and 'private-secret' not in result.text
     media=result.json()['MediaSources'][0]
     assert media['SupportsDirectPlay'] and not media['SupportsTranscoding']
+    assert media['MediaStreams']==[{'Type':'Video','Codec':'hevc','Index':0,'Width':3840}]
+    assert calls[-1]['enforce'] is False and calls[-1]['media_source_id']=='media1'
     url=urlsplit(media['Path'])
     assert url.path=='/emby/line/phone/Videos/77/stream' and media['DirectStreamUrl']==media['Path']
     item=household.get(prefix+'/Users/tester/Items/77',headers=headers).json()
     assert not item['Path'] and item['MediaSources'][0]['Path'].startswith('http://testserver/emby/line/phone/')
+    assert item['MediaSources'][0]['MediaStreams']==media['MediaStreams']
     assert household.head(media['Path']).headers['content-length']=='128'
     assert not calls[-1]['enforce'] and calls[-1]['media_source_id']=='media1'
     assert household.head(media['Path'].replace('media1','other')).status_code==403
     assert household.head(media['Path'].replace('/line/phone','')).status_code==403
     assert household.head(prefix+'/Videos/77/original.mkv?mediaSourceId=media1',headers=headers).status_code==200
+    with db.tx() as c:c.execute("UPDATE resources SET provider_hash='changed' WHERE id=%s",(rid,))
+    assert not household.get(prefix+'/Users/tester/Items/77',headers=headers).json()['MediaSources'][0].get('MediaStreams')
     with db.tx() as c:c.execute('DELETE FROM emby_playback_sessions WHERE connector_id=%s',(emby_id,))
     assert household.head(media['Path']).status_code==401
 

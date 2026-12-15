@@ -1,5 +1,5 @@
 """Bounded private byte relay. Public authorization stays in the user backend."""
-import time,uuid,re,threading
+import time,uuid,re,threading,mimetypes
 import anyio
 import httpx
 from fastapi import HTTPException
@@ -34,19 +34,33 @@ class RelayResponse(StreamingResponse):
                 await run_in_threadpool(self.finish)
 
 
+def try_transfer(body,ticket,lease,limit):
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(67922109)')
+        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
+        if not row or not row['enabled'] or not row['available'] or row['retired_at'] or not row['config'].get('stream_proxy_enabled',False) or row['config'].get('deleting') or row['mapping_version']!=ticket['mapping_version'] or row['expires_at'] and row['expires_at'].timestamp()<=time.time():raise HTTPException(409,'该副本或流式代理已停用，请重新请求播放')
+        if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():raise HTTPException(403,'播放租约已失效')
+        active=c.execute("""SELECT count(*) AS n,bool_or(viewer=%s AND connector_id=%s) AS seeking
+            FROM proxy_transfers WHERE expires_at>now()""",(body.viewer,ticket['connector'])).fetchone()
+        if active['n']>=limit:
+            return None,active['seeking'] and bool(body.range) and not ticket.get('system_probe')
+        c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '60 seconds')",(lease,ticket['connector'],body.viewer))
+        return row,False
+
+
 def response(body,admit=None):
     try:ticket=unseal(body.ticket)
     except Exception:raise HTTPException(403,'代理凭证无效')
     if ticket.get('mode')!='proxy' or ticket.get('expires',0)<time.time() or any(ticket.get(k,'')!=getattr(body,k) for k in ('viewer','ua','ip')):raise HTTPException(403,'代理凭证过期或会话不匹配')
     if body.range and not re.fullmatch(r'bytes=(?:\d+-\d*|-\d+)',body.range):raise HTTPException(416,'仅支持单段字节范围')
     lease=uuid.uuid4();cfg=settings()
-    with db.tx() as c:
-        c.execute('SELECT pg_advisory_xact_lock(67922109)')
-        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
-        if not row or not row['enabled'] or not row['available'] or row['retired_at'] or not row['config'].get('stream_proxy_enabled',False) or row['config'].get('deleting') or row['mapping_version']!=ticket['mapping_version'] or row['expires_at'] and row['expires_at'].timestamp()<=time.time():raise HTTPException(409,'该副本或流式代理已停用，请重新请求播放')
-        if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():raise HTTPException(403,'播放租约已失效')
-        if c.execute('SELECT count(*) AS n FROM proxy_transfers WHERE expires_at>now()').fetchone()['n']>=int(cfg['max_transfers']):raise HTTPException(429,'服务器流式代理并发已满',headers={'Retry-After':'10'})
-        c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '60 seconds')",(lease,ticket['connector'],body.viewer))
+    deadline=time.monotonic()+1.25
+    while True:
+        row,seeking=try_transfer(body,ticket,lease,int(cfg['max_transfers']))
+        if row:break
+        if not seeking or time.monotonic()>=deadline:
+            raise HTTPException(429,'服务器流式代理并发已满',headers={'Retry-After':'2' if seeking else '10'})
+        time.sleep(.08)
     client=None;upstream=None
     closed=False;lock=threading.Lock();sent=0
     def cleanup():
@@ -73,9 +87,12 @@ def response(body,admit=None):
         client=httpx.Client(timeout=httpx.Timeout(20,read=45),follow_redirects=False,trust_env=False)
         upstream=client.send(client.build_request(body.method,target,headers=headers),stream=True)
         if upstream.status_code not in (200,206,416):raise HTTPException(503,'网盘代理暂不可用，请稍后重试')
-        if body.range and upstream.status_code==200 and not body.if_range:raise HTTPException(503,'上游未正确响应Range，已停止代理以避免整片误传')
+        if body.range and body.range!='bytes=0-' and upstream.status_code==200 and not body.if_range:raise HTTPException(503,'上游未正确响应Range，已停止代理以避免整片误传')
         allowed=('content-type','content-length','content-range','accept-ranges','etag','last-modified')
         response_headers={k:v for k,v in upstream.headers.items() if k.lower() in allowed}
+        inferred=mimetypes.guess_type(row['path'])[0]
+        if inferred and inferred.startswith(('video/','audio/')) and response_headers.get('content-type','application/octet-stream')=='application/octet-stream':
+            response_headers['content-type']=inferred
         response_headers.update({'Cache-Control':'private, no-store','X-JW-Delivery':'cloud-proxy','X-Accel-Buffering':'no'})
         status=upstream.status_code
         if body.method=='HEAD' or status==416:
