@@ -56,7 +56,8 @@ def run(stop):
         ('library-covers', 12, library_art.one, True),
         ('share-probe', 60, share_mirrors.probe_one, False),
         ('share-revoke', 60, share_mirrors.cleanup_one, True),
-        ('people', 300, people.one, False),
+        ('people-policy', 20, people.policy_one, True),
+        ('people', 60, people.one, False),
         ('records', 3600, records.maintain, True),
         ('cache-retention', 3600, lite_storage.maintain, True),
     ]

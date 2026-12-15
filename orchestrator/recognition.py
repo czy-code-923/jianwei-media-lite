@@ -8,7 +8,7 @@ from . import db,media,workflow,naming,catalog,libraries
 from .adapters import OpenList,Deferred,UpstreamError
 from .security import digest,redacted_error
 
-RECOGNITION_VERSION=10
+RECOGNITION_VERSION=11
 def mark(resource,state,reason,**details):
     result={'state':state,'reason':reason,**details}
     with db.tx() as c:
@@ -47,7 +47,8 @@ def identify(resource,options=None):
         identity.pop('episode',None)
     if not identity.get('media_id'):
         from . import metadata_policy
-        matched,reason=metadata_policy.match(parsed,options['source']) if options.get('source') else metadata_policy.match(parsed)
+        evidence=parsed|{'title':parsed.get('title_evidence') or parsed['title'],'file_title':parsed.get('file_evidence') or parsed.get('file_title')}
+        matched,reason=metadata_policy.match(evidence,options['source']) if options.get('source') else metadata_policy.match(evidence)
         if not matched:return mark(resource,'manual',reason,parsed=parsed)
         identity.update(matched)
     try:meta=media.metadata(identity,parsed['title'])
@@ -58,11 +59,13 @@ def identify(resource,options=None):
             return mark(resource,'manual','资料源未收录命名中指定的季，请核实季数',parsed=parsed)
         identity.pop('season')
         meta=media.metadata(identity,parsed['title'])
-    if not options.get('identity') and not parsed.get('media_id') and parsed.get('file_title') and parsed['file_title']!=parsed['title'] and not title_identity.compatible(parsed['file_title'],meta,identity):
+    leaf=parsed.get('file_evidence') or parsed.get('file_title')
+    if not options.get('identity') and not parsed.get('media_id') and leaf and leaf!=(parsed.get('title_evidence') or parsed['title']) and not title_identity.compatible(leaf,meta,identity):
         return mark(resource,'manual','文件夹与文件名片名不一致，需人工选择，不自动格式化',parsed=parsed)
     if identity['media_type']=='tv':
         if parsed.get('episode') is None:return mark(resource,'manual','已识别剧名，但单个文件缺少明确集数；请手动指定季集',parsed=parsed)
         if not identity.get('season'):
+            if meta.get('_seasons_complete') is False:return mark(resource,'manual','季数超过自动核查上限，请指定季数后重试',parsed=parsed)
             seasons=[s for s in meta.get('_seasons',[]) if int(s.get('season_number',0))>0 and any(int(e.get('episode_number',0))==int(parsed['episode']) for e in s.get('episodes',[]))]
             if len(seasons)!=1:return mark(resource,'manual','资料有多个季，原命名未标明季数，需人工指定',parsed=parsed)
             identity['season']=int(seasons[0]['season_number'])

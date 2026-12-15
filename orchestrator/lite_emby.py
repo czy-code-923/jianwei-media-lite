@@ -21,6 +21,27 @@ def connection():
     return rows[0]
 
 
+def mapped_source(item_id,source_id,native_owner=''):
+    """Resolve the exact Emby version, with an identity boundary around alternates."""
+    with db.tx() as c:
+        direct=c.execute("""SELECT connector_id,emby_item_id FROM resources WHERE emby_item_id=%s
+          AND (%s='' OR emby_source_id=%s) AND available AND retired_at IS NULL
+          AND (expires_at IS NULL OR expires_at>now()) ORDER BY connector_id NULLS LAST LIMIT 1""",
+          (item_id,source_id,source_id)).fetchone()
+        if direct and native_owner in ('',item_id) or not source_id:return direct
+        alternatives=c.execute("""SELECT alt.emby_item_id,min(alt.connector_id::text)::uuid AS connector_id
+          FROM resources alt WHERE alt.emby_source_id=%s AND alt.emby_item_id<>%s
+          AND (%s='' OR alt.emby_item_id=%s) AND alt.verified_at IS NOT NULL AND alt.available AND alt.retired_at IS NULL
+          AND (alt.expires_at IS NULL OR alt.expires_at>now()) AND EXISTS(
+            SELECT 1 FROM resources owner WHERE owner.emby_item_id=%s AND owner.verified_at IS NOT NULL
+            AND owner.retired_at IS NULL AND owner.asset_key=alt.asset_key
+            AND owner.identity->>'media_id'=alt.identity->>'media_id'
+            AND (owner.identity->>'library_id') IS NOT DISTINCT FROM (alt.identity->>'library_id'))
+          GROUP BY alt.emby_item_id LIMIT 2""",
+          (source_id,item_id,native_owner,native_owner,item_id)).fetchall()
+    if len(alternatives)==1:return alternatives[0]
+
+
 def playback_session(connector_id, token):
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     with db.tx() as c:
@@ -292,6 +313,10 @@ def install(app, admin):
         base = row['config']['url'].rstrip('/')
         path_lower = path.lower()
         read_only = request.method in ('GET', 'HEAD')
+        from .people import enabled as people_enabled
+        expose_people=await run_in_threadpool(people_enabled)
+        if not expose_people and (path_lower.split('/',1)[0]=='persons' or path_lower.endswith('/people')):
+            raise HTTPException(404,'演员资料已关闭')
         login = path_lower == 'users/authenticatebyname' and request.method == 'POST'
         if path_lower == 'users/public' and read_only:
             return Response(b'[]', media_type='application/json', headers={'Cache-Control': 'no-store'})
@@ -317,7 +342,8 @@ def install(app, admin):
                 if cover:return FileResponse(cover,media_type='image/jpeg')
                 if emby_images.TAG.fullmatch(tag):
                     secret=await run_in_threadpool(gateway.shared_secret)
-                    native_tag=await run_in_threadpool(emby_images.claim,secret,row['id'],image,tag)
+                    image_secret=secret+':cast-off' if secret and not expose_people else secret
+                    native_tag=await run_in_threadpool(emby_images.claim,image_secret,row['id'],image,tag)
                     public_image=bool(native_tag)
             else:
                 claimed=emby_images.TAG.fullmatch(tag)
@@ -351,7 +377,8 @@ def install(app, admin):
                     return Response(verified.content, media_type='application/json', headers={'Cache-Control': 'no-store'})
                 if image:
                     allowed=await client.get(base+'/Users/'+user['Id']+'/Items/'+image[1],headers=headers)
-                    if allowed.status_code!=200:raise HTTPException(404,'此媒体图片不可用')
+                    if allowed.status_code!=200 or (not expose_people and allowed.json().get('Type')=='Person'):
+                        raise HTTPException(404,'此媒体图片不可用')
                 if not session['device_key']:
                     session['device_key']=hashlib.sha256(token.encode()).hexdigest()
             elif login:
@@ -368,10 +395,11 @@ def install(app, admin):
                     raise HTTPException(403, '无权访问此资源')
                 item = item_response.json()
                 source_id = request.query_params.get('MediaSourceId', '')
-                if source_id and source_id not in {str(s.get('Id')) for s in item.get('MediaSources', [])}:
+                selected=[s for s in item.get('MediaSources',[]) if str(s.get('Id'))==source_id] if source_id else []
+                if source_id and len(selected)!=1:
                     raise HTTPException(403, '播放版本不属于此资源')
-                with db.tx() as c:
-                    mapped = c.execute('SELECT connector_id FROM resources WHERE emby_item_id=%s AND (%s=\'\' OR emby_source_id=%s) AND available AND retired_at IS NULL ORDER BY connector_id NULLS LAST LIMIT 1', (item_id,source_id,source_id)).fetchone()
+                native_owner=str(selected[0].get('ItemId') or '') if selected else ''
+                mapped=await run_in_threadpool(mapped_source,item_id,source_id,native_owner if native_owner!=item_id else '')
                 if not mapped:
                     raise HTTPException(409, '该资源尚无 Lite 映射，请完成入库后播放')
                 admit=None
@@ -385,6 +413,7 @@ def install(app, admin):
                 route_mode=await run_in_threadpool(playback_regions.mode_for,line['mode'] if line else 'auto',line,request.client.host)
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
                     viewer=viewer, enforce=True, media_source_id=source_id, delivery=True, method=request.method,
+                    source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
                     connector_id=uuid.UUID(line['connector_id']) if line and line['connector_id'] else None, route_mode=route_mode)
                 if result['mode'] == 'proxy':
                     return await run_in_threadpool(stream_proxy.response,stream_proxy.Request(ticket=result['ticket'], method=request.method,
@@ -409,11 +438,17 @@ def install(app, admin):
                     await run_in_threadpool(remember_session, row['id'], body)
                     return Response(bytes(body), media_type='application/json', headers={'Cache-Control': 'no-store'})
                 if (user and request.method=='GET' and upstream.status_code==200 and 'application/json' in kind
-                        and len(body)<4*1024*1024 and emby_images.ITEM_READ.fullmatch(path)):
+                        and emby_images.ITEM_READ.fullmatch(path) and (not expose_people or len(body)<4*1024*1024)):
+                    if len(body)>=4*1024*1024:raise HTTPException(413,'媒体列表超出响应预算，请分页读取')
+                    data=json.loads(body)
+                    if not expose_people:
+                        data=emby_images.cast_visibility(data)
+                        if data is None:raise HTTPException(404,'演员资料已关闭')
                     secret=await run_in_threadpool(gateway.shared_secret)
                     if secret:
-                        signed=emby_images.image_tags(json.loads(body),secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
-                        return Response(json.dumps(signed,ensure_ascii=False).encode(),media_type='application/json')
+                        image_secret=secret if expose_people else secret+':cast-off'
+                        emby_images.image_tags(data,image_secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
+                    return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json')
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
                     await run_in_threadpool(active_device,row['id'],user,session,'',stop=True)
                     with db.tx() as c:

@@ -231,7 +231,7 @@ else if(view==='metadata'){
     return [esc(x.name),esc(x.credentials),row?(row.health?.ok?'验证通过':row.enabled?'已启用 · 待检测':'已停用'):'待配置',
       row?btn('配置','connector',row.id)+btn('实时检查','test',row.id)+btn(row.enabled?'停用':'启用','toggle-connector',row.id):btn('配置','metadata-connector',x.kind)];
   })),btn('启用公开资料源','metadata-public')+btn('调整优先级','metadata-order'))+
-  card('封面、角色图片与资料',list([['片库封面与剧照',toggleLabel(a.settings.media_artwork)],['演职员头像',toggleLabel(a.settings.people_images)],['丰富的 NFO 资料',toggleLabel(a.settings.rich_metadata)]]),btn('设置刮削范围','metadata-assets'));
+  card('封面与资料',list([['片库封面与剧照',toggleLabel(a.settings.media_artwork)],['演员资料与头像',toggleLabel(a.settings.people_images)],['简介、厂牌等扩展资料',toggleLabel(a.settings.rich_metadata)]]),btn('设置刮削范围','metadata-assets'));
 }
 else if(['sites','emby','downloaders','metadata','drives'].includes(view)){connectors=(await api('connectors')).items;const availableBrowser=view==='sites'?(await api('system/status').catch(()=>({}))).browser?.enabled:false;const kinds={sites:['mteam','torznab','rss',...(availableBrowser?['dianying']:[])],emby:['emby'],downloaders:['qbittorrent'],metadata:['tmdb','tvdb','musicbrainz','bangumi','tvmaze','openlibrary'],drives:['openlist']}[view];items=connectors.filter(x=>kinds.includes(x.kind));html=card(pages[view],table(['名称','类型','状态','操作'],items.map(x=>[esc(x.name),esc(x.config.driver||x.kind),x.enabled?'已启用':'已停用',btn('设置','connector',x.id)+btn('实时测试','test',x.id)+btn('停用 / 启用','toggle-connector',x.id)+(view==='drives'?btn('浏览目录','browse',x.id)+btn('播放能力测试','drive-probe',x.id)+btn('播放方式','gateway',x.id)+(['Quark','UC'].includes(x.config.driver)?btn('配对TV读取','tv-pair',x.id):'')+btn('更新凭据','credentials',x.id)+btn('删除连接','remove-drive',x.id):'')])),btn('添加连接','connector')+(view==='drives'?btn('托管网盘驱动','mount-drive'):'')+(view==='emby'?btn('家庭Emby账号','emby-users')+btn('应用默认转码策略','server-policy'):''));if(view==='drives')html+=card('授权与能力',`<p class="muted">115 优先。其他网盘由 OpenList 驱动接入；Cookie、OAuth、扫码以驱动实际能力为准。实时测试失败后不会使用旧缓存冒充正常。托管驱动需先启用 OpenList 可选组件。</p>`,btn('扫码 / OAuth','drive-auth'));if(view==='sites'&&availableBrowser)html+=card('癫影与 PT','<p>癫影使用正常站方登录。付费解锁默认关闭，次数与积分分别限额；馒头使用访问令牌。</p><p><a href="#system">前往浏览器服务设置</a></p>')}
 else if(view==='jobs'){const d=await api(payload('jobs'));items=d.items;html=card('持久任务',table(['选择','内容','状态','进度','错误','操作'],items.map(x=>[`<input type="checkbox" class="job-check" value="${esc(x.id)}" aria-label="选择${esc(x.title)}">`,esc(x.title),esc(stateNames[x.state]||x.state),x.progress+'%',esc(x.last_error),btn('详情','job-detail',x.id)+btn('取消','cancel-job',x.id)+btn('重试','retry-job',x.id)+(['completed','failed','cancelled'].includes(x.state)?btn('归档','archive-job',x.id):'')])),btn('批量取消','batch-cancel'))}
@@ -260,10 +260,13 @@ else if(view==='resources'){
 }
 else if(view==='libraries'){
   const d=await api('libraries');items=d.items;
+  const tracking=d.tracking||{};
   html=card('Emby 原生库',table(['名称','类型','目录','封面状态'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排'])),
-    btn('创建媒体库组','provision')+btn('新建媒体库','library-new')+btn('补齐封面','library-covers')+btn('同步分类目录','library-sync')+btn('同步显示顺序','library-order')+
+    btn('新建媒体库','library-new')+btn('创建媒体库组','provision')+btn('补齐封面','library-covers')+btn('同步显示顺序','library-order')+
     (d.complete_catalog&&d.emby.some(x=>x.paths.some(p=>/^\/media\/jianwei\/basic\/(movies|tv|animation)$/.test(p)))?btn('收起重复空库','library-retire'):''))+
-    card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),x.compatible?esc(x.library_name):'待核对绑定'])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'));
+    card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),x.compatible?esc(x.library_name):'待核对绑定'])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'))+
+    card('网盘分类目录',`<p class="muted">${esc(tracking.message||'可写网盘接入后会逐步建立分类目录，并按网盘限流扫描。已有文件保留。')}</p>`+
+      ((tracking.errors||[]).length?table(['待处理的目录'],tracking.errors.map(x=>[esc(x)])):''),btn('同步分类目录','library-sync'));
 }
 else if(view==='storage'){
   const [d,s,i,c]=await Promise.all([api('settings'),api('storage/status'),api('storage/inventory'),api('connectors')]);
@@ -279,7 +282,7 @@ else if(view==='automation'){
   const hour=n=>String(n).padStart(2,'0')+':00';
   html=card('自动任务',list([['全局调度',d.paused?'已暂停':'运行中'],['网盘增量扫描',toggleLabel(a.scan_enabled)],
     ['确认身份后自动入库',toggleLabel(a.auto_import)],['每日允许时段',a.window_enabled?hour(a.scan_window_start)+'–'+hour(a.scan_window_end):'全天'],
-    ['目录重访',a.scan_seconds/3600+' 小时'],['RSS',a.rss_seconds+' 秒'],['资料检查',a.api_seconds/3600+' 小时'],['人物头像抓取',toggleLabel(a.people_images)],['片库封面与剧照',toggleLabel(a.media_artwork)]]),
+    ['目录重访',a.scan_seconds/3600+' 小时'],['RSS',a.rss_seconds+' 秒'],['资料检查',a.api_seconds/3600+' 小时'],['演员资料与头像',toggleLabel(a.people_images)],['片库封面与剧照',toggleLabel(a.media_artwork)]]),
     btn('编辑自动化','automation')+btn(d.paused?'恢复自动任务':'暂停自动任务','pause'))+
     card('目录检查',table(['网盘','目录数','最近成功','异常目录'],d.accounts.map(x=>[esc(x.name),esc(x.directories),date(x.last_success),esc(x.failed)])),btn('增量扫描','resource-scan'))+
     card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
@@ -454,10 +457,10 @@ if(a==='metadata-order'){
 }
 if(a==='metadata-assets'){
   const d=(await api('automation')).settings;
-  return modal('封面、角色图片与元数据',field('media_artwork','自动生成海报、背景和剧照',d.media_artwork,'checkbox')+
-    field('people_images','自动下载演职员头像',d.people_images,'checkbox')+field('rich_metadata','写入简介、演职员和厂牌等丰富资料',d.rich_metadata,'checkbox')+
-    field('people_budget_mib','角色图片预算（MiB）',d.people_budget_mib,'number')+
-    '<p>关闭只控制后续生成。现有图片与资料保留，标题、编号和季集等 Emby 识别必需信息继续写入。</p>',
+  return modal('封面与元数据',field('media_artwork','自动生成海报、背景和剧照',d.media_artwork,'checkbox')+
+    field('people_images','启用演员资料和头像',d.people_images,'checkbox')+field('rich_metadata','写入简介、厂牌等扩展资料',d.rich_metadata,'checkbox')+
+    field('people_budget_mib','演员头像预算（MiB）',d.people_budget_mib,'number')+
+    '<p>关闭演员资料后，播放入口会立即隐藏演员，已入库条目会在后台逐步清理。重新开启后会逐步补齐演员资料和可用头像。</p>',
     f=>api('automation','PUT',{...d,media_artwork:f.has('media_artwork'),people_images:f.has('people_images'),rich_metadata:f.has('rich_metadata'),people_budget_mib:Number(f.get('people_budget_mib'))}));
 }
 if(a==='pt-settings')return modal('应用 PT 私有站连接设置','<p>关闭下载器的 DHT、PeX 和 LSD，并保留本站保种规则。</p>'+field('confirm','确认应用',false,'checkbox'),f=>{
@@ -651,7 +654,7 @@ if(a==='automation'){
     box('运行时间',field('window_enabled','按北京时间限制后台任务',d.window_enabled,'checkbox')+
       pair(field('scan_window_start','开始小时（0–23）',d.scan_window_start,'number'),field('scan_window_end','结束小时（0–24）',d.scan_window_end,'number')))+
     box('网盘与缓存',pair(field('scan_spacing_seconds','同账号分页间隔（秒）',d.scan_spacing_seconds,'number'),field('scan_pages_per_hour','单盘每小时最多翻页次数',d.scan_pages_per_hour,'number'))+
-      field('people_images','下载人物头像',d.people_images,'checkbox')+field('people_budget_mib','人物头像最多占用（MiB）',d.people_budget_mib,'number')),
+      field('people_images','启用演员资料和头像',d.people_images,'checkbox')+field('people_budget_mib','演员头像最多占用（MiB）',d.people_budget_mib,'number')),
     f=>api('automation','PUT',{...d,...Object.fromEntries(binary.map(k=>[k,f.has(k)])),...Object.fromEntries(integers.map(k=>[k,Number(f.get(k))])),
       scan_seconds:Math.round(Number(f.get('scan_hours'))*3600),api_seconds:Math.round(Number(f.get('api_hours'))*3600),
       rss_seconds:Math.round(Number(f.get('rss_minutes'))*60),max_downloads:Number(f.get('download_slots')),

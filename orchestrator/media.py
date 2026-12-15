@@ -152,11 +152,15 @@ class TMDB(Adapter):
         self.get('configuration')
         return {'ok':True,'language':'zh-CN'}
 
+    def cast(self,identity):
+        kind='movie' if identity['media_type']=='movie' else 'tv'
+        return self.get(kind+'/'+str(identity['media_id'])+'/credits')
+
     def metadata(self, identity):
         kind='movie' if identity['media_type']=='movie' else 'tv'
         from .automation import settings
         policy=settings()
-        includes='external_ids,credits' if policy['rich_metadata'] or policy['people_images'] else 'external_ids'
+        includes='external_ids,credits' if policy['people_images'] else 'external_ids'
         data=self.get(kind+'/'+str(identity['media_id']),append_to_response=includes)
         english=self.get(kind+'/'+str(identity['media_id']),language='en-US')
         data['_aliases']=list(dict.fromkeys(x for x in (english.get('title'),english.get('name'),english.get('original_title'),english.get('original_name')) if x))
@@ -165,7 +169,10 @@ class TMDB(Adapter):
                 data['_season']=self.get('tv/'+str(identity['media_id'])+'/season/'+str(identity['season']))
             else:
                 from datetime import date
-                data['_seasons']=[self.get('tv/'+str(identity['media_id'])+'/season/'+str(s['season_number'])) for s in data.get('seasons',[]) if int(s.get('season_number',0))>0 and s.get('air_date','9999')<=date.today().isoformat()][:100]
+                today=date.today().isoformat()
+                aired=[s['season_number'] for s in data.get('seasons',[]) if int(s.get('season_number',0))>0 and (s.get('air_date') or '9999')<=today]
+                data['_seasons_complete']=len(aired)<=100
+                data['_seasons']=[self.get('tv/'+str(identity['media_id'])+'/season/'+str(number)) for number in aired[:100]]
         return data
 
 from .tvdb import TVDB
@@ -202,19 +209,35 @@ def _metadata(identity, title, force=False):
     key=digest(asset_key(identity))
     directory=config.ROOT/'metadata'/key
     current=directory/'metadata.json'
+    from . import people
+    cast_enabled=people.enabled()
     if current.exists() and not force:
         cached=json.loads(current.read_text(encoding='utf-8'))
+        dirty=False
+        if not cast_enabled:
+            dirty=people.strip_credits(cached) or cached.pop('_people_complete',False)
+            cached.pop('_people_complete',None)
+        elif not cached.get('_people_complete') and identity.get('media_type') in ('movie','tv'):
+            rows=db.connectors(identity.get('source','tmdb'))
+            if rows:
+                if identity.get('source','tmdb')=='tmdb':
+                    credits=TMDB(rows[0]).cast(identity)
+                else:
+                    credits=TVDB(rows[0]).cast(identity)
+                cached.update(credits=credits,_people_complete=True)
+                dirty=True
         if cached.get('_identity',{}).get('metadata_links',{})!=identity.get('metadata_links',{}):
             from .providers import supplement
             cached=supplement(cached,identity);cached['_identity']=identity
-            atomic_write(current,json.dumps(cached,ensure_ascii=False,indent=2).encode())
+            dirty=True
         if identity.get('source','tmdb')=='tmdb' and '_aliases' not in cached:
             rows=db.connectors('tmdb')
             if rows:
                 kind='movie' if identity['media_type']=='movie' else 'tv'
                 english=TMDB(rows[0]).get(kind+'/'+str(identity['media_id']),language='en-US')
                 cached['_aliases']=list(dict.fromkeys(x for x in (english.get('title'),english.get('name'),english.get('original_title'),english.get('original_name')) if x))
-                atomic_write(current,json.dumps(cached,ensure_ascii=False,indent=2).encode())
+                dirty=True
+        if dirty:atomic_write(current,json.dumps(cached,ensure_ascii=False,indent=2).encode())
         return cached
     source=identity.get('source','tmdb')
     rows=db.connectors(source)
@@ -233,6 +256,10 @@ def _metadata(identity, title, force=False):
         raise UpstreamError('资料源未核实媒体身份',permanent=True)
     from .providers import supplement
     data=supplement(data,identity)
+    if cast_enabled and identity.get('media_type') in ('movie','tv'):
+        data['_people_complete']=True
+    else:
+        people.strip_credits(data)
     data['_identity']=identity
     data['_title']=data.get('title') or data.get('name') or title
     if current.exists():
@@ -280,7 +307,7 @@ def sync_season_covers(emby,series_id,identity,force=False):
         count+=1
     return count
 
-def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True):
+def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True, people_enabled=False):
     kind='album' if identity.get('media_type')=='music' else 'movie' if identity.get('media_type')=='movie' else 'episodedetails' if filename else 'tvshow'
     root=ET.Element(kind)
     episode=episode_number(filename) if filename else None
@@ -304,10 +331,9 @@ def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True):
     for country in meta.get('production_countries',[]) if rich else ():
         if country.get('name'):ET.SubElement(root,'country').text=country['name']
     if size>0:ET.SubElement(root,'filesize').text=str(int(size))
-    for person in (meta.get('credits') or {}).get('cast',[])[:30] if rich else ():
-        if not person.get('name'):continue
-        actor=ET.SubElement(root,'actor');ET.SubElement(actor,'name').text=person['name'];ET.SubElement(actor,'role').text=person.get('character','')
-        if person.get('id'):ET.SubElement(actor,'tmdbid').text=str(person['id'])
+    if people_enabled:
+        from .people import set_nfo_cast
+        set_nfo_cast(root,meta)
     if not filename and covers:
         ET.SubElement(root,'thumb',aspect='poster').text='poster.jpg'
         art=ET.SubElement(root,'fanart');ET.SubElement(art,'thumb').text='backdrop.jpg'
@@ -342,6 +368,7 @@ def _organize(job,files,meta):
     from . import libraries,artwork,automation
     settings=automation.settings()
     rich,covers=settings['rich_metadata'],settings['media_artwork']
+    people_enabled=settings['people_images']
     base=libraries.location(identity,meta,folder)
     context=job.get('context')
     new_episode_folders=[]
@@ -384,7 +411,7 @@ def _organize(job,files,meta):
             target.parent.mkdir(parents=True,exist_ok=True)
             if source!=target and not target.exists():
                 os.link(source,target)  # 保种源保留；上传后删除只针对独立暂存副本。
-        atomic_write(target.with_suffix('.nfo'),nfo(meta,identity,filename if identity['media_type']=='tv' else None,int(entry.get('size',0)),rich=rich,covers=covers))
+        atomic_write(target.with_suffix('.nfo'),nfo(meta,identity,filename if identity['media_type']=='tv' else None,int(entry.get('size',0)),rich=rich,covers=covers,people_enabled=people_enabled))
         art_identity=dict(identity)
         if identity['media_type']=='tv':
             for key in ('episode_start','episode_end'):art_identity.pop(key,None)
@@ -402,7 +429,7 @@ def _organize(job,files,meta):
         paths.append(str(target))
         with db.tx() as c:
             c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(__import__('psycopg.types.json',fromlist=['Jsonb']).Jsonb({'library_path':str(target),'metadata_path':str(art),'category':libraries.classify(identity,meta)}),entry['id']))
-    atomic_write(base/('album.nfo' if identity['media_type']=='music' else 'movie.nfo' if identity['media_type']=='movie' else 'tvshow.nfo'),nfo(meta,identity,size=sum(int(f['size']) for f in files) if identity['media_type']=='movie' else 0,rich=rich,covers=covers))
+    atomic_write(base/('album.nfo' if identity['media_type']=='music' else 'movie.nfo' if identity['media_type']=='movie' else 'tvshow.nfo'),nfo(meta,identity,size=sum(int(f['size']) for f in files) if identity['media_type']=='movie' else 0,rich=rich,covers=covers,people_enabled=people_enabled))
     poster=config.ROOT/'metadata'/digest(asset_key(identity))/'poster.jpg'
     if covers and poster.is_file():
         atomic_write(base/'poster.jpg',poster.read_bytes())

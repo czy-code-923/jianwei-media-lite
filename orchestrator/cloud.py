@@ -92,7 +92,7 @@ def available():
     drivers={name:value|{'auth_schema':auth_schema(value,driver=name),'capability':declaration(name,value)} for name,value in drivers.items()}
     return {'drivers':drivers,'accounts':[{'id':x['id'],'mount_path':x['mount_path'],'driver':x['driver'],'status':('可用' if x.get('status')=='work' else '需要检查授权或挂载'),'disabled':x.get('disabled',False)} for x in rows]}
 
-def save(body):
+def save(body, *, create_only=False):
     mount=cloud_path(body['mount_path'])
     if mount=='/' or len(mount)>100:
         raise ValueError('每个账号使用独立挂载目录，例如 /115-main')
@@ -107,6 +107,13 @@ def save(body):
                 raise ValueError('未知网盘驱动')
             rows=ctl.storages()
             old=next((x for x in rows if x['mount_path']==mount),None)
+            if create_only:
+                existing_paths={x['mount_path'] for x in rows}
+                existing_paths.update(x['root'] for x in c.execute(
+                    "SELECT config->>'root' AS root FROM connectors WHERE kind='openlist' AND COALESCE(config->>'deleted','false')<>'true'").fetchall() if x['root'] and x['root']!='/')
+                if any(mount.casefold()==p.casefold() or mount.casefold().startswith(p.casefold()+'/')
+                       or p.casefold().startswith(mount.casefold()+'/') for p in existing_paths):
+                    raise ValueError('挂载目录已被占用或与现有挂载重叠，请使用独立目录；原账号可在网盘列表更新凭据')
             if old and old['driver']!=driver:
                 raise ValueError('已有账号不可更换驱动类型')
             addition=json.loads(old.get('addition') or '{}') if old else {}
@@ -156,11 +163,14 @@ def save(body):
     from .security import redacted_error
     try:
         if row.get('status')!='work':raise UpstreamError('驱动尚未完成授权，请更新对应网盘登录信息',permanent=True)
-        with db.tx() as c:probe=c.execute("UPDATE connectors SET enabled=CASE WHEN config ? 'playback_helper_for' THEN false ELSE true END WHERE id=%s AND COALESCE(config->>'deleting','false')<>'true' AND COALESCE(config->>'deleted','false')<>'true' RETURNING *",(cid,)).fetchone()
+        with db.tx() as c:probe=c.execute("SELECT * FROM connectors WHERE id=%s AND COALESCE(config->>'deleting','false')<>'true' AND COALESCE(config->>'deleted','false')<>'true'",(cid,)).fetchone()
         if not probe:raise ValueError('账号已进入移除流程，不再启用')
         tested=OpenList(probe).test()
         with db.tx() as c:
-            c.execute("UPDATE connectors SET config=config||%s,health=%s,last_test=now() WHERE id=%s",(Jsonb({'setup_stage':'ready'}),Jsonb(tested),cid))
+            changed=c.execute("""UPDATE connectors SET enabled=NOT(config ? 'playback_helper_for'),config=config||%s,health=%s,last_test=now()
+              WHERE id=%s AND COALESCE(config->>'deleting','false')<>'true' AND COALESCE(config->>'deleted','false')<>'true' RETURNING id""",
+              (Jsonb({'setup_stage':'ready'}),Jsonb(tested),cid)).fetchone()
+            if not changed:raise ValueError('账号已进入移除流程，不再启用')
         return {'ok':True,'connector_id':str(cid),'stage':'ready','message':'授权已保存，挂载与目录验证通过，账号已启用'}
     except Exception as error:
         with db.tx() as c:

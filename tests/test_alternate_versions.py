@@ -15,6 +15,18 @@ def versions():
     return cid,primary,alternate
 
 
+def test_lite_routes_exact_alternate_under_same_library_only():
+    from orchestrator.lite_emby import mapped_source
+    cid,_,alternate=versions()
+    assert mapped_source('native','alternate-source')['emby_item_id']=='alternate-owner'
+    assert mapped_source('native','alternate-source','unrelated') is None
+    assert mapped_source('native','version')['emby_item_id']=='native'
+    assert mapped_source('native','unknown') is None
+    with db.tx() as c:
+        c.execute("UPDATE resources SET identity=identity||'{\"library_id\":\"private\"}' WHERE id=%s",(alternate,))
+    assert mapped_source('native','alternate-source') is None
+
+
 @pytest.mark.parametrize('event_subject',['native','alternate-owner'])
 def test_selected_native_owner_preserves_group_lease_and_real_event_subject(monkeypatch,event_subject):
     cid,primary,alternate=versions();token='x'*40;viewer='a'*64;seen=[]

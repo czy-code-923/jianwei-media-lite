@@ -492,7 +492,10 @@ def cloud_directory(account,identity,meta,title):
     """Readable provider folders, independent from SSD artwork storage."""
     from .security import safe_name
     key=classify(identity,meta);target=binding(identity,meta);name=target['name'] if target else next(n for k,n,t in CATALOG if k==key)
-    prefix=account['config']['root'].rstrip('/')+'/见微媒体库/'+safe_name(name)+'/'
+    standard=account['config']['root'].rstrip('/')+'/见微媒体库/'+safe_name(name)
+    if target and account.get('id'):
+        standard=cloud_folders(account,db.setting('library_catalog_live',[])).get(target['id'],standard)
+    prefix=standard+'/'
     if identity.get('library_route_id'):
         from . import library_routes
         route=next((x for x in library_routes.rules() if x['id']==identity['library_route_id'] and x['account_id']==str(account['id']) and x.get('enabled',True)),None)
@@ -528,14 +531,17 @@ def ensure_directory(cloud,path):
     from .adapters import UpstreamError
     root=cloud.cfg['root'].rstrip('/') or '/';cloud_path(path,root)
     current=root.rstrip('/')
-    for part in path[len(root):].strip('/').split('/'):
+    for part in filter(None,path[len(root):].strip('/').split('/')):
         current+='/'+part
         try:
             result=cloud.stat(current)
             if not result.get('is_dir'):raise UpstreamError('分类目录与已有文件重名，请修正',permanent=True)
         except UpstreamError as e:
             if e.status!=404:raise
-            cloud.call('mkdir',{'path':current})
+            try:cloud.call('mkdir',{'path':current})
+            except UpstreamError as conflict:
+                # The folder may have been created by a concurrent import.
+                if conflict.status!=409 or not cloud.stat(current).get('is_dir'):raise
 
 def place_resource(job,entry,meta):
     if not entry.get('connector_id'):return
@@ -547,11 +553,30 @@ def place_resource(job,entry,meta):
     entry['path']=move(entry['id'],account,directory,create_directory=True,allow_alternate=True)
 
 
+def cloud_folders(account,catalog):
+    """Give two same-name native libraries distinct, stable cloud paths."""
+    import unicodedata
+    from .security import digest,safe_name
+    def fingerprint(path):return unicodedata.normalize('NFKC',path).casefold()
+    prefix=account['config']['root'].rstrip('/')+'/见微媒体库/'
+    saved=db.setting('cloud_folders:'+str(account['id']),{})
+    desired={item['id']:prefix+safe_name(item['name']) for item in catalog}
+    occupied=set()
+    # Existing assignments take precedence, including a persisted suffix.
+    for lid,path in sorted(desired.items(),key=lambda entry:(entry[0] not in saved,entry[0])):
+        fallback=path[:len(prefix)+146]+' ['+digest(lid)[:10]+']'
+        previous=saved.get(lid)
+        if previous in (path,fallback) and fingerprint(previous) not in occupied:path=previous
+        elif fingerprint(path) in occupied:path=fallback
+        occupied.add(fingerprint(path));desired[lid]=path
+    return desired
+
+
 def _sync_one():
     """One bounded folder mutation per pass; never recursively delete media."""
     import time
-    from .adapters import OpenList
-    from .security import safe_name
+    from psycopg.types.json import Jsonb
+    from .adapters import OpenList,UpstreamError
     rows=db.connectors('emby')
     if not rows:return False
     if time.time()-db.setting('library_catalog_checked',0)>900:
@@ -564,11 +589,25 @@ def _sync_one():
     for account in db.connectors('openlist'):
         if account['config'].get('read_only') or account['config'].get('driver') in ('QuarkTV','UCTV'):continue
         key='cloud_folders:'+str(account['id']);saved=db.setting(key,{})
-        desired={x['id']:account['config']['root'].rstrip('/')+'/见微媒体库/'+safe_name(x['name']) for x in libraries}
+        desired=cloud_folders(account,libraries)
+        error_key='cloud_folder_retry:'+str(account['id'])
+        retries=db.setting(error_key,{})
         for lid,path in desired.items():
             if saved.get(lid)==path:continue
-            cloud=OpenList(account);ensure_directory(cloud,path);saved[lid]=path
-            db.save_setting(key,saved);return True
+            prior=retries.get(lid,{})
+            if prior.get('path')==path and prior.get('retry_at',0)>time.time():continue
+            try:ensure_directory(OpenList(account),path)
+            except UpstreamError as error:
+                delay=max(60,error.retry_after or 0,21600 if error.permanent else 0)
+                retries[lid]={'path':path,'retry_at':int(time.time())+delay,'message':error.safe_message}
+                db.save_setting(error_key,retries)
+                return True
+            saved[lid]=path
+            with db.tx() as c:
+                c.execute("INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(key,Jsonb(saved)))
+                c.execute("INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING",(account['id'],path))
+            if retries.pop(lid,None):db.save_setting(error_key,retries)
+            return True
         for lid,path in list(saved.items()):
             if lid in desired:continue
             # Removing an Emby library removes a catalog entry, not its source
@@ -587,16 +626,22 @@ def sync_one():
     try:
         changed=_sync_one()
         state=db.setting('library_sync_status',{})
-        if state.get('state') in ('queued','running','waiting'):
+        if changed or state.get('state') in ('queued','running','waiting'):
             # Active imports deliberately defer cloud mutations. Only call a
             # queued tracking complete after all desired paths are recorded.
             catalog=db.setting('library_catalog_live',[])
             ready=db.setting('library_catalog_checked',0)>state.get('requested_at',0)
+            errors=[]
             for account in db.connectors('openlist'):
                 if account['config'].get('read_only') or account['config'].get('driver') in ('QuarkTV','UCTV'):continue
                 saved=db.setting('cloud_folders:'+str(account['id']),{})
-                ready=ready and all(x['id'] in saved for x in catalog)
-            db.save_setting('library_sync_status',state|{'state':'completed' if ready else 'running','updated_at':int(time.time()),'message':'分类文件夹同步完成；已有文件保留' if ready else '按账号预算逐目录同步，后台任务与播放优先'})
+                desired=cloud_folders(account,catalog)
+                ready=ready and all(saved.get(lid)==path for lid,path in desired.items())
+                for lid,error in db.setting('cloud_folder_retry:'+str(account['id']),{}).items():
+                    if desired.get(lid)==error['path'] and saved.get(lid)!=error['path']:
+                        errors.append(account['name']+' · '+error['path']+' · '+error['message'])
+            message='分类文件夹同步完成，已有文件保留' if ready else '按账号预算逐目录同步，播放优先'
+            db.save_setting('library_sync_status',state|{'state':'completed' if ready else 'waiting' if errors else 'running','updated_at':int(time.time()),'message':message,'errors':errors[:12]})
         return changed
     except Deferred as error:
         state=db.setting('library_sync_status',{})

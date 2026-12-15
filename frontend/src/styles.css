@@ -86,10 +86,11 @@ body:has(.modern-ui) { background: var(--page); }
 .modern-ui .card-header .actions button[data-action=resource-search] { color: white; background: var(--primary); border-color: var(--primary); }
 .modern-ui td button { white-space: normal; }
 .modern-ui .action-cell { vertical-align: middle; }
-.modern-ui .row-actions { display: flex; align-items: center; justify-content: flex-start; gap: 5px 6px; flex-wrap: wrap; }
-.modern-ui .row-actions > button { min-height: 33px; margin: 0; padding: 5px 9px; }
-.modern-ui .card-header { align-items: flex-start; }
+.modern-ui .row-actions { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex-wrap: wrap; }
+.modern-ui .row-actions > button { min-height: 34px; margin: 0; padding: 5px 9px; }
+.modern-ui .card-header { align-items: center; }
 .modern-ui .card-header > .actions { justify-content: flex-end; }
+.modern-ui .card-header > .actions > button { min-height: 36px; }
 .certificate-summary { display: grid; gap: 2px; }
 .certificate-summary small { display: block; }
 .domain-alias { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr) auto; gap: 7px; align-items: end; }
@@ -177,10 +178,9 @@ body:has(.modern-ui) { background: var(--page); }
   .overview-metric, .overview-capacity, .overview-queue, .overview-list { grid-column: span 12; }
   .queue-chart { min-width: 335px; }
   .overview-grid { gap: 9px; }
-  .modern-ui .card-header > .actions { width: 100%; }
-  .modern-ui .card-header > .actions { justify-content: flex-start; }
-  .modern-ui .card-header > .actions > button { min-height: 40px; }
-  .modern-ui .action-cell .row-actions > button { min-height: 36px; }
+  .modern-ui .card-header > .actions { width: 100%; justify-content: flex-start; }
+  .modern-ui .card-header > .actions > button { min-height: 42px; }
+  .modern-ui .action-cell .row-actions > button { min-height: 42px; }
   .domain-alias { grid-template-columns: minmax(0,1fr) auto; }
   .domain-alias > label:first-child { grid-column: 1 / -1; }
   .modern-ui td button { min-height: 36px; }

@@ -76,7 +76,13 @@ def install(app,admin):
         return {'settings':settings(),'queue':queue_capacity.snapshot(settings()),'storage':people.capacity(),'index':cursors,'accounts':accounts,'paused':db.system()['paused'],'last_submit':db.setting('automation_last_submit',0),'alert':db.setting('automation_last_alert',{}),'alerts':alerts['items'],'alerts_total':alerts['total']}
     @app.put('/api/automation',dependencies=[Depends(admin)])
     def save(body:Settings):
-        db.save_setting('automation',body.model_dump())
+        from .people import POLICY_KEY
+        with db.tx() as c:
+            c.execute('SELECT pg_advisory_xact_lock(67922157)')
+            previous=c.execute("SELECT value FROM settings WHERE key='automation' FOR UPDATE").fetchone()
+            c.execute("INSERT INTO settings(key,value) VALUES('automation',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(body.model_dump()),))
+            if bool(previous and previous['value'].get('people_images'))!=body.people_images:
+                c.execute("DELETE FROM settings WHERE key=%s OR key LIKE 'people_queue:%%'",(POLICY_KEY,))
         db.save_setting('policy',db.setting('policy',{})|{'max_active':body.max_downloads})
         db.save_setting('system',db.system()|{'index_interval':body.scan_seconds})
         with db.tx() as c:

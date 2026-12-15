@@ -1,4 +1,5 @@
 import time,uuid
+import pytest
 from urllib.parse import urlsplit,parse_qs
 from fastapi.testclient import TestClient
 from orchestrator import db,config,cloud_oauth
@@ -82,3 +83,6 @@ def test_dynamic_driver_boolean_defaults_are_typed_before_mount(monkeypatch):
     result=cloud.save({'driver':'GoogleDrive','name':'Google','mount_path':'/google','addition':{'refresh_token':'private-refresh'}})
     addition=json.loads(rows[0]['addition'])
     assert result['stage']=='ready' and addition['use_online_api'] is True and addition['disable_disk_usage'] is False and addition['chunk_size']==5
+    with pytest.raises(ValueError,match='挂载目录已被占用'):
+        cloud.save({'driver':'GoogleDrive','name':'Other','mount_path':'/google/child','addition':{}},create_only=True)
+    assert len(rows)==1

@@ -27,16 +27,19 @@ def exact(values,parsed,source):
     values=list({str(v['id']):v for v in values}.values())
     matches=[]
     years=parsed.get('year_candidates') or [parsed.get('year')]
-    exact_count=sum(title_identity.matches_names(parsed['title'],[v.get(k,'') for k in ('title','name','original_title','original_name')],parsed.get('year')) for v in values)
+    names_for=lambda v:[v.get(k,'') for k in ('title','name','original_title','original_name')]
+    exact_count=sum(title_identity.matches_names(parsed['title'],names_for(v),parsed.get('year')) for v in values)
+    title_parts={title_identity.key(x) for x in title_identity.parts(parsed['title'],parsed.get('year'))}
+    anchored={v['id'] for v in values if {title_identity.key(x) for x in names_for(v) if x}&title_parts}
     for value in values:
         date=str(value.get('first_air_date') or value.get('release_date') or '')
         season_year_check=bool(parsed.get('year') and not date.startswith(str(parsed['year'])) and parsed['media_type']=='tv' and parsed.get('season'))
         movie_year_check=bool(parsed.get('year') and not date.startswith(str(parsed['year'])) and parsed['media_type']=='movie' and source=='tmdb' and date[:4].isdigit() and abs(int(date[:4])-int(parsed['year']))<=1)
         if parsed.get('year') and not any(date.startswith(str(y)) for y in years) and not season_year_check and not movie_year_check:continue
-        names=[value.get(k,'') for k in ('title','name','original_title','original_name')]
+        names=names_for(value)
         hit=title_identity.matches_names(parsed['title'],names,parsed.get('year'))
         metadata=None
-        if source in ('tmdb','tvdb') and (not hit and len(values)<=3 or hit and season_year_check and exact_count<=3):
+        if source in ('tmdb','tvdb') and (not hit and (len(values)<=3 or (len(title_parts)>1 and 0<len(anchored)<=3 and value['id'] in anchored)) or hit and season_year_check and exact_count<=3):
             try:
                 metadata=media.metadata({'source':source,'media_id':int(value['id']),'media_type':parsed['media_type'],**({'season':parsed['season']} if parsed.get('season') is not None else {})},parsed['title'])
             except UpstreamError as error:

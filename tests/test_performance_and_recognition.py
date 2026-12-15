@@ -84,7 +84,35 @@ def test_cast_queue_is_idempotent_and_persists_ssd_plan():
     with db.tx() as c:
         rows=c.execute("SELECT value FROM settings WHERE key='people_queue:61'").fetchall()
     assert len(rows)==1 and rows[0]['value']['cursor']==0
-    assert b'<actor>' in media.nfo({'_title':'作品',**meta},{'source':'tmdb','media_id':1,'media_type':'movie'})
+    ident={'source':'tmdb','media_id':1,'media_type':'movie'}
+    assert b'<actor>' not in media.nfo({'_title':'作品',**meta},ident)
+    assert b'<actor>' in media.nfo({'_title':'作品',**meta},ident,rich=False,people_enabled=True)
+
+
+def test_disabling_cast_clears_owned_native_and_local_metadata(tmp_path,monkeypatch):
+    import json
+    from orchestrator import people,emby_images
+    from orchestrator.security import digest
+    ident={'source':'tmdb','media_id':4,'media_type':'movie'}
+    path=tmp_path/'library'/'movie'/'Film.strm';path.parent.mkdir(parents=True)
+    path.write_text('fixture')
+    (path.parent/'resource-manifest.json').write_text('{}')
+    nfo=path.with_suffix('.nfo')
+    nfo.write_text('<movie><title>Film</title><plot>Summary</plot><actor><name>Cast</name></actor></movie>')
+    cache=tmp_path/'metadata'/digest(media.asset_key(ident))/'metadata.json';cache.parent.mkdir(parents=True)
+    cache.write_text(json.dumps({'id':4,'overview':'Summary','credits':{'cast':[{'name':'Cast'}]}}))
+    updates=[]
+    class Native:
+        def api(self,method,path,**kw):
+            updates.append(kw['json'])
+    item={'Id':'4','Path':'/media/jianwei/movie/Film.strm','Type':'Movie','Overview':'Summary','People':[{'Name':'Cast'}]}
+    monkeypatch.setattr(people,'native_items',lambda *a:[item])
+    people.sync_owned(Native(),{'emby_item_id':'4','identity':ident,'labels':{'library_path':str(path)}},False)
+    assert 'actor' not in nfo.read_text() and '<plot>Summary</plot>' in nfo.read_text()
+    assert json.loads(cache.read_text())=={'id':4,'overview':'Summary'}
+    assert updates==[item|{'People':[]}]
+    filtered=emby_images.cast_visibility({'Items':[dict(item),{'Id':'43','Type':'Person'}],'TotalRecordCount':2})
+    assert filtered=={'Items':[{k:v for k,v in item.items() if k!='People'}],'TotalRecordCount':1}
 
 def test_native_probe_targets_requested_version_and_rejects_other_versions(monkeypatch):
     from orchestrator.adapters import Emby

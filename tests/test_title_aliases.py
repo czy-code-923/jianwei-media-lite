@@ -50,6 +50,26 @@ def test_wrong_english_component_is_not_excused_by_matching_chinese(monkeypatch)
  monkeypatch.setattr(media,'metadata',lambda *a:{'_title':'抓娃娃','_aliases':['Successor'],'release_date':'2024-07-13','_recognition_aliases_checked_at':int(time.time()),'_recognition_aliases_version':2})
  assert recognition.identify(row(rid))['state']=='manual'
 
+@pytest.mark.parametrize('english,state',[('Successor','matched'),('Avatar','manual')])
+def test_tracker_bracketed_secondary_title_remains_identity_evidence(english,state,monkeypatch):
+ rid=resource(f'/drive/抓娃娃/[M-Team][抓娃娃][{english}].2024.2160p.mkv')
+ monkeypatch.setattr(metadata_policy,'match',lambda *a:({'source':'tmdb','media_id':1299537},''))
+ monkeypatch.setattr(media,'metadata',lambda *a:{'_title':'抓娃娃','_aliases':['Successor'],'release_date':'2024-07-13'})
+ monkeypatch.setattr(titles,'alternative_aliases',lambda *a:None)
+ assert recognition.identify(row(rid))['state']==state
+
+
+def test_bilingual_search_enriches_only_exact_anchors_in_long_provider_results(monkeypatch):
+ seen=[]
+ def metadata(ident,*args):
+  seen.append(ident['media_id'])
+  return {'_title':'抓娃娃','_aliases':['Successor']}
+ monkeypatch.setattr(media,'metadata',metadata)
+ results=[{'id':n,'title':f'其他影片 {n}'} for n in range(10)]
+ fixture={'id':1299537,'title':'抓娃娃','release_date':'2024-07-13'}
+ assert metadata_policy.exact([*results,fixture],{'title':'抓娃娃 | Successor','media_type':'movie'},'tmdb')==[fixture]
+ assert seen==[1299537]
+
 
 def test_sample_file_skips_without_matching_or_scraping(monkeypatch):
  rid=resource('/drive/Film/Sample.mkv')

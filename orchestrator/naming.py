@@ -6,7 +6,7 @@ from .security import safe_name
 
 DIGITS={c:i for i,c in enumerate('零一二三四五六七八九')}
 PROVIDER_TAG=re.compile(r'[\[{](tmdb|tvdb)(?:id)?[=:-](\d+)[\]}]',re.I)
-NUMBERED_EPISODE=re.compile(r'(\d{1,4})(?:[ ._-]+(?:4K|8K|\d{3,4}p|HEVC|AVC|[HX][ .]?26[45]|HDR|SDR))*',re.I)
+NUMBERED_EPISODE=re.compile(r'(\d{1,4})(?:v[1-9])?(?:[ ._-]+(?:4K|8K|\d{3,4}p|HEVC|AVC|[HX][ .]?26[45]|HDR|SDR|WEB[ ._-]?(?:DL|RIP)|BLU[ ._-]?RAY|REMUX|AV1|10[ ._-]?BIT|HDR10\+?|DV|AAC|DDP(?:[ ._]?[257][ ._]?[01])?))*',re.I)
 def number(text):
     text=unicodedata.normalize('NFKC',text)
     if text.isdigit():return int(text)
@@ -34,6 +34,11 @@ def clean_title(value):
     value=re.sub(r'[\[【][^\]】]*[\]】]','',value)
     value=re.sub(r'[（(]?(?:19|20)\d{2}[)）]?','',value)
     return re.sub(r'[._]+',' ',value).strip(' -_[]()（）')
+
+def title_evidence(value):
+    from .release_names import titles
+    candidates=titles(value,keep_translations=True)
+    return ' | '.join(candidates) if candidates else clean_title(value)
 
 def parse(path):
     path=unicodedata.normalize('NFKC',path)
@@ -94,7 +99,7 @@ def parse(path):
     category_map={n:k for k,n,_ in libraries.CATALOG}|{'国产电影':'chinese_movies'}
     category=next((category_map[x] for x in reversed(parts[:-1]) if x in category_map),'')
     generic={x.casefold() for x in set(category_map)|{'见微媒体库','电影','剧集','动漫','Movies','TV','TV Shows','media','测试','见微副本','cloud','drive','library','downloads','staging','资源','合集','电视剧','Inbox','Incoming','待整理','待入库','资源待整理','视频','备份','转存','我的接收','我的分享','网盘下载','share','backup','video','videos','download','qBittorrent'}}
-    parents=[];parent_years=[]
+    parents=[];parent_years=[];parent_evidence=[]
     for part in reversed(parts[1:-1]):
         if re.fullmatch(r'시즌\s*\d+|(?:제\s*)?\d+\s*기|第[零一二三四五六七八九十百千\d]+期',part):continue
         if re.fullmatch(r'(?i)(?:(?:19|20)\d{2}年?|最新|热门|经典|新上|新片|高分|高清|4K|1080p|2160p|\s)*(?:电影|剧集|电视剧|合集|影视|资源|movies?|tv|series)(?:合集|资源|更新|\s)*',part):continue
@@ -102,6 +107,7 @@ def parse(path):
         title=clean_title(part)
         if len(title)>=2:
             parents.append(title)
+            parent_evidence.append(title_evidence(part))
             from .release_names import release_year
             found=release_year(part)
             parent_years.append(int(found[0]) if found else None)
@@ -122,6 +128,9 @@ def parse(path):
     from .release_names import release_year
     year=release_year(stem)
     result={'title':title,'file_title':file_title,'season':season,'episode':episode,'media_type':'tv' if tv else 'movie','category':category,'year':int(year[0]) if year else (parent_years[0] if parent_years else None)}
+    evidence=title_evidence(stem) if file_title else ''
+    result['title_evidence']=parent_evidence[0] if parents else evidence
+    result['file_evidence']=evidence
     result['year_candidates']=list(dict.fromkeys(x for x in [result['year'],*(parent_years[:1])] if x))
     if season_override:result['season_evidence']='同片名完整发布文件夹季标冲突，采用文件明确SxxEyy并继续核实资料源季集'
     if tagged:result.update(source=tagged[-1][0].lower(),media_id=int(tagged[-1][1]))

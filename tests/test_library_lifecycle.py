@@ -172,3 +172,11 @@ def test_removed_folder_detaches_native_ids_without_deleting_resources():
  assert detached['available'] and detached['emby_item_id']==''
  assert detached['labels']['previous_emby_item_id']=='123' and detached['labels']['library_detached']=='doc'
  assert retained['emby_item_id']=='123' and 'library_detached' not in retained['labels']
+def test_distinct_cloud_classifications_do_not_reuse_normalized_same_name():
+    from orchestrator import db,libraries
+    account={'id':'drive','config':{'root':'/drive'}}
+    existing='/drive/见微媒体库/Custom_A'
+    db.save_setting('cloud_folders:drive',{'2':existing})
+    catalog=[{'id':'1','name':'Custom:A'},{'id':'2','name':'Custom_A'}]
+    desired=libraries.cloud_folders(account,catalog)
+    assert desired['2']==existing and desired['1'].startswith(existing+' [')

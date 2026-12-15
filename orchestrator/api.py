@@ -135,7 +135,7 @@ class CloudAccount(BaseModel):
 @app.post('/api/cloud/accounts',dependencies=[Depends(admin)])
 def cloud_account(body:CloudAccount):
     try:
-        return cloud.save(body.model_dump())
+        return cloud.save(body.model_dump(),create_only=True)
     except ValueError as e:
         raise HTTPException(400,str(e)) from e
 

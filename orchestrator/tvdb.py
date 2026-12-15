@@ -26,9 +26,20 @@ class TVDB(Adapter):
     def search(self,q,kind='tv'):
         data=self.get('search',query=q,type='movie' if kind=='movie' else 'series',limit=20).get('data',[])
         return [{'id':int(x['tvdb_id']),'name':(x.get('translations') or {}).get('zho') or x['name'],'overview':(x.get('overviews') or {}).get('zho') or x.get('overview',''),'source':'tvdb','canonical':True,'first_air_date':x.get('first_air_time') or x.get('year',''),'poster_url':x.get('image_url','')} for x in data if str(x.get('tvdb_id','')).isdigit()]
+    def cast(self,identity,data=None):
+        if data is None:
+            kind='movies' if identity['media_type']=='movie' else 'series'
+            data=self.get(kind+'/'+str(int(identity['media_id']))+'/extended').get('data') or {}
+        actors=[{'id':x.get('peopleId'),'name':x.get('personName'),'character':x.get('name'),'source':'tvdb',
+                 'profile_url':x.get('personImgURL')} for x in (data.get('characters') or [])
+                if str(x.get('peopleType','')).casefold()=='actor' and x.get('personName')]
+        return {'cast':actors[:30]}
+
     def metadata(self,identity):
         movie=identity['media_type']=='movie';kind='movies' if movie else 'series';mid=str(int(identity['media_id']))
-        data=self.get(kind+'/'+mid+'/extended').get('data') or {}
+        from .people import enabled
+        cast_enabled=enabled()
+        data=self.get(kind+'/'+mid+'/extended',**({} if cast_enabled else {'short':'true'})).get('data') or {}
         if str(data.get('id',''))!=mid:raise UpstreamError('TVDB 未核实该影片或剧集编号',permanent=True)
         translated={}
         try:translated=self.get(kind+'/'+mid+'/translations/zho').get('data') or {}
@@ -40,6 +51,7 @@ class TVDB(Adapter):
                 'first_air_date':data.get('firstAired') or data.get('year',''),'release_date':data.get('first_release',{}).get('date','') if isinstance(data.get('first_release'),dict) else '',
                 'origin_country':[country] if country else [],'genres':[{'id':genre_map.get(str(x.get('name','')).lower(),0),'name':x.get('name','')} for x in data.get('genres',[])],
                 'status':'Returning Series' if (data.get('status') or {}).get('name') in ('Continuing','Upcoming') else 'Ended','_aliases':[x.get('name','') if isinstance(x,dict) else x for x in data.get('aliases',[])]}
+        if cast_enabled:result['credits']=self.cast(identity,data)
         if movie:return result
         seasons={};query={'season':int(identity['season'])} if identity.get('season') else {}
         for page in range(20):

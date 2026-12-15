@@ -9,8 +9,23 @@ from . import config,db
 ITEM_ID=r'[A-Za-z0-9_-]{1,100}'
 IMAGE=re.compile(r'Items/('+ITEM_ID+r')/Images/(Primary|Thumb|Backdrop|Banner|Logo|Art|Disc|Screenshot|Box|BoxRear|Menu|Chapter|Thumbnail|LogoLight|LogoLightColor)(?:/(\d{1,3}))?',re.I)
 TAG=re.compile(r'([A-Za-z0-9_-]{1,128})\.jw(\d{1,10})\.([0-9a-f]{64})\.([0-9a-f]{32})')
-ITEM_READ=re.compile(r'(?:Items(?:/[^/]+)?|Users/'+ITEM_ID+r'/(?:Views|Items(?:/[^/]+)?)|Shows/'+ITEM_ID+r'/(?:Seasons|Episodes|NextUp))',re.I)
+ITEM_READ=re.compile(r'(?:Items(?:/[^/]+)?|Users/'+ITEM_ID+r'/(?:Views|Items(?:/[^/]+)*)|Shows/(?:NextUp|'+ITEM_ID+r'/(?:Seasons|Episodes))|Persons(?:/[^/]+)?|Search/Hints)',re.I)
 LIFETIME=6*3600
+
+
+def cast_visibility(value):
+    """Remove people from item DTOs and result lists while preserving other metadata."""
+    if isinstance(value,list):
+        return [cast_visibility(row) for row in value if not isinstance(row,dict) or row.get('Type')!='Person']
+    if not isinstance(value,dict):return value
+    if value.get('Type')=='Person':return None
+    for key in ('People','Cast','Crew'):value.pop(key,None)
+    for key in ('Items','SearchHints','Recommendations'):
+        if isinstance(value.get(key),list):
+            original=len(value[key])
+            value[key]=cast_visibility(value[key])
+            if isinstance(value.get('TotalRecordCount'),int):value['TotalRecordCount']-=original-len(value[key])
+    return value
 
 
 def signature(secret,connector,item,role,index,tag,expires,session):

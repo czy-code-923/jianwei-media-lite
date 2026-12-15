@@ -22,6 +22,11 @@ def test_tracker_and_loose_names(name,title,ep):
     parsed=naming.parse('/cloud/'+name)
     assert parsed.get('title')==title and parsed.get('episode')==ep,parsed
 
+def test_numbered_incremental_episode_accepts_quality_and_revision_tags():
+    parsed=naming.parse('/115-main/见微媒体库/国漫/仙逆/168v2 2160p WEB-DL H265 HDR10+.mkv')
+    assert (parsed['title'],parsed['file_title'],parsed['episode'])==('仙逆','',168)
+    assert naming.parse('/115-main/见微媒体库/国漫/仙逆/Renegade.Immortal.S01E167.S01E169.mkv')['manual_reason']
+
 @pytest.mark.parametrize('folder',['Inbox','inbox','INBOX','Incoming','待整理','待入库'])
 def test_intake_folder_does_not_override_real_filename_title(folder):
     value=naming.parse('/115-main/'+folder+'/完美世界.2021.S01E064.mp4')
