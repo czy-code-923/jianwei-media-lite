@@ -461,7 +461,12 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
         assert req.headers['X-Emby-Token']=='fake-emby-token'
         if path=='/Users/tester':return httpx.Response(200,json={'Id':'tester','Policy':{}})
         if path=='/Items/77/PlaybackInfo':return httpx.Response(200,json={'MediaSources':[original]})
-        if path=='/Users/tester/Items/77':return httpx.Response(200,json={'Id':'77','Type':'Episode','Path':original['Path'],'MediaSources':[original]})
+        if path=='/Users/tester/Items/77':return httpx.Response(200,json={'Id':'77','Type':'Episode','Path':original['Path'],'MediaSources':[original],
+                                                                     'UserData':{'PlaybackPositionTicks':2400000000}})
+        if path=='/Users/tester/Items/Resume':
+            assert req.url.params.get('Recursive')=='true' and req.url.params.get('EnableUserData') in ('false','true')
+            rows=[{'Id':'77','UserData':{'PlaybackPositionTicks':2400000000}}] if req.url.params['EnableUserData']=='true' else [{'Id':'77'}]
+            return httpx.Response(200,json={'Items':rows})
         raise AssertionError(path)
     monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
     calls=[]
@@ -491,6 +496,13 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert len(calls)==count+1 and calls[-1]['route_mode']=='direct' and not calls[-1]['enforce']
     household.get(prefix+'/Users/tester/Items/77',headers=headers)
     assert len(calls)==count+1
+    alias=household.get('/emby/Items/77',headers=headers)
+    assert alias.json()['UserData']==item['UserData'] and 'no-store' in alias.headers['Cache-Control']
+    assert household.get('/emby/Items/77?UserId=someone-else',headers=headers).status_code==403
+    for read in ('/Items/Resume','/Users/tester/Items/Resume'):
+        resume=household.get(prefix+read,headers=headers)
+        assert resume.json()['Items'][0]['UserData']==item['UserData']
+        assert 'UserData' not in household.get(prefix+read+'?EnableUserData=false',headers=headers).json()['Items'][0]
     assert not item['Path'] and item['MediaSources'][0]['Path'].startswith('http://testserver/emby/line/phone/')
     assert item['MediaSources'][0]['MediaStreams']==media['MediaStreams']
     assert household.head(media['Path']).headers['content-length']=='128'

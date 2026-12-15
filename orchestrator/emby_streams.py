@@ -13,6 +13,9 @@ AUDIO=frozenset(('flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape'
 ORIGINAL=re.compile(r'(Videos?|Audio)/('+ITEM+r')/(?:stream|original)(?:\.('+'|'.join(EXTENSIONS)+r'))?|Items/('+ITEM+r')/Download|Audio/('+ITEM+r')/universal',re.I)
 PLAYBACK_INFO=re.compile(r'Items/('+ITEM+r')/PlaybackInfo',re.I)
 ITEM_DETAILS=re.compile(r'(?:Users/'+ITEM+r'/)?Items/('+ITEM+r')',re.I)
+NATIVE_ITEM_ID=r'(?:[0-9]{1,20}|[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})'
+USER_ITEM_ALIAS=re.compile(r'Items/(Resume|'+NATIVE_ITEM_ID+r')',re.I)
+USER_RESUME=re.compile(r'Users/('+ITEM+r')/Items/Resume',re.I)
 APPENDED_URL=re.compile(r'(?:emby)?(https?):/{1,2}([^/]+)(/.*)',re.I)
 STREAM_FIELDS=frozenset(('Type','Index','Codec','Profile','Level','Language','DisplayTitle','Title',
     'Width','Height','BitRate','BitDepth','PixelFormat','ColorSpace','ColorTransfer','ColorPrimaries',
@@ -109,6 +112,24 @@ def query_source(request):
     values={v for k,v in request.query_params.multi_items() if k.casefold()=='mediasourceid' and v}
     if len(values)>1:raise HTTPException(400,'重复指定了不同播放版本')
     return next(iter(values),'')
+
+
+def personal_read(path,params,user_id):
+    """Route short Emby item URLs to the authenticated user's native data."""
+    alias=USER_ITEM_ALIAS.fullmatch(path)
+    resume=USER_RESUME.fullmatch(path)
+    if not alias and not resume:
+        return path,params
+    expected=user_id if alias else resume[1]
+    if any(k.casefold()=='userid' and v and v!=expected for k,v in params):
+        raise HTTPException(403,'媒体进度请求的账号不一致')
+    params=[(k,v) for k,v in params if k.casefold()!='userid']
+    if alias:
+        path='Users/'+user_id+'/'+path
+    if path.casefold().endswith('/resume'):
+        supplied={k.casefold() for k,_ in params}
+        params+= [(key,'true') for key in ('Recursive','EnableUserData') if key.casefold() not in supplied]
+    return path,params
 
 
 def project(data,request,prefix,token,requested='',playback=False,tracks=None):

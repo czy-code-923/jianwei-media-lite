@@ -473,7 +473,10 @@ def install(app, admin):
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
                 raise HTTPException(409, 'Lite 入口仅提供原文件播放，请使用支持302的客户端')
             request_body=await request.body()
-            async with client.stream(request.method, base + '/' + path, params=params, headers=headers, content=request_body) as upstream:
+            upstream_path=path
+            if user and read_only:
+                upstream_path,params=emby_streams.personal_read(path,params,user['Id'])
+            async with client.stream(request.method, base + '/' + upstream_path, params=params, headers=headers, content=request_body) as upstream:
                 kind = upstream.headers.get('content-type', '')
                 if kind.startswith(('video/', 'audio/')) or 'application/octet-stream' in kind:
                     raise HTTPException(409, '媒体字节必须通过已授权的播放映射')
@@ -550,4 +553,5 @@ def install(app, admin):
                             c.execute('DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s', (viewer, item_id))
                         else:
                             c.execute("UPDATE playback_leases SET state='playing',updated_at=now(),expires_at=now()+interval '120 seconds' WHERE viewer=%s AND item_id=%s", (viewer, item_id))
-                return Response(bytes(body), status_code=upstream.status_code, media_type=kind or 'application/json')
+                cache={'Cache-Control':'private, no-store'} if user and read_only else None
+                return Response(bytes(body), status_code=upstream.status_code, media_type=kind or 'application/json',headers=cache)
