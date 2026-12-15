@@ -126,6 +126,28 @@ def test_relay_account_and_global_limits_take_effect_on_new_connections(monkeypa
     assert not stream_proxy.try_transfer(probe,ticket,uuid.uuid4(),12)[0]
     assert stream_proxy.try_transfer(probe,ticket,uuid.uuid4(),13)[0]
 
+
+def test_relay_reuses_verified_small_range_and_checks_mapping_first(monkeypatch):
+    cid,rid=setup_proxy(monkeypatch)
+    real=httpx.Client
+    calls=[]
+    with db.tx() as c:c.execute("UPDATE resources SET provider_hash='media-fingerprint' WHERE id=%s",(rid,))
+    def upstream(request):
+        calls.append(request)
+        return httpx.Response(206,headers={'Content-Range':'bytes 0-1/100'},stream=httpx.ByteStream(b'ab'))
+    monkeypatch.setattr(stream_proxy.httpx,'Client',lambda **k:real(transport=httpx.MockTransport(upstream)))
+    viewer='a'*64
+    ticket=gateway.choose('native','Player','ip',viewer,media_source_id='version',delivery=True)['ticket']
+    auth={'X-JW-Resolver':'s'*40}
+    payload={'ticket':ticket,'viewer':viewer,'ua':'Player','ip':'ip','range':'bytes=0-1'}
+    with TestClient(gateway.app) as client:
+        assert client.post('/internal/proxy',json=payload,headers=auth).content==b'ab'
+        cached=client.post('/internal/proxy',json=payload,headers=auth)
+        assert cached.content==b'ab' and cached.headers['x-jw-range-cache']=='hit'
+        assert len(calls)==1
+        with db.tx() as c:c.execute('UPDATE resources SET mapping_version=mapping_version+1 WHERE id=%s',(rid,))
+        assert client.post('/internal/proxy',json=payload,headers=auth).status_code==409
+
 def test_cookie_guide_never_reads_existing_credentials_and_preserves_driver(monkeypatch):
     cid=source('openlist');saved=[]
     with db.tx() as c:c.execute('UPDATE connectors SET config=%s WHERE id=%s',(Jsonb({'root':'/quark','managed_cloud':True,'driver':'Quark','read_only':False}),cid))

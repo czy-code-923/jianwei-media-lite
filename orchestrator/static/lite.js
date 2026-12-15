@@ -487,7 +487,7 @@ else if(view==='gateway'){
   const defaultLine=lines.items.find(x=>x.key===startup.default_line);
   html=card('播放入口',domainLinks(h)+list([['只填主播放域名',defaultLine?.name||(region.settings.enabled&&region.settings.apply_to_default?'依全局地区规则':'自动选择 · 302 优先')]]),
     btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+(host?btn('检测当前网络线路','playback-route-check',host):''))+
-    card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],['源站与 CDN','播放接口、鉴权和视频请求不缓存'],['网盘链接缓存','已验证的取源引用在 Lite 内复用']]),
+    card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],['Cloudflare CDN','播放接口、鉴权和视频请求绕过边缘缓存'],['网盘链接缓存','已验证的取源引用在 Lite 内复用'],['代理首尾片段缓存',r.range_cache_mib?r.range_cache_mib+' MiB / '+r.range_cache_seconds+' 秒':'已关闭']]),
       btn('起播与默认线路','playback-startup')+btn('Cloudflare 播放缓存','playback-cloudflare'))+
     card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],lines.items.map(x=>{
       const path='/emby/line/'+x.key;
@@ -943,8 +943,11 @@ if(a==='relay-settings'){
   return modal('服务器媒体传输',field('local_enabled','允许本地文件通过公网播放',d.local_enabled,'checkbox')+
     pair(field('max_transfers','全局传输并发（1–64）',d.max_transfers,'number','降低时已有传输继续，新的连接按新上限排队。'),
       field('seek_wait_seconds','同设备拖动等待（0–10 秒）',d.seek_wait_seconds,'number'))+
-    field('limit_mbps','每路代理限速（Mbps）',rateMbps(d.limit_kib),'number','1 Gbps 填 1000，10 Gbps 填 10000；网盘有单独速率时取较低值。'),
-    f=>api('playback/relay','PUT',{local_enabled:f.has('local_enabled'),max_transfers:Number(f.get('max_transfers')),seek_wait_seconds:Number(f.get('seek_wait_seconds')),limit_kib:Math.round(Number(f.get('limit_mbps'))*1000000/8192)}));
+    field('limit_mbps','每路代理限速（Mbps）',rateMbps(d.limit_kib),'number','1 Gbps 填 1000，10 Gbps 填 10000；网盘有单独速率时取较低值。')+
+    pair(field('range_cache_mib','首尾片段内存（0–16 MiB）',d.range_cache_mib,'number','用于已核实资源的小字节范围。0 关闭。'),
+      field('range_cache_seconds','片段时效（15–900 秒）',d.range_cache_seconds,'number')),
+    f=>api('playback/relay','PUT',{local_enabled:f.has('local_enabled'),max_transfers:Number(f.get('max_transfers')),seek_wait_seconds:Number(f.get('seek_wait_seconds')),limit_kib:Math.round(Number(f.get('limit_mbps'))*1000000/8192),
+      range_cache_mib:Number(f.get('range_cache_mib')),range_cache_seconds:Number(f.get('range_cache_seconds'))}));
 }
 if(a==='playback-startup'){
   const [p,lines]=await Promise.all([api('playback/startup'),api('playback/lines')]);

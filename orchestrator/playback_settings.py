@@ -8,6 +8,8 @@ class Relay(BaseModel):
     max_transfers: int = Field(default=1, ge=1, le=64)
     limit_kib: int = Field(default=4096, ge=256, le=1220704)
     seek_wait_seconds: int = Field(default=4, ge=0, le=10)
+    range_cache_mib: int = Field(default=4, ge=0, le=16)
+    range_cache_seconds: int = Field(default=180, ge=15, le=900)
 
 class Startup(BaseModel):
     warm_links: bool = True
@@ -28,6 +30,8 @@ def install(app, admin):
     @app.put('/api/playback/relay', dependencies=[Depends(admin)])
     def save_relay(body: Relay):
         db.save_setting('stream_proxy', body.model_dump())
+        from . import playback_ranges
+        playback_ranges.get(None,body.range_cache_mib*1024**2)
         return {'ok': True}
 
     @app.get('/api/playback/startup', dependencies=[Depends(admin)])

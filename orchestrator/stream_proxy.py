@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse,Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel,Field
-from . import db, play_capacity
+from . import db, play_capacity, playback_ranges
 from .network_pool import RelayTransport
 from .security import unseal,endpoint
 
@@ -19,7 +19,8 @@ class Request(BaseModel):
     ua:str=Field(default='',max_length=1000)
     ip:str=Field(default='',max_length=100)
 
-def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False,'seek_wait_seconds':4}|db.setting('stream_proxy',{})
+def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False,'seek_wait_seconds':4,
+                       'range_cache_mib':4,'range_cache_seconds':180}|db.setting('stream_proxy',{})
 
 def rate_limit(account,global_limit):
     return min(global_limit,int(account.get('relay_limit_kib') or global_limit))
@@ -41,7 +42,7 @@ class RelayResponse(StreamingResponse):
 def try_transfer(body,ticket,lease,limit):
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922109)')
-        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
+        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path,r.verified_at,r.size,r.provider_hash FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
         if not row or not row['enabled'] or not row['available'] or row['retired_at'] or not row['config'].get('stream_proxy_enabled',False) or row['config'].get('deleting') or row['mapping_version']!=ticket['mapping_version'] or row['expires_at'] and row['expires_at'].timestamp()<=time.time():raise HTTPException(409,'该副本或流式代理已停用，请重新请求播放')
         if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():raise HTTPException(403,'播放租约已失效')
         active=c.execute("""SELECT count(*) AS n,count(*) FILTER (WHERE connector_id=%s) AS account,
@@ -72,6 +73,8 @@ def response(body,admit=None):
         cfg=settings()
     client=None;upstream=None
     closed=False;lock=threading.Lock();sent=0
+    key=playback_ranges.scope(row,ticket,body)
+    capacity=cfg['range_cache_mib']*1024**2
     def cleanup():
         nonlocal closed
         with lock:
@@ -89,6 +92,14 @@ def response(body,admit=None):
         target=ticket['url'];endpoint(target,bool(ticket.get('allow_private')),{ticket['host']})
         from urllib.parse import urlsplit
         if not urlsplit(target).path.startswith('/p/'):raise HTTPException(403,'代理路径无效')
+        cached=playback_ranges.get(key,capacity) if key else None
+        if cached:
+            if admit:admit()
+            payload,cached_headers=cached
+            def cached_chunks():
+                time.sleep(len(payload)/(rate_limit(row['config'],cfg['limit_kib'])*1024))
+                yield payload
+            return RelayResponse(cached_chunks(),cleanup,status_code=206,headers=cached_headers|{'X-JW-Range-Cache':'hit'})
         headers=ticket['headers']|{'User-Agent':body.ua,'Accept-Encoding':'identity'}
         if body.range:headers['Range']=body.range
         elif body.method=='HEAD':headers['Range']='bytes=0-0'
@@ -113,6 +124,9 @@ def response(body,admit=None):
                 response_headers.pop('content-range',None);status=200
             cleanup();return Response(status_code=status,headers=response_headers)
         if admit:admit()
+        cache_bytes=None
+        if key and capacity and status==206 and response_headers.get('content-range')==f'bytes {key[-2]}-{key[-1]}/{key[-3]}' and 'content-encoding' not in upstream.headers:
+            cache_bytes=bytearray()
         def chunks():
             nonlocal sent
             last=time.monotonic()
@@ -129,10 +143,16 @@ def response(body,admit=None):
                     rate=rate_limit(active['config'],settings()['limit_kib'])
                     last=now
                 sent+=len(data)
+                if cache_bytes is not None and len(cache_bytes)+len(data)<=playback_ranges.MAX_RANGE:
+                    cache_bytes.extend(data)
                 next_byte=max(next_byte,now)+len(data)/(rate*1024)
                 delay=next_byte-time.monotonic()
                 if delay>0:time.sleep(delay)
                 yield data
+            if cache_bytes is not None and len(cache_bytes)==sent==key[-1]-key[-2]+1:
+                current=settings()
+                playback_ranges.store(key,bytes(cache_bytes),response_headers,
+                    current['range_cache_mib']*1024**2,current['range_cache_seconds'])
         def finish():
             cleanup()
             db.audit('stream_proxy_finished','流式代理连接结束',ticket['resource'],{'account':ticket['connector'],'bytes':sent})
