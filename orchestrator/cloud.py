@@ -107,7 +107,7 @@ def save(body, *, create_only=False):
                 raise ValueError('未知网盘驱动')
             rows=ctl.storages()
             old=next((x for x in rows if x['mount_path']==mount),None)
-            if create_only:
+            if create_only or old is None:
                 existing_paths={x['mount_path'] for x in rows}
                 existing_paths.update(x['root'] for x in c.execute(
                     "SELECT config->>'root' AS root FROM connectors WHERE kind='openlist' AND COALESCE(config->>'deleted','false')<>'true'").fetchall() if x['root'] and x['root']!='/')
@@ -159,13 +159,15 @@ def save(body, *, create_only=False):
             cfg.setdefault('redirect_compatible',False)
             c.execute('INSERT INTO connectors(id,kind,name,enabled,config,secret) VALUES(%s,%s,%s,false,%s,%s) ON CONFLICT(id) DO UPDATE SET name=excluded.name,config=excluded.config,secret=excluded.secret,failures=0,circuit_until=NULL',(cid,'openlist',body.get('name') or mount,Jsonb(cfg),seal({'token':ctl.creds['token']})))
             db.audit('cloud_config','网盘账号已保存；连接测试通过后启用索引',cid,conn=c)
-    from .adapters import OpenList
+    from .adapters import OpenList,setup_connector
     from .security import redacted_error
     try:
         if row.get('status')!='work':raise UpstreamError('驱动尚未完成授权，请更新对应网盘登录信息',permanent=True)
         with db.tx() as c:probe=c.execute("SELECT * FROM connectors WHERE id=%s AND COALESCE(config->>'deleting','false')<>'true' AND COALESCE(config->>'deleted','false')<>'true'",(cid,)).fetchone()
         if not probe:raise ValueError('账号已进入移除流程，不再启用')
-        tested=OpenList(probe).test()
+        guard=setup_connector.set(cid)
+        try:tested=OpenList(probe).test()
+        finally:setup_connector.reset(guard)
         with db.tx() as c:
             changed=c.execute("""UPDATE connectors SET enabled=NOT(config ? 'playback_helper_for'),config=config||%s,health=%s,last_test=now()
               WHERE id=%s AND COALESCE(config->>'deleting','false')<>'true' AND COALESCE(config->>'deleted','false')<>'true' RETURNING id""",

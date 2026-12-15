@@ -39,6 +39,27 @@ def test_distinct_versions_and_same_title_without_hash_are_never_deduplicated():
         job=workflow.create_job('fixture',IDENT,resource_id=rid);job['context']={'files':[workflow.resource_entry(row(rid))]}
         assert recognition.equivalent(row(rid)) is None and not duplicates.before_import(job)
 
+
+def test_distinct_local_versions_with_equal_standard_name_keep_original_bytes(tmp_path,monkeypatch):
+    from orchestrator import artwork,libraries,subtitles
+    from types import SimpleNamespace
+    base=tmp_path/'library'/'Film'
+    monkeypatch.setattr(libraries,'location',lambda *args:base)
+    monkeypatch.setattr(artwork,'prepare',lambda *args:tmp_path/'metadata')
+    monkeypatch.setattr(subtitles,'enqueue',lambda *_:None)
+    monkeypatch.setattr(people.shutil,'disk_usage',lambda _:SimpleNamespace(free=120*1024**3))
+    db.save_setting('automation',{'media_artwork':False})
+    job={'identity':IDENT,'context':{}}
+    paths=[]
+    for name,value in [('first.mkv',b'111'),('second.mkv',b'222')]:
+        source_path=tmp_path/'downloads'/name;source_path.write_bytes(value)
+        rid=resource(str(source_path),IDENT,size=len(value))
+        entry={'id':str(rid),'path':str(source_path),'name':'Film.1080p.mkv','size':len(value)}
+        target,=media._organize(job,[entry],{'_title':'Film'})
+        paths.append(Path(target))
+        assert paths[-1].read_bytes()==value and row(rid)['labels']['library_path']==target
+    assert paths[0]!=paths[1] and paths[0].read_bytes()==b'111'
+
 def test_replaced_file_cannot_reuse_old_media_mapping_until_manual_confirmation():
     cid=source('openlist',root='/drive');rid=resource('/drive/a.mkv',IDENT,cid,'a'*40,mapped=True)
     with db.tx() as c:reconcile.observed(c,{'id':cid},'/drive/a.mkv',{'size':100,'hash_info':{'sha1':'b'*40}})

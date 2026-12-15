@@ -27,6 +27,7 @@ class Start(BaseModel):
     client_secret:str=Field(default='',max_length=1000)
     callback_uri:str=Field(default='',max_length=1000)
     online_app:bool=False
+    create_only:bool=False
 
 def call(method,url,**kw):
     try:
@@ -53,7 +54,9 @@ def callback_uri(uri):
 def finish(key,data):
     if data.get('state') in ('ready','authorization_required'):return {'state':data['state'],'connector_id':data['connector_id'],'message':'已保存授权并验证目录' if data['state']=='ready' else '授权已保存，目录验证需处理'}
     addition=data['addition'];provider=data['provider']
-    result=cloud.save({'name':data['name'],'mount_path':data['mount_path'],'driver':PROVIDERS[provider]['driver'],'addition':addition})
+    payload={'name':data['name'],'mount_path':data['mount_path'],'driver':PROVIDERS[provider]['driver'],'addition':addition}
+    try:result=cloud.save(payload,create_only=True) if data.get('create_only') else cloud.save(payload)
+    except ValueError as error:raise HTTPException(409,str(error)) from None
     data['state']=result['stage'];data['connector_id']=result['connector_id']
     for field in ('addition','client_secret','verifier','cookies'):data.pop(field,None)
     db.save_setting(key,seal(data))

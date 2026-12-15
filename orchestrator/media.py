@@ -409,8 +409,16 @@ def _organize(job,files,meta):
         else:
             source=local_path(entry['path'],[config.ROOT/'downloads',config.ROOT/'library'])
             target.parent.mkdir(parents=True,exist_ok=True)
-            if source!=target and not target.exists():
-                os.link(source,target)  # 保种源保留；上传后删除只针对独立暂存副本。
+            if target.exists() and not source.samefile(target):
+                # Distinct encodes can have the same normalized title and quality.
+                # A local entry must never be mapped to another version's bytes.
+                target=target.with_name(target.stem+'.'+entry['id'][:8]+target.suffix)
+                entry['name']=target.name
+            target=local_path(target,[config.ROOT/'library'],exists=False)
+            try:os.link(source,target)  # 保留独立保种源。
+            except FileExistsError:
+                if not source.samefile(target):
+                    raise UpstreamError('目标路径已被其他媒体版本占用，原文件保留',permanent=True)
         atomic_write(target.with_suffix('.nfo'),nfo(meta,identity,filename if identity['media_type']=='tv' else None,int(entry.get('size',0)),rich=rich,covers=covers,people_enabled=people_enabled))
         art_identity=dict(identity)
         if identity['media_type']=='tv':

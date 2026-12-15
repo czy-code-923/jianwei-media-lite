@@ -77,8 +77,10 @@ def test_dynamic_driver_boolean_defaults_are_typed_before_mount(monkeypatch):
         def storages(self):return rows
         def call(self,method,path,**kw):rows.append(kw['json']|{'id':1,'status':'work'})
     class Cloud:
-        def __init__(self,row):pass
-        def test(self):return {'ok':True}
+        def __init__(self,row):self.row=row
+        def test(self):
+            assert not self.row['enabled']
+            with adapters.account_slot(self.row):return {'ok':True}
     monkeypatch.setattr(cloud,'Control',Control);monkeypatch.setattr(adapters,'OpenList',Cloud)
     result=cloud.save({'driver':'GoogleDrive','name':'Google','mount_path':'/google','addition':{'refresh_token':'private-refresh'}})
     addition=json.loads(rows[0]['addition'])

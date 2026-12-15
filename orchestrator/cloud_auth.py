@@ -12,6 +12,7 @@ class Start(BaseModel):
     name:str=Field(min_length=1,max_length=100)
     mount_path:str=Field(min_length=2,max_length=100)
     source:str=Field(default='qandroid',pattern=r'^(web|android|ios|tv|alipaymini|wechatmini|qandroid)$')
+    create_only:bool=False
 
 
 def vendor(method,url,**kwargs):
@@ -71,7 +72,11 @@ def install(app,admin):
         if code!=2:return {'state':{0:'waiting',1:'scanned',-1:'expired',-2:'cancelled'}.get(code,'verification'),'message':{0:'等待扫码',1:'已扫码，请在 115 App 确认',-1:'二维码过期',-2:'登录已取消'}.get(code,'请在官方 App 检查账号验证提示')}
         data['state']='finishing';db.save_setting(key,seal(data))
         try:
-            result=cloud.save({'name':data['name'],'mount_path':data['mount_path'],'driver':'115 Cloud','addition':{'qrcode_token':token['uid'],'qrcode_source':data['source'],'root_folder_id':'0'}})
+            payload={'name':data['name'],'mount_path':data['mount_path'],'driver':'115 Cloud','addition':{'qrcode_token':token['uid'],'qrcode_source':data['source'],'root_folder_id':'0'}}
+            result=cloud.save(payload,create_only=True) if data.get('create_only') else cloud.save(payload)
+        except ValueError as error:
+            data['state']='verification';db.save_setting(key,seal(data))
+            raise HTTPException(409,str(error)) from None
         except Exception:
             data['state']='verification';db.save_setting(key,seal(data))
             raise HTTPException(409,'扫码已确认，但驱动兑换或挂载验证失败；请在账号卡片查看验证提示，不要重复新增连接')

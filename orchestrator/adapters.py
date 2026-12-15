@@ -8,12 +8,15 @@ import threading
 import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import quote, urlsplit, urljoin
 
 import httpx
 from psycopg.types.json import Jsonb
 from . import db
 from .security import cloud_path, endpoint, unseal,EndpointUnavailable
+
+setup_connector=ContextVar('cloud_setup_probe_connector',default=None)
 
 class UpstreamError(RuntimeError):
     def __init__(self, message, status=0, retry_after=60, permanent=False):
@@ -148,7 +151,10 @@ def _account_slot(row, scope='api',waiter=None):
         wait=0
         with db.tx() as c:
             live = c.execute('SELECT * FROM connectors WHERE id=%s FOR UPDATE', (row['id'],)).fetchone()
-            if not live or not live['enabled']:
+            checking_setup=(live and scope=='api' and setup_connector.get()==live['id']
+                            and live['config'].get('managed_cloud') and live['config'].get('setup_stage')=='mounted'
+                            and not live['config'].get('deleting') and not live['config'].get('deleted'))
+            if not live or not (live['enabled'] or checking_setup):
                 raise UpstreamError('账号未启用', permanent=True)
             flags = c.execute('SELECT extract(epoch FROM (%s-now())) AS delay, now()<%s AS open', (live['next_allowed'], live['circuit_until'])).fetchone()
             if flags['open']:

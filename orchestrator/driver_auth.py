@@ -11,6 +11,7 @@ class Start(BaseModel):
     mount_path:str=Field(min_length=2,max_length=100)
     driver:Literal['QuarkTV','UCTV']='QuarkTV'
     accept_driver_exchange:bool=False
+    create_only:bool=False
 
 class Finish(BaseModel):
     accept_driver_exchange:bool=False
@@ -26,7 +27,9 @@ def install(app,admin):
         with cloud.Control() as ctl:
             if body.driver not in ctl.drivers():raise HTTPException(409,'当前安装的 OpenList 没有此扫码驱动，请使用已支持的授权方式或升级驱动后重试')
             existing=any(x['mount_path']==body.mount_path for x in ctl.storages())
-        result=cloud.save({'name':body.name,'mount_path':body.mount_path,'driver':body.driver,'addition':{} if existing else {'root_folder_id':'0','link_method':'download'}})
+        payload={'name':body.name,'mount_path':body.mount_path,'driver':body.driver,'addition':{} if existing else {'root_folder_id':'0','link_method':'download'}}
+        try:result=cloud.save(payload,create_only=True) if body.create_only else cloud.save(payload)
+        except ValueError as error:raise HTTPException(409,str(error)) from None
         with cloud.Control() as ctl:
             row=next((x for x in ctl.storages() if x['mount_path']==body.mount_path),None)
             if existing and row and row.get('status')!='work':
