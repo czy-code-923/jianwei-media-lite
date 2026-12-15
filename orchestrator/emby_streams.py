@@ -12,6 +12,7 @@ EXTENSIONS=('mkv','mp4','m4v','avi','mov','ts','m2ts','webm','mpg','mpeg','wmv',
 AUDIO=frozenset(('flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape'))
 ORIGINAL=re.compile(r'(Videos|Audio)/('+ITEM+r')/(?:stream|original)(?:\.('+'|'.join(EXTENSIONS)+r'))?|Items/('+ITEM+r')/Download|Audio/('+ITEM+r')/universal',re.I)
 PLAYBACK_INFO=re.compile(r'Items/('+ITEM+r')/PlaybackInfo',re.I)
+APPENDED_URL=re.compile(r'(?:emby)?(https?):/{1,2}([^/]+)(/.*)',re.I)
 STREAM_FIELDS=frozenset(('Type','Index','Codec','Profile','Level','Language','DisplayTitle','Title',
     'Width','Height','BitRate','BitDepth','PixelFormat','ColorSpace','ColorTransfer','ColorPrimaries',
     'RealFrameRate','AverageFrameRate','VideoRange','VideoRangeType','AspectRatio','IsInterlaced',
@@ -59,7 +60,7 @@ def private_path(value):
 
 def playback_url(request,prefix,item,source,token, *, audio=False):
     sid=str(source.get('Id') or '')
-    if not re.fullmatch(ITEM,item) or not re.fullmatch(ITEM,sid):return ''
+    if not re.fullmatch(ITEM,item) or not re.fullmatch(ITEM,sid):return '',''
     # A media extension can make a CDN turn a metadata HEAD into a full
     # origin GET. The container is already carried in the native response.
     raw_path='/'+('Audio' if audio else 'Videos')+'/'+item+'/stream'
@@ -67,7 +68,22 @@ def playback_url(request,prefix,item,source,token, *, audio=False):
     origin=request.url
     proof=seal({'purpose':'emby-stream-v1','host':origin.netloc.lower(),'path':address.lower(),
                 'source':sid,'token':token,'until':int(time.time())+3600})
-    return f'{origin.scheme}://{origin.netloc}{address}?'+urlencode({'Static':'true','MediaSourceId':sid,'jw_stream':proof})
+    query=urlencode({'Static':'true','MediaSourceId':sid,'jw_stream':proof})
+    return f'{origin.scheme}://{origin.netloc}{address}?{query}',f'{raw_path}?{query}'
+
+
+def recover_appended_url(path,prefix,request):
+    """Recover an older client that appended an absolute source to its base."""
+    appended=APPENDED_URL.fullmatch(path)
+    if not appended:
+        return path
+    scheme,host,address=appended.groups()
+    if scheme.lower()!=request.url.scheme or host.lower()!=request.url.netloc.lower() or not address.startswith(prefix):
+        raise HTTPException(403,'播放地址与当前域名或线路不匹配')
+    original=address[len(prefix):]
+    if not ORIGINAL.fullmatch(original):
+        raise HTTPException(403,'此播放地址不指向原文件')
+    return original
 
 
 def restore_token(request,prefix,path,token):
@@ -106,13 +122,13 @@ def project(data,request,prefix,token,requested='',playback=False,tracks=None):
         for source in sources:
             managed=private_path(source.get('Path')) or private_path(value.get('Path'))
             if not managed and not playback:continue
-            public=playback_url(request,prefix,item,source,token,
-                                audio=value.get('Type')=='Audio' or str(source.get('Container','')).lower() in AUDIO)
+            public,direct=playback_url(request,prefix,item,source,token,
+                                      audio=value.get('Type')=='Audio' or str(source.get('Container','')).lower() in AUDIO)
             for key in ('ProbePath','ProbeProtocol','EncoderPath','TranscodingUrl','TranscodingContainer','TranscodingSubProtocol'):
                 source.pop(key,None)
             source['SupportsTranscoding']=False
             if public:
-                source.update(Path=public,DirectStreamUrl=public,Protocol='Http',IsRemote=True,
+                source.update(Path=public,DirectStreamUrl=direct,Protocol='Http',IsRemote=True,
                               SupportsDirectPlay=True,SupportsDirectStream=True)
                 if tracks and not source.get('MediaStreams') and source.get('Id') in tracks:
                     source['MediaStreams']=tracks[source['Id']]

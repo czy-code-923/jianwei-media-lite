@@ -479,7 +479,12 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert media['MediaStreams']==[{'Type':'Video','Codec':'hevc','Index':0,'Width':3840}]
     assert calls[-1]['enforce'] is False and calls[-1]['media_source_id']=='media1'
     url=urlsplit(media['Path'])
-    assert url.path=='/emby/line/phone/Videos/77/stream' and media['DirectStreamUrl']==media['Path']
+    assert url.path=='/emby/line/phone/Videos/77/stream'
+    assert media['DirectStreamUrl']=='/Videos/77/stream?'+url.query
+    assert household.head(prefix+media['DirectStreamUrl']).headers['content-length']=='128'
+    assert household.head(prefix+media['Path']).headers['content-length']=='128'
+    assert household.head(prefix+media['Path'].replace('testserver','invalid.example')).status_code==403
+    assert household.head(prefix+media['Path'].replace('/line/phone/','/line/other/')).status_code==403
     item=household.get(prefix+'/Users/tester/Items/77',headers=headers).json()
     assert not item['Path'] and item['MediaSources'][0]['Path'].startswith('http://testserver/emby/line/phone/')
     assert item['MediaSources'][0]['MediaStreams']==media['MediaStreams']

@@ -329,6 +329,7 @@ def install(app, admin):
         from . import playback_lines,playback_regions
         from starlette.concurrency import run_in_threadpool
         line,path,stream_prefix=await run_in_threadpool(playback_lines.match,path,request.url.hostname)
+        path=emby_streams.recover_appended_url(path,stream_prefix,request)
         # Some clients append the native /emby API prefix even when their
         # configured base already includes the named playback entry point.
         if path[:5].lower()=='emby/':
