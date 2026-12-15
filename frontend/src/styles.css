@@ -90,6 +90,7 @@ body:has(.modern-ui) { background: var(--page); }
 .modern-ui .action-cell { vertical-align: middle; text-align: right; max-width: none; white-space: nowrap; }
 .modern-ui .row-actions { display: inline-flex; align-items: flex-start; justify-content: flex-end; gap: 6px; }
 .modern-ui .row-actions > button, .modern-ui .row-more summary { min-height: 34px; margin: 0; padding: 5px 9px; white-space: nowrap; }
+.row-action-link { display: inline-flex; align-items: center; min-height: 34px; padding: 5px 9px; color: var(--accent); }
 .modern-ui .row-more { position: relative; flex: 0 0 auto; }
 .modern-ui .row-more summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 4px; border: 1px solid var(--control); background: var(--white); border-radius: 7px; }
 .modern-ui .row-more summary::-webkit-details-marker { display: none; }
@@ -216,6 +217,7 @@ body:has(.modern-ui) { background: var(--page); }
   .modern-ui .card-header > .actions { width: 100%; justify-content: flex-start; }
   .modern-ui #content .actions > button, .modern-ui #content .row-actions > button,
   .modern-ui .row-more summary, .modern-ui .row-more-actions button { min-height: 42px; }
+  .row-action-link { min-height: 42px; }
   .selection-bar .actions { margin-inline-start: 0; }
   .select-page, .record-pager button { min-height: 42px; }
   .record-pager { justify-content: space-between; }

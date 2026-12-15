@@ -141,8 +141,8 @@ const more=actions=>actions?`<details class="row-more"><summary>更多</summary>
 function compactActions(root){
   for(const group of root.querySelectorAll('.row-actions')){
     const extra=group.querySelector(':scope > .row-more');
-    const buttons=[...group.querySelectorAll(':scope > button, :scope > .row-more > .row-more-actions > button')];
-    if(!buttons.length||[...group.children].some(node=>!node.matches('button,.row-more')))continue;
+    const buttons=[...group.querySelectorAll(':scope > :is(button,.row-action-link), :scope > .row-more > .row-more-actions > :is(button,.row-action-link)')];
+    if(!buttons.length||[...group.children].some(node=>!node.matches('button,.row-action-link,.row-more')))continue;
     if(buttons.length<=3){
       if(extra){group.append(...buttons);extra.remove();}
       continue;
@@ -239,6 +239,7 @@ const libraryTypes={movies:'电影',tvshows:'剧集',music:'音乐','':'混合�
 const progress=value=>`<progress max="100" value="${Math.min(100,Math.max(0,Number(value)||0))}"></progress> ${Number(value)||0}%`;
 const terminalJob=new Set(['completed','failed','cancelled']);
 function mediaScope(identity={}){
+  identity=identity||{};
   const season=identity.season?'第 '+identity.season+' 季':'全部季';
   if(!['tv','series'].includes(identity.media_type))return identity.media_type==='music'?'音乐':'电影';
   if(identity.episode)return season+' · 第 '+identity.episode+' 集';
@@ -257,7 +258,9 @@ function jobActions(job){
   if(job.archived_at)return view+btn('恢复','restore-job',job.id);
   if(terminalJob.has(job.state))return view+(job.state==='failed'&&!job.request_linked?btn('重试','retry-job',job.id):'')+btn('归档','archive-job',job.id);
   if(job.cancel_requested)return view;
-  return view+(job.state==='blocked'&&!job.awaiting_dispatch?btn('重试','retry-job',job.id):'')+btn('取消任务','cancel-job',job.id);
+  const next=job.awaiting_dispatch?job.request_linked?'<a class="row-action-link" href="#requests">前往求片</a>':btn('确认执行','execute',job.id):
+    job.state==='blocked'?btn('重试','retry-job',job.id):'';
+  return view+next+btn('取消任务','cancel-job',job.id);
 }
 const jobOrigin=(p={})=>p._request_origin?'求片':p._subscription_id?'追新':p.collection_only?'合集':null;
 function jobDetails(job){
@@ -266,11 +269,13 @@ function jobDetails(job){
   if(!job.archived_at&&!terminalJob.has(job.state)&&!job.awaiting_dispatch)info.push(['下次尝试',date(job.next_run)]);
   if(i.media_id)info.push(['资料编号',[i.source?.toUpperCase(),i.media_id].filter(Boolean).join(' ')]);
   if(job.emby_id)info.push(['Emby 媒体编号',job.emby_id]);
+  if(job.expected_count)info.push(['预期覆盖',job.expected_count+' 集']);
   if(job.generation>1)info.push(['执行轮次','第 '+job.generation+' 次']);
   if(job.attempt)info.push(['当前重试次数',job.attempt]);
   const plan=[['任务来源',jobOrigin(p)||(source?'资源获取':'媒体处理')],['存储方式',storageModes[p.mode]],['下载来源策略',showSource[p.source_mode]||'自动选择']];
   if(p.quality&&p.quality!=='any')plan.push(['目标画质',p.quality]);
   if(job.target_account)plan.push(['目标网盘',job.target_account]);
+  if(job.download_added)plan.push(['下载器', '已提交种子']);
   if(job.preferred_sources?.length)plan.push(['指定来源',job.preferred_sources.join('、')]);
   const release=source?list([['资源名称',source.title],['资源站点',source.site],['大小',source.size?bytes(source.size):'—'],['当前做种',source.seeders??'—']]):'';
   return `<h3 class="record-title">${esc(job.title)}</h3><div class="job-progress">${progress(job.progress)}</div>`+
@@ -694,10 +699,17 @@ if(a==='credentials'){authSchema=await api('cloud/accounts/'+id+'/authorization'
 if(a==='remove-drive')return modal('删除网盘连接','<p>先停用连接，检查关联资源和播放状态。删除过程保留安全凭证，不直接删除网盘内容。</p>'+field('confirm','输入连接显示名称确认'),async f=>{const x=windowConnectors.find(x=>x.id===id);if(f.get('confirm')!==x.name)throw Error('名称不一致');return api('connectors/'+id+'/delete','POST',{confirm:true})});
 if(a==='drive-probe')return modal('验证实际文件播放能力',field('path','本账号内的样本媒体路径')+select('kind','测试类型',[['playback','原文件302 / Range / HEAD'],['proxy','已显式启用的服务器代理'],['directory','实时目录授权']],'playback')+field('enable_redirect','原文件验证通过后启用302播放',false,'checkbox')+'<p>只测试一个用户指定样本，不递归扫盘，也不把HLS清单冒充原文件302。</p>',async f=>{const d=await api('cloud/accounts/'+id+'/probe','POST',{path:f.get('path'),kind:f.get('kind'),enable_redirect:f.has('enable_redirect')});setTimeout(()=>modal('实际播放能力结果',detail(d)),0)});
 if(a==='tv-pair'){const rows=(await api('connectors')).items.filter(x=>['QuarkTV','UCTV'].includes(x.config.driver));return modal('为Cookie账号配对TV读取',select('playback_id','同一账号的TV只读挂载',rows.map(x=>[x.id,x.name]),rows[0]?.id)+field('path','Cookie挂载中的样本媒体路径')+field('confirm_same_account','确认两个挂载属于同一网盘账号',false,'checkbox')+'<p>需先完成TV扫码。配对会核对同一原文件、大小和播放能力；不会生成第二份STRM。</p>',f=>api('cloud/accounts/'+id+'/playback','POST',{playback_id:f.get('playback_id'),path:f.get('path'),confirm_same_account:f.has('confirm_same_account')}))}
-if(a==='browse'){const d=await api('cloud/browse?account='+id);return modal('网盘根目录',detail(d))}
+if(a==='browse'){
+  const result=await api('cloud/browse?account='+id);
+  return modal('网盘根目录',list([['当前路径',result.path],['条目数',result.total]])+
+    table(['名称','类型','大小','修改时间'],result.items.map(x=>[esc(x.name),x.is_dir?'文件夹':'文件',x.is_dir?'—':bytes(x.size),date(x.modified)])));
+}
 if(a==='job-detail')return modal('任务详情',jobDetails(await api('jobs/'+id)));
-if(a==='archive-job')return api('jobs/'+id+'/archive','POST',{});
-if(a==='restore-job')return api('jobs/'+id+'/restore','POST',{});
+if(a==='archive-job'||a==='restore-job'){
+  const result=await api('jobs/'+id+'/'+(a==='archive-job'?'archive':'restore'),'POST',{});
+  selectedRows.delete(id);
+  return result;
+}
 if(a==='cancel-job')return api('jobs/'+id+'/cancel','POST',{});
 if(a==='retry-job')return api('jobs/'+id+'/retry','POST',{});
 if(a==='batch-jobs'||a==='batch-subscriptions'){
@@ -753,8 +765,11 @@ if(a==='subscription-rules'){
   return modal('追新默认下载方式',select('mode','匹配到资源后',[['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.mode),f=>api('subscriptions/dispatch-policy','PUT',{mode:f.get('mode')}));
 }
 if(a==='check-subscription'||a==='toggle-subscription'){const x=windowItems.find(x=>x.id===id);return api('subscriptions/'+id+'/'+(a==='check-subscription'?'check':x.enabled?'pause':'resume'),'POST',{})}
-if(a==='archive-subscription')return api('subscriptions/'+id+'/archive','POST',{});
-if(a==='restore-subscription')return api('subscriptions/'+id+'/restore','POST',{});
+if(a==='archive-subscription'||a==='restore-subscription'){
+  const result=await api('subscriptions/'+id+'/'+(a==='archive-subscription'?'archive':'restore'),'POST',{});
+  selectedRows.delete(id);
+  return result;
+}
 if(a==='share'){const d=await api('shares/accounts'),all=(await api('connectors')).items.filter(x=>x.kind==='openlist'&&x.enabled);return modal('分享即时入库',field('url','分享链接及提取码','','password')+select('account_id','接收网盘',d.items.map(x=>[x.id,x.name]),d.items[0]?.id)+field('path','目标目录（留空使用 Inbox）')+field('title_hint','作品名提示')+field('season_hint','季数提示','','number')+field('watch','持续检查此分享',false,'checkbox')+`<details><summary>非原生分享的来源挂载</summary>`+select('source_account','已授权的分享来源挂载',[['','不使用'],...all.map(x=>[x.id,x.name])],'')+field('source_path','来源挂载内的目录')+field('allow_server_copy','明确允许可能消耗服务器流量的复制',false,'checkbox')+'</details>',f=>api('shares','POST',{url:f.get('url'),account_id:f.get('account_id'),path:f.get('path'),title_hint:f.get('title_hint'),season_hint:f.get('season_hint')?Number(f.get('season_hint')):null,watch:f.has('watch'),source_account:f.get('source_account')||null,source_path:f.get('source_path'),allow_server_copy:f.has('allow_server_copy')}))}
 if(a==='feed'){const x=windowItems.find(x=>x.id===id)||{config:{},enabled:false};return modal('RSS 订阅',field('name','名称',x.name)+field('url','RSS 地址（编辑时留空保留）','','password')+field('enabled','启用',x.enabled,'checkbox')+field('config','白名单与存储规则',x.config,'textarea','rules 数组或已启用追新订阅控制接收范围；未匹配作品不会自动下载。'),f=>api('feeds/'+(id||uuid()),'PUT',{name:f.get('name'),url:f.get('url'),enabled:f.has('enabled'),config:JSON.parse(f.get('config')||'{}')}))}
 if(a==='check-feed')return api('feeds/'+id+'/check','POST',{});
