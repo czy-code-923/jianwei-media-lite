@@ -120,17 +120,17 @@ def verified_direct_url(target,ua):
                 return target
     raise UpstreamError('网盘直链跳转次数超过限制')
 
-def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto'):
+def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False):
     from .play_deadline import budget,SlowResolution
     try:
-        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode)
+        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming)
     except SlowResolution:raise HTTPException(503,'网盘直链签发暂慢，请稍后重试；没有回退到VPS视频代理',headers={'Retry-After':'2'}) from None
 
 def new_ready_mapping(item_id,media_source_id,known):
     with db.tx() as c:
         return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
-def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto'):
+def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False):
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
     redirect_only=bool(db.setting('gateway_policy',{}).get('redirect_only')) or route_mode=='direct'
@@ -220,18 +220,21 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         connector={'id':r['connector_id'],'kind':'openlist','config':r['config'],'secret':r['secret']}
         def build():
             try:
-                if mode=='proxy':return OpenList(connector).proxy_link(r['path'],ua,priority=enforce)
+                priority=enforce or warming
+                if mode=='proxy':return OpenList(connector).proxy_link(r['path'],ua,priority=priority)
                 from . import cloud_links
-                target=cloud_links.resolve(r,connector,ua,priority=enforce) if connector['config'].get('native_id_links') else None
-                if target is None:target=OpenList(connector).link(r['path'],ua,priority=enforce)
+                target=cloud_links.resolve(r,connector,ua,priority=priority) if connector['config'].get('native_id_links') else None
+                if target is None:target=OpenList(connector).link(r['path'],ua,priority=priority)
                 from .adapters import VerifiedMediaURL
                 return {'url':str(target) if isinstance(target,VerifiedMediaURL) else verified_direct_url(target,ua)}
             except DirectFileDenied:return {'direct_denied':True}
             except CloudObjectMissing:return {'object_missing':True}
-            except httpx.TransportError:return {'temporary_wait':True}
+            except httpx.TransportError:
+                if warming:raise
+                return {'temporary_wait':True}
             except Deferred as error:
                 from .play_deadline import SlowResolution
-                if isinstance(error,SlowResolution):return {'temporary_wait':True}
+                if isinstance(error,SlowResolution) and not warming:return {'temporary_wait':True}
                 raise
         try:
             ttl=min(600,max(5,int(r['config'].get('link_ttl',180))))
@@ -241,6 +244,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 raise SlowResolution()
             if value.get('object_missing'):
                 missing=True
+                if warming:continue
                 if enforce:release(r['connector_id'],item_id,viewer)
                 with db.tx() as c:
                     changed=c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),mapping_version=mapping_version+1 WHERE id=%s AND path=%s AND available AND retired_at IS NULL RETURNING id",(r['id'],r['path'])).fetchone()
@@ -278,6 +282,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 if isinstance(e,SlowResolution):slow=True
                 else:capacity=True
                 continue
+            if warming:continue
             with db.tx() as c:
                 if auto_fallback:
                     c.execute('UPDATE connectors SET health=health||%s WHERE id=%s',(Jsonb({'direct_backoff_until':int(time.time())+120}),r['connector_id']))

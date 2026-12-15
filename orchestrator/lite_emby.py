@@ -28,9 +28,10 @@ def warm_playback(item,source,viewer,ua,ip,line):
             return
         connector=(line or {}).get('connector_id')
         mode=playback_regions.mode_for((line or {}).get('mode','auto'),line,ip)
-        with play_deadline.budget(5):
+        with play_deadline.budget(8):
             gateway.choose(item,ua,ip,viewer,enforce=False,media_source_id=source,delivery=True,
-                           connector_id=uuid.UUID(connector) if connector else None,route_mode=mode)
+                           connector_id=uuid.UUID(connector) if connector else None,route_mode=mode,
+                           source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item else '',warming=True)
     except (HTTPException,Deferred):
         pass  # The real GET still follows the normal authorization and error path.
     finally:

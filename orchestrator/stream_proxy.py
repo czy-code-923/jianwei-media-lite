@@ -90,7 +90,7 @@ def response(body,admit=None):
         if body.range and body.range!='bytes=0-' and upstream.status_code==200 and not body.if_range:raise HTTPException(503,'上游未正确响应Range，已停止代理以避免整片误传')
         allowed=('content-type','content-length','content-range','accept-ranges','etag','last-modified')
         response_headers={k:v for k,v in upstream.headers.items() if k.lower() in allowed}
-        inferred=mimetypes.guess_type(row['path'])[0]
+        inferred=('video/x-matroska' if row['path'].casefold().endswith('.mkv') else mimetypes.guess_type(row['path'])[0])
         if inferred and inferred.startswith(('video/','audio/')) and response_headers.get('content-type','application/octet-stream')=='application/octet-stream':
             response_headers['content-type']=inferred
         response_headers.update({'Cache-Control':'private, no-store','X-JW-Delivery':'cloud-proxy','X-Accel-Buffering':'no'})
