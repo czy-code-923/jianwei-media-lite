@@ -146,12 +146,13 @@ def subscriptions(manual_only=False):
                 if policy.get('upgrade_quality'):
                     desired=media.resolution_rank(policy.get('quality','2160p'))
                     if versions and max(media.resolution_rank(x['labels'].get('resolution','unknown')) for x in versions)<desired:policy['upgrade']=True
+                recheck=False
                 if last and last['state']=='completed' and not versions:
                     if subscription_plan.completed_is_current(last,row):continue
                     # A new explicit range/refill may replace a completed task
-                    # whose media was removed. Routine polling cannot re-add it.
-                    policy['upgrade']=True
-                created=workflow.create_job(row['title'],ident,policy,conn=c)
+                    # whose media was removed. Recheck the native library before fetching.
+                    recheck=True
+                created=workflow.create_job(row['title'],ident,policy,conn=c,recheck_completed=recheck)
                 if row['manual_requested']:
                     c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND policy->>'execution_mode'='manual' AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now())",(created['id'],str(row['id'])))
                 c.execute("UPDATE jobs SET next_run=now() WHERE id=%s AND state='searching' AND context->>'_waiting_sources'='true'",(created['id'],))
