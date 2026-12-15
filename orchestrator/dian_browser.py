@@ -61,10 +61,7 @@ def cached_login_identity(values):
     except (StopIteration,KeyError,IndexError,ValueError,TypeError):raise ValueError('登录Cookie缺少导航身份，请重新授权') from None
 
 @asynccontextmanager
-async def display_for(headless):
-    if headless:
-        yield
-        return
+async def display_for_browser():
     socket_dir=Path('/tmp/.X11-unix')
     socket_dir.mkdir(exist_ok=True)
     socket_dir.chmod(0o1777)
@@ -86,12 +83,12 @@ async def display_for(headless):
                 await display.wait()
 
 
-async def perform(q,compact=False):
+async def perform(q):
     from playwright.async_api import async_playwright
-    async with display_for(compact),async_playwright() as p:
-        browser=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=compact,chromium_sandbox=True,
+    async with display_for_browser(),async_playwright() as p:
+        browser=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,
             env=os.environ|{'DISPLAY':':99'},args=[*BROWSER_ARGS,'--disable-background-networking','--disable-extensions'])
-        context=await browser.new_context(accept_downloads=False,viewport={'width':1000 if compact else 1280,'height':750 if compact else 900})
+        context=await browser.new_context(accept_downloads=False,viewport={'width':1280,'height':900})
         try:
             values=normalize_cookies(q.cookies);await context.add_cookies(values)
             profile=cached_login_identity(values)
@@ -161,7 +158,7 @@ async def perform(q,compact=False):
 async def collect(request:Request):
     expected=os.getenv('JW_BROWSER_TOKEN','')
     if len(expected)<32 or not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+expected):raise HTTPException(401,'采集器鉴权失败')
-    from .resource_budget import browser_enabled,heavy_lane,ResourceBusy,snapshot
+    from .resource_budget import browser_enabled,heavy_lane,ResourceBusy
     if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
     raw=await request.body()
     if len(raw)>65536:raise HTTPException(413,'请求过大')
@@ -169,11 +166,9 @@ async def collect(request:Request):
     if lock.locked():raise HTTPException(429,'采集器忙，请稍后重试')
     async with lock:
         if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
-        budget=snapshot(reclaim_clean_cache=True)
-        compact=q.action=='search' and 0<budget.get('memory_limit_bytes',0)<=1024*1024**2
         try:
-            with heavy_lane(352 if compact else 416,reclaim_clean_cache=True):
-                return await asyncio.wait_for(perform(q,compact),75)
+            with heavy_lane(416,reclaim_clean_cache=True):
+                return await asyncio.wait_for(perform(q),75)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
         except (ValueError,asyncio.TimeoutError) as e:raise HTTPException(409,str(e)[:180] or '页面等待超时，请检查登录或验证') from None
         except Exception:raise HTTPException(409,'页面读取未完成，请检查登录、验证码或站点页面变化；未绕过验证') from None

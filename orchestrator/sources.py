@@ -87,9 +87,30 @@ def query(row,identity,title,policy,force=False):
     cfg=settings();rss=row['kind']=='rss'
     interval=int(policy.get('rss_interval_seconds',cfg['rss_seconds']) if rss else policy.get('api_interval_seconds',cfg['api_seconds']))
     interval=max(600 if rss else 3600,min(604800,interval))
-    if row['kind']=='dianying':interval=max(900,min(86400,int(row['config'].get('poll_seconds',1800))))
-    scope=(str(identity.get('media_type'))+':'+str(identity.get('media_id'))+':'+str(identity.get('season',0))) if row['kind']=='dianying' else title
-    key=digest('source-poll:'+str(row['id'])+':'+('rss' if rss else scope))
+    if row['kind']=='dianying':
+        interval=max(900,min(86400,int(row['config'].get('poll_seconds',1800))))
+        scope=':'.join(str(identity.get(k,'')) for k in ('source','media_type','media_id','season'))
+        credential=digest(row.get('secret') or '')
+        key=digest('dian-search:'+str(row['id'])+':'+credential+':'+scope)
+        owner=str(uuid.uuid4())
+        with db.tx() as c:
+            cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',(key,)).fetchone()
+            if cached and not force:return unseal(cached['value'])
+            won=c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,%s,now()+interval '3 minutes')
+                ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at
+                WHERE operation_leases.expires_at<now() RETURNING owner""",(key,owner)).fetchone()
+        if not won:
+            if cached:return unseal(cached['value'])
+            raise Deferred('同一剧季的癫影检索已在进行',retry_after=30)
+        try:
+            items=adapter(row).search(identity,title)
+            with db.tx() as c:
+                c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second')
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at""",(key,seal(items),interval))
+            return items
+        finally:
+            with db.tx() as c:c.execute('DELETE FROM operation_leases WHERE key=%s AND owner=%s',(key,owner))
+    key=digest('source-poll:'+str(row['id'])+':'+('rss' if rss else title))
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,52))',(key,))
         cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',(key,)).fetchone()
