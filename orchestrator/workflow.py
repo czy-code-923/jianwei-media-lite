@@ -346,6 +346,8 @@ def step(job):
                     ctx.pop('candidate',None)
                     if ctx.get('selected_candidate'):raise Deferred('手选来源暂不可下载，请更换候选或解除站点暂停',retry_after=600)
                     transition(job,'searching',5,ctx,1);return
+                from . import pt_accounting
+                pt_accounting.check_download(row,ctx['candidate'],rows)
                 try:torrent=adapter(row).torrent(ctx['candidate'])
                 except UpstreamError as e:
                     # Never switch sources after qBittorrent accepted a torrent;
@@ -366,7 +368,6 @@ def step(job):
                 if free-actual_size<float(job['policy']['min_free_gb'])*1024**3:
                     raise Deferred('实际种子容量触发磁盘低水位，未下单',retry_after=600)
                 directory=config.ROOT/'downloads'/str(job['id'])
-                from . import pt_accounting
                 ctx['accounting']=pt_accounting.admit(job,row,ctx['candidate'],actual_size)
                 directory.mkdir(parents=True,exist_ok=True)
                 qb.add(torrent,tag,str(directory),int(job['policy'].get('download_limit_kib',4096)))

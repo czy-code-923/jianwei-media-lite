@@ -35,6 +35,40 @@ def member_client(admin, name):
 def body(**kw):
     return {'title': '测试作品', 'media_type': 'movie', 'media_id': 123, 'idempotency_key': str(uuid.uuid4())} | kw
 
+def test_overview_counts_unique_verified_live_media_versions(household):
+    from test_automation import resource
+    pending=resource('/drive/pending.mkv')
+    first=resource('/drive/episode.mkv',mapped=True)
+    replica=resource('/drive/replica.mkv',mapped=True)
+    expired=resource('/drive/expired.mkv',mapped=True)
+    with db.tx() as c:
+        c.execute("UPDATE resources SET emby_item_id='expired',expires_at=now()-interval '1 second' WHERE id=%s",(expired,))
+    assert household.get('/api/overview').json()['resources']==1
+    listing=household.get('/api/resources?status=imported').json()
+    assert {r['id'] for r in listing['items']}=={str(first),str(replica)}
+    assert all(row['imported'] for row in listing['items']) and str(pending) not in {row['id'] for row in listing['items']}
+
+
+def test_job_pager_and_detail_include_safe_context_without_tokens(household):
+    from test_sources_and_retention import source
+    site=source('mteam')
+    ident={'source':'tmdb','media_type':'tv','media_id':1700,'season':1}
+    for episode in range(1,32):
+        job=workflow.create_job('分页样本',ident|{'episode':episode},
+            context={'candidate':{'title':'Episode '+str(episode),'source':str(site),'size':100,'url_secret':'unexposed'},
+              'files':[{'name':'Episode.mkv','size':100,'remote':'private'}],'emby_id':'102'})
+    first=household.get('/api/jobs?q=分页样本').json()
+    second=household.get('/api/jobs?page=2&q=分页样本').json()
+    assert first['total']==31 and len(first['items'])==30 and len(second['items'])==1
+    assert {x['id'] for x in first['items']}.isdisjoint({x['id'] for x in second['items']})
+    assert first['items'][0]['source_name'] and first['items'][0]['release_title']
+    db.audit('task','入库校验完成',job['id'])
+    result=household.get('/api/jobs/'+str(job['id']));assert result.status_code==200,result.text
+    data=result.json()
+    assert data['candidate']['title']=='Episode 31' and data['emby_id']=='102'
+    assert data['files']==[{'name':'Episode.mkv','size':100}] and data['history'][0]['message']=='入库校验完成'
+    assert 'unexposed' not in result.text and 'private' not in result.text
+
 def test_readd_request_while_cancellation_is_pending(household):
     db.save_setting('request_dispatch',{'mode':'auto'})
     ident={'media_type':'tv','season':1,'episode':3}

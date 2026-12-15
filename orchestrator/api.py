@@ -143,14 +143,15 @@ def cloud_account(body:CloudAccount):
 @app.get('/api/overview',dependencies=[Depends(admin)])
 def overview():
     with db.tx() as c:
-        states=c.execute('SELECT state,count(*) AS count FROM jobs GROUP BY state').fetchall()
+        states=c.execute('SELECT state,count(*) AS count FROM jobs WHERE archived_at IS NULL GROUP BY state').fetchall()
         counts={x['state']:x['count'] for x in states}
-        resources=c.execute('SELECT count(*) AS count FROM resources WHERE available').fetchone()['count']
+        resources=c.execute("""SELECT count(DISTINCT (r.emby_item_id,r.emby_source_id)) AS count
+          FROM resources r WHERE r.retired_at IS NULL AND """+IMPORTED_RESOURCE).fetchone()['count']
         outbox=c.execute('SELECT count(*) AS count FROM outbox WHERE sent_at IS NULL').fetchone()['count']
         errors=c.execute("SELECT count(*) AS count FROM audit WHERE created_at>now()-interval '24 hours' AND category LIKE '%%error%%'").fetchone()['count']
         audit=c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 12').fetchall()
         recent=c.execute("SELECT id,title,state,progress,identity,policy,last_error,updated_at,coalesce(context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM jobs WHERE archived_at IS NULL ORDER BY (state IN ('cancelled','failed')),updated_at DESC LIMIT 5").fetchall()
-        subscriptions=c.execute('SELECT id,title,identity,enabled,last_checked,last_count,next_run,last_error FROM subscriptions ORDER BY last_checked DESC NULLS LAST LIMIT 6').fetchall()
+        subscriptions=c.execute('SELECT id,title,identity,enabled,last_checked,last_count,next_run,last_error FROM subscriptions WHERE archived_at IS NULL ORDER BY last_checked DESC NULLS LAST LIMIT 6').fetchall()
         for sub in subscriptions:
             identity=sub['identity'];season=int(identity.get('season') or 0)
             latest=c.execute("SELECT identity->>'season' AS season,identity->>'episode' AS episode FROM resources WHERE available AND retired_at IS NULL AND emby_item_id<>'' AND identity @> %s AND identity->>'season' ~ '^[0-9]{1,6}$' AND identity->>'episode' ~ '^[0-9]{1,6}$' AND (%s=0 OR identity->>'season'=%s) ORDER BY (identity->>'season')::int DESC,(identity->>'episode')::int DESC LIMIT 1",(Jsonb({k:identity[k] for k in ('source','media_id','media_type') if k in identity}),season,str(season))).fetchone()
@@ -274,7 +275,12 @@ def test_connector(cid:uuid.UUID):
 def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
     page=max(1,min(page,100000));where="(%s='' OR state=%s) AND (archived_at IS NOT NULL)=%s AND (title ILIKE %s OR asset_key ILIKE %s)";args=(state,state,archived,'%'+q[:200]+'%','%'+q[:200]+'%')
     with db.tx() as c:
-        rows=c.execute("SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,coalesce(context->>'dispatch_hold','false')='true' AS awaiting_dispatch,coalesce(context->>'_waiting_sources','false')='true' AS waiting_sources,next_run,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs WHERE "+where+' ORDER BY created_at DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
+        rows=c.execute("""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
+            context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,next_run,
+            context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
+            source.name AS source_name,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs
+            LEFT JOIN LATERAL (SELECT name FROM connectors WHERE id::text=coalesce(jobs.context->'candidate'->>'source',jobs.context->'selected_candidate'->>'source') LIMIT 1) source ON true
+            WHERE """+where+' ORDER BY created_at DESC,id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM jobs WHERE '+where,args).fetchone()['n']
     return {'items':rows,'total':total,'page':page,'page_size':30}
 
@@ -303,6 +309,7 @@ def retry(jid:uuid.UUID):
         linked=c.execute('SELECT 1 FROM requests WHERE job_id=%s',(jid,)).fetchone()
         if not job or job['state'] not in ('blocked','failed') or (job['state']=='failed' and linked):
             raise HTTPException(409,'待配置与独立失败任务可恢复；已失败求片请在Lite审核重试')
+        if job['archived_at']:raise HTTPException(409,'请先恢复归档记录，再重试任务')
         if job['context'].get('dispatch_hold'):raise HTTPException(409,'此求片正在等待分派，请选择匹配已有网盘或执行检索与下载')
         state=job['context'].get('_resume_state','searching')
         c.execute("UPDATE jobs SET state=%s,cancel_requested=false,attempt=0,last_error='',next_run=now(),context=context||'{\"manual_run\":true}'::jsonb WHERE id=%s",(state,jid))
@@ -336,12 +343,15 @@ def restore_request_record(key:str):
         db.audit('request_restore','已恢复求片同步记录，不重新下单',key,conn=c)
     return {'ok':True}
 
+IMPORTED_RESOURCE="r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND (r.expires_at IS NULL OR r.expires_at>now())"
+
 @app.get('/api/resources',dependencies=[Depends(admin)])
 def resources(page:int=1,status:str='all',category:str='',q:str=''):
+    page=max(1,min(page,10000))
     with db.tx() as c:
-        where="r.retired_at IS NULL AND (%s='all' OR (%s='pending' AND r.emby_item_id='') OR (%s='unmatched' AND NOT (r.identity ? 'media_id')) OR (%s='imported' AND r.emby_item_id<>'')) AND (%s='' OR coalesce(r.identity->>'category',r.labels->>'category')=%s) AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
+        where=f"r.retired_at IS NULL AND (%s='all' OR (%s='pending' AND r.emby_item_id='') OR (%s='unmatched' AND NOT (r.identity ? 'media_id')) OR (%s='imported' AND {IMPORTED_RESOURCE})) AND (%s='' OR coalesce(r.identity->>'category',r.labels->>'category')=%s) AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
         args=(status,status,status,status,category,category,*(['%'+q[:200]+'%']*3))
-        rows=c.execute('SELECT r.*,c.name AS account FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id WHERE '+where+' ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s',args+((max(1,min(page,10000))-1)*30,)).fetchall()
+        rows=c.execute('SELECT r.*,c.name AS account,('+IMPORTED_RESOURCE+') AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id WHERE '+where+' ORDER BY r.updated_at DESC,r.id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM resources r WHERE '+where,args).fetchone()['n']
     for row in rows:
         folder=row['labels'].get('metadata_path')
@@ -435,7 +445,7 @@ subscription_dispatch.install(app,admin)
 def subscriptions(page:int=1,q:str='',state:str='',archived:bool=False):
     page=max(1,min(page,100000));where="(archived_at IS NOT NULL)=%s AND (title ILIKE %s OR identity::text ILIKE %s) AND (%s='' OR enabled=%s)";args=(archived,'%'+q[:200]+'%','%'+q[:200]+'%',state,state=='enabled')
     with db.tx() as c:
-        rows=c.execute('SELECT * FROM subscriptions WHERE '+where+' ORDER BY created_at DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
+        rows=c.execute('SELECT * FROM subscriptions WHERE '+where+' ORDER BY created_at DESC,id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM subscriptions WHERE '+where,args).fetchone()['n']
     return {'items':rows,'total':total,'page':page,'page_size':30}
 
@@ -496,9 +506,13 @@ def subscription_action(sid:uuid.UUID,operation:str):
 
 
 @app.get('/api/audit',dependencies=[Depends(admin)])
-def audit(page:int=1):
+def audit(page:int=1,q:str=''):
+    page=max(1,min(page,10000));pattern='%'+q[:200]+'%'
     with db.tx() as c:
-        return {'items':c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 50 OFFSET %s',((max(1,min(page,10000))-1)*50,)).fetchall()}
+        where=' WHERE (category ILIKE %s OR message ILIKE %s)'
+        rows=c.execute('SELECT * FROM audit'+where+' ORDER BY id DESC LIMIT 50 OFFSET %s',(pattern,pattern,(page-1)*50)).fetchall()
+        total=c.execute('SELECT count(*) AS n FROM audit'+where,(pattern,pattern)).fetchone()['n']
+    return {'items':rows,'total':total,'page':page,'page_size':50}
 
 @app.get('/api/settings',dependencies=[Depends(admin)])
 def settings():

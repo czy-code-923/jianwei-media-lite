@@ -99,6 +99,27 @@ body:has(.modern-ui) { background: var(--page); }
 .modern-ui .row-more-actions button { min-height: 34px; margin: 0; text-align: left; }
 .modern-ui .search-actions { margin-top: 14px; }
 .modern-ui .search-actions button:first-child { background: var(--primary); border-color: var(--primary); color: white; }
+.selection-bar, .record-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.selection-bar { margin-bottom: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
+.selection-bar .actions { margin-inline-start: auto; }
+.selection-bar [data-selected-count], .record-pager span { color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; }
+.select-page { display: inline-flex; align-items: center; gap: 7px; color: var(--ink); white-space: nowrap; }
+.modern-ui .select-page input, .modern-ui [data-row-select] { margin: 0; accent-color: var(--primary); }
+.record-pager { justify-content: flex-end; margin-top: 12px; }
+.record-pager button { min-height: 34px; }
+.record-content, .record-status { display: grid; gap: 3px; min-width: 0; }
+.record-content strong, .record-title { font-weight: 650; overflow-wrap: anywhere; }
+.record-content small, .job-history time { color: var(--muted); }
+.release-name, .job-error-inline { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.job-error-inline { color: var(--danger); }
+.job-progress { display: flex; align-items: center; gap: 8px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.job-progress progress { flex: 1 1 5rem; min-width: 50px; max-width: 210px; margin: 0; }
+.record-title { margin-bottom: 8px; }
+.job-error { margin-top: 8px; overflow-wrap: anywhere; }
+.job-history { display: grid; gap: 8px; padding: 0; list-style: none; }
+.job-history li { display: grid; gap: 2px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.job-history li:last-child { border-bottom: 0; }
+.job-history time { font-size: .8rem; font-variant-numeric: tabular-nums; }
 .scan-next { display: grid; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .scan-next small { color: var(--muted); }
 .scan-zone { margin-bottom: 12px; font-size: .84rem; }
@@ -195,6 +216,9 @@ body:has(.modern-ui) { background: var(--page); }
   .modern-ui .card-header > .actions { width: 100%; justify-content: flex-start; }
   .modern-ui #content .actions > button, .modern-ui #content .row-actions > button,
   .modern-ui .row-more summary, .modern-ui .row-more-actions button { min-height: 42px; }
+  .selection-bar .actions { margin-inline-start: 0; }
+  .select-page, .record-pager button { min-height: 42px; }
+  .record-pager { justify-content: space-between; }
   .domain-alias { grid-template-columns: minmax(0,1fr) auto; }
   .domain-alias > label:first-child { grid-column: 1 / -1; }
   .modern-ui td button { min-height: 36px; }
@@ -210,4 +234,5 @@ body:has(.modern-ui) { background: var(--page); }
   .modern-ui .table-wrap .action-cell { grid-template-columns: minmax(0,1fr); border-top: 1px solid var(--line); margin-top: 5px; padding-top: 8px; text-align: left; white-space: normal; }
   .modern-ui .action-cell .cell-label { display: none; }
   .modern-ui .row-actions { display: flex; justify-content: flex-start; flex-wrap: wrap; }
+  .modern-ui .row-actions > button { max-width: 100%; white-space: normal; }
 }

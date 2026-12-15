@@ -220,10 +220,13 @@ def install(app, admin):
     def requests(request: Request, page: int = 1, q: str = '', status: str = ''):
         info = me(request)
         if status not in ('','accepted','downloading','completed','failed','cancelled'):raise HTTPException(400,'未知求片状态')
+        page=max(1,min(10000,page))
+        where=" WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s)"
+        args=(info['role']=='admin',info.get('owner_key',info['username']),'%'+q[:100]+'%',status,status)
         with db.tx() as c:
-            items = c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s) ORDER BY r.updated_at DESC LIMIT 30 OFFSET %s",
-                (info['role'] == 'admin', info.get('owner_key',info['username']), '%' + q[:100] + '%', status,status,(max(1, min(10000, page)) - 1) * 30)).fetchall()
-        return {'items': items}
+            items=c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester"+where+" ORDER BY r.updated_at DESC,r.require_key LIMIT 30 OFFSET %s",args+((page-1)*30,)).fetchall()
+            total=c.execute('SELECT count(*) AS n FROM requests r'+where,args).fetchone()['n']
+        return {'items':items,'total':total,'page':page,'page_size':30}
 
     @app.get('/api/lite/metadata-search')
     def metadata_search(request:Request,q:str='',kind:str='movie',source:str='auto'):

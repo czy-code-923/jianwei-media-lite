@@ -49,6 +49,35 @@ def test_point_budget_is_distinct_and_already_unlocked_does_not_spend(monkeypatc
     assert p.acquire({'id':'new'},{'source':'tmdb','media_id':1,'media_type':'tv'}).startswith('https://115cdn.com/')
     assert dianying.budget(p.row)['points']==48
 
+@pytest.mark.parametrize('used,cost,block',[
+    ([1]*20,1,'份数预算已满'),([10,10,10,10,9],2,'积分预算不足'),
+    ([],11,'单次积分预算'),([10,10,10,10],10,None)])
+def test_rn_configured_budget_simulation(used,cost,block,monkeypatch):
+    from psycopg.types.json import Jsonb
+    from orchestrator.adapters import UpstreamError
+    provider_fixture=provider();cid=provider_fixture.row['id']
+    now=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    settings={'allow_unlock':True,'daily_unlocks':20,'daily_points':50,'max_unlock_points':10}
+    with db.tx() as c:
+        c.execute('UPDATE connectors SET config=config||%s WHERE id=%s',(Jsonb(settings),cid))
+        for n,points in enumerate(used):
+            c.execute("INSERT INTO dian_unlocks VALUES(%s,%s,%s,%s,'complete','')",(cid,f'old-{n}',now,points))
+    actions=[]
+    def browser(action,*args,**kwargs):
+        if action=='probe':return {'unlocked':False,'cost':cost}
+        actions.append(kwargs)
+        return {'url':'https://115cdn.com/s/fixture123?password=abcd'}
+    monkeypatch.setattr(provider_fixture,'browser',browser)
+    candidate={'id':'new'}
+    ident={'source':'tmdb','media_id':1,'media_type':'tv'}
+    if block:
+        with pytest.raises(UpstreamError,match=block):provider_fixture.acquire(candidate,ident)
+        assert not actions
+    else:
+        provider_fixture.acquire(candidate,ident)
+        assert len(actions)==1 and actions[0]['allow_unlock'] and actions[0]['max_points']==10
+    assert dianying.budget(provider_fixture.row)['points']==sum(used)+(0 if block else cost)
+
 def test_empty_directory_counter_reports_only_valid_usable_pool():
     a=account('A');a['config']['mirror_empty_directories']=3
     with db.tx() as c:

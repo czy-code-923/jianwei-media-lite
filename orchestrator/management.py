@@ -91,27 +91,31 @@ def content_search(body):
     meta=media.metadata(body.identity,body.title)
     titles=[body.title,meta.get('_title',''),meta.get('original_name',''),meta.get('original_title',''),*meta.get('_aliases',[])]
     results=[]
-    from . import sources
+    from . import sources,pt_accounting
     policy=sources.normalize(body.policy|{'quality':body.quality})
-    candidates=sources.collect(body.identity,body.title,titles,policy|{'_include_metered':True},force_api=True)
+    candidates=sources.collect(body.identity,body.title,titles,policy,force_api=True,browse_only=True)
     catalog=sources.catalog()
-    for source in catalog.values():
-        for candidate in [x for x in candidates if x['source']==str(source['id'])][:100]:
-            scope=media.candidate_scope(candidate)
-            if body.scope=='collection' and not scope.get('pack') or body.scope=='episode' and scope.get('pack'):continue
-            matched=media.matches(candidate,body.identity,titles)
-            if not matched:continue
-            quality=media.quality(candidate['title'])
-            from . import pt_accounting
-            billed=pt_accounting.billing_source(source,catalog)
-            accounting=pt_accounting.estimate(billed,candidate)
-            rid=uuid.uuid4()
-            payload={'candidate':candidate,'identity':body.identity,'title':body.title,'quality':body.quality,'source_policy':policy}
-            with db.tx() as c:
-                c.execute("INSERT INTO search_results(id,secret,expires_at) VALUES(%s,%s,now()+interval '30 minutes')",(rid,seal(payload)))
-            results.append({'id':str(rid),'title':candidate['title'],'size':candidate['size'],'seeders':candidate['seeders'],'quality':quality,'site':source['name'],'accounting':accounting,'download_blocked':pt_accounting.blocked_reason(billed,candidate),'collection':scope if scope.get('pack') else None,'_rank':next(i for i,x in enumerate(candidates) if x==candidate)})
-    results.sort(key=lambda r:r.pop('_rank'))
-    return {'items':results[:100],'inventory':inventory}
+    receipts=[]
+    for candidate in candidates:
+        source=catalog.get(str(candidate['source']))
+        if not source:continue
+        scope=media.candidate_scope(candidate)
+        if body.scope=='collection' and not scope.get('pack') or body.scope=='episode' and scope.get('pack'):continue
+        if not media.matches(candidate,body.identity,titles):continue
+        billed=pt_accounting.billing_source(source,catalog)
+        rid=uuid.uuid4()
+        payload={'candidate':candidate,'identity':body.identity,'title':body.title,'quality':body.quality,'source_policy':policy}
+        blocked=pt_accounting.blocked_reason(billed,candidate) or sources.reason(source) or sources.reason(billed)
+        if not blocked and source['config'].get('download_site_id') and billed is source:blocked='RSS 关联的下载来源不可用'
+        results.append({'id':str(rid),'title':candidate['title'],'size':candidate['size'],'seeders':candidate['seeders'],
+                        'quality':media.quality(candidate['title']),'site':source['name'],'accounting':pt_accounting.estimate(billed,candidate),
+                        'download_blocked':blocked,'collection':scope if scope.get('pack') else None})
+        receipts.append((rid,seal(payload)))
+        if len(receipts)>=100:break
+    if receipts:
+        with db.tx() as c,c.cursor() as cursor:
+            cursor.executemany("INSERT INTO search_results(id,secret,expires_at) VALUES(%s,%s,now()+interval '30 minutes')",receipts)
+    return {'items':results,'inventory':inventory}
 
 def attach(jid,body):
     row=next((x for x in db.connectors('openlist') if x['id']==body.connector_id),None)
@@ -171,8 +175,28 @@ def install(app,admin):
 
     @app.get('/api/jobs/{jid}',dependencies=[Depends(admin)])
     def job_detail(jid:uuid.UUID):
-        with db.tx() as c:row=c.execute('SELECT id,title,identity,policy,state,progress,last_error FROM jobs WHERE id=%s',(jid,)).fetchone()
-        if not row:raise HTTPException(404,'任务不存在')
+        with db.tx() as c:
+            row=c.execute("""SELECT id,title,identity,policy,state,progress,last_error,attempt,generation,created_at,updated_at,
+              next_run,archived_at,cancel_requested,context FROM jobs WHERE id=%s""",(jid,)).fetchone()
+            if not row:raise HTTPException(404,'任务不存在')
+            context=row.pop('context')
+            candidate=context.get('candidate') or context.get('selected_candidate') or {}
+            policy=row['policy']
+            connector_ids={str(cid) for cid in [candidate.get('source'),policy.get('primary_account'),
+                           *(policy.get('account_ids') or []),*(policy.get('site_ids') or [])] if cid}
+            names={x['id']:x['name'] for x in c.execute(
+                'SELECT id::text AS id,name FROM connectors WHERE id::text=ANY(%s::text[])',(list(connector_ids),)).fetchall()}
+            history=c.execute('SELECT category,message,created_at FROM audit WHERE entity=%s AND created_at>=%s ORDER BY id DESC LIMIT 12',
+                              (str(jid),row['created_at'])).fetchall()
+        files=context.get('files') or []
+        row.update(awaiting_dispatch=bool(context.get('dispatch_hold')),waiting_sources=bool(context.get('_waiting_sources')),
+                   emby_id=context.get('emby_id'),download_added=bool(context.get('downloader_seen')),
+                   expected_count=len(context.get('expected') or []),file_count=len(files),history=history,
+                   target_account=names.get(str(policy.get('primary_account') or next(iter(policy.get('account_ids') or []),''))),
+                   preferred_sources=[names.get(str(cid),'已移除来源') for cid in policy.get('site_ids') or []],
+                   candidate={'title':candidate.get('title'),'site':names.get(str(candidate.get('source'))) or candidate.get('site'),
+                              'size':candidate.get('size'),'seeders':candidate.get('seeders')} if candidate else None,
+                   files=[{'name':str(x.get('name') or '')[:250],'size':x.get('size')} for x in files[:20] if isinstance(x,dict)])
         return row
 
     @app.get('/api/search/poster/{filename}',dependencies=[Depends(admin)])

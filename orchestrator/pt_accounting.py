@@ -35,25 +35,42 @@ def blocked_reason(row,candidate):
 def refresh(row):
     if row['kind']!='mteam':return {}
     key='pt_accounting:'+str(row['id']);cached=db.setting(key,{})
-    if cached.get('checked_at',0)>time.time()-900:return cached
+    if cached.get('verified_counts') and cached.get('checked_at',0)>time.time()-900:return cached
     from .adapters import adapter
     result=adapter(row).call('/api/member/profile') or {};count=result.get('memberCount') or {}
-    uploaded=int(count.get('uploaded',0));downloaded=int(count.get('downloaded',0))
-    data={'uploaded':uploaded,'downloaded':downloaded,'ratio':round(uploaded/downloaded,4) if downloaded else None,'checked_at':int(time.time()),'allow_download':result.get('allowDownload') is not False,'seedbox_promotion_excluded':bool((result.get('config') or {}).get('trackerDisableSeedbox'))}
+    if not isinstance(count,dict) or not all(str(count.get(key,'')).isascii() and str(count.get(key,'')).isdigit() for key in ('uploaded','downloaded')):
+        raise Deferred('站点未返回可核实的上传和下载量，暂缓下单',retry_after=900)
+    uploaded=int(count['uploaded']);downloaded=int(count['downloaded'])
+    data={'uploaded':uploaded,'downloaded':downloaded,'ratio':uploaded/downloaded if downloaded else None,'verified_counts':True,'checked_at':int(time.time()),'allow_download':result.get('allowDownload') is not False,'seedbox_promotion_excluded':bool((result.get('config') or {}).get('trackerDisableSeedbox'))}
     db.save_setting(key,data)
     if data['ratio'] is not None:
         with db.tx() as c:c.execute('UPDATE connectors SET config=config||%s WHERE id=%s',(Jsonb({'ratio_current':data['ratio'],'ratio_checked_at':data['checked_at']}),row['id']))
     return data
 
-def admit(job,row,candidate,size):
+def check_download(row,candidate,rows=None):
+    """Check tracker policy before requesting a torrent or dispatching it."""
     from . import sources
-    billed=billing_source(row,sources.catalog());cfg=billed['config']
-    if cfg.get('ratio_auto'):
+    rows=sources.catalog() if rows is None else rows
+    parent=row['config'].get('download_site_id')
+    if parent and parent not in rows:raise Deferred('RSS 关联的下载来源不可用，暂缓下单',retry_after=3600)
+    billed=billing_source(row,rows);cfg=billed['config']
+    # The source row and its billing account can impose independent manual limits.
+    for source in (row,billed) if billed is not row else (row,):
+        if source.get('enabled') is False:raise Deferred('下载来源已停用，暂缓下单',retry_after=3600)
+        reason=sources.reason({'enabled':True,**source}) or blocked_reason(source,candidate)
+        if reason:raise Deferred(reason,retry_after=3600)
+    if billed['kind']=='mteam' and cfg.get('ratio_auto'):
         stats=refresh(billed)
         if stats.get('allow_download') is False:raise Deferred('站点已限制账号下载，请先处理站内提示',retry_after=3600)
-        if stats.get('ratio') is not None and stats['ratio']<float(cfg.get('ratio_floor',0)):raise Deferred('站点实际分享率低于下载下限，未下单',retry_after=3600)
-    info=estimate(billed,candidate|{'size':size});reason=blocked_reason(billed,candidate|{'size':size})
-    if reason:raise Deferred(reason,retry_after=3600)
+        floor=float(cfg.get('ratio_floor',0))
+        if floor and stats.get('ratio') is None and not (stats.get('verified_counts') and stats.get('downloaded')==0):
+            raise Deferred('站点分享率尚未核实，暂缓下单',retry_after=900)
+        if stats.get('ratio') is not None and stats['ratio']<floor:raise Deferred('站点实际分享率低于下载下限，未下单',retry_after=3600)
+    return billed
+
+def admit(job,row,candidate,size):
+    billed=check_download(row,candidate|{'size':size});cfg=billed['config']
+    info=estimate(billed,candidate|{'size':size})
     if info['mode']!='budget':return info
     today=datetime.now(ZoneInfo('Asia/Shanghai')).date()
     key=f"{job['id']}:{billed['id']}:{today}"

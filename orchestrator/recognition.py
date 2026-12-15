@@ -204,7 +204,11 @@ def submit(body,automatic=False):
         if any(k not in ('source','media_id','media_type','season','category','metadata_links') for k in body.identity):raise HTTPException(400,'批量仅绑定作品与季数；每个文件的集数独立识别')
     options={'source':body.source,'identity':body.identity,'automatic':automatic}
     with db.tx() as c:
-        rows=c.execute("SELECT id FROM resources WHERE retired_at IS NULL AND available AND emby_item_id='' AND (%s OR id=ANY(%s)) AND (%s='' OR coalesce(identity->>'category',labels->>'category')=%s) AND path ILIKE %s ORDER BY updated_at LIMIT 1000",(body.all_pending,body.ids,body.category,body.category,'%'+body.q+'%')).fetchall()
+        needle='%'+body.q+'%'
+        rows=c.execute("""SELECT id FROM resources WHERE retired_at IS NULL AND available AND emby_item_id='' AND (%s OR id=ANY(%s))
+          AND (%s='' OR coalesce(identity->>'category',labels->>'category')=%s)
+          AND (NOT %s OR path ILIKE %s OR identity::text ILIKE %s OR labels->>'title' ILIKE %s)
+          ORDER BY updated_at,id LIMIT 1000""",(body.all_pending,body.ids,body.category,body.category,body.all_pending,needle,needle,needle)).fetchall()
         ids=[str(x['id']) for x in rows]
         if not ids:return {'ok':True,'skipped':True,'message':'没有待识别或待入库资源'}
         key=digest(json.dumps([sorted(ids),body.organize,options],sort_keys=True))

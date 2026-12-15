@@ -31,12 +31,18 @@ def reason(row):
 def catalog():
     return {str(x['id']):x for x in db.connectors(enabled=False) if x['kind'] in KINDS}
 
+def searchable(row,policy):
+    if not row or not row['enabled'] or row['config'].get('deleted') or row['config'].get('deleting'):return False
+    if row.get('circuit_until') and row['circuit_until'].timestamp()>time.time():return False
+    allowed=policy.get('site_ids',[])
+    parent=row['config'].get('download_site_id')
+    return policy.get('source_mode','only' if allowed else 'auto')!='only' or str(row['id']) in allowed or parent in allowed
+
 def eligible(row,policy,rows):
-    if not row or reason(row):return False
+    if not searchable(row,policy) or reason(row):return False
     parent=row['config'].get('download_site_id')
     if parent and (parent not in rows or reason(rows[parent])):return False
-    allowed=policy.get('site_ids',[])
-    return policy.get('source_mode','only' if allowed else 'auto')!='only' or str(row['id']) in allowed or parent in allowed
+    return True
 
 def fingerprint(candidate):return digest(str(candidate['source'])+'\0'+str(candidate['id']))
 
@@ -53,14 +59,14 @@ def acquired_collections(identity):
           ORDER BY j.updated_at DESC LIMIT 100""",(identity.get('source'),str(identity.get('media_id')),identity.get('media_type'),str(identity.get('season',0)))).fetchall()
     return [r['candidate']|{'dian_unlocked':True} for r in rows if media.candidate_scope(r['candidate']).get('pack')]
 
-def rank(candidates,policy,rows,rejected=()):
+def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
     selected=[];seen=set();preferred=policy.get('site_ids',[]);desired=policy.get('quality','2160p')
     for x in candidates:
         row=rows.get(str(x.get('source')));key=fingerprint(x)
-        if key in seen or key in rejected or not eligible(row,policy,rows):continue
+        if key in seen or key in rejected or not (searchable(row,policy) if browse_only else eligible(row,policy,rows)):continue
         from . import pt_accounting
         billing=pt_accounting.billing_source(row,rows)
-        if not policy.get('_include_metered') and pt_accounting.blocked_reason(billing,x):continue
+        if not browse_only and pt_accounting.blocked_reason(billing,x):continue
         size=int(x.get('size',0));seeders=int(x.get('seeders',0))
         cloud_slice=bool(policy.get('_cloud_episode') and x.get('kind')=='cloud_share' and media.candidate_scope(x).get('pack'))
         if size<0 or not size and not x.get('rss') or (size>float(policy.get('max_size_gb',1000))*1024**3 and not cloud_slice) or seeders<=0:continue
@@ -92,7 +98,7 @@ def query(row,identity,title,policy,force=False):
         c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(items),interval))
         return items
 
-def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=False):
+def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=False, *, browse_only=False):
     from . import rss_rules
     # A cloud collection's advertised total is not the size of the one episode
     # we transfer. The per-file limit is still enforced by the share worker.
@@ -104,7 +110,7 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         return rank([selected] if media.matches(selected,identity,titles) else [],scoped,rows,rejected)
     cached=[x for x in [*acquired_collections(identity),*rss_rules.candidates(identity)] if media.matches(x,identity,titles)]
     single_auto=bool(identity.get('episode') and not force_api)
-    candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected)
+    candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
     # A suitable already-fetched release avoids extra PT search requests. If it
     # fails or misses requested quality, search all allowed APIs with rate limits.
     if not force_api and candidates and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p'):
@@ -112,8 +118,8 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         winner=rows[candidates[0]['source']]
         if policy.get('source_mode')!='prefer' or candidates[0]['source'] in preferred or winner['config'].get('download_site_id') in preferred:return candidates
     for row in rows.values():
-        if not eligible(row,policy,rows) or row['config'].get('subscription_only'):continue
+        if not (searchable(row,policy) if browse_only else eligible(row,policy,rows)) or row['config'].get('subscription_only'):continue
         try:candidates.extend(x for x in query(row,identity,title,policy,force_api) if media.matches(x,identity,titles))
         except Deferred:continue
         except UpstreamError as e:db.audit('source_error',redacted_error(e),row['id'])
-    return rank([x for x in candidates if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected)
+    return rank([x for x in candidates if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)

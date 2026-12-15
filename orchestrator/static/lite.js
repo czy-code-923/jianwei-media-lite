@@ -128,12 +128,33 @@ function browserCard(browser) {
 }
 let connectorDraft=null, lookupTarget='request';
 let me, page='overview', pageNo=1, windowItems=[], callback, loading=0, windowConnectors=[], searchItems=[], metadataItems=[], driveSchemas={}, authSchema=null,gatewayRows=[],statePage='';
+const pagedViews=new Set(['jobs','requests','resources','audit','subscriptions']);
+const selectedRows=new Map();
+const selectionLimit=100;
+let pageCount=1, archivedList=false;
 let torrentRows=[], lookupQuery='', searchOptions={};
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
+function compactActions(root){
+  for(const group of root.querySelectorAll('.row-actions')){
+    const extra=group.querySelector(':scope > .row-more');
+    const buttons=[...group.querySelectorAll(':scope > button, :scope > .row-more > .row-more-actions > button')];
+    if(!buttons.length||[...group.children].some(node=>!node.matches('button,.row-more')))continue;
+    if(buttons.length<=3){
+      if(extra){group.append(...buttons);extra.remove();}
+      continue;
+    }
+    if(!extra)group.insertAdjacentHTML('beforeend',more('<span></span>'));
+    const menu=group.querySelector(':scope > .row-more');
+    const tray=menu.querySelector('.row-more-actions');
+    for(const button of buttons.slice(0,2))group.insertBefore(button,menu);
+    tray.replaceChildren(...buttons.slice(2));
+    menu.querySelector('summary').setAttribute('aria-label','更多操作');
+  }
+}
 const connectionFields=(kind,config)=>kind==='dianying'
   ?Object.fromEntries(Object.entries(config).filter(([key])=>!['allow_unlock','daily_unlocks','daily_points','max_unlock_points'].includes(key)))
   :config;
@@ -147,6 +168,39 @@ const field=(name,label,value='',type='text',help='')=>{
 const select=(name,label,options,value)=>`<label>${esc(label)}<select name="${esc(name)}">${options.map(([v,t])=>`<option value="${esc(v)}" ${String(v)===String(value)?'selected':''}>${esc(t)}</option>`).join('')}</select></label>`;
 const table=(headers,rows)=>rows.length?`<div class="table-wrap"><table role="table"><thead role="rowgroup"><tr role="row">${headers.map(x=>`<th scope="col" role="columnheader"${x==='操作'?' class="action-column"':''}>${esc(x)}</th>`).join('')}</tr></thead><tbody role="rowgroup">${rows.map(r=>`<tr role="row">${r.map((x,i)=>`<td role="cell"${headers[i]==='操作'?' class="action-cell"':''}><span class="cell-label" aria-hidden="true">${esc(headers[i])}</span><div class="cell-value${headers[i]==='操作'?' row-actions':''}">${x??''}</div></td>`).join('')}</tr>`).join('')}</tbody></table></div>`:'<div class="empty">这里还没有记录。</div>';
 const card=(title,content,actions='')=>`<section class="card"><div class="card-header"><h2>${esc(title)}</h2><div class="actions">${actions}</div></div>${content}</section>`;
+const rowChoice=(id,label)=>`<input type="checkbox" data-row-select value="${esc(id)}" aria-label="选择 ${esc(label)}">`;
+function selectionBar(action,label){
+  return `<div class="selection-bar"><label class="select-page"><input type="checkbox" data-select-page> 本页全选</label><span data-selected-count aria-live="polite"></span><div class="actions">${btn('清空选择','clear-selection')}${btn(label,action)}</div></div>`;
+}
+function syncSelection(){
+  const bar=$('#content .selection-bar');
+  if(!bar)return;
+  const rows=[...$('#content').querySelectorAll('[data-row-select]')];
+  for(const input of rows)input.checked=selectedRows.has(input.value);
+  const master=bar.querySelector('[data-select-page]');
+  const checked=rows.filter(input=>input.checked).length;
+  master.checked=!!rows.length&&checked===rows.length;
+  master.indeterminate=checked>0&&checked<rows.length;
+  master.disabled=!rows.length;
+  bar.querySelector('[data-selected-count]').textContent='已选 '+selectedRows.size+' 项';
+  for(const button of bar.querySelectorAll('button'))button.disabled=!selectedRows.size&&button.dataset.action!=='resource-batch';
+}
+function selectRows(inputs,checked){
+  for(const input of inputs){
+    if(!checked){selectedRows.delete(input.value);continue;}
+    if(selectedRows.size>=selectionLimit&&!selectedRows.has(input.value)){toast('每批最多可选 '+selectionLimit+' 项');break;}
+    const label=input.getAttribute('aria-label').replace(/^选择 /,'');
+    selectedRows.set(input.value,label);
+  }
+  syncSelection();
+}
+function paging(data){
+  const size=Number(data.page_size)||30;
+  const total=Number.isFinite(data.total)?data.total:(pageNo-1)*size+data.items.length;
+  const max=Math.max(1,Math.ceil(total/size));
+  const label=`第 ${Math.min(pageNo,max)} / ${max} 页 · 共 ${total} 项`;
+  return {max,label,html:total>size?`<nav class="record-pager" aria-label="列表分页"><button type="button" data-action="previous-page" ${pageNo<=1?'disabled':''}>上一页</button><span>${label}</span><button type="button" data-action="next-page" ${pageNo>=max?'disabled':''}>下一页</button></nav>`:''};
+}
 const detail=x=>`<pre>${esc(JSON.stringify(x,null,2))}</pre>`;
 const timeDisplay=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
 const date=x=>{const value=x?new Date(x):null;return value&&Number.isFinite(+value)?timeDisplay.format(value):'—'};
@@ -183,9 +237,53 @@ const processStates={queued:'待处理',running:'处理中',pending:'待处理',
 Object.assign(processStates,{matched:'身份已确认',manual:'需要人工确认',waiting:'延后重试',merged:'已与现有媒体合并',cancelled:'已取消'});
 const libraryTypes={movies:'电影',tvshows:'剧集',music:'音乐','':'混合媒体',mixed:'混合媒体'};
 const progress=value=>`<progress max="100" value="${Math.min(100,Math.max(0,Number(value)||0))}"></progress> ${Number(value)||0}%`;
+const terminalJob=new Set(['completed','failed','cancelled']);
+function mediaScope(identity={}){
+  const season=identity.season?'第 '+identity.season+' 季':'全部季';
+  if(!['tv','series'].includes(identity.media_type))return identity.media_type==='music'?'音乐':'电影';
+  if(identity.episode)return season+' · 第 '+identity.episode+' 集';
+  if(identity.episode_start)return season+' · 第 '+identity.episode_start+(identity.episode_end&&identity.episode_end!==identity.episode_start?'–'+identity.episode_end:'')+' 集';
+  return season;
+}
+function jobStatus(job){
+  if(job.archived_at)return '已归档';
+  if(job.cancel_requested&&!terminalJob.has(job.state))return '正在取消';
+  if(job.awaiting_dispatch)return '等待选择来源并执行';
+  if(job.waiting_sources&&job.state==='searching')return '等待可用来源';
+  return stateNames[job.state]||'等待处理';
+}
+function jobActions(job){
+  const view=btn('详情','job-detail',job.id);
+  if(job.archived_at)return view+btn('恢复','restore-job',job.id);
+  if(terminalJob.has(job.state))return view+(job.state==='failed'&&!job.request_linked?btn('重试','retry-job',job.id):'')+btn('归档','archive-job',job.id);
+  if(job.cancel_requested)return view;
+  return view+(job.state==='blocked'&&!job.awaiting_dispatch?btn('重试','retry-job',job.id):'')+btn('取消任务','cancel-job',job.id);
+}
+const jobOrigin=(p={})=>p._request_origin?'求片':p._subscription_id?'追新':p.collection_only?'合集':null;
+function jobDetails(job){
+  const i=job.identity||{},p=job.policy||{},source=job.candidate;
+  const info=[['任务状态',jobStatus(job)],['媒体范围',mediaScope(i)],['创建于',date(job.created_at)],['最后更新',date(job.updated_at)]];
+  if(!job.archived_at&&!terminalJob.has(job.state)&&!job.awaiting_dispatch)info.push(['下次尝试',date(job.next_run)]);
+  if(i.media_id)info.push(['资料编号',[i.source?.toUpperCase(),i.media_id].filter(Boolean).join(' ')]);
+  if(job.emby_id)info.push(['Emby 媒体编号',job.emby_id]);
+  if(job.generation>1)info.push(['执行轮次','第 '+job.generation+' 次']);
+  if(job.attempt)info.push(['当前重试次数',job.attempt]);
+  const plan=[['任务来源',jobOrigin(p)||(source?'资源获取':'媒体处理')],['存储方式',storageModes[p.mode]],['下载来源策略',showSource[p.source_mode]||'自动选择']];
+  if(p.quality&&p.quality!=='any')plan.push(['目标画质',p.quality]);
+  if(job.target_account)plan.push(['目标网盘',job.target_account]);
+  if(job.preferred_sources?.length)plan.push(['指定来源',job.preferred_sources.join('、')]);
+  const release=source?list([['资源名称',source.title],['资源站点',source.site],['大小',source.size?bytes(source.size):'—'],['当前做种',source.seeders??'—']]):'';
+  return `<h3 class="record-title">${esc(job.title)}</h3><div class="job-progress">${progress(job.progress)}</div>`+
+    (job.last_error?`<p class="notice job-error">${esc(job.last_error)}</p>`:'')+
+    box('任务进度',list(info))+box('入库与下载设置',list(plan))+
+    (release?box('已匹配资源',release):'')+
+    (job.file_count?box('文件',`<p class="muted">共 ${esc(job.file_count)} 个文件${job.file_count>job.files.length?'，显示前 '+job.files.length+' 个':''}</p>`+
+      table(['文件名','大小'],job.files.map(x=>[esc(x.name),bytes(x.size)]))):'')+
+    (job.history?.length?box('近期执行记录',`<ol class="job-history">${job.history.map(x=>`<li><time>${esc(date(x.created_at))}</time><span>${esc(x.message)}</span></li>`).join('')}</ol>`):'');
+}
 function toast(msg){$('#toast').textContent=msg;$('#toast').hidden=false;setTimeout(()=>$('#toast').hidden=true,7000)}
 async function api(path,method='GET',body){const r=await fetch('/api/'+path,{method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});let d;try{d=await r.json()}catch{throw Error('服务未返回有效响应')}if(!r.ok){if(r.status===401){$('#shell').hidden=true;$('#login').hidden=false}throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'))}return d}
-function modal(title,html,fn){$('#dialog-title').textContent=title;$('#fields').innerHTML=html;$('#form-error').textContent='';$('#save').hidden=!fn;callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
+function modal(title,html,fn){$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';$('#save').hidden=!fn;callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
 $('#cancel').onclick=()=>$('#dialog').close();
 $('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault()});
 $('#dialog').addEventListener('close',()=>{if(!$('#dialog').open)$('#revealed-family-password')?.remove()});
@@ -203,14 +301,15 @@ $('#editor').onsubmit=async e=>{
     }
     await load();
     if(result?.recovery_code)modal('请保存恢复码',`<p>恢复码只显示这一次；找回密码后会轮换。</p>${detail(result.recovery_code)}`);
+    else if(result?.report)modal('批量操作结果',result.report);
     else toast(result?.message||'已保存');
   }catch(err){$('#form-error').textContent=err.message}
   finally{$('#save').disabled=$('#cancel').disabled=false}
 };
 const identityFields=(x={})=>field('title','作品名',x.title||'')+select('source','资料源',[['tmdb','TMDB'],['tvdb','TVDB']],x.source||'tmdb')+field('media_id','资料编号',x.media_id||'','number','请先在资料源确认，未知作品不按片名盲猜。')+field('year','年份（电影建议填写）',x.year||'','number')+select('media_type','类型',[['movie','电影'],['tv','剧集']],x.media_type||'movie')+'<div data-episode-fields>'+field('season','季数（电影留空）',x.season||'','number')+field('episode','单集（整季留空）',x.episode||'','number')+field('episode_start','合集起始集（可选）',x.episode_start||'','number')+field('episode_end','合集结束集（可选）',x.episode_end||'','number')+'</div>';
 function identity(f){const x={source:f.get('source'),media_id:Number(f.get('media_id')),media_type:f.get('media_type')};for(const k of x.media_type==='tv'?['season','episode','episode_start','episode_end','year']:['year'])if(f.get(k))x[k]=Number(f.get(k));return x}
-function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&state='+encodeURIComponent(state):page==='requests'?'&status='+encodeURIComponent(state):page==='resources'?'&status='+encodeURIComponent(state||'all'):'';return path+(path.includes('?')?'&':'?')+'page='+pageNo+'&q='+encodeURIComponent($('#query').value)+extra}
-async function load(){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!['requests'].includes(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!['jobs','requests','resources','audit','subscriptions'].includes(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});$('#content').setAttribute('aria-busy','true');try{let html='',items=[],connectors=windowConnectors;
+function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&state='+encodeURIComponent(state):page==='requests'?'&status='+encodeURIComponent(state):page==='resources'?'&status='+encodeURIComponent(state||'all'):'';return path+(path.includes('?')?'&':'?')+'page='+pageNo+'&q='+encodeURIComponent($('#query').value)+extra+(['jobs','subscriptions'].includes(page)&&archivedList?'&archived=true':'')}
+async function load(){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!['requests'].includes(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});$('#content').setAttribute('aria-busy','true');try{let html='',items=[],connectors=windowConnectors,listPaging=null;
 syncPageControls(view,states);
 if(view==='overview'){
   const [d,r,connections]=await Promise.all([api('overview'),api('lite/status'),api('connectors')]);
@@ -237,7 +336,7 @@ if(view==='overview'){
     card('近期追新',table(['剧集','最近入库或检查','状态'],d.subscriptions.map(x=>[esc(x.title),esc(x.latest_episode?`S${x.latest_season}E${x.latest_episode}`:x.last_checked?date(x.last_checked):'待检查'),esc(x.last_error?'需处理':x.enabled?'定时检查':'仅手动') ])),`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削',table(['服务','状态','最后检测'],links.map(x=>[esc(x.name),esc(x.health?.ok?'连接正常':x.last_test?'需检查':'待检测'),date(x.last_test)]))+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
-else if(view==='requests'){const d=await api(payload('lite/requests'));items=d.items;html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')])),btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
+else if(view==='requests'){const d=await api(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
 else if(view==='search'){html=card('资源检索',`<p class="muted">按片名或资料编号检索指定季集、合集和画质。</p><div class="actions search-actions">${btn('按片名查找','search-by-name')}${btn('按资料编号检索','resource-search')}</div>`)}
 else if(view==='downloaders'){
   const [d,c]=await Promise.all([api('downloads'),api('connectors')]);
@@ -280,26 +379,34 @@ else if(['sites','emby','drives'].includes(view)){
   if(view==='drives')html+=card('授权与能力','<p class="muted">115 优先。其他网盘可通过 OpenList 驱动接入，授权方式以驱动实际支持为准。</p>',btn('扫码 / OAuth','drive-auth'));
   if(view==='sites')html+=card('癫影浏览器','<p class="muted">'+(status?.browser?.enabled?'已开启。自动解锁只在账号允许时按独立的次数与积分预算执行。':'已关闭。仍可编辑癫影连接和解锁预算。')+'</p>','<a href="#system">浏览器服务设置</a>');
 }
-else if(view==='jobs'){const d=await api(payload('jobs'));items=d.items;html=card('持久任务',table(['选择','内容','状态','进度','错误','操作'],items.map(x=>[`<input type="checkbox" class="job-check" value="${esc(x.id)}" aria-label="选择${esc(x.title)}">`,esc(x.title),esc(stateNames[x.state]||x.state),x.progress+'%',esc(x.last_error),btn('详情','job-detail',x.id)+btn('取消','cancel-job',x.id)+btn('重试','retry-job',x.id)+(['completed','failed','cancelled'].includes(x.state)?btn('归档','archive-job',x.id):'')])),btn('批量取消','batch-cancel'))}
+else if(view==='jobs'){
+  const d=await api(payload('jobs'));items=d.items;listPaging=paging(d);
+  html=card(archivedList?'已归档的任务':'持久任务',selectionBar('batch-jobs','批量操作')+table(['选择','内容','状态 / 进度','最后更新','操作'],items.map(x=>[
+    rowChoice(x.id,x.title),
+    `<div class="record-content"><strong>${esc(x.title)}</strong><small>${esc([mediaScope(x.identity),jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.release_title&&x.release_title!==x.title?`<small class="release-name">${esc(x.release_title)}</small>`:''}</div>`,
+    `<div class="record-status"><span>${esc(jobStatus(x))}</span><div class="job-progress">${progress(x.progress)}</div>${x.last_error?`<small class="job-error-inline" title="${esc(x.last_error)}">${esc(x.last_error)}</small>`:''}</div>`,
+    esc(date(x.updated_at)),jobActions(archivedList?{...x,archived_at:true}:x)
+  ]))+listPaging.html,btn(archivedList?'返回任务':'查看归档','toggle-archive-list'));
+}
 else if(view==='subscriptions'){
-  items=(await api(payload('subscriptions'))).items;
-  html=card('追新订阅',table(['作品','检查方式','起始集','下载方式','状态','操作'],items.map(x=>[
-    esc(x.title),x.enabled?'自动追新':'仅手动检查',esc(x.policy.start_episode||1),
+  const d=await api(payload('subscriptions'));items=d.items;listPaging=paging(d);
+  html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','起始集','下载方式','状态','操作'],items.map(x=>[
+    rowChoice(x.id,x.title),esc(x.title),x.enabled?'自动追新':'仅手动检查',esc(x.policy.start_episode||1),
     esc(x.policy.execution_mode==='manual'?'找到后待确认':x.policy.execution_mode==='auto'?'自动下载':'沿用默认'),
     esc(x.last_error?x.last_error:x.manual_requested?'等待检查':x.enabled?'下次 '+date(x.next_run):x.last_checked?'上次 '+date(x.last_checked):'由你触发'),
-    btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
-  ])),btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'));
+    archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
+  ]))+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'));
 }
 else if(view==='shares'){items=(await api('feeds?kind=share')).items;html=card('分享即时入库',table(['名称','状态','错误'],items.map(x=>[esc(x.name),x.enabled?'持续检查':'仅本次',esc(x.last_error)])),btn('粘贴分享','share'))}
 else if(view==='feeds'){items=(await api('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
 else if(view==='resources'){
   const [d,b,removals,scan]=await Promise.all([api(payload('resources')),api('resources/automation'),api('resources/deletions/list'),api('resources/scan-settings')]);
-  items=d.items;html=card('资源与映射',table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>[
-    x.available&&!x.emby_item_id?`<input type="checkbox" class="resource-check" value="${esc(x.id)}" aria-label="选择 ${esc(x.path.split('/').pop())}">`:'',
-    esc(x.path),bytes(x.size),x.emby_item_id?'已入库':x.available?(x.identity?.media_id?'身份已确认':'待识别'):'待修复',
+  items=d.items;listPaging=paging(d);html=card('资源与映射',selectionBar('resource-batch','批量识别 / 入库')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>[
+    x.available&&!x.emby_item_id?rowChoice(x.id,x.path.split('/').pop()):'',
+    esc(x.path),bytes(x.size),(x.imported??!!x.emby_item_id)?'已入库':x.available?(x.emby_item_id?'待核验':x.identity?.media_id?'身份已确认':'待识别'):'待修复',
     btn('位置与详情','resource-detail',x.id)+(x.available?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
       more((!x.emby_item_id&&x.available?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id))
-  ])),btn('本地导入','import-local')+btn('扫描目录','resource-scan')+btn('批量识别 / 入库','resource-batch'))+
+  ]))+listPaging.html,btn('本地导入','import-local')+btn('扫描目录','resource-scan'))+
     card('网盘扫描限流',`<p class="muted scan-zone">预计时间按 ${esc(scan.timezone==='Asia/Shanghai'?'北京时间（UTC+8）':scan.timezone||'后台时区')} 显示。播放优先、账号退避或扫描窗口会影响实际开始时间。</p>`+
       table(['网盘','扫描状态','最短分页间隔','最近一小时','重访间隔','下次预计扫描','操作'],scan.items.map(x=>[esc(x.name),toggleLabel(scan.enabled&&x.effective.enabled),esc(x.effective.spacing_seconds)+' 秒',`<span data-scan-used>${esc(x.used)} / ${esc(x.effective.pages_per_hour)} 页</span>`,esc(x.effective.revisit_seconds/3600)+' 小时',`<span class="scan-next" data-scan-next="${esc(x.id)}"><time></time><small></small></span>`,btn('编辑限流','resource-scan-limit',x.id)])))+
     card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))+
@@ -375,8 +482,16 @@ else if(view==='system'){
     card('版本与数据','<dl class="settings-list"><dt>已安装版本</dt><dd>'+esc(d.version?.version)+'</dd><dt>加密备份</dt><dd>'+
       (d.backup_exists?'已有可用记录':'尚未创建')+'</dd></dl><p class="muted">升级使用同版本校验清单与离线安装包。只保留一份加密备份。</p>',btn('检查新版本','check-update')+btn('备份','backup'))
 }
-else if(view==='audit'){items=(await api(payload('audit'))).items;html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)])))}
-if(n===loading){clearOverview();windowItems=items;windowConnectors=connectors;$('#content').innerHTML=html;if(view==='resources')updateScanTimes();const q=$('#query').value.trim().toLocaleLowerCase();if(q&&!['jobs','requests','resources','subscriptions'].includes(view))document.querySelectorAll('#content tbody tr').forEach(r=>r.hidden=!r.textContent.toLocaleLowerCase().includes(q));}
+else if(view==='audit'){const d=await api(payload('audit'));items=d.items;listPaging=paging(d);html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)]))+listPaging.html)}
+if(n===loading){
+  if(listPaging&&pageNo>listPaging.max){pageNo=listPaging.max;return load();}
+  pageCount=listPaging?.max||1;
+  if(listPaging){$('#page').textContent=listPaging.label;$('#prev').disabled=pageNo<=1;$('#next').disabled=pageNo>=pageCount;}
+  clearOverview();windowItems=items;windowConnectors=connectors;$('#content').innerHTML=html;
+  compactActions($('#content'));syncSelection();if(view==='resources')updateScanTimes();
+  const q=$('#query').value.trim().toLocaleLowerCase();
+  if(q&&!pagedViews.has(view))document.querySelectorAll('#content tbody tr').forEach(r=>r.hidden=!r.textContent.toLocaleLowerCase().includes(q));
+}
 }catch(err){if(n===loading){clearOverview();$('#content').innerHTML=card('暂未完成',`<p role="alert">${esc(err.message)}</p>`)}}finally{if(n===loading)$('#content').removeAttribute('aria-busy')}}
 function clearOverview(){
   if($('#content').hasAttribute('data-react-overview')){window.JianweiUI.clearOverview();$('#content').removeAttribute('data-react-overview');}
@@ -404,7 +519,13 @@ function driverFields(driver){return (driveSchemas[driver]?.additional||[]).filt
 function authFields(method){const selected=authSchema.methods.find(m=>m.id===method);return `<p class="muted">${esc(selected?.note||'')}</p>`+authSchema.fields.filter(x=>selected?.fields.includes(x.name)).map(x=>field('auth_'+x.name,x.label,'','password',x.configured?'已保存；留空保留原值':'')).join('')}
 
 async function action(a,id){
-if(a==='detail'){const x=windowItems.find(x=>(x.require_key||x.id)===id);return modal('记录详情',detail(x))}
+if(a==='detail'){
+  const x=windowItems.find(x=>x.require_key===id);
+  if(!x)throw Error('这条求片记录已变化，请刷新列表');
+  return modal('求片详情',`<h3 class="record-title">${esc(x.payload.title)}</h3>`+
+    list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],['状态',x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]],['最后更新',date(x.updated_at)]])+
+    `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''));
+}
 if(a==='request'){
   lookupTarget='request';
   const key=uuid(), x=id?metadataItems[Number(id)]:{};
@@ -545,7 +666,8 @@ if(a==='torrent-ratio'){
   const x=torrentRows.find(row=>row.connector_id+'/'+row.hash===id);
   if(!x)throw Error('种子已从下载器移除');
   return modal('单种子分享率上限',`<p>${esc(x.name)}</p>`+
-    field('ratio_limit','达到此分享率后停止保种',x.ratio_limit!=null&&x.ratio_limit>=0?x.ratio_limit:'','number','留空取消此种子的分享率上限。'),
+    field('ratio_limit','达到此分享率后停止保种',x.ratio_limit!=null&&x.ratio_limit>=0?x.ratio_limit:'','number','留空取消此种子的分享率上限。')+
+    '<p class="muted">设上限前请核对站点要求的保种时长和单种子规则。此上限与 PT 站下载前检查的账户分享率是两项设置。</p>',
     f=>api('downloads/'+id+'/ratio','POST',{ratio_limit:f.get('ratio_limit')===''?null:Number(f.get('ratio_limit'))}));
 }
 if(a==='torrent-policy'){
@@ -573,11 +695,31 @@ if(a==='remove-drive')return modal('删除网盘连接','<p>先停用连接，�
 if(a==='drive-probe')return modal('验证实际文件播放能力',field('path','本账号内的样本媒体路径')+select('kind','测试类型',[['playback','原文件302 / Range / HEAD'],['proxy','已显式启用的服务器代理'],['directory','实时目录授权']],'playback')+field('enable_redirect','原文件验证通过后启用302播放',false,'checkbox')+'<p>只测试一个用户指定样本，不递归扫盘，也不把HLS清单冒充原文件302。</p>',async f=>{const d=await api('cloud/accounts/'+id+'/probe','POST',{path:f.get('path'),kind:f.get('kind'),enable_redirect:f.has('enable_redirect')});setTimeout(()=>modal('实际播放能力结果',detail(d)),0)});
 if(a==='tv-pair'){const rows=(await api('connectors')).items.filter(x=>['QuarkTV','UCTV'].includes(x.config.driver));return modal('为Cookie账号配对TV读取',select('playback_id','同一账号的TV只读挂载',rows.map(x=>[x.id,x.name]),rows[0]?.id)+field('path','Cookie挂载中的样本媒体路径')+field('confirm_same_account','确认两个挂载属于同一网盘账号',false,'checkbox')+'<p>需先完成TV扫码。配对会核对同一原文件、大小和播放能力；不会生成第二份STRM。</p>',f=>api('cloud/accounts/'+id+'/playback','POST',{playback_id:f.get('playback_id'),path:f.get('path'),confirm_same_account:f.has('confirm_same_account')}))}
 if(a==='browse'){const d=await api('cloud/browse?account='+id);return modal('网盘根目录',detail(d))}
-if(a==='job-detail')return modal('任务详情',detail(await api('jobs/'+id)));
+if(a==='job-detail')return modal('任务详情',jobDetails(await api('jobs/'+id)));
 if(a==='archive-job')return api('jobs/'+id+'/archive','POST',{});
+if(a==='restore-job')return api('jobs/'+id+'/restore','POST',{});
 if(a==='cancel-job')return api('jobs/'+id+'/cancel','POST',{});
 if(a==='retry-job')return api('jobs/'+id+'/retry','POST',{});
-if(a==='batch-cancel'){for(const x of document.querySelectorAll('.job-check:checked'))await api('jobs/'+x.value+'/cancel','POST',{});return}
+if(a==='batch-jobs'||a==='batch-subscriptions'){
+  const checked=new Map(selectedRows);
+  if(!checked.size)throw Error('请先勾选记录');
+  const jobs=a==='batch-jobs',kind=jobs?'jobs':'subscriptions';
+  const ops=archivedList?[['restore','恢复归档记录']]:jobs?
+    [['','选择处理方式'],['cancel','取消未结束的任务'],['archive','归档已结束的任务'],['retry','重试可恢复的任务']]:
+    [['','选择处理方式'],['check','立即检查'],['pause','暂停定时追新'],['resume','开启定时追新'],['archive','归档追新']];
+  return modal(jobs?'批量处理任务':'批量处理追新',`<p>已勾选 ${checked.size} 项，包含其他页保留的选择。</p>`+
+    select('batch_action','处理方式',ops,ops[0][0])+field('confirm','确认处理所选记录',false,'checkbox'),async f=>{
+      if(!f.get('batch_action')||!f.has('confirm'))throw Error('请选择处理方式并确认');
+      const result=await api('batch/'+kind,'POST',{ids:[...checked.keys()],action:f.get('batch_action')});
+      for(const row of result.items)if(row.state==='submitted')selectedRows.delete(row.id);
+      const summary=`已提交 ${result.submitted} 项，跳过 ${result.skipped} 项，失败 ${result.failed} 项`;
+      return {message:summary,report:result.skipped||result.failed?`<p>${esc(summary)}</p>`+
+        table(['记录','结果','说明'],result.items.filter(x=>x.state!=='submitted').map(x=>[esc(checked.get(x.id)),x.state==='skipped'?'已跳过':'失败',esc(x.message)])):null};
+    });
+}
+if(a==='clear-selection'){selectedRows.clear();syncSelection();return}
+if(a==='toggle-archive-list'){archivedList=!archivedList;$('#state').value='';return resetPage()}
+if(a==='previous-page'||a==='next-page')return turnPage(a==='next-page'?1:-1);
 if(a==='subscription'||a==='subscription-new'){
   const picked=a==='subscription-new'?metadataItems[Number(id)]:null;
   const x=(!picked&&windowItems.find(x=>x.id===id))||{title:picked?.title||'',identity:{source:picked?.source||'tmdb',media_type:'tv',media_id:picked?.media_id,season:1},policy:{},enabled:true};
@@ -612,6 +754,7 @@ if(a==='subscription-rules'){
 }
 if(a==='check-subscription'||a==='toggle-subscription'){const x=windowItems.find(x=>x.id===id);return api('subscriptions/'+id+'/'+(a==='check-subscription'?'check':x.enabled?'pause':'resume'),'POST',{})}
 if(a==='archive-subscription')return api('subscriptions/'+id+'/archive','POST',{});
+if(a==='restore-subscription')return api('subscriptions/'+id+'/restore','POST',{});
 if(a==='share'){const d=await api('shares/accounts'),all=(await api('connectors')).items.filter(x=>x.kind==='openlist'&&x.enabled);return modal('分享即时入库',field('url','分享链接及提取码','','password')+select('account_id','接收网盘',d.items.map(x=>[x.id,x.name]),d.items[0]?.id)+field('path','目标目录（留空使用 Inbox）')+field('title_hint','作品名提示')+field('season_hint','季数提示','','number')+field('watch','持续检查此分享',false,'checkbox')+`<details><summary>非原生分享的来源挂载</summary>`+select('source_account','已授权的分享来源挂载',[['','不使用'],...all.map(x=>[x.id,x.name])],'')+field('source_path','来源挂载内的目录')+field('allow_server_copy','明确允许可能消耗服务器流量的复制',false,'checkbox')+'</details>',f=>api('shares','POST',{url:f.get('url'),account_id:f.get('account_id'),path:f.get('path'),title_hint:f.get('title_hint'),season_hint:f.get('season_hint')?Number(f.get('season_hint')):null,watch:f.has('watch'),source_account:f.get('source_account')||null,source_path:f.get('source_path'),allow_server_copy:f.has('allow_server_copy')}))}
 if(a==='feed'){const x=windowItems.find(x=>x.id===id)||{config:{},enabled:false};return modal('RSS 订阅',field('name','名称',x.name)+field('url','RSS 地址（编辑时留空保留）','','password')+field('enabled','启用',x.enabled,'checkbox')+field('config','白名单与存储规则',x.config,'textarea','rules 数组或已启用追新订阅控制接收范围；未匹配作品不会自动下载。'),f=>api('feeds/'+(id||uuid()),'PUT',{name:f.get('name'),url:f.get('url'),enabled:f.has('enabled'),config:JSON.parse(f.get('config')||'{}')}))}
 if(a==='check-feed')return api('feeds/'+id+'/check','POST',{});
@@ -647,14 +790,18 @@ if(a==='resource-scan-limit'){
       enabled:f.has('enabled'),...Object.fromEntries(['spacing_seconds','pages_per_hour','revisit_hours'].map(k=>[k,f.get(k)===''?null:Number(f.get(k))]))}));
 }
 if(a==='resource-batch'){
-  const ids=[...document.querySelectorAll('.resource-check:checked')].map(x=>x.value);
+  const ids=[...selectedRows.keys()];
   const query=$('#query').value.trim();
   return modal('批量识别与入库',`<p>已勾选 ${ids.length} 项。也可按当前关键字选取待处理资源。</p>`+
     field('all_pending','处理所有符合当前关键字的待处理项',!ids.length,'checkbox')+field('organize','识别通过后自动入库',true,'checkbox')+
     select('source','匹配资料源',[['','按现有优先级'],['tmdb','只用 TMDB'],['tvdb','只用 TheTVDB'],['tvmaze','TVmaze 辅助确认'],['bangumi','Bangumi 辅助确认']],'')+
     field('confirm','确认提交此批次',false,'checkbox'),f=>{
       if(!f.has('confirm')||(!f.has('all_pending')&&!ids.length))throw Error('请选择处理范围并确认');
-      return api('resources/auto-organize','POST',{ids,all_pending:f.has('all_pending'),organize:f.has('organize'),source:f.get('source'),q:query});
+      const all_pending=f.has('all_pending');
+      return api('resources/auto-organize','POST',{ids:all_pending?[]:ids,all_pending,organize:f.has('organize'),source:f.get('source'),q:all_pending?query:''}).then(result=>{
+        if(!result.skipped)selectedRows.clear();
+        return result;
+      });
     });
 }
 if(a==='resource-batch-result'){
@@ -860,11 +1007,28 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-acti
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
 $('#recover').onclick=()=>modal('通过一次性恢复码找回',field('username','账号')+field('recovery_code','恢复码','','password')+field('new_password','新密码（至少12位）','','password')+'<p>管理员也可在服务器使用 lite-manager reset-admin 通过本机恢复。</p>',f=>api('lite/recover','POST',Object.fromEntries(f.entries())));
 $('#logout').onclick=async()=>{await api('lite/logout','POST',{});location.reload()};
-$('#state').onchange=()=>{pageNo=1;load()};$('#refresh').onclick=load;$('.filters').onsubmit=event=>{event.preventDefault();pageNo=1;load()};$('#prev').onclick=()=>{pageNo=Math.max(1,pageNo-1);load()};$('#next').onclick=()=>{pageNo++;load()};window.onhashchange=()=>{pageNo=1;$('#query').value='';load()};
+function resetPage(){pageNo=1;selectedRows.clear();return load()}
+function turnPage(direction){
+  const next=pageNo+direction;
+  if(next<1||next>pageCount||$('#content').hasAttribute('aria-busy'))return;
+  pageNo=next;
+  return load();
+}
+$('#content').addEventListener('change',event=>{
+  const input=event.target;
+  if(input.matches('[data-row-select]'))selectRows([input],input.checked);
+  if(input.matches('[data-select-page]'))selectRows([...$('#content').querySelectorAll('[data-row-select]')],input.checked);
+});
+$('#state').onchange=resetPage;
+$('#refresh').onclick=load;
+$('.filters').onsubmit=event=>{event.preventDefault();resetPage()};
+$('#prev').onclick=()=>turnPage(-1);
+$('#next').onclick=()=>turnPage(1);
+window.onhashchange=()=>{archivedList=false;$('#query').value='';resetPage()};
 $('#filter-drawer')?.addEventListener('click',()=>{
   const options=Array.from($('#state').options,o=>[o.value,o.label]);
   modal('按状态筛选',select('filter_state','状态',options,$('#state').value),f=>{
-    $('#state').value=f.get('filter_state');pageNo=1;return {message:'筛选已应用'};
+    $('#state').value=f.get('filter_state');pageNo=1;selectedRows.clear();return {message:'筛选已应用'};
   });
 });
 $('#global-search')?.addEventListener('submit',event=>{

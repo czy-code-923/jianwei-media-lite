@@ -46,3 +46,39 @@ def test_zero_budget_and_actual_ratio_floor_prevent_admission(monkeypatch):
     monkeypatch.setattr(pt_accounting,'refresh',lambda row:{'ratio':1.2,'allow_download':True})
     with pytest.raises(Deferred):pt_accounting.admit({'id':uuid.uuid4()},row,{'discount':'FREE'},1)
     assert pt_accounting.usage(row['id'])['tasks']==0
+
+
+@pytest.mark.parametrize('manual,auto,sample,result',[
+    (None,False,None,False),(1.24,False,None,False),(1.25,False,None,True),
+    (None,True,1.24999,False),(None,True,1.25,True)])
+def test_rn_ratio_floor_simulation(manual,auto,sample,result,monkeypatch):
+    row=source(ratio_current=manual,ratio_auto=auto,ratio_floor=1.25,download_cost_mode='allow')
+    monkeypatch.setattr(pt_accounting,'refresh',lambda _: {'ratio':sample,'allow_download':True})
+    if result:
+        assert pt_accounting.check_download(row,{'discount':'FREE'})['id']==row['id']
+    else:
+        with pytest.raises(Deferred,match='分享率'):pt_accounting.check_download(row,{'discount':'FREE'})
+    fixture=row|{'config':row['config']|{'search_only':True}}
+    with pytest.raises(Deferred,match='仅用于检索|分享率'):pt_accounting.check_download(fixture,{'discount':'FREE'})
+
+
+def test_unknown_tracker_counters_fail_closed_and_verified_zero_is_distinct(monkeypatch):
+    from orchestrator import adapters
+    row=source(ratio_auto=True,ratio_floor=1.25)
+    response={'allowDownload':True}
+    class Tracker:
+        def call(self,*args):return response
+    monkeypatch.setattr(adapters,'adapter',lambda _:Tracker())
+    with pytest.raises(Deferred,match='未返回可核实'):pt_accounting.check_download(row,{'size':1})
+    response['memberCount']={'uploaded':0,'downloaded':0}
+    assert pt_accounting.check_download(row,{'size':1})['id']==row['id']
+
+def test_source_being_below_floor_does_not_hide_manual_search_results(monkeypatch):
+    from orchestrator import sources
+    row=source(ratio_current=None,ratio_floor=1.25,search_only=True)
+    cid=str(row['id'])
+    candidate={'id':'example','source':cid,'title':'Alien.1979.1080p','size':100,'seeders':3}
+    monkeypatch.setattr(sources,'query',lambda *a:[candidate])
+    identity={'source':'tmdb','media_type':'movie','media_id':348,'year':1979}
+    assert not sources.collect(identity,'Alien',['Alien'],{})
+    assert sources.collect(identity,'Alien',['Alien'],{},force_api=True,browse_only=True)==[candidate]
