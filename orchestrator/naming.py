@@ -6,6 +6,7 @@ from .security import safe_name
 
 DIGITS={c:i for i,c in enumerate('零一二三四五六七八九')}
 PROVIDER_TAG=re.compile(r'[\[{](tmdb|tvdb)(?:id)?[=:-](\d+)[\]}]',re.I)
+NUMBERED_EPISODE=re.compile(r'(\d{1,4})(?:[ ._-]+(?:4K|8K|\d{3,4}p|HEVC|AVC|[HX][ .]?26[45]|HDR|SDR))*',re.I)
 def number(text):
     text=unicodedata.normalize('NFKC',text)
     if text.isdigit():return int(text)
@@ -88,10 +89,6 @@ def parse(path):
         if episode is None:
             match=re.search(r'(?:第)?([零一二三四五六七八九十百千\d]+)[話话集](?=$|[ ._\-\[【(（])|(?:제\s*)?(\d{1,4})\s*[화회](?:$|\W)',stem)
             if match:episode=number(match[1]) if match[1] else int(match[2])
-        if episode is None and season is not None:
-            match=re.fullmatch(r'(?i)(\d{1,4})(?:[ ._-]*(?:4K|8K|\d{3,4}p|HEVC|H264|H265))*',stem)
-            if match:episode=int(match[1])
-    if episode and not 1<=episode<=10000:return {'manual_reason':'集数超出支持范围'}
     tagged=PROVIDER_TAG.findall(path)
     if len(set((s.lower(),int(i)) for s,i in tagged))>1:return {'manual_reason':'路径包含多个不同资料编号，需手动指定'}
     category_map={n:k for k,n,_ in libraries.CATALOG}|{'国产电影':'chinese_movies'}
@@ -108,12 +105,20 @@ def parse(path):
             from .release_names import release_year
             found=release_year(part)
             parent_years.append(int(found[0]) if found else None)
+    tv_categories={key for key,_,kind in libraries.CATALOG if kind=='tvshows'}
+    if episode is None and (season is not None or (parents and category in tv_categories)):
+        # Number-only cloud filenames are meaningful when their containing
+        # show folder is within a known TV category. The provider still must
+        # confirm both the title and a unique season containing that episode.
+        numbered=NUMBERED_EPISODE.fullmatch(stem)
+        if numbered:episode=int(numbered[1])
+    if episode is not None and not 1<=episode<=10000:return {'manual_reason':'集数超出支持范围'}
     file_title=clean_title(stem)
-    if not re.search(r'\w',file_title or '') or episode and re.fullmatch(r'\d{1,4}',file_title):file_title=''
+    if not re.search(r'\w',file_title or '') or episode and NUMBERED_EPISODE.fullmatch(stem):file_title=''
     title=parents[0] if parents else file_title
     if not title or len(title)>120 or re.search(r'\d{8,}|[0-9a-f]{16,}|\d{4}-\d{2}-\d{2}',title,re.I):
         return {'manual_reason':'命名无法可靠提取片名，保留原名并等待手动指定'}
-    tv=episode is not None or season is not None or category in {k for k,_,t in libraries.CATALOG if t=='tvshows'}
+    tv=episode is not None or season is not None or category in tv_categories
     from .release_names import release_year
     year=release_year(stem)
     result={'title':title,'file_title':file_title,'season':season,'episode':episode,'media_type':'tv' if tv else 'movie','category':category,'year':int(year[0]) if year else (parent_years[0] if parent_years else None)}

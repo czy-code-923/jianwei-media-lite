@@ -74,6 +74,25 @@ def test_unspecified_season_stays_manual_with_multiple_seasons(monkeypatch):
     monkeypatch.setattr(media,'metadata',lambda *a,**k:META|{'_seasons':[{'season_number':1},{'season_number':2}]})
     assert recognition.identify(row(rid))['state']=='manual' and not row(rid)['identity']
 
+def test_later_numbered_files_from_known_tv_folder_enter_cloud_import(monkeypatch):
+    account=uuid.UUID(source('openlist'))
+    source('tmdb')
+    db.save_setting('automation',{'auto_import':True})
+    monkeypatch.setattr(catalog,'search',lambda *a,**k:{'items':[{'id':223911,'name':'仙逆'}]})
+    monkeypatch.setattr(media,'metadata',lambda *a,**k:META|{'_seasons':[META['_season']]})
+    for number in (166,167):
+        path=f'/115-nz/见微媒体库/国漫/仙逆/{number} 4K.mkv'
+        rid=resource(path,account=account)
+        db.save_setting('automation_last_submit',0)
+        assert automation.one() and recognition.one()
+        item=row(rid)
+        assert item['path']==path and item['identity']['episode']==number and item['identity']['season']==1
+        assert item['identity']['category']=='chinese_animation'
+        with db.tx() as c:job=c.execute('SELECT * FROM jobs WHERE identity->>\'episode\'=%s',(str(number),)).fetchone()
+        assert job['state']=='verifying' and job['policy']['mode']=='cloud_direct' and not job['policy']['organize_cloud']
+        assert job['context']['automatic_origin'] and job['context']['files'][0]['path']==path
+        assert f'S01E{number}.2160p' in job['context']['files'][0]['name']
+
 def test_real_mteam_release_aliases_and_numeric_quality(monkeypatch):
     source('tmdb')
     rid=resource('/cloud/Renegade.Immortal.S01E169.1080p.TX.WEB-DL.AAC2.0.H.264-MWeb.mkv')

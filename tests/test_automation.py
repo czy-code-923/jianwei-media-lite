@@ -22,6 +22,8 @@ def row(rid):
 
 @pytest.mark.parametrize('path,season,episode',[
  ('/cloud/仙逆/Season 01/166 4K.mkv',1,166),
+ ('/115-nz/见微媒体库/国漫/仙逆/166 4K.mkv',None,166),
+ ('/115-nz/见微媒体库/国漫/仙逆/167.2160p.HEVC.mkv',None,167),
  ('/cloud/仙逆/第一季/第169集.mkv',1,169),
  ('/cloud/仙逆/Renegade.Immortal.S01E169.1080p.mkv',1,169)])
 def test_conservative_season_episode_parsing(path,season,episode):
@@ -32,6 +34,8 @@ def test_conflicts_and_random_names_are_manual():
     assert naming.parse('/cloud/仙逆/Season 02/Show.S01E01.mkv')['manual_reason']
     assert naming.parse('/115-main/国产电影/测试/miomizuki0_2026-09-12-00-19-45_1789143585051.mp4')['manual_reason']
     assert naming.parse('/cloud/Film/Film.1920x1080.H264.mkv')['year'] is None
+    assert naming.parse('/115-nz/见微媒体库/其他电影/片名/166 4K.mkv')['episode'] is None
+    assert naming.parse('/115-nz/见微媒体库/国漫/166 4K.mkv')['episode'] is None
 
 def test_pack_matching_and_explicit_boundaries():
     pack={'title':'仙逆.S01E001-E020.2160p.WEB-DL'}

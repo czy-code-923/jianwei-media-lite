@@ -8,7 +8,7 @@ from . import db,media,workflow,naming,catalog,libraries
 from .adapters import OpenList,Deferred,UpstreamError
 from .security import digest,redacted_error
 
-RECOGNITION_VERSION=9
+RECOGNITION_VERSION=10
 def mark(resource,state,reason,**details):
     result={'state':state,'reason':reason,**details}
     with db.tx() as c:
@@ -67,7 +67,8 @@ def identify(resource,options=None):
             if len(seasons)!=1:return mark(resource,'manual','资料有多个季，原命名未标明季数，需人工指定',parsed=parsed)
             identity['season']=int(seasons[0]['season_number'])
         identity['episode']=int(parsed['episode'])
-        season=meta.get('_season') or next((s for s in meta.get('_seasons',[]) if int(s.get('season_number',0))==int(identity['season'])),{})
+        from .artwork import season_metadata
+        season=season_metadata(meta,int(identity['season']))
         if not any(int(e.get('episode_number',0))==identity['episode'] for e in season.get('episodes',[])):
             return mark(resource,'manual','资料源没有该季集，保留原名并等待人工核实',parsed=parsed)
     if not options.get('identity',{}).get('category') and any(meta.get(k) for k in ('genres','origin_country','production_countries','original_language')):
