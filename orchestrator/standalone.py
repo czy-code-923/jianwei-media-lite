@@ -116,7 +116,7 @@ def create_request(body, username):
         dispatch = tracking.dispatch_policy()
         try:
             job = workflow.create_job(body.title, ident, {'_request_origin': True, 'execution_mode': 'auto',
-                **{k: dispatch[k] for k in ('source_mode', 'site_ids')}}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual')
+                **{k: dispatch[k] for k in ('source_mode', 'site_ids')}}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual', recheck_completed=True)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         state = 'completed' if job['state'] == 'completed' else 'accepted'
@@ -242,7 +242,7 @@ def install(app, admin):
                 raise HTTPException(404, '求片不存在')
             c.execute("UPDATE requests SET status='cancelled',updated_at=now() WHERE require_key=%s", (str(key),))
             if row['job_id']:
-                c.execute("UPDATE jobs SET cancel_requested=true WHERE id=%s AND policy->>'_request_origin'='true' AND NOT(policy ? '_subscription_id') AND state NOT IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM requests WHERE job_id=%s AND status IN ('accepted','downloading'))", (row['job_id'], row['job_id']))
+                c.execute("UPDATE jobs SET cancel_requested=true,next_run=least(next_run,now()) WHERE id=%s AND policy->>'_request_origin'='true' AND NOT(policy ? '_subscription_id') AND state NOT IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM requests WHERE job_id=%s AND status IN ('accepted','downloading'))", (row['job_id'], row['job_id']))
         return {'ok': True}
 
     @app.post('/api/lite/requests/{key}/archive')

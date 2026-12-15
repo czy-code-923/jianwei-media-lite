@@ -66,6 +66,8 @@ def test_card_identity_preserves_chinese_episode_range():
 
 def test_uncertain_unlock_does_not_pay_again(monkeypatch):
     a=account();a=a|{'kind':'dianying','secret':seal({'cookie':'session=test'}),'config':{'url':'https://m.dian115.com','allow_unlock':True,'max_unlock_points':10,'daily_points':20,'daily_unlocks':5}}
+    from psycopg.types.json import Jsonb
+    with db.tx() as c:c.execute("UPDATE connectors SET kind='dianying',config=%s WHERE id=%s",(Jsonb(a['config']),a['id']))
     adapter=dianying.Dianying(a);calls=[]
     def browser(action,identity,**kwargs):
         if action=='probe':

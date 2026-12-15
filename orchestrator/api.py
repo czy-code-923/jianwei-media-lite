@@ -195,6 +195,19 @@ def dian_budget(cid:uuid.UUID):
     if not row:raise HTTPException(404,'未找到癫影连接')
     return budget(row)
 
+from .dianying import Budget as DianBudget
+
+@app.put('/api/connectors/{cid}/dian-budget',dependencies=[Depends(admin)])
+def save_dian_budget(cid:uuid.UUID,body:DianBudget):
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,128))',(str(cid),))
+        row=c.execute("""UPDATE connectors SET config=config||%s WHERE id=%s AND kind='dianying'
+          AND config->>'deleted' IS DISTINCT FROM 'true' AND config->>'deleting' IS DISTINCT FROM 'true' RETURNING id""",
+          (Jsonb(body.model_dump()),cid)).fetchone()
+        if not row:raise HTTPException(404,'未找到癫影连接')
+        db.audit('dian_budget','已更新癫影单份积分及每日次数、积分预算',cid,conn=c)
+    return {'ok':True,'message':'已保存癫影解锁预算'}
+
 @app.put('/api/connectors/{cid}',dependencies=[Depends(admin)])
 def save_connector(cid:uuid.UUID,body:Connector):
     if body.kind not in REGISTRY:
@@ -454,12 +467,10 @@ def subscription(sid:uuid.UUID,body:Subscription):
         body.policy.pop('collection_only',None)
         for key in ('episode','episode_start','episode_end'):body.identity.pop(key,None)
     with db.tx() as c:
-        from .subscription_plan import edit_policy
-        old=c.execute('SELECT * FROM subscriptions WHERE id=%s FOR UPDATE',(sid,)).fetchone()
-        body.policy=edit_policy(old,body.identity,body.policy)
-        c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled,interval_seconds) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(id) DO UPDATE SET title=excluded.title,identity=excluded.identity,policy=excluded.policy,enabled=excluded.enabled,interval_seconds=excluded.interval_seconds,next_run=now(),revision=subscriptions.revision+1',
-                  (sid,body.title,Jsonb(body.identity),Jsonb(body.policy),body.enabled,body.interval_seconds))
-    return {'ok':True}
+        from .subscription_plan import save
+        try:sid,state=save(c,sid,body.title,body.identity,body.policy,body.enabled,body.interval_seconds)
+        except ValueError as error:raise HTTPException(409,str(error)) from None
+    return {'ok':True,'id':sid,'state':state,'message':{'existing':'已有同范围追新，已保留现有设置','restored':'已恢复同范围追新并重新检查','updated':'已更新追新','created':'已添加追新'}[state]}
 
 @app.post('/api/subscriptions/{sid}/{operation}',dependencies=[Depends(admin)])
 def subscription_action(sid:uuid.UUID,operation:str):

@@ -3,16 +3,23 @@ import json,os,time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import httpx
+from pydantic import BaseModel,Field
 from . import db
 from .adapters import Adapter,UpstreamError,Deferred,account_slot
 from .security import unseal,seal
 from .dian_codec import route
 
+class Budget(BaseModel):
+    allow_unlock:bool=False
+    max_unlock_points:int=Field(default=0,ge=0,le=1000,strict=True)
+    daily_unlocks:int=Field(default=5,ge=0,le=1000000,strict=True)
+    daily_points:int=Field(default=20,ge=0,le=1000000000,strict=True)
+
 def validate_config(cfg):
     from fastapi import HTTPException
     value=dict(cfg)
     if value.get('url','https://m.dian115.com').rstrip('/')!='https://m.dian115.com':raise HTTPException(400,'癫影网页连接只允许站方域名')
-    for key,default,low,high in [('interval_seconds',30,15,3600),('poll_seconds',1800,900,86400),('max_unlock_points',0,0,1000),('daily_unlocks',5,1,1000),('daily_points',20,0,100000)]:
+    for key,default,low,high in [('interval_seconds',30,15,3600),('poll_seconds',1800,900,86400),('max_unlock_points',0,0,1000),('daily_unlocks',5,0,1000000),('daily_points',20,0,1000000000)]:
         n=value.get(key,default)
         if type(n) is not int or not low<=n<=high:raise HTTPException(400,'癫影间隔或积分预算超出允许范围')
         value[key]=n
@@ -110,14 +117,19 @@ class Dianying(Adapter):
             if not self.cfg.get('allow_unlock') or cost>limit:raise UpstreamError('自动解锁未授权或超出单次积分预算',permanent=True)
             with db.tx() as c:
                 c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,128))',(str(self.row['id']),))
+                live=c.execute('SELECT config,enabled FROM connectors WHERE id=%s',(self.row['id'],)).fetchone()
+                budget_cfg=live['config'] if live and live['enabled'] else {}
+                if not budget_cfg.get('allow_unlock') or cost>int(budget_cfg.get('max_unlock_points',0)):
+                    raise UpstreamError('自动解锁已关闭或超出当前单份预算',permanent=True)
                 old=c.execute('SELECT * FROM dian_unlocks WHERE connector_id=%s AND candidate=%s',(self.row['id'],key)).fetchone()
                 if old and old['state']=='complete':return unseal(old['secret'])['url']
                 if not old or old['state']=='not_charged':
                     used=c.execute("SELECT count(*) AS n,coalesce(sum(cost),0) AS points,count(*) FILTER(WHERE state='intent') AS pending FROM dian_unlocks WHERE connector_id=%s AND day=%s AND state IN ('intent','complete')",(self.row['id'],day)).fetchone()
-                    if used['n']>=int(self.cfg.get('daily_unlocks',5)):
-                        raise Deferred('癫影每日份数预算已满：'+str(used['n'])+'/'+str(self.cfg.get('daily_unlocks',5))+'，含待确认 '+str(used['pending'])+' 份；已解锁合集可继续复用',retry_after=600)
-                    if used['points']+cost>int(self.cfg.get('daily_points',20)):
-                        raise Deferred('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(self.cfg.get('daily_points',20))+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=600)
+                    daily_unlocks=int(budget_cfg.get('daily_unlocks',5));daily_points=int(budget_cfg.get('daily_points',20))
+                    if used['n']>=daily_unlocks:
+                        raise Deferred('癫影每日份数预算已满：'+str(used['n'])+'/'+str(daily_unlocks)+'，含待确认 '+str(used['pending'])+' 份；已解锁合集可继续复用',retry_after=600)
+                    if used['points']+cost>daily_points:
+                        raise Deferred('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(daily_points)+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=600)
                     c.execute("INSERT INTO dian_unlocks(connector_id,candidate,day,cost,state) VALUES(%s,%s,%s,%s,'intent') ON CONFLICT(connector_id,candidate) DO UPDATE SET day=excluded.day,cost=excluded.cost,state='intent'",(self.row['id'],key,day,cost));allowed=True
         # Uncertain prior attempts may only read, never blindly pay again.
         value=self.browser('acquire',identity,candidate=key,allow_unlock=allowed,max_points=min(int(self.cfg.get('max_unlock_points',0)),int(candidate.get('dian_cost',0))) if allowed else 0)
@@ -175,7 +187,7 @@ def budget(row):
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
     with db.tx() as c:
         counts=c.execute("SELECT count(*) FILTER(WHERE state='complete') completed,count(*) FILTER(WHERE state='intent') pending,coalesce(sum(cost) FILTER(WHERE state IN ('intent','complete')),0) points FROM dian_unlocks WHERE connector_id=%s AND day=%s",(row['id'],day)).fetchone()
-    return counts|{'day':day,'daily_unlocks':int(row['config'].get('daily_unlocks',5)),'daily_points':int(row['config'].get('daily_points',20)),'max_daily_unlocks':1000,'note':'份数与积分预算独立限制；待确认保留预算，站点确认未扣分后自动释放。站点自身限额仍生效。'}
+    return counts|{'day':day,**{k:row['config'].get(k,f.default) for k,f in Budget.model_fields.items()}}
 
 def signin_one():
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()

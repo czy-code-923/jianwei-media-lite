@@ -147,7 +147,7 @@ def subscriptions(manual_only=False):
                     desired=media.resolution_rank(policy.get('quality','2160p'))
                     if versions and max(media.resolution_rank(x['labels'].get('resolution','unknown')) for x in versions)<desired:policy['upgrade']=True
                 if last and last['state']=='completed' and not versions:
-                    if int(policy.get('_selection_revision',0))<=int(last['policy'].get('_selection_revision',0)):continue
+                    if subscription_plan.completed_is_current(last,row):continue
                     # A new explicit range/refill may replace a completed task
                     # whose media was removed. Routine polling cannot re-add it.
                     policy['upgrade']=True
@@ -160,7 +160,10 @@ def subscriptions(manual_only=False):
             db.audit('subscription','已核实播出集数，重复剧集自动去重',row['id'],{'episodes':len(episodes)},conn=c)
     except Exception as e:
         with db.tx() as c:
-            c.execute("UPDATE subscriptions SET next_run=now()+interval '30 minutes',last_error=%s,lease_until=NULL WHERE id=%s",(redacted_error(e),row['id']))
+            c.execute("""UPDATE subscriptions SET lease_until=NULL,
+              next_run=CASE WHEN revision=%s AND NOT manual_requested THEN now()+interval '30 minutes' ELSE next_run END,
+              last_error=CASE WHEN revision=%s THEN %s ELSE last_error END WHERE id=%s""",
+              (row['revision'],row['revision'],redacted_error(e),row['id']))
         db.audit('subscription_error',redacted_error(e),row['id'])
     return True
 

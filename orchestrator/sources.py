@@ -21,7 +21,10 @@ def reason(row):
     if not row.get('enabled') or cfg.get('deleted') or cfg.get('deleting'):return '连接已停用'
     if not cfg.get('download_enabled',True):return cfg.get('download_reason') or '管理员已暂停下载，检索可继续'
     if float(cfg.get('download_paused_until',0) or 0)>time.time():return '下载暂停期限尚未结束'
-    if cfg.get('ratio_current') is not None and float(cfg.get('ratio_floor',0) or 0)>float(cfg['ratio_current']):return '手工登记的分享率低于本站下载下限'
+    floor=float(cfg.get('ratio_floor',0) or 0)
+    if floor and not (row['kind']=='mteam' and cfg.get('ratio_auto')):
+        if cfg.get('ratio_current') is None:return '尚未登记分享率，暂缓本站下载'
+        if floor>float(cfg['ratio_current']):return '手工登记的分享率低于本站下载下限'
     if row.get('circuit_until') and row['circuit_until'].timestamp()>time.time():return '站点正在退避 / 熔断'
     return ''
 

@@ -42,7 +42,7 @@ def refresh_import_root(emby,library,native_paths):
         emby.api('POST','/Items/'+str(matches[0]['Id'])+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'Default','ImageRefreshMode':'Default','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
         c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,Jsonb(int(time.time()))))
 
-def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False):
+def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False, *, recheck_completed=False, context=None):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
     if not identity.get('media_id') or identity.get('source') not in ('tmdb','tvdb','musicbrainz','local_music'):
         raise ValueError('需要确认 TMDB/TVDB 编号')
@@ -66,9 +66,23 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
     key=media.asset_key(ident)+(('@resource:'+str(uuid.UUID(str(resource_id)))) if resource_id else '')
     def save(c):
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',(key,))
-        old=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(key,)).fetchone()
-        if old and old['state'] not in ('failed','cancelled') and not (old['state']=='completed' and (policy or {}).get('upgrade')):
-            return old
+        old=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1 FOR UPDATE',(key,)).fetchone()
+        if recheck_completed and old and old['state']=='cancelled' and old['context'].get('downloader_seen') and old['context'].get('candidate'):
+            from .sources import fingerprint
+            selected=(context or {}).get('selected_candidate')
+            same_candidate=not selected or fingerprint(selected)==fingerprint(old['context']['candidate'])
+            same_mode=(policy or {}).get('mode') in (None,old['policy'].get('mode'))
+            pending=c.execute("SELECT 1 FROM download_deletions WHERE job_id=%s AND state IN ('queued','detached')",(old['id'],)).fetchone()
+            if same_candidate and same_mode and not pending and not (old['lease_until'] and old['lease_until'].timestamp()>time.time()):
+                resumed=old['context']|dict(context or {})|{'resume_download':True,'dispatch_hold':hold_for_dispatch,'_resume_state':'downloading'}
+                return c.execute("""UPDATE jobs SET state=%s,context=%s,archived_at=NULL,cancel_requested=false,next_run=now(),
+                    lease_owner=NULL,lease_until=NULL,last_error='',attempt=0,updated_at=now() WHERE id=%s RETURNING *""",
+                    ('blocked' if hold_for_dispatch else 'downloading',Jsonb(resumed),old['id'])).fetchone()
+        if old and not old['cancel_requested'] and old['state'] not in ('failed','cancelled'):
+            result=(context or {}).get('search_result_id')
+            replay=bool(result and result==old['context'].get('search_result_id') and not old['archived_at'])
+            if replay or old['state']!='completed' or not (recheck_completed or (policy or {}).get('upgrade')):
+                return old
         ident_id=uuid.uuid4()
         generation=old['generation']+1 if old else 1
         p=config.DEFAULT_POLICY | db.setting('policy',{}) | (policy or {})
@@ -76,9 +90,10 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
         from .sources import normalize
         p=normalize(p)
         if p.get('primary_account'):p['account_ids']=[p['primary_account']]
-        context={'dispatch_hold':True,'_resume_state':'searching'} if hold_for_dispatch else {}
+        initial=dict(context or {})
+        if hold_for_dispatch:initial.update(dispatch_hold=True,_resume_state='searching')
         return c.execute('INSERT INTO jobs(id,asset_key,generation,title,identity,policy,state,context) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *',
-                         (ident_id,key,generation,title[:250],Jsonb(ident),Jsonb(p),'blocked' if hold_for_dispatch else 'searching',Jsonb(context))).fetchone()
+                         (ident_id,key,generation,title[:250],Jsonb(ident),Jsonb(p),'blocked' if hold_for_dispatch else 'searching',Jsonb(initial))).fetchone()
     if conn:
         return save(conn)
     with db.tx() as c:
@@ -114,7 +129,11 @@ def transition(job, state, progress, context=None, wait=1):
 
 def claim(owner,manual_only=False):
     with db.tx() as c:
-        row=c.execute("SELECT * FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested)) AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now()) ORDER BY (context ? 'dian_feed_id' AND EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state='completed') AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state IN ('pending','transferring','importing'))) DESC,(context->>'manual_run'='true') DESC NULLS LAST,(context->>'share_origin'='true') DESC NULLS LAST,(policy ? '_subscription_id') DESC,(context->>'dedup_dependency'='true') DESC NULLS LAST,next_run,created_at FOR UPDATE SKIP LOCKED LIMIT 1",(manual_only,)).fetchone()
+        row=c.execute("""SELECT * FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
+          AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
+          AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=jobs.asset_key AND earlier.generation<jobs.generation
+            AND earlier.cancel_requested AND earlier.state NOT IN ('completed','failed','cancelled'))
+          ORDER BY cancel_requested DESC,(context ? 'dian_feed_id' AND EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state='completed') AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state IN ('pending','transferring','importing'))) DESC,(context->>'manual_run'='true') DESC NULLS LAST,(context->>'share_origin'='true') DESC NULLS LAST,(policy ? '_subscription_id') DESC,(context->>'dedup_dependency'='true') DESC NULLS LAST,next_run,created_at FOR UPDATE SKIP LOCKED LIMIT 1""",(manual_only,)).fetchone()
         if not row:
             return None
         return c.execute("UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds' WHERE id=%s RETURNING *",(owner,row['id'])).fetchone()
@@ -304,6 +323,8 @@ def step(job):
         tag='jw-'+str(job['id'])
         torrents=qb.find(tag)
         if not torrents:
+            if ctx.get('resume_download'):
+                raise UpstreamError('原下载器任务已移除，保留旧文件。请选择其他来源，或在清理记录确认本地源后重新提交',permanent=True)
             with db.tx() as admission:
                 admission.execute('SELECT pg_advisory_xact_lock(67922154)')
                 from .automation import settings as automation_settings
@@ -357,6 +378,19 @@ def step(job):
             if billed and billed['config'].get('download_cost_mode')=='free_only' and pt_accounting.estimate(billed,ctx['candidate'])['factor']:
                 qb.stop(tor['hash'])
                 raise Deferred('免费优惠即将结束或失效，已暂停未完成下载；源文件和保种数据保留，请调整预算后手动继续',retry_after=3600)
+        if ctx.get('resume_download') and float(tor.get('progress',0))<1 and tor.get('state') in ('pausedDL','stoppedDL'):
+            from . import sources
+            rows=sources.catalog()
+            if not sources.eligible(rows.get(ctx['candidate']['source']),job['policy'],rows):
+                raise Deferred('原下载来源已暂停，等待恢复后继续已有种子',retry_after=600)
+            with db.tx() as admission:
+                admission.execute('SELECT pg_advisory_xact_lock(67922154)')
+                from .automation import settings as automation_settings
+                active=qb.api('GET','torrents/info',params={'filter':'downloading'}).json()
+                if sum(x.get('state') not in ('pausedDL','stoppedDL','queuedDL','error','missingFiles') for x in active)>=int(automation_settings()['max_downloads']):
+                    raise Deferred('下载并发达到预算，等待空闲槽位',retry_after=60)
+                qb.start(tor['hash'])
+        ctx.pop('resume_download',None)
         from .seed_sources import effective
         if float(tor.get('progress',0))>=1 and not effective(job)['seed_enabled'] and tor.get('state') not in ('stoppedUP','pausedUP'):
             qb.stop(tor['hash'])

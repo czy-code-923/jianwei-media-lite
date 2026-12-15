@@ -35,6 +35,103 @@ def member_client(admin, name):
 def body(**kw):
     return {'title': '测试作品', 'media_type': 'movie', 'media_id': 123, 'idempotency_key': str(uuid.uuid4())} | kw
 
+def test_readd_request_while_cancellation_is_pending(household):
+    db.save_setting('request_dispatch',{'mode':'auto'})
+    ident={'media_type':'tv','season':1,'episode':3}
+    first=household.post('/api/lite/requests',json=body(**ident)).json()
+    assert household.post('/api/lite/requests/'+first['key']+'/cancel').status_code==200
+    assert household.post('/api/lite/requests/'+first['key']+'/archive').status_code==200
+    second=household.post('/api/lite/requests',json=body(**ident)).json()
+    assert first['job_id']!=second['job_id']
+    old=workflow.claim('fixture')
+    assert str(old['id'])==first['job_id'] and old['cancel_requested']
+    workflow.step(old)
+    assert str(workflow.claim('fixture')['id'])==second['job_id']
+
+
+def test_search_can_restore_archived_follow_and_recheck_completed_candidate(household):
+    key=uuid.uuid4();site=uuid.uuid4()
+    ident={'source':'tmdb','media_type':'tv','media_id':777,'season':1,'episode':7}
+    result={'title':'测试剧集','identity':ident,'quality':'any',
+            'candidate':{'title':'Show.S01E07.1080p','source':str(site),'id':'fixture'}}
+    with db.tx() as c:
+        c.execute("INSERT INTO search_results(id,secret,expires_at) VALUES(%s,%s,now()+interval '1 minute')",(key,seal(result)))
+    payload={'result_id':str(key),'subscribe':True}
+    first=household.post('/api/search/execute',json=payload);assert first.status_code==200,first.text
+    old=first.json();sid=old['subscription_id']
+    assert household.post('/api/subscriptions/'+sid+'/archive').status_code==200
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET archived_at=now(),state='completed' WHERE id=%s",(old['id'],))
+    second=household.post('/api/search/execute',json=payload);assert second.status_code==200,second.text
+    assert second.json()['id']!=old['id'] and second.json()['subscription_id']==sid
+    assert household.post('/api/search/execute',json=payload).json()['id']==second.json()['id']
+    with db.tx() as c:
+        sub=c.execute('SELECT * FROM subscriptions WHERE id=%s',(sid,)).fetchone()
+        assert sub['archived_at'] is None and sub['enabled'] and sub['policy']['_selection_revision']==2
+
+
+def test_readding_manual_subscription_reuses_exact_archived_scope(household):
+    ids=[str(uuid.uuid4()) for _ in range(3)]
+    ident={'source':'tmdb','media_type':'tv','media_id':778,'season':2}
+    payload={'title':'测试剧集','identity':ident,'policy':{'start_episode':7},'enabled':False,'interval_seconds':21600}
+    assert household.put('/api/subscriptions/'+ids[0],json=payload).json()['state']=='created'
+    assert household.post('/api/subscriptions/'+ids[0]+'/archive').status_code==200
+    second=household.put('/api/subscriptions/'+ids[1],json=payload)
+    assert second.json()['id']==ids[0] and second.json()['state']=='restored'
+    assert household.post('/api/subscriptions/'+ids[0]+'/check').status_code==200
+    assert household.put('/api/subscriptions/'+ids[2],json=payload).json()['state']=='existing'
+
+
+def test_dian_budget_form_updates_without_reauthorizing(household):
+    cid=uuid.uuid4()
+    with db.tx() as c:c.execute("INSERT INTO connectors(id,kind,name,secret,config) VALUES(%s,'dianying','测试癫影',%s,%s)",(cid,seal({'cookie':'private'}),Jsonb({'poll_seconds':1800})))
+    path=f'/api/connectors/{cid}/dian-budget'
+    values={'allow_unlock':True,'daily_unlocks':0,'daily_points':1000000000,'max_unlock_points':1000}
+    assert household.put(path,json=values).status_code==200
+    budget=household.get(path).json()
+    assert {k:budget[k] for k in values}==values
+    assert household.put(path,json=values|{'daily_unlocks':-1}).status_code==422
+    with db.tx() as c:
+        saved=c.execute('SELECT config,secret FROM connectors WHERE id=%s',(cid,)).fetchone()
+        assert saved['config']['poll_seconds']==1800 and standalone.unseal(saved['secret'])['cookie']=='private'
+
+def test_torrent_share_limit_only_updates_owned_task_when_action_is_stop(household,monkeypatch):
+    from orchestrator import operations
+    from test_sources_and_retention import source
+    cid=source('qbittorrent')
+    job=workflow.create_job('fixture',{'source':'tmdb','media_type':'movie','media_id':990})
+    torrent={'hash':'a'*40,'tags':'jw-'+str(job['id']),'seeding_time_limit':60,'inactive_seeding_time_limit':-2}
+    writes=[];preference={'max_ratio_act':1}
+    class Downloader:
+        def api(self,method,path,**kwargs):
+            if path=='torrents/info':return httpx.Response(200,json=[torrent])
+            if path=='app/preferences':return httpx.Response(200,json=preference)
+            writes.append((path,kwargs['data']))
+    monkeypatch.setattr(operations,'adapter',lambda *_:Downloader())
+    path=f"/api/downloads/{cid}/{torrent['hash']}/ratio"
+    assert household.post(path,json={'ratio_limit':1.25}).status_code==409 and not writes
+    preference['max_ratio_act']=0
+    assert household.post(path,json={'ratio_limit':1.25}).status_code==200
+    assert writes==[('torrents/setShareLimits',{'hashes':torrent['hash'],'ratioLimit':1.25,'seedingTimeLimit':60,'inactiveSeedingTimeLimit':-2})]
+
+def test_scan_estimate_uses_persisted_utc_backoff_and_shanghai_window(household,monkeypatch):
+    from datetime import datetime,timezone
+    from orchestrator import scan_schedule
+    from test_sources_and_retention import source
+    cid=source('openlist',root='/drive')
+    now=datetime(2026,12,15,0,0,tzinfo=timezone.utc)
+    monkeypatch.setattr(scan_schedule.time,'time',lambda:now.timestamp())
+    db.save_setting('automation',{'scan_window_start':9,'scan_window_end':16,'scan_spacing_seconds':60,'scan_pages_per_hour':1})
+    db.save_setting('scan_account_budget',{str(cid):{'turns':[int(now.timestamp())-5],'next':int(now.timestamp())+30}})
+    with db.tx() as c:c.execute("INSERT INTO index_cursors(connector_id,path,next_run) VALUES(%s,'/drive',%s)",(cid,now))
+    response=household.get('/api/resources/scan-settings');assert response.status_code==200,response.text
+    value=response.json()
+    assert value['now']==int(now.timestamp()*1000) and value['timezone']=='Asia/Shanghai'
+    assert value['items'][0]['next_at']==int(now.timestamp()*1000)+3600000
+    db.save_setting('system',{'paused':True})
+    item=household.get('/api/resources/scan-settings').json()['items'][0]
+    assert item['state']=='paused' and item['next_at'] is None
+
 
 def test_no_external_control_or_message_routes(household):
     from orchestrator.api import app

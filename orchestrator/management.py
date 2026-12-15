@@ -285,20 +285,27 @@ def install(app,admin):
                 raise HTTPException(400,'仅合集执行需明确季数和起止集；请先指定范围后重新检索')
             identity.pop('episode',None);identity.update(season=scope['season'],episode_start=scope['start'],episode_end=scope['end'])
             chosen_policy['collection_only']=True
-        job=workflow.create_job(data['title'],identity,chosen_policy)
-        if body.subscribe:
-            ident=dict(identity);start=ident.pop('episode',ident.get('episode_start',1))
-            if not body.collection_only:ident.pop('episode_start',None);ident.pop('episode_end',None)
-            sid=uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-subscription:'+media.asset_key(ident))
-            with db.tx() as c:c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true) ON CONFLICT(id) DO UPDATE SET policy=excluded.policy,enabled=true,next_run=now()',
-                (sid,data['title'],Jsonb(ident),Jsonb(chosen_policy|{'start_episode':start,'subscription_mode':'collection' if body.collection_only else 'episodes','source_mode':'prefer','site_ids':[data['candidate']['source']]})))
-        if job['state']!='searching':return {'id':job['id'],'state':job['state'],'message':'已关联同媒体任务，未重复创建'}
+        candidate=dict(data['candidate'])
+        if candidate.get('url'):candidate['url_secret']=seal({'url':candidate.pop('url')})
+        marker=str(body.result_id)
         with db.tx() as c:
-            candidate=data['candidate']
-            if candidate.get('url'):candidate['url_secret']=seal({'url':candidate.pop('url')})
-            c.execute('UPDATE jobs SET context=context||%s,policy=policy||%s,next_run=now() WHERE id=%s',(Jsonb({'selected_candidate':candidate,'manual_run':True}),Jsonb(chosen_policy),job['id']))
-        db.audit('manual_execute','已选定资源站点候选，仍先核实已有资源',job['id'])
-        return {'id':job['id'],'state':job['state']}
+            # Subscription polling locks the subscription before creating an
+            # episode job. Keep the same lock order when a search does both.
+            subscription_id=None
+            if body.subscribe:
+                from .subscription_plan import save
+                ident=dict(identity);start=ident.pop('episode',ident.get('episode_start',1))
+                if not body.collection_only:ident.pop('episode_start',None);ident.pop('episode_end',None)
+                sid=uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-subscription:'+media.asset_key(ident))
+                subscription_id,_=save(c,sid,data['title'],ident,chosen_policy|{'start_episode':start,
+                    'subscription_mode':'collection' if body.collection_only else 'episodes',
+                    'source_mode':'prefer','site_ids':[candidate['source']]},True)
+            job=workflow.create_job(data['title'],identity,chosen_policy,conn=c,recheck_completed=True,
+                context={'selected_candidate':candidate,'manual_run':True,'search_result_id':marker})
+            submitted=job['state']=='searching' and job['context'].get('search_result_id')==marker
+            if submitted:db.audit('manual_execute','已选定资源站点候选，仍先核实已有资源',job['id'],conn=c)
+        message='已排队，先核实已有资源' if submitted else '已关联同媒体任务，保留原任务及来源'
+        return {'id':job['id'],'state':job['state'],'subscription_id':subscription_id,'message':message}
 
     @app.post('/api/jobs/{jid}/attach',dependencies=[Depends(admin)])
     def job_attach(jid:uuid.UUID,body:Attach):return attach(jid,body)

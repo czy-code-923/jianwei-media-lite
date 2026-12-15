@@ -2,6 +2,8 @@
 import time,uuid
 from contextvars import ContextVar
 from contextlib import contextmanager
+from datetime import datetime,timedelta
+from zoneinfo import ZoneInfo
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
@@ -52,15 +54,51 @@ def accounts():
     helpers={'UCTV':'UC','QuarkTV':'Quark'}
     return [r for r in rows if not r['config'].get('playback_helper_for') and helpers.get(r['config'].get('driver'),'') not in drivers]
 
+def opening(moment,cfg,zone):
+    local=datetime.fromtimestamp(moment,zone)
+    if automation.in_window(cfg,local.hour):return moment
+    start=cfg['scan_window_start']
+    start_today=local.replace(hour=start,minute=0,second=0,microsecond=0)
+    return (start_today if start_today>local else start_today+timedelta(days=1)).timestamp()
+
+
+def estimate(account,cfg,gate,cursor,now,paused,zone):
+    rule=limits(account,cfg)
+    turns=recent(gate,now)
+    if not cfg['scan_enabled'] or not rule['enabled']:return None,'disabled'
+    if cursor.get('running'):return None,'running'
+    def stamp(value):return value.timestamp() if value else 0
+    budget=max(now,gate.get('next',0),turns[-1]+rule['spacing_seconds'] if turns else 0,
+               turns[-rule['pages_per_hour']]+3600 if len(turns)>=rule['pages_per_hour'] else 0,
+               stamp(account.get('circuit_until')),stamp(account.get('next_allowed')))
+    manual=max(budget,stamp(cursor.get('manual_at'))) if cursor.get('manual_at') else None
+    if manual and manual>=stamp(cursor.get('manual_until')):manual=None
+    if paused:return (int(manual*1000),'scheduled') if manual else (None,'paused')
+    # Unseen accounts receive a root cursor on the next eligible worker pass.
+    due=opening(max(budget,stamp(cursor.get('next_at'))),cfg,zone)
+    if manual is not None:due=min(manual,due)
+    return int(due*1000),'scheduled'
+
 
 def install(app,admin):
     @app.get('/api/resources/scan-settings',dependencies=[Depends(admin)])
     def view():
         cfg=automation.settings();gates=db.setting('scan_account_budget',{});now=time.time()
-        return {'enabled':cfg['scan_enabled'],'paused':db.system()['paused'],'items':[
-            {'id':row['id'],'name':row['name'],'root':row['config'].get('root','/'),'limits':row['config'].get('index_limits',{}),
-             'effective':limits(row,cfg),'used':len(recent(gates.get(str(row['id']),{}),now))}
-            for row in accounts()]}
+        system=db.system();zone=ZoneInfo(system['timezone']);rows=accounts();items=[]
+        with db.tx() as c:
+            outcomes=c.execute("""SELECT connector_id,min(greatest(next_run,lease_until)) AS next_at,
+              bool_or(lease_until>now()) AS running,
+              min(greatest(next_run,lease_until)) FILTER (WHERE manual_until>greatest(now(),next_run,lease_until)) AS manual_at,
+              max(manual_until) FILTER (WHERE manual_until>greatest(now(),next_run,lease_until)) AS manual_until
+              FROM index_cursors WHERE connector_id=ANY(%s::uuid[]) AND path NOT LIKE '%%/见微副本/%%' AND path NOT LIKE '%%/见微副本'
+              GROUP BY connector_id""",([row['id'] for row in rows],)).fetchall()
+        cursors={row['connector_id']:row for row in outcomes}
+        for row in rows:
+            gate=gates.get(str(row['id']),{})
+            next_at,state=estimate(row,cfg,gate,cursors.get(row['id'],{}),now,system['paused'],zone)
+            items.append({'id':row['id'],'name':row['name'],'root':row['config'].get('root','/'),'limits':row['config'].get('index_limits',{}),
+                          'effective':limits(row,cfg),'used':len(recent(gate,now)),'next_at':next_at,'state':state})
+        return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'now':int(now*1000),'timezone':zone.key,'items':items}
 
     @app.put('/api/resources/scan-settings/{cid}',dependencies=[Depends(admin)])
     def save(cid:uuid.UUID,body:Limits):

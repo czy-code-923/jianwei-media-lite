@@ -49,6 +49,16 @@ def test_only_selection_edits_or_explicit_refill_advance_cancel_boundary():
     p=subscription_plan.edit_policy(old,TV,old['policy']|{'refill_cancelled':True})
     assert p['_selection_revision']==4 and 'refill_cancelled' not in p
 
+def test_archived_torrent_is_reused_with_same_owner_and_directory():
+    ident=TV|{'episode':170}
+    old=workflow.create_job('仙逆',ident)
+    candidate={'source':str(uuid.uuid4()),'id':'same'}
+    with db.tx() as c:c.execute("UPDATE jobs SET state='cancelled',archived_at=now(),cancel_requested=true,context=%s WHERE id=%s",
+                                (Jsonb({'candidate':candidate,'downloader_seen':True}),old['id']))
+    again=workflow.create_job('仙逆',ident,recheck_completed=True,context={'selected_candidate':candidate})
+    assert again['id']==old['id'] and again['state']=='downloading' and again['context']['resume_download']
+    assert not again['archived_at'] and not again['cancel_requested']
+
 def test_unlocked_collection_acquired_once_for_different_episodes(monkeypatch):
     a=account()|{'kind':'dianying','secret':seal({'cookie':'fixture=1'}),'config':{'url':'https://m.dian115.com'}}
     adapter=dianying.Dianying(a);calls=[]

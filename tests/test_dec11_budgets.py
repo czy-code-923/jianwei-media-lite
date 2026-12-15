@@ -10,11 +10,23 @@ from test_dec07_features import account
 
 def provider():
     a=account()|{'kind':'dianying','secret':seal({'cookie':'fixture=1'}),'config':{'url':'https://m.dian115.com','allow_unlock':True,'daily_unlocks':25,'daily_points':50,'max_unlock_points':10}}
+    from psycopg.types.json import Jsonb
+    with db.tx() as c:c.execute("UPDATE connectors SET kind='dianying',config=%s,secret=%s WHERE id=%s",(Jsonb(a['config']),a['secret'],a['id']))
     return dianying.Dianying(a)
 
 def test_config_allows_more_than_twenty_but_stays_bounded():
     assert dianying.validate_config({'daily_unlocks':250})['daily_unlocks']==250
-    with pytest.raises(Exception):dianying.validate_config({'daily_unlocks':1001})
+    assert dianying.validate_config({'daily_unlocks':0,'daily_points':0})['daily_unlocks']==0
+    assert dianying.validate_config({'daily_unlocks':1000000,'daily_points':1000000000})['daily_points']==1000000000
+    with pytest.raises(Exception):dianying.validate_config({'daily_unlocks':1000001})
+
+def test_live_budget_reduction_blocks_a_previously_constructed_adapter(monkeypatch):
+    p=provider()
+    from psycopg.types.json import Jsonb
+    with db.tx() as c:c.execute("UPDATE connectors SET config=config||%s WHERE id=%s",(Jsonb({'daily_unlocks':0}),p.row['id']))
+    monkeypatch.setattr(p,'browser',lambda action,*a,**kw:{'unlocked':False,'cost':0} if action=='probe' else pytest.fail('zero unlocks must block acquisition'))
+    with pytest.raises(Deferred,match='份数预算已满'):
+        p.acquire({'id':'new'},{'source':'tmdb','media_id':1,'media_type':'tv'})
 
 def test_confirmed_unpaid_intent_releases_budget_but_unknown_does_not(monkeypatch):
     p=provider();day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()

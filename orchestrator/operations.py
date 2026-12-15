@@ -44,6 +44,7 @@ class TorrentAction(Confirm):
     confirm_name:str=Field(default='',max_length=500)
     seed_enabled:bool|None=None
     retain_source:bool|None=None
+    ratio_limit:float|None=Field(default=None,ge=0,le=100000,allow_inf_nan=False)
 
 class Relocate(BaseModel):
     path:str=Field(min_length=1,max_length=2048)
@@ -137,7 +138,7 @@ def install(app,admin):
                 owned=any(t.startswith('jw-') for t in str(torrent.get('tags','')).split(', '))
                 try:job=seed_sources.job_for(torrent) if owned else None
                 except HTTPException:job=None
-                items.append({k:torrent.get(k) for k in ['hash','name','state','size','progress','ratio','seeding_time','dlspeed','upspeed','save_path','tags']}|{'connector_id':str(row['id']),'owned':owned,'job_id':str(job['id']) if job else None,'job_state':job['state'] if job else None,'source_policy':seed_sources.effective(job) if job else None,'seed_override':job['policy'].get('seed_override') if job else None,'retain_override':job['policy'].get('retain_source_override') if job else None})
+                items.append({k:torrent.get(k) for k in ['hash','name','state','size','progress','ratio','ratio_limit','seeding_time','dlspeed','upspeed','save_path','tags']}|{'connector_id':str(row['id']),'owned':owned,'job_id':str(job['id']) if job else None,'job_state':job['state'] if job else None,'source_policy':seed_sources.effective(job) if job else None,'seed_override':job['policy'].get('seed_override') if job else None,'retain_override':job['policy'].get('retain_source_override') if job else None})
             p=qb.api('GET','app/preferences').json();prefs.append({'id':str(row['id']),'dht':p.get('dht'),'pex':p.get('pex'),'lsd':p.get('lsd'),'max_ratio':p.get('max_ratio'),'max_seeding_time':p.get('max_seeding_time')})
         with db.tx() as c:cleanups=c.execute('SELECT id,name,mode,state,error,updated_at FROM download_deletions ORDER BY updated_at DESC LIMIT 20').fetchall()
         with db.tx() as c:
@@ -153,11 +154,22 @@ def install(app,admin):
         if not row:raise HTTPException(404,'下载器不存在')
         qb=adapter(row);items=qb.api('GET','torrents/info',params={'hashes':torrent_hash}).json()
         if not items or not any(t.startswith('jw-') for t in str(items[0].get('tags','')).split(', ')):raise HTTPException(403,'只管理媒体管家创建的任务')
-        if action in ('start','stop','policy'):
+        if action in ('start','stop','policy','ratio'):
             jid=seed_sources.identity(items[0])
             with db.tx() as c:
                 c.execute('SELECT id FROM jobs WHERE id=%s FOR UPDATE',(jid,))
                 seed_sources.no_pending(c,jid)
+                if action=='ratio':
+                    torrent=items[0]
+                    if not c.execute('SELECT 1 FROM jobs WHERE id=%s',(jid,)).fetchone():raise HTTPException(409,'该种子缺少 Lite 任务记录')
+                    prefs=qb.api('GET','app/preferences').json()
+                    if prefs.get('max_ratio_act')!=0:raise HTTPException(409,'请先在 qBittorrent 将达到保种限制的动作改为停止种子，再设置分享率上限')
+                    if torrent.get('seeding_time_limit') is None or torrent.get('inactive_seeding_time_limit') is None:
+                        raise HTTPException(409,'当前下载器未返回两项保种时限，无法保留原设置')
+                    qb.api('POST','torrents/setShareLimits',data={'hashes':torrent_hash,'ratioLimit':-1 if body.ratio_limit is None else body.ratio_limit,
+                        'seedingTimeLimit':torrent['seeding_time_limit'],'inactiveSeedingTimeLimit':torrent['inactive_seeding_time_limit']})
+                    db.audit('downloader','已调整此种子的分享率上限，保种达到上限后停止',jid,conn=c)
+                    return {'ok':True,'message':'种子分享率上限已保存'}
         if action=='policy':
             seed_sources.set_policy(items[0],body.seed_enabled,body.retain_source)
             if body.seed_enabled is True and float(items[0].get('progress',0))>=1:qb.start(torrent_hash)
@@ -186,7 +198,7 @@ def install(app,admin):
     @app.post('/api/downloads/pt-settings',dependencies=[Depends(admin)])
     def pt_settings():
         for row in db.connectors('qbittorrent'):
-            adapter(row).api('POST','app/setPreferences',data={'json':json.dumps({'dht':False,'pex':False,'lsd':False,'max_ratio_enabled':False,'max_seeding_time_enabled':False})})
+            adapter(row).api('POST','app/setPreferences',data={'json':json.dumps({'dht':False,'pex':False,'lsd':False})})
         db.audit('downloader','已关闭 DHT/PeX/LSD；不自动删种，不擅自宣称满足每个 PT 的保种要求')
         return {'ok':True}
 

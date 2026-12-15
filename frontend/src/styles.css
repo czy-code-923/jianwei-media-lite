@@ -86,9 +86,22 @@ body:has(.modern-ui) { background: var(--page); }
 .modern-ui .card-header .actions button[data-action=search-by-name],
 .modern-ui .card-header .actions button[data-action=library-new] { color: white; background: var(--primary); border-color: var(--primary); }
 .modern-ui td button { white-space: normal; }
+.modern-ui th.action-column { width: 1%; text-align: right; }
 .modern-ui .action-cell { vertical-align: middle; }
-.modern-ui .row-actions { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex-wrap: wrap; }
-.modern-ui .row-actions > button { min-height: 34px; margin: 0; padding: 5px 9px; }
+.modern-ui .row-actions { display: flex; align-items: flex-start; justify-content: flex-end; gap: 6px; }
+.modern-ui .row-actions > button, .modern-ui .row-more summary { min-height: 34px; margin: 0; padding: 5px 9px; white-space: nowrap; }
+.modern-ui .row-more { position: relative; flex: 0 0 auto; }
+.modern-ui .row-more summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 4px; border: 1px solid var(--control); background: var(--white); border-radius: 7px; }
+.modern-ui .row-more summary::-webkit-details-marker { display: none; }
+.modern-ui .row-more summary::after { content: ""; width: 5px; height: 5px; margin: 0 2px 3px; transform: rotate(45deg); border: solid currentColor; border-width: 0 1px 1px 0; }
+.modern-ui .row-more[open] summary::after { transform: translateY(2px) rotate(225deg); }
+.modern-ui .row-more-actions { display: grid; gap: 4px; margin-top: 5px; }
+.modern-ui .row-more-actions button { min-height: 34px; margin: 0; text-align: left; }
+.modern-ui .search-actions { margin-top: 14px; }
+.modern-ui .search-actions button:first-child { background: var(--primary); border-color: var(--primary); color: white; }
+.scan-next { display: grid; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.scan-next small { color: var(--muted); }
+.scan-zone { margin-bottom: 12px; font-size: .84rem; }
 .modern-ui .card-header { align-items: center; }
 .modern-ui .card-header > .actions { justify-content: flex-end; }
 .modern-ui .card-header > .actions > button { min-height: 36px; }
@@ -180,9 +193,21 @@ body:has(.modern-ui) { background: var(--page); }
   .queue-chart { min-width: 335px; }
   .overview-grid { gap: 9px; }
   .modern-ui .card-header > .actions { width: 100%; justify-content: flex-start; }
-  .modern-ui #content .actions > button, .modern-ui #content .row-actions > button { min-height: 42px; }
+  .modern-ui #content .actions > button, .modern-ui #content .row-actions > button,
+  .modern-ui .row-more summary, .modern-ui .row-more-actions button { min-height: 42px; }
   .domain-alias { grid-template-columns: minmax(0,1fr) auto; }
   .domain-alias > label:first-child { grid-column: 1 / -1; }
   .modern-ui td button { min-height: 36px; }
   .modern-ui .filters .pager { margin-left: auto; }
+}
+@media (max-width: 740px) {
+  .modern-ui .table-wrap { overflow: visible; border: 0; }
+  .modern-ui table, .modern-ui tbody { display: block; }
+  .modern-ui thead { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); }
+  .modern-ui tbody tr { display: grid; padding: 7px 10px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 9px; }
+  .modern-ui tbody td, .modern-ui tbody tr:last-child td { display: grid; grid-template-columns: minmax(48px,23%) minmax(0,1fr); gap: 7px; align-items: baseline; max-width: none; min-width: 0; border: 0; padding: 3px 0; }
+  .modern-ui .cell-label { display: block; color: var(--muted); font-size: .78rem; }
+  .modern-ui .table-wrap .action-cell { grid-template-columns: minmax(0,1fr); border-top: 1px solid var(--line); margin-top: 5px; padding-top: 8px; }
+  .modern-ui .action-cell .cell-label { display: none; }
+  .modern-ui .row-actions { justify-content: flex-start; flex-wrap: wrap; }
 }
