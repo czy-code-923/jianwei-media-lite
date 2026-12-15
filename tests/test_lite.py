@@ -48,7 +48,7 @@ def test_overview_counts_unique_verified_live_media_versions(household):
     assert {r['id'] for r in listing['items']}=={str(first),str(replica)}
     assert all(row['imported'] for row in listing['items']) and str(pending) not in {row['id'] for row in listing['items']}
 
-def test_overview_follow_deduplicates_seasons_and_refreshes_only_verified_episodes(household):
+def test_overview_follow_deduplicates_seasons_and_refreshes_only_mapped_episodes(household):
     from test_automation import resource
     a={'source':'tmdb','media_type':'tv','media_id':45}
     b=a|{'media_id':23}
@@ -59,6 +59,8 @@ def test_overview_follow_deduplicates_seasons_and_refreshes_only_verified_episod
     resource('/drive/a166.mkv',a|{'season':1,'episode':166},mapped=True)
     resource('/drive/a999.mkv',a|{'season':3,'episode':999},mapped=True)
     resource('/drive/a44.mkv',a|{'season':2,'episode':44})
+    expired=resource('/drive/a57.mkv',a|{'season':2,'episode':57},mapped=True)
+    with db.tx() as c:c.execute("UPDATE resources SET expires_at=now()-interval '1 hour' WHERE id=%s",(expired,))
     resource('/drive/b2.mkv',b|{'season':1,'episode':2},mapped=True)
     rows=household.get('/api/overview').json()['subscriptions']
     assert [(x['title'],x['latest_season'],x['latest_episode']) for x in rows]==[('甲',1,166),('乙',1,2)]

@@ -405,8 +405,9 @@ def install(app, admin):
                     from functools import partial
                     admit=partial(active_device,row['id'],user,session,item_id)
                     await run_in_threadpool(admit,check=True)
+                connector_id=line.get('connector_id') if line else None
                 if mapped['connector_id'] is None:
-                    if line and (line['connector_id'] or line['mode']=='direct'):raise HTTPException(409,'此线路不提供本地文件传输')
+                    if line and (connector_id or line['mode']=='direct'):raise HTTPException(409,'此线路不提供本地文件传输')
                     original_path=('Audio' if path_lower.startswith('audio/') else 'Videos')+'/'+item_id+'/stream'
                     local_params=[(k,v) for k,v in params if k.lower()!='static']+[('Static','true')]
                     return await local_response(row,base,original_path,local_params,headers,request,viewer,admit)
@@ -414,7 +415,7 @@ def install(app, admin):
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
                     viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                     source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
-                    connector_id=uuid.UUID(line['connector_id']) if line and line['connector_id'] else None, route_mode=route_mode)
+                    connector_id=uuid.UUID(connector_id) if connector_id else None, route_mode=route_mode)
                 if result['mode'] == 'proxy':
                     return await run_in_threadpool(stream_proxy.response,stream_proxy.Request(ticket=result['ticket'], method=request.method,
                         range=request.headers.get('range', ''), if_range=request.headers.get('if-range', ''),

@@ -161,7 +161,7 @@ def overview():
             'worker_seen':db.setting('worker_seen',0),'metadata_writable':os.access(config.ROOT/'metadata',os.W_OK)}
 
 def overview_subscriptions(c):
-    return c.execute(f"""WITH scoped AS (
+    return c.execute("""WITH scoped AS (
         SELECT id,title,identity,enabled,last_checked,last_count,next_run,last_error,created_at,
           identity->>'source' AS provider,identity->>'media_id' AS media_id,
           greatest(last_checked,created_at) AS activity
@@ -169,7 +169,7 @@ def overview_subscriptions(c):
           AND identity ? 'media_id'
       ), recent AS (
         SELECT provider,media_id,max(activity) AS activity,bool_or(enabled) AS enabled,max(last_checked) AS last_checked,
-          max(nullif(last_error,'')) AS last_error,
+          (array_agg(last_error ORDER BY activity DESC,id))[1] AS last_error,
           (array_agg(id ORDER BY activity DESC,id))[1] AS id,
           (array_agg(title ORDER BY activity DESC,id))[1] AS title,
           (array_agg(identity ORDER BY activity DESC,id))[1] AS identity,
@@ -182,10 +182,11 @@ def overview_subscriptions(c):
       FROM recent LEFT JOIN LATERAL (
         SELECT (r.identity->>'season')::int AS season,(r.identity->>'episode')::int AS episode
         FROM resources r
-        WHERE r.retired_at IS NULL AND {IMPORTED_RESOURCE}
+        WHERE r.retired_at IS NULL AND r.available AND r.emby_item_id<>''
+          AND (r.expires_at IS NULL OR r.expires_at>now())
           AND r.identity->>'source'=recent.provider AND r.identity->>'media_id'=recent.media_id
           AND r.identity->>'media_type' IN ('tv','series')
-          AND r.identity->>'season' ~ '^[0-9]{{1,3}}$' AND r.identity->>'episode' ~ '^[0-9]{{1,5}}$'
+          AND r.identity->>'season' ~ '^[0-9]{1,3}$' AND r.identity->>'episode' ~ '^[0-9]{1,5}$'
           AND EXISTS (SELECT 1 FROM scoped s WHERE s.provider=recent.provider AND s.media_id=recent.media_id
             AND (coalesce(s.identity->>'season','0')='0' OR s.identity->>'season'=r.identity->>'season'))
         ORDER BY season DESC,episode DESC LIMIT 1
