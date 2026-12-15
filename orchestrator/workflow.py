@@ -79,8 +79,8 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
                     lease_owner=NULL,lease_until=NULL,last_error='',attempt=0,updated_at=now() WHERE id=%s RETURNING *""",
                     ('blocked' if hold_for_dispatch else 'downloading',Jsonb(resumed),old['id'])).fetchone()
         if old and not old['cancel_requested'] and old['state'] not in ('failed','cancelled'):
-            result=(context or {}).get('search_result_id')
-            replay=bool(result and result==old['context'].get('search_result_id') and not old['archived_at'])
+            replay=not old['archived_at'] and any((context or {}).get(key) and context[key]==old['context'].get(key)
+                                                  for key in ('search_result_id','recheck_parent_id'))
             if replay or old['state']!='completed' or not (recheck_completed or (policy or {}).get('upgrade')):
                 return old
         ident_id=uuid.uuid4()
@@ -91,6 +91,7 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
         p=normalize(p)
         if p.get('primary_account'):p['account_ids']=[p['primary_account']]
         initial=dict(context or {})
+        if recheck_completed:initial['recheck_children']=True
         if hold_for_dispatch:initial.update(dispatch_hold=True,_resume_state='searching')
         return c.execute('INSERT INTO jobs(id,asset_key,generation,title,identity,policy,state,context) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *',
                          (ident_id,key,generation,title[:250],Jsonb(ident),Jsonb(p),'blocked' if hold_for_dispatch else 'searching',Jsonb(initial))).fetchone()
@@ -215,10 +216,11 @@ def step(job):
         if existing and not upgrade_pending:
             chosen=[]
             for resource in existing:
-                ep=media.episode_number(Path(resource['path']).name)
+                bound=resource['identity']
+                ep=(int(bound['season']),int(bound['episode'])) if bound.get('season') and bound.get('episode') else media.episode_number(Path(resource['path']).name)
                 if identity['media_type']=='tv' and (not ep or (identity.get('season') and ep[0]!=identity['season'])):
                     continue
-                if identity.get('episode') and media.episode_number(Path(resource['path']).name)!=(identity['season'],identity['episode']):
+                if identity.get('episode') and ep!=(identity['season'],identity['episode']):
                     continue
                 if resource['connector_id']:
                     row=next((x for x in db.connectors('openlist') if x['id']==resource['connector_id']),None)
@@ -243,7 +245,9 @@ def step(job):
             for number in ctx['expected'][:2000]:
                 season=int(identity.get('season') or number//100000);episode=number if identity.get('season') else number%100000
                 child_identity={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
-                child=create_job(job['title'],child_identity|{'season':season,'episode':episode},job['policy'])
+                first_pass=ctx.get('recheck_children') and 'range_children' not in ctx
+                create_job(job['title'],child_identity|{'season':season,'episode':episode},job['policy'],
+                           recheck_completed=bool(first_pass),context={'recheck_parent_id':str(job['id'])} if first_pass else None)
             ctx['range_children']=len(ctx['expected'])
             transition(job,'searching',min(75,10+len(chosen if existing else [])*60//max(1,len(ctx['expected']))),ctx,300)
             return
