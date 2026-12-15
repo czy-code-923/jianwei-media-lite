@@ -16,9 +16,11 @@ from .adapters import Deferred,Emby
 
 
 _playback_warming=threading.Lock()
+_last_detail_warm=0.0
 
 
-def warm_playback(item,source,viewer,ua,ip,line,seconds):
+def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
+    global _last_detail_warm
     if not _playback_warming.acquire(blocking=False):
         return
     try:
@@ -28,6 +30,13 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds):
             return
         connector=(line or {}).get('connector_id')
         mode=playback_regions.mode_for((line or {}).get('mode','auto'),line,ip)
+        if detail:
+            if mode=='proxy' or time.monotonic()-_last_detail_warm<15:return
+            with db.tx() as c:
+                if c.execute("SELECT 1 FROM playback_leases WHERE connector_id=%s AND expires_at>now() LIMIT 1",(mapped['connector_id'],)).fetchone():
+                    return
+            _last_detail_warm=time.monotonic()
+            mode='direct'
         with play_deadline.budget(seconds):
             gateway.choose(item,ua,ip,viewer,enforce=False,media_source_id=source,delivery=True,
                            connector_id=uuid.UUID(connector) if connector else None,route_mode=mode,
@@ -438,6 +447,7 @@ def install(app, admin):
                     local_params=[(k,v) for k,v in params if k.lower()!='static']+[('Static','true')]
                     return await local_response(row,base,original_path,local_params,headers,request,viewer,admit)
                 route_mode=await run_in_threadpool(playback_regions.mode_for,line['mode'] if line else 'auto',line,request.client.host)
+                resolve_started=time.monotonic()
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
                     viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                     source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
@@ -455,7 +465,11 @@ def install(app, admin):
                 if result['mode']=='metadata':
                     return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})
                 if admit:await run_in_threadpool(admit)
-                return RedirectResponse(result['url'], 302, headers={'Cache-Control': 'no-store'})
+                elapsed=(time.monotonic()-resolve_started)*1000
+                cached='hit' if result.get('cache_hit') else 'miss'
+                source=result.get('link_source','openlist')
+                return RedirectResponse(result['url'],302,headers={'Cache-Control':'no-store',
+                    'Server-Timing':f'link;dur={elapsed:.1f};desc="{cached} {source}"','X-JW-Delivery':'302'})
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
                 raise HTTPException(409, 'Lite 入口仅提供原文件播放，请使用支持302的客户端')
             request_body=await request.body()
@@ -485,8 +499,18 @@ def install(app, admin):
                     item=data.get('Id') if isinstance(data,dict) else None
                     missing={s['Id'] for s in (data.get('MediaSources') or []) if s.get('Id') and not s.get('MediaStreams')} if item else set()
                     tracks=await run_in_threadpool(emby_streams.stored_tracks,str(item),missing) if missing else {}
+                    background=None
+                    detail=emby_streams.ITEM_DETAILS.fullmatch(path)
+                    if detail and str(item)==detail[1] and data.get('Type') in ('Movie','Episode','Video','Audio'):
+                        versions=[s for s in (data.get('MediaSources') or []) if s.get('Id')]
+                        if len(versions)==1 and (emby_streams.private_path(data.get('Path')) or emby_streams.private_path(versions[0].get('Path'))):
+                            startup=await run_in_threadpool(db.setting,'playback_startup',{})
+                            if startup.get('warm_links',True) and startup.get('warm_on_details',True):
+                                background=BackgroundTask(warm_playback,str(item),versions[0]['Id'],viewer,
+                                    request.headers.get('user-agent',''),request.client.host,line,startup.get('warm_seconds',8),detail=True)
                     data=emby_streams.project(data,request,stream_prefix,token,tracks=tracks)
-                    return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+                    return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json',
+                        headers={'Cache-Control':'private, no-store'},background=background)
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
                     await run_in_threadpool(active_device,row['id'],user,session,'',stop=True)
                     with db.tx() as c:
@@ -500,10 +524,11 @@ def install(app, admin):
                     missing={s['Id'] for s in sources if s.get('Id') and not s.get('MediaStreams')}
                     tracks=await run_in_threadpool(emby_streams.stored_tracks,item,missing) if missing else {}
                     background=None
-                    if request.method=='POST' and 0<len(request_body)<=65536 and user:
-                        try:play_options=json.loads(request_body)
+                    if request.method in ('GET','POST') and len(request_body)<=65536 and user:
+                        try:play_options=json.loads(request_body) if request_body else {}
                         except (UnicodeError,ValueError):play_options={}
-                        if isinstance(play_options,dict) and play_options.get('IsPlayback') is True:
+                        requested_playback=any(k.lower()=='isplayback' and v.lower()=='true' for k,v in params)
+                        if isinstance(play_options,dict) and (requested_playback or play_options.get('IsPlayback') is True):
                             requested=play_options.get('MediaSourceId') or emby_streams.query_source(request)
                             available=[s['Id'] for s in sources if s.get('Id') and (not requested or s['Id']==requested)]
                             if len(available)==1:

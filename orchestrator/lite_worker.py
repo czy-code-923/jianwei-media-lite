@@ -26,7 +26,7 @@ def run(stop):
     from . import seed_sources, mappings, subtitles, request_inventory, replicas, records, cloud
     from . import dianying, libraries, share_intake, share_mirrors, people
     from . import lite_storage, mirror_service, primary_lifecycle, path_repair, library_art
-    from . import region_update
+    from . import region_update, cloud_links
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
     next_heartbeat=0
@@ -56,6 +56,7 @@ def run(stop):
         ('library', 300, libraries.sync_one, False),
         ('library-covers', 12, library_art.one, True),
         ('region-data', 240, region_update.one, False),
+        ('native-playback-hint', 90, cloud_links.prepare_one, False),
         ('share-probe', 60, share_mirrors.probe_one, False),
         ('share-revoke', 60, share_mirrors.cleanup_one, True),
         ('people-policy', 20, people.policy_one, True),

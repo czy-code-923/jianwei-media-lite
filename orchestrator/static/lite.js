@@ -953,8 +953,9 @@ if(a==='playback-startup'){
   const [p,lines]=await Promise.all([api('playback/startup'),api('playback/lines')]);
   return modal('起播与默认线路',select('default_line','只填主播放域名时走这条线路',[['','自动选择（应用已开启的全局地区规则）'],...lines.items.filter(x=>x.enabled).map(x=>[x.key,x.name])],p.default_line)+
     field('warm_links','播放时提前解析网盘链接',p.warm_links,'checkbox','在确认播放意图后尝试预热，播放权限和并发仍在正式取流时检查。')+
+    field('warm_on_details','打开单集或影片详情时预热直链',p.warm_on_details,'checkbox','仅预热原文件直链；网盘正在播放时跳过。')+
     field('warm_seconds','预热最长等待（2–12 秒）',p.warm_seconds,'number'),
-    f=>api('playback/startup','PUT',{default_line:f.get('default_line'),warm_links:f.has('warm_links'),warm_seconds:Number(f.get('warm_seconds'))}));
+    f=>api('playback/startup','PUT',{default_line:f.get('default_line'),warm_links:f.has('warm_links'),warm_on_details:f.has('warm_on_details'),warm_seconds:Number(f.get('warm_seconds'))}));
 }
 if(a==='playback-route-check'&&validHost(id)){window.open('https://'+id+'/emby/route-status','_blank','noopener,noreferrer');return;}
 if(a==='playback-cloudflare'){
@@ -980,12 +981,13 @@ if(a==='gateway'){
       field('relay_limit_mbps','代理每路限速（Mbps）',rateMbps(c.relay_limit_kib||0),'number','0 沿用全局速率。'))+
     pair(field('max_starts','起播次数上限',c.play_max_starts??10,'number'),field('window_seconds','起播计数周期（秒）',c.play_window_seconds??60,'number'))+
     field('link_ttl','网盘链接缓存时间（秒）',c.link_ttl??180,'number','已知签名到期时间优先。')+
+    field('native_id_links','115 稳定编号快速取链',c.native_id_links??false,'checkbox','仅适用于 115 Cloud。已有文件身份凭证时优先使用，未就绪时走 OpenList。')+
     select('delivery_mode','传输方式',[['off','不参与播放'],['direct','仅 302 直链'],['proxy','仅服务器代理'],['auto','双持 · 302 优先，代理备选']],c.delivery_mode||'off'),f=>{
       const current=gatewayRows.find(x=>x.id===f.get('gateway_id'))?.config||{};
       return api('gateway/accounts/'+f.get('gateway_id'),'PUT',{
         ...Object.fromEntries(['max_concurrent','playback_limit','background_limit','probe_limit','relay_max_transfers','max_starts','window_seconds','link_ttl'].map(k=>[k,Number(f.get(k))])),
         reserved_slots:current.play_reserved_slots??0,background_reserved_slots:current.background_reserved_slots??1,
-        mirror_trigger:current.mirror_trigger??0,weight:current.weight??1,
+        mirror_trigger:current.mirror_trigger??0,weight:current.weight??1,native_id_links:current.driver==='115 Cloud'?f.has('native_id_links'):null,
         relay_limit_kib:Math.round(Number(f.get('relay_limit_mbps'))*1000000/8192),delivery_mode:f.get('delivery_mode')});
     });
 }
@@ -1099,7 +1101,7 @@ if(a==='browser-on'||a==='browser-off'){
 }
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }
-document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','custom_regions','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
+document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','custom_regions','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{b.disabled=false}});
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
 $('#recover').onclick=()=>modal('通过一次性恢复码找回',field('username','账号')+field('recovery_code','恢复码','','password')+field('new_password','新密码（至少12位）','','password')+'<p>管理员也可在服务器使用 lite-manager reset-admin 通过本机恢复。</p>',f=>api('lite/recover','POST',Object.fromEntries(f.entries())));

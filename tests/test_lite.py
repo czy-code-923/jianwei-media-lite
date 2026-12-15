@@ -441,6 +441,7 @@ def test_released_source_preserves_unavailable_authorization_error():
 def test_named_playback_advertises_authorized_original_and_never_the_private_strm(household,monkeypatch):
     from urllib.parse import urlsplit
     from orchestrator import lite_emby, gateway
+    monkeypatch.setattr(lite_emby,'_last_detail_warm',-100.)
     from test_sources_and_retention import source
     emby_id=source('emby',url='http://emby:8096')
     cloud_id=source('openlist',root='/drive')
@@ -460,7 +461,7 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
         assert req.headers['X-Emby-Token']=='fake-emby-token'
         if path=='/Users/tester':return httpx.Response(200,json={'Id':'tester','Policy':{}})
         if path=='/Items/77/PlaybackInfo':return httpx.Response(200,json={'MediaSources':[original]})
-        if path=='/Users/tester/Items/77':return httpx.Response(200,json={'Id':'77','Path':original['Path'],'MediaSources':[original]})
+        if path=='/Users/tester/Items/77':return httpx.Response(200,json={'Id':'77','Type':'Episode','Path':original['Path'],'MediaSources':[original]})
         raise AssertionError(path)
     monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
     calls=[]
@@ -485,7 +486,11 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert household.head(prefix+media['Path']).headers['content-length']=='128'
     assert household.head(prefix+media['Path'].replace('testserver','invalid.example')).status_code==403
     assert household.head(prefix+media['Path'].replace('/line/phone/','/line/other/')).status_code==403
+    count=len(calls)
     item=household.get(prefix+'/Users/tester/Items/77',headers=headers).json()
+    assert len(calls)==count+1 and calls[-1]['route_mode']=='direct' and not calls[-1]['enforce']
+    household.get(prefix+'/Users/tester/Items/77',headers=headers)
+    assert len(calls)==count+1
     assert not item['Path'] and item['MediaSources'][0]['Path'].startswith('http://testserver/emby/line/phone/')
     assert item['MediaSources'][0]['MediaStreams']==media['MediaStreams']
     assert household.head(media['Path']).headers['content-length']=='128'

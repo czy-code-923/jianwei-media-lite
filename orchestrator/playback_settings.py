@@ -13,6 +13,7 @@ class Relay(BaseModel):
 
 class Startup(BaseModel):
     warm_links: bool = True
+    warm_on_details: bool = True
     warm_seconds: int = Field(default=8, ge=2, le=12)
     default_line: str = Field(default='',pattern=r'^(?:[a-z][a-z0-9-]{1,29})?$')
 

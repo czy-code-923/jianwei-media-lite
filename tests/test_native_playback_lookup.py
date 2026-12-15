@@ -33,3 +33,23 @@ def test_missing_native_id_enters_path_repair_instead_of_account_circuit(monkeyp
     with db.tx() as c:
         value=c.execute('SELECT failures,circuit_until FROM connectors WHERE id=%s',(row['id'],)).fetchone()
         assert value['failures']==0 and value['circuit_until'] is None
+
+
+def test_prepared_direct_proof_is_bound_to_current_mapping_and_credential(monkeypatch):
+    from orchestrator.security import seal
+    row=account()
+    rid=uuid.uuid4()
+    with db.tx() as c:
+        resource=c.execute("""INSERT INTO resources(id,asset_key,connector_id,path,size,provider_hash,provider_file_id)
+            VALUES(%s,'fixture',%s,'/A/movie.mkv',100,%s,'123') RETURNING *""",(rid,row['id'],'a'*40)).fetchone()
+    called=[]
+    monkeypatch.setattr(cloud_mirrors,'file_info',lambda *a,**k:(None,'123',{'pc':'abcdefghijklm123'}))
+    monkeypatch.setattr(cloud_links,'download',lambda *a,**k:called.append(a[1:3]) or 'verified')
+    assert cloud_links.prepared(resource,row,'player') is None
+    assert cloud_links.prepare_hint(resource,row)
+    assert cloud_links.prepared(resource,row,'player')=='verified'
+    assert cloud_links.prepared(resource|{'mapping_version':resource['mapping_version']+1},row,'player') is None
+    assert cloud_links.prepared(resource,row|{'secret':seal({'something':'different'})},'player') is None
+    cloud_links.queue_hint(resource,row,invalidate=True)
+    assert cloud_links.prepared(resource,row,'player') is None
+    assert called==[('123','abcdefghijklm123')]

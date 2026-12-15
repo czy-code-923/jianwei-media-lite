@@ -216,7 +216,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         key=digest('\0'.join((str(r['id']),str(r['mapping_version']),mode,*scope)))
         def result(value):
             if not delivery:return value['url']
-            if mode=='redirect':return {'mode':'redirect','url':value['url'],'ttl':30}
+            if mode=='redirect':return {'mode':'redirect','url':value['url'],'ttl':30,'link_source':value.get('source','openlist')}
             ticket=value|{'mode':'proxy','expires':int(time.time())+180,'viewer':viewer,'ua':ua,'ip':ip,'resource':str(r['id']),'connector':str(r['connector_id']),'mapping_version':r['mapping_version'],'item':item_id,'system_probe':not enforce}
             return {'mode':'proxy','ticket':seal(ticket),'ttl':30}
         from . import link_flight
@@ -226,10 +226,24 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 priority=enforce or warming
                 if mode=='proxy':return OpenList(connector).proxy_link(r['path'],ua,priority=priority)
                 from . import cloud_links
-                target=cloud_links.resolve(r,connector,ua,priority=priority) if connector['config'].get('native_id_links') else None
+                target=None
+                if connector['config'].get('native_id_links') and r.get('provider_hash'):
+                    from .play_deadline import budget
+                    stale=False
+                    try:
+                        with budget(4):
+                            target=cloud_links.prepared(r,connector,ua,priority=priority)
+                    except (UpstreamError,httpx.TransportError) as error:
+                        if getattr(error,'status',0) in (401,429):raise
+                        # A stale optional hint is not proof that the indexed
+                        # native file disappeared. Let the existing path check decide.
+                        stale=isinstance(error,(CloudObjectMissing,DirectFileDenied))
+                    if target is None and enforce and (stale or cloud_links.PENDING not in r['labels']):
+                        cloud_links.queue_hint(r,connector,invalidate=stale)
+                source='115-id' if target is not None else 'openlist'
                 if target is None:target=OpenList(connector).link(r['path'],ua,priority=priority)
                 from .adapters import VerifiedMediaURL
-                return {'url':str(target) if isinstance(target,VerifiedMediaURL) else verified_direct_url(target,ua)}
+                return {'url':str(target) if isinstance(target,VerifiedMediaURL) else verified_direct_url(target,ua),'source':source}
             except DirectFileDenied:return {'direct_denied':True}
             except CloudObjectMissing:return {'object_missing':True}
             except httpx.TransportError:
@@ -275,7 +289,8 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                     try:db.audit('mirror_wait','主盘直链已就绪，副本规划暂未完成，后续请求自动复核',r['id'])
                     except Exception:pass
                 prepare_after_link=False
-            return result(value)
+            resolved=result(value)
+            return resolved|{'cache_hit':hit} if delivery else resolved
         except Exception as e:
             from .play_deadline import SlowResolution
             if isinstance(e,httpx.TransportError):e=SlowResolution()
