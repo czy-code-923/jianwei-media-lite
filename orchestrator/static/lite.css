@@ -219,7 +219,7 @@ progress::-webkit-progress-value { background: linear-gradient(90deg,#5e69df,#88
 .card-header .actions a { color: var(--accent); align-self: center; margin-inline-start: 4px; font-size: .88rem; }
 @media (max-width: 1150px) { .dashboard-grid { grid-template-columns: minmax(0,1fr); } }
 .field-box legend { padding-inline: 5px; font-weight: 700; }
-.field-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; }
+.field-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 9px; }
 [data-connector-credentials], [data-episode-fields], [data-source-choices] { display: grid; gap: 8px; }
 label.settings-toggle { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; }
 .settings-toggle input { flex: 0 0 auto; }
