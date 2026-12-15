@@ -465,6 +465,7 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
                                                                      'UserData':{'PlaybackPositionTicks':2400000000}})
         if path=='/Users/tester/Items/Resume':
             assert req.url.params.get('Recursive')=='true' and req.url.params.get('EnableUserData') in ('false','true')
+            assert req.url.params.get('MediaTypes') in ('Video,Audio','Audio')
             rows=[{'Id':'77','UserData':{'PlaybackPositionTicks':2400000000}}] if req.url.params['EnableUserData']=='true' else [{'Id':'77'}]
             return httpx.Response(200,json={'Items':rows})
         raise AssertionError(path)
@@ -502,7 +503,7 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     for read in ('/Items/Resume','/Users/tester/Items/Resume'):
         resume=household.get(prefix+read,headers=headers)
         assert resume.json()['Items'][0]['UserData']==item['UserData']
-        assert 'UserData' not in household.get(prefix+read+'?EnableUserData=false',headers=headers).json()['Items'][0]
+        assert 'UserData' not in household.get(prefix+read+'?EnableUserData=false&MediaTypes=Audio',headers=headers).json()['Items'][0]
     assert not item['Path'] and item['MediaSources'][0]['Path'].startswith('http://testserver/emby/line/phone/')
     assert item['MediaSources'][0]['MediaStreams']==media['MediaStreams']
     assert household.head(media['Path']).headers['content-length']=='128'

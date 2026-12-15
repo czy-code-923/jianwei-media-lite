@@ -128,7 +128,8 @@ def personal_read(path,params,user_id):
         path='Users/'+user_id+'/'+path
     if path.casefold().endswith('/resume'):
         supplied={k.casefold() for k,_ in params}
-        params+= [(key,'true') for key in ('Recursive','EnableUserData') if key.casefold() not in supplied]
+        defaults=(('Recursive','true'),('EnableUserData','true'),('MediaTypes','Video,Audio'))
+        params.extend((key,value) for key,value in defaults if key.casefold() not in supplied)
     return path,params
 
 
