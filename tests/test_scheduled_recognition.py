@@ -77,6 +77,7 @@ def test_unspecified_season_stays_manual_with_multiple_seasons(monkeypatch):
 def test_later_numbered_files_from_known_tv_folder_enter_cloud_import(monkeypatch):
     account=uuid.UUID(source('openlist'))
     source('tmdb')
+    db.save_setting('system',{'paused':False})
     db.save_setting('automation',{'auto_import':True})
     monkeypatch.setattr(catalog,'search',lambda *a,**k:{'items':[{'id':223911,'name':'仙逆'}]})
     monkeypatch.setattr(media,'metadata',lambda *a,**k:META|{'_seasons':[META['_season']]})
