@@ -34,8 +34,8 @@ def parts(value,year=None):
         # such as "English" from the actual title Johnny English.
         text=re.sub(r'(?i)[ ._-]+(?:Hindi|Tamil|Telugu|Mandarin|Cantonese|Dual[ ._-]*Audio|Multi[ ._-]*Audio)$','',text)
         if re.search('['+CJK+']',text) and re.search('[A-Za-z]',text):
-            split=re.sub(r'(['+CJK+r'][0-9]*)[ ._·:：/()-]*(?=[A-Za-z])',r'\1\0',text)
-            split=re.sub(r'([A-Za-z][0-9]*)[ ._·:：/()-]*(?=['+CJK+'])',r'\1\0',split)
+            split=re.sub(r'(['+CJK+r'][0-9]*)[ ._·()-]*(?=[A-Za-z])',r'\1\0',text)
+            split=re.sub(r'([A-Za-z][0-9]*)[ ._·()-]*(?=['+CJK+'])',r'\1\0',split)
             chunks=split.split('\0')
         else:chunks=[text]
         result.extend(x.strip(' -()（）') for x in chunks if key(x))
