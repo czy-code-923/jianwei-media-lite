@@ -1,8 +1,10 @@
 """Bounded private byte relay. Public authorization stays in the user backend."""
-import time,uuid,re
+import time,uuid,re,threading
+import anyio
 import httpx
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse,Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel,Field
 from . import db
 from .security import unseal,endpoint
@@ -18,6 +20,20 @@ class Request(BaseModel):
 
 def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False}|db.setting('stream_proxy',{})
 
+class RelayResponse(StreamingResponse):
+    def __init__(self,body,finish,**kwargs):
+        super().__init__(body,**kwargs)
+        self.finish=finish
+
+    async def __call__(self,scope,receive,send):
+        try:await super().__call__(scope,receive,send)
+        finally:
+            # ASGI can stop iterating after a client disconnects or an edge
+            # proxy completes its probe. Do not leave the relay slot leased.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self.finish)
+
+
 def response(body,admit=None):
     try:ticket=unseal(body.ticket)
     except Exception:raise HTTPException(403,'代理凭证无效')
@@ -32,10 +48,19 @@ def response(body,admit=None):
         if c.execute('SELECT count(*) AS n FROM proxy_transfers WHERE expires_at>now()').fetchone()['n']>=int(cfg['max_transfers']):raise HTTPException(429,'服务器流式代理并发已满',headers={'Retry-After':'10'})
         c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '60 seconds')",(lease,ticket['connector'],body.viewer))
     client=None;upstream=None
+    closed=False;lock=threading.Lock();sent=0
     def cleanup():
-        if upstream is not None:upstream.close()
-        if client is not None:client.close()
-        with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
+        nonlocal closed
+        with lock:
+            if closed:return
+            closed=True
+        try:
+            if upstream is not None:upstream.close()
+        finally:
+            try:
+                if client is not None:client.close()
+            finally:
+                with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
     try:
         # Only the configured OpenList host/path is accepted, never a client URL.
         target=ticket['url'];endpoint(target,bool(ticket.get('allow_private')),{ticket['host']})
@@ -63,26 +88,26 @@ def response(body,admit=None):
             cleanup();return Response(status_code=status,headers=response_headers)
         if admit:admit()
         def chunks():
-            sent=0;start=last=time.monotonic()
-            try:
-                for data in upstream.iter_raw(chunk_size=65536):
-                    now=time.monotonic()
-                    if now-last>=10:
-                        with db.tx() as c:
-                            active=c.execute("SELECT c.enabled,c.config FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE c.id=%s AND r.id=%s AND r.available AND r.retired_at IS NULL AND r.mapping_version=%s AND (r.expires_at IS NULL OR r.expires_at>now())",(ticket['connector'],ticket['resource'],ticket['mapping_version'])).fetchone()
-                            if not active or not active['enabled'] or not active['config'].get('stream_proxy_enabled'):break
-                            if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():break
-                            c.execute("UPDATE proxy_transfers SET expires_at=now()+interval '60 seconds',bytes=%s WHERE id=%s",(sent,lease))
-                        last=now
-                    sent+=len(data)
-                    delay=sent/(max(256,int(cfg['limit_kib']))*1024)-(time.monotonic()-start)
-                    if delay>0:time.sleep(min(delay,1))
-                    yield data
-            finally:
-                cleanup()
-                db.audit('stream_proxy_finished','流式代理连接结束',ticket['resource'],{'account':ticket['connector'],'bytes':sent})
+            nonlocal sent
+            start=last=time.monotonic()
+            for data in upstream.iter_raw(chunk_size=65536):
+                now=time.monotonic()
+                if now-last>=10:
+                    with db.tx() as c:
+                        active=c.execute("SELECT c.enabled,c.config FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE c.id=%s AND r.id=%s AND r.available AND r.retired_at IS NULL AND r.mapping_version=%s AND (r.expires_at IS NULL OR r.expires_at>now())",(ticket['connector'],ticket['resource'],ticket['mapping_version'])).fetchone()
+                        if not active or not active['enabled'] or not active['config'].get('stream_proxy_enabled'):break
+                        if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():break
+                        c.execute("UPDATE proxy_transfers SET expires_at=now()+interval '60 seconds',bytes=%s WHERE id=%s",(sent,lease))
+                    last=now
+                sent+=len(data)
+                delay=sent/(max(256,int(cfg['limit_kib']))*1024)-(time.monotonic()-start)
+                if delay>0:time.sleep(min(delay,1))
+                yield data
+        def finish():
+            cleanup()
+            db.audit('stream_proxy_finished','流式代理连接结束',ticket['resource'],{'account':ticket['connector'],'bytes':sent})
         db.audit('stream_proxy','开始流式代理；消耗服务器流量，不执行转码',ticket['resource'],{'account':ticket['connector'],'method':body.method})
-        return StreamingResponse(chunks(),status_code=status,headers=response_headers)
+        return RelayResponse(chunks(),finish,status_code=status,headers=response_headers)
     except Exception as error:
         cleanup()
         if not isinstance(error,HTTPException) or error.status_code==503:

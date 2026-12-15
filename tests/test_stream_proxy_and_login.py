@@ -1,7 +1,8 @@
 import uuid
-import httpx,pytest
+import anyio,httpx,pytest
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
+from starlette.requests import ClientDisconnect
 from orchestrator import db,gateway,stream_proxy,api,cloud_login,cloud
 from orchestrator.security import seal,unseal
 from test_workflow import isolated
@@ -55,6 +56,30 @@ def test_proxy_capacity_and_mapping_change_are_enforced(monkeypatch):
     with db.tx() as c:c.execute('DELETE FROM proxy_transfers');c.execute('UPDATE resources SET mapping_version=mapping_version+1 WHERE id=%s',(rid,))
     with pytest.raises(Exception) as e:stream_proxy.response(body)
     assert e.value.status_code==409
+
+
+def test_proxy_transfer_is_released_when_client_disconnects_before_body(monkeypatch):
+    cid,_=setup_proxy(monkeypatch)
+    original_client=httpx.Client
+    upstream=httpx.Response(206, headers={'Content-Range':'bytes 0-0/10'}, stream=httpx.ByteStream(b'd'))
+    monkeypatch.setattr(stream_proxy.httpx,'Client',lambda **k:original_client(transport=httpx.MockTransport(lambda request:upstream)))
+    viewer='a'*64
+    ticket=gateway.choose('native','Player','ip',viewer,media_source_id='version',delivery=True)['ticket']
+    relay=stream_proxy.response(stream_proxy.Request(ticket=ticket,viewer=viewer,ua='Player',ip='ip',range='bytes=0-0'))
+    with db.tx() as c:
+        assert c.execute('SELECT count(*) AS n FROM proxy_transfers WHERE connector_id=%s',(cid,)).fetchone()['n']==1
+
+    async def receive():
+        await anyio.sleep_forever()
+
+    async def disconnect(_message):
+        raise OSError('client disconnected before headers')
+
+    with pytest.raises(ClientDisconnect):
+        anyio.run(relay,{'type':'http','asgi':{'spec_version':'2.4'}},receive,disconnect)
+    assert upstream.is_closed
+    with db.tx() as c:
+        assert c.execute('SELECT count(*) AS n FROM proxy_transfers WHERE connector_id=%s',(cid,)).fetchone()['n']==0
 
 def test_cookie_guide_never_reads_existing_credentials_and_preserves_driver(monkeypatch):
     cid=source('openlist');saved=[]

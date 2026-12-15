@@ -445,7 +445,7 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     db.save_setting('playback_lines',[{'key':'phone','enabled':True,'mode':'auto'}])
     original={'Id':'media1','Path':'http://lite:8080/media/internal/source/secret.mkv?sig=private-secret','Container':'mkv','TranscodingUrl':'/hls','ProbePath':'internal'}
     with db.tx() as c:
-        c.execute("INSERT INTO resources(id,path,connector_id,asset_key,emby_item_id,emby_source_id,verified_at) VALUES(%s,'/drive/play.mkv',%s,'episode','77','media1',now())",(uuid.uuid4(),cloud_id))
+        c.execute("INSERT INTO resources(id,path,connector_id,size,asset_key,emby_item_id,emby_source_id,verified_at) VALUES(%s,'/drive/play.mkv',%s,128,'episode','77','media1',now())",(uuid.uuid4(),cloud_id))
     real_client=httpx.AsyncClient
     def native(req):
         path=req.url.path

@@ -171,7 +171,10 @@ def overview_subscriptions(c):
         SELECT provider,media_id,max(activity) AS activity,bool_or(enabled) AS enabled,max(last_checked) AS last_checked,
           max(nullif(last_error,'')) AS last_error,
           (array_agg(id ORDER BY activity DESC,id))[1] AS id,
-          (array_agg(title ORDER BY activity DESC,id))[1] AS title
+          (array_agg(title ORDER BY activity DESC,id))[1] AS title,
+          (array_agg(identity ORDER BY activity DESC,id))[1] AS identity,
+          (array_agg(last_count ORDER BY activity DESC,id))[1] AS last_count,
+          min(next_run) FILTER (WHERE enabled) AS next_run
         FROM scoped GROUP BY provider,media_id
         ORDER BY max(activity) DESC,provider,media_id LIMIT 5
       )
