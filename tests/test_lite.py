@@ -48,6 +48,46 @@ def test_overview_counts_unique_verified_live_media_versions(household):
     assert {r['id'] for r in listing['items']}=={str(first),str(replica)}
     assert all(row['imported'] for row in listing['items']) and str(pending) not in {row['id'] for row in listing['items']}
 
+def test_overview_follow_deduplicates_seasons_and_refreshes_only_verified_episodes(household):
+    from test_automation import resource
+    a={'source':'tmdb','media_type':'tv','media_id':45}
+    b=a|{'media_id':23}
+    with db.tx() as c:
+        for ident,title,enabled,age in [(a|{'season':1},'甲',False,3),(a|{'season':2},'甲',True,1),(b,'乙',True,2)]:
+            c.execute("INSERT INTO subscriptions(id,title,identity,policy,enabled,created_at) VALUES(%s,%s,%s,'{}',%s,now()-%s*interval '1 hour')",
+                      (uuid.uuid4(),title,Jsonb(ident),enabled,age))
+    resource('/drive/a166.mkv',a|{'season':1,'episode':166},mapped=True)
+    resource('/drive/a999.mkv',a|{'season':3,'episode':999},mapped=True)
+    resource('/drive/a44.mkv',a|{'season':2,'episode':44})
+    resource('/drive/b2.mkv',b|{'season':1,'episode':2},mapped=True)
+    rows=household.get('/api/overview').json()['subscriptions']
+    assert [(x['title'],x['latest_season'],x['latest_episode']) for x in rows]==[('甲',1,166),('乙',1,2)]
+    assert rows[0]['enabled']
+    resource('/drive/a11.mkv',a|{'season':2,'episode':11},mapped=True)
+    current=household.get('/api/overview/subscriptions').json()['items']
+    assert (current[0]['latest_season'],current[0]['latest_episode'])==(2,11)
+
+def test_subscription_and_search_execution_save_real_source_uuids(household):
+    from test_sources_and_retention import source
+    dian=source('dianying')
+    mteam=source('mteam',search_only=True)
+    sid=str(uuid.uuid4());ident={'source':'tmdb','media_type':'tv','media_id':70,'season':1}
+    path='/api/subscriptions/'+sid
+    policy={'source_mode':'only','site_ids':[dian,mteam]}
+    data={'title':'追新来源测试','identity':ident,'policy':policy,'interval_seconds':3600}
+    response=household.put(path,json=data)
+    assert response.status_code==200,response.text
+    assert household.put(path,json=data|{'policy':policy|{'site_ids':['on']}}).status_code==400
+    found=household.get('/api/subscriptions').json()['items'][0]
+    assert found['policy']['site_ids']==[dian,mteam]
+    result=uuid.uuid4()
+    with db.tx() as c:c.execute("INSERT INTO search_results VALUES(%s,%s,now()+interval '5 minutes')",
+        (result,seal({'title':'追新来源测试','identity':ident|{'episode':1},'quality':'any','source_policy':policy,'candidate':{'title':'Test.S01E01.1080p','source':dian}})))
+    reply=household.post('/api/search/execute',json={'result_id':str(result)})
+    assert reply.status_code==200,reply.text
+    with db.tx() as c:saved=c.execute('SELECT policy FROM jobs WHERE id=%s',(reply.json()['id'],)).fetchone()['policy']
+    assert saved['site_ids']==[dian,mteam] and saved['source_mode']=='only'
+
 
 def test_job_pager_and_detail_include_safe_context_without_tokens(household):
     from test_sources_and_retention import source
@@ -395,6 +435,51 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
 def test_released_source_preserves_unavailable_authorization_error():
     from orchestrator.adapters import CloudAuthorizationExpired
     assert '授权' in CloudAuthorizationExpired().safe_message or '登录' in CloudAuthorizationExpired().safe_message
+
+def test_named_playback_advertises_authorized_original_and_never_the_private_strm(household,monkeypatch):
+    from urllib.parse import urlsplit
+    from orchestrator import lite_emby, gateway
+    from test_sources_and_retention import source
+    emby_id=source('emby',url='http://emby:8096')
+    cloud_id=source('openlist',root='/drive')
+    db.save_setting('playback_lines',[{'key':'phone','enabled':True,'mode':'auto'}])
+    original={'Id':'media1','Path':'http://lite:8080/media/internal/source/secret.mkv?sig=private-secret','Container':'mkv','TranscodingUrl':'/hls','ProbePath':'internal'}
+    with db.tx() as c:
+        c.execute("INSERT INTO resources(id,path,connector_id,asset_key,emby_item_id,emby_source_id,verified_at) VALUES(%s,'/drive/play.mkv',%s,'episode','77','media1',now())",(uuid.uuid4(),cloud_id))
+    real_client=httpx.AsyncClient
+    def native(req):
+        path=req.url.path
+        if path=='/Users/AuthenticateByName':return httpx.Response(200,json={'AccessToken':'fake-emby-token','User':{'Id':'tester'}})
+        assert req.headers['X-Emby-Token']=='fake-emby-token'
+        if path=='/Users/tester':return httpx.Response(200,json={'Id':'tester','Policy':{}})
+        if path=='/Items/77/PlaybackInfo':return httpx.Response(200,json={'MediaSources':[original]})
+        if path=='/Users/tester/Items/77':return httpx.Response(200,json={'Id':'77','Path':original['Path'],'MediaSources':[original]})
+        raise AssertionError(path)
+    monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
+    calls=[]
+    def choose(*args,**kw):
+        calls.append(kw)
+        return {'mode':'metadata','size':128,'content_type':'video/x-matroska'}
+    monkeypatch.setattr(gateway,'choose',choose)
+    prefix='/emby/line/phone/emby'
+    login=household.post(prefix+'/Users/AuthenticateByName',json={'Username':'sample','Pw':'sample'})
+    assert login.status_code==200
+    headers={'X-Emby-Token':login.json()['AccessToken']}
+    result=household.post(prefix+'/Items/77/PlaybackInfo',json={},headers=headers)
+    assert result.status_code==200 and 'fake-emby-token' not in result.text and 'private-secret' not in result.text
+    media=result.json()['MediaSources'][0]
+    assert media['SupportsDirectPlay'] and not media['SupportsTranscoding']
+    url=urlsplit(media['Path'])
+    assert url.path=='/emby/line/phone/Videos/77/stream.mkv' and media['DirectStreamUrl']==media['Path']
+    item=household.get(prefix+'/Users/tester/Items/77',headers=headers).json()
+    assert not item['Path'] and item['MediaSources'][0]['Path'].startswith('http://testserver/emby/line/phone/')
+    assert household.head(media['Path']).headers['content-length']=='128'
+    assert not calls[-1]['enforce'] and calls[-1]['media_source_id']=='media1'
+    assert household.head(media['Path'].replace('media1','other')).status_code==403
+    assert household.head(media['Path'].replace('/line/phone','')).status_code==403
+    assert household.head(prefix+'/Videos/77/original.mkv?mediaSourceId=media1',headers=headers).status_code==200
+    with db.tx() as c:c.execute('DELETE FROM emby_playback_sessions WHERE connector_id=%s',(emby_id,))
+    assert household.head(media['Path']).status_code==401
 
 
 def test_dianying_preserves_separate_share_password():

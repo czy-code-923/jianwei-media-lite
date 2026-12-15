@@ -71,16 +71,23 @@ const list=rows=>'<dl class="settings-list">'+rows.map(([key,value])=>`<dt>${esc
 const box=(title,html)=>`<fieldset class="field-box"><legend>${esc(title)}</legend>${html}</fieldset>`;
 const pair=(a,b)=>`<div class="field-pair">${a}${b}</div>`;
 const showSource={auto:'自动选择',prefer:'优先指定来源',only:'仅用指定来源'};
-const sourceSelection=(policy,rows)=>select('source_mode','下载来源策略',Object.entries(showSource),policy.source_mode||'auto')+
-  '<div data-source-choices><p class="muted">可以选择多个来源。停用或配额不足的来源仍会跳过。</p>'+
-  (rows.length?rows.map(x=>field('site_ids',x.name,(policy.site_ids||[]).includes(x.id),'checkbox')).join(''):'<p class="notice">没有可选站点，请先添加下载来源。</p>')+'</div>';
+function sourceSelection(policy,rows){
+  const selected=new Set(policy.site_ids||[]);
+  const options=[...rows,...[...selected].filter(id=>!rows.some(row=>row.id===id)).map(id=>({id,name:'已移除的来源',status:'取消勾选后可保存'}))];
+  return select('source_mode','下载来源策略',Object.entries(showSource),policy.source_mode||(selected.size?'only':'auto'))+
+    '<div data-source-choices><p class="muted">可选择多个来源。实际获取仍遵守连接状态、权限与额度。</p>'+
+    (options.length?'<div class="source-options">'+options.map(x=>`<label class="source-option"><input name="site_ids" type="checkbox" value="${esc(x.id)}" ${selected.has(x.id)?'checked':''}><span>${esc(x.name)}${x.status?`<small>${esc(x.status)}</small>`:''}</span></label>`).join('')+'</div>':
+      '<p class="notice">没有可选站点，请先添加下载来源。</p>')+'</div>';
+}
 async function downloadSources(){
   const [d,h]=await Promise.all([api('connectors'),api('system/status').catch(()=>({}))]);
-  return d.items.filter(x=>x.enabled&&['mteam','torznab','rss','dianying'].includes(x.kind)&&!x.config.deleted&&!x.config.deleting&&(x.kind!=='dianying'||h.browser?.enabled));
+  return d.items.filter(x=>['mteam','torznab','rss','dianying'].includes(x.kind)&&!x.config.deleted&&!x.config.deleting).map(x=>({...x,
+    status:!x.enabled?'连接已停用':x.kind==='dianying'&&h.browser?.enabled!==true?'浏览器未就绪':x.kind==='mteam'&&x.config.search_only?'仅检索':x.config.download_enabled===false?'已暂停下载':''}));
 }
 function readSources(f){
   const mode=f.get('source_mode')||'auto',site_ids=mode==='auto'?[]:f.getAll('site_ids');
   if(mode!=='auto'&&!site_ids.length)throw Error('请选择至少一个下载来源');
+  if(site_ids.some(id=>!(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))))throw Error('下载来源记录已变更，请刷新后重选');
   return {source_mode:mode,site_ids};
 }
 function refreshFields(){
@@ -229,6 +236,29 @@ async function refreshScanTimes(){
 setInterval(()=>{if(!document.hidden)updateScanTimes()},1000);
 setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
+const overviewFollow=rows=>rows.map(x=>({...x,
+  detail:x.latest_episode!=null?`已入库 S${String(x.latest_season).padStart(2,'0')}E${String(x.latest_episode).padStart(2,'0')}`:'暂无已入库集数',
+  label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
+const overviewFollowRows=rows=>table(['剧集','最高已入库','追新状态'],rows.map(x=>[esc(x.title),esc(x.detail),esc(x.label)]));
+let overviewModel=null, followRefreshing=false;
+async function refreshOverviewFollow(){
+  if((location.hash&&location.hash!=='#overview')||document.hidden||$('#shell').hidden||page!=='overview'||
+    followRefreshing||$('#content').hasAttribute('aria-busy'))return;
+  const generation=loading;
+  followRefreshing=true;
+  try{
+    const data=await api('overview/subscriptions');
+    if(page!=='overview'||generation!==loading)return;
+    const rows=overviewFollow(data.items);
+    if(overviewModel&&$('#content').hasAttribute('data-react-overview')){
+      overviewModel.subscriptions=rows;
+      window.JianweiUI.showOverview($('#content'),overviewModel);
+    }else if($('#overview-follow-rows'))$('#overview-follow-rows').innerHTML=overviewFollowRows(rows);
+  }catch{ /* Preserve the last available overview if refreshing fails. */ }
+  finally{followRefreshing=false;}
+}
+setInterval(refreshOverviewFollow,30000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshOverviewFollow()});
 const bytes=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GiB':(Number(n||0)/1048576).toFixed(1)+' MiB';
 const storageModes={cloud_direct:'优先云端直存',local:'本地保留',upload_then_delete:'先下后传'};
 const qualityOptions=[['','沿用默认'],['any','不限'],['2160p','2160p'],['1080p','1080p'],['720p','720p']];
@@ -323,14 +353,15 @@ if(view==='overview'){
     const b=r.resource_budget||{}, mib=x=>Math.round(Number(x)/1048576);
     const node=$('#content');
     if(!node.hasAttribute('data-react-overview')){node.replaceChildren();node.setAttribute('data-react-overview','');}
-    window.JianweiUI.showOverview(node,{
+    overviewModel={
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
       memory:b.shared_ready?{used:mib(b.memory_current_bytes),total:mib(b.memory_limit_bytes),host:mib(b.host_available_bytes),cpu:b.cpus}:undefined,
       pipeline:[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>[label,d.counts[key]||0]),
       jobs:d.recent_jobs.map(x=>({...x,label:x.awaiting_dispatch?'等待确认':stateNames[x.state]||x.state})),
-      subscriptions:d.subscriptions.map(x=>({...x,detail:x.latest_episode?`S${x.latest_season}E${x.latest_episode}`:x.last_checked?date(x.last_checked):'待检查',label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'})),
+      subscriptions:overviewFollow(d.subscriptions),
       connections:links.map(x=>({...x,normal:x.health?.ok,status:x.health?.ok?'连接正常':x.last_test?'需检查':'待检测'})),
-    });
+    };
+    window.JianweiUI.showOverview(node,overviewModel);
     return;
   }
   html=`<section class="dashboard-banner"><div><small>媒体工作台</small><h2>媒体库与入库进度</h2><p>${d.system.paused?'自动调度已暂停，仍可手动处理。':'自动调度正在运行。'}<span>工作器 ${d.worker_seen?date(d.worker_seen*1000):'等待启动'}</span></p></div><div class="actions">${btn('创建求片','request')}${btn(d.system.paused?'恢复自动任务':'暂停自动任务','pause')}</div></section>`+
@@ -338,7 +369,7 @@ if(view==='overview'){
     resourceCard(r.resource_budget||{})+`<div class="dashboard-grid">`+
     card('任务流水线',`<ol class="pipeline">${[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>`<li><span>${label}</span><strong>${d.counts[key]||0}</strong></li>`).join('')}</ol>`+
       table(['任务','状态','进度'],d.recent_jobs.map(x=>[esc(x.title),x.awaiting_dispatch?'等待确认':esc(stateNames[x.state]||x.state),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
-    card('近期追新',table(['剧集','最近入库或检查','状态'],d.subscriptions.map(x=>[esc(x.title),esc(x.latest_episode?`S${x.latest_season}E${x.latest_episode}`:x.last_checked?date(x.last_checked):'待检查'),esc(x.last_error?'需处理':x.enabled?'定时检查':'仅手动') ])),`<a href="#subscriptions">查看追新</a>`)+
+    card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削',table(['服务','状态','最后检测'],links.map(x=>[esc(x.name),esc(x.health?.ok?'连接正常':x.last_test?'需检查':'待检测'),date(x.last_test)]))+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
 else if(view==='requests'){const d=await api(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}

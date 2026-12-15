@@ -151,11 +151,7 @@ def overview():
         errors=c.execute("SELECT count(*) AS count FROM audit WHERE created_at>now()-interval '24 hours' AND category LIKE '%%error%%'").fetchone()['count']
         audit=c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 12').fetchall()
         recent=c.execute("SELECT id,title,state,progress,identity,policy,last_error,updated_at,coalesce(context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM jobs WHERE archived_at IS NULL ORDER BY (state IN ('cancelled','failed')),updated_at DESC LIMIT 5").fetchall()
-        subscriptions=c.execute('SELECT id,title,identity,enabled,last_checked,last_count,next_run,last_error FROM subscriptions WHERE archived_at IS NULL ORDER BY last_checked DESC NULLS LAST LIMIT 6').fetchall()
-        for sub in subscriptions:
-            identity=sub['identity'];season=int(identity.get('season') or 0)
-            latest=c.execute("SELECT identity->>'season' AS season,identity->>'episode' AS episode FROM resources WHERE available AND retired_at IS NULL AND emby_item_id<>'' AND identity @> %s AND identity->>'season' ~ '^[0-9]{1,6}$' AND identity->>'episode' ~ '^[0-9]{1,6}$' AND (%s=0 OR identity->>'season'=%s) ORDER BY (identity->>'season')::int DESC,(identity->>'episode')::int DESC LIMIT 1",(Jsonb({k:identity[k] for k in ('source','media_id','media_type') if k in identity}),season,str(season))).fetchone()
-            if latest:sub.update(latest_season=int(latest['season']),latest_episode=int(latest['episode']))
+        subscriptions=overview_subscriptions(c)
         accounts=c.execute("SELECT c.id,count(l.viewer) FILTER(WHERE l.expires_at>now()) AS active FROM connectors c LEFT JOIN playback_leases l ON l.connector_id=c.id GROUP BY c.id").fetchall()
         today=c.execute("SELECT count(*) AS count FROM jobs WHERE state='completed' AND updated_at>=date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'").fetchone()['count']
     disk=shutil.disk_usage(config.ROOT)
@@ -163,6 +159,38 @@ def overview():
             'free_gb':round(disk.free/1024**3,1),'total_gb':round(disk.total/1024**3,1),'system':db.system(),'audit':audit,
             'recent_jobs':recent,'subscriptions':subscriptions,'account_load':accounts,'completed_today':today,
             'worker_seen':db.setting('worker_seen',0),'metadata_writable':os.access(config.ROOT/'metadata',os.W_OK)}
+
+def overview_subscriptions(c):
+    return c.execute(f"""WITH scoped AS (
+        SELECT id,title,identity,enabled,last_checked,last_count,next_run,last_error,created_at,
+          identity->>'source' AS provider,identity->>'media_id' AS media_id,
+          greatest(last_checked,created_at) AS activity
+        FROM subscriptions WHERE archived_at IS NULL AND identity->>'media_type' IN ('tv','series')
+          AND identity ? 'media_id'
+      ), recent AS (
+        SELECT provider,media_id,max(activity) AS activity,bool_or(enabled) AS enabled,max(last_checked) AS last_checked,
+          max(nullif(last_error,'')) AS last_error,
+          (array_agg(id ORDER BY activity DESC,id))[1] AS id,
+          (array_agg(title ORDER BY activity DESC,id))[1] AS title
+        FROM scoped GROUP BY provider,media_id
+        ORDER BY max(activity) DESC,provider,media_id LIMIT 5
+      )
+      SELECT recent.*,latest.season AS latest_season,latest.episode AS latest_episode
+      FROM recent LEFT JOIN LATERAL (
+        SELECT (r.identity->>'season')::int AS season,(r.identity->>'episode')::int AS episode
+        FROM resources r
+        WHERE r.retired_at IS NULL AND {IMPORTED_RESOURCE}
+          AND r.identity->>'source'=recent.provider AND r.identity->>'media_id'=recent.media_id
+          AND r.identity->>'media_type' IN ('tv','series')
+          AND r.identity->>'season' ~ '^[0-9]{{1,3}}$' AND r.identity->>'episode' ~ '^[0-9]{{1,5}}$'
+          AND EXISTS (SELECT 1 FROM scoped s WHERE s.provider=recent.provider AND s.media_id=recent.media_id
+            AND (coalesce(s.identity->>'season','0')='0' OR s.identity->>'season'=r.identity->>'season'))
+        ORDER BY season DESC,episode DESC LIMIT 1
+      ) latest ON true ORDER BY recent.activity DESC,recent.provider,recent.media_id""").fetchall()
+
+@app.get('/api/overview/subscriptions',dependencies=[Depends(admin)])
+def overview_follow():
+    with db.tx() as c:return {'items':overview_subscriptions(c)}
 
 @app.get('/api/subscriptions/{sid}/poster',dependencies=[Depends(admin)])
 def subscription_poster(sid:uuid.UUID):

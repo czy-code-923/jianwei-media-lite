@@ -5,12 +5,11 @@ import asyncio
 import json
 import time
 import uuid
-from urllib.parse import urlencode
 import httpx
 from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel, Field
 from fastapi.responses import Response, RedirectResponse, StreamingResponse, FileResponse
-from . import db, emby_images, gateway, stream_proxy
+from . import db, emby_images, emby_streams, gateway, stream_proxy
 from .adapters import Deferred,Emby
 
 
@@ -330,7 +329,7 @@ def install(app, admin):
         tokens.discard('')
         if len(tokens) > 1:
             raise HTTPException(401, 'Emby 授权不一致')
-        token = next(iter(tokens), '')
+        token = emby_streams.restore_token(request,stream_prefix,path,next(iter(tokens),''))
         image=emby_images.IMAGE.fullmatch(path) if read_only else None
         public_image=False
         native_tag=None
@@ -353,7 +352,7 @@ def install(app, admin):
             headers['X-Emby-Authorization'] = authorization
         if token:
             headers['X-Emby-Token'] = token
-        params = [(k, v) for k, v in request.query_params.multi_items() if k.lower() not in ('api_key', 'x-emby-token')]
+        params = [(k, v) for k, v in request.query_params.multi_items() if k.lower() not in ('api_key', 'x-emby-token','jw_stream')]
         if public_image:
             params=[(k,str(min(int(v),1920 if k.lower()!='quality' else 90))) for k,v in params
                     if k.lower() in ('width','height','maxwidth','maxheight','quality') and re.fullmatch(r'[1-9]\d{0,4}',v)]
@@ -385,16 +384,15 @@ def install(app, admin):
                 from .standalone import rate
                 rate('emby-login:' + request.client.host)
             viewer = ('emby:' + user['Id'] + ':' + session['device_key'][:24]) if user else ''
-            media = re.fullmatch(r'(?:Videos/([^/]+)/stream(?:\.[A-Za-z0-9]+)?|Items/([^/]+)/Download)', path, re.I)
+            media = emby_streams.ORIGINAL.fullmatch(path)
             if media:
-                item_id = media[1] or media[2]
-                if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', item_id):
-                    raise HTTPException(400, '无效资源编号')
+                if not read_only:raise HTTPException(405,'原文件入口仅支持读取')
+                item_id = media[2] or media[4] or media[5]
                 item_response = await client.get(base + '/Users/' + user['Id'] + '/Items/' + item_id, headers=headers)
                 if item_response.status_code != 200:
                     raise HTTPException(403, '无权访问此资源')
                 item = item_response.json()
-                source_id = request.query_params.get('MediaSourceId', '')
+                source_id = emby_streams.query_source(request)
                 selected=[s for s in item.get('MediaSources',[]) if str(s.get('Id'))==source_id] if source_id else []
                 if source_id and len(selected)!=1:
                     raise HTTPException(403, '播放版本不属于此资源')
@@ -409,10 +407,12 @@ def install(app, admin):
                     await run_in_threadpool(admit,check=True)
                 if mapped['connector_id'] is None:
                     if line and (line['connector_id'] or line['mode']=='direct'):raise HTTPException(409,'此线路不提供本地文件传输')
-                    return await local_response(row,base,path,params,headers,request,viewer,admit)
+                    original_path=('Audio' if path_lower.startswith('audio/') else 'Videos')+'/'+item_id+'/stream'
+                    local_params=[(k,v) for k,v in params if k.lower()!='static']+[('Static','true')]
+                    return await local_response(row,base,original_path,local_params,headers,request,viewer,admit)
                 route_mode=await run_in_threadpool(playback_regions.mode_for,line['mode'] if line else 'auto',line,request.client.host)
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
-                    viewer=viewer, enforce=True, media_source_id=source_id, delivery=True, method=request.method,
+                    viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                     source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
                     connector_id=uuid.UUID(line['connector_id']) if line and line['connector_id'] else None, route_mode=route_mode)
                 if result['mode'] == 'proxy':
@@ -420,7 +420,7 @@ def install(app, admin):
                         range=request.headers.get('range', ''), if_range=request.headers.get('if-range', ''),
                         viewer=viewer, ua=request.headers.get('user-agent', ''), ip=request.client.host),admit=admit)
                 if result['mode']=='metadata':
-                    return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes'})
+                    return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})
                 if admit:await run_in_threadpool(admit)
                 return RedirectResponse(result['url'], 302, headers={'Cache-Control': 'no-store'})
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
@@ -448,21 +448,18 @@ def install(app, admin):
                     if secret:
                         image_secret=secret if expose_people else secret+':cast-off'
                         emby_images.image_tags(data,image_secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
-                    return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json')
+                    data=emby_streams.project(data,request,stream_prefix,token)
+                    return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json',headers={'Cache-Control':'private, no-store'})
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
                     await run_in_threadpool(active_device,row['id'],user,session,'',stop=True)
                     with db.tx() as c:
                         c.execute('DELETE FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s',
                                   (row['id'], hashlib.sha256(token.encode()).hexdigest()))
-                if path_lower.endswith('/playbackinfo') and upstream.status_code == 200:
+                playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
+                if playback_info and upstream.status_code == 200:
                     data = json.loads(body)
-                    for source in data.get('MediaSources', []):
-                        source.pop('TranscodingUrl', None)
-                        source['SupportsTranscoding'] = False
-                        source['SupportsDirectPlay'] = False
-                        source['SupportsDirectStream'] = True
-                        source['DirectStreamUrl'] = stream_prefix+'Videos/' + path.split('/')[1] + '/stream?' + urlencode({'MediaSourceId': source.get('Id', ''), 'api_key': token})
-                    return Response(json.dumps(data).encode(), media_type='application/json')
+                    data=emby_streams.project(data,request,stream_prefix,token,requested=playback_info[1],playback=True)
+                    return Response(json.dumps(data).encode(),media_type='application/json',headers={'Cache-Control':'private, no-store'})
                 if path.lower().startswith('sessions/playing') and upstream.status_code < 300 and user:
                     event = json.loads(await request.body())
                     item_id = str(event.get('ItemId', ''))

@@ -116,6 +116,10 @@ body:has(.modern-ui) { background: var(--page); }
 .job-progress { display: flex; align-items: center; gap: 8px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .job-progress progress { flex: 1 1 5rem; min-width: 50px; max-width: 210px; margin: 0; }
 .record-title { margin-bottom: 8px; }
+.source-options { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,175px),1fr)); gap: 7px; margin-top: 8px; }
+.source-option { display: grid; grid-template-columns: 18px minmax(0,1fr); align-items: start; gap: 8px; min-height: 42px; padding: 9px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.source-option:has(:checked) { border-color: var(--accent); background: var(--accent-bg); }
+.source-option small { display: block; color: var(--muted); margin-top: 1px; }
 .job-error { margin-top: 8px; overflow-wrap: anywhere; }
 .job-history { display: grid; gap: 8px; padding: 0; list-style: none; }
 .job-history li { display: grid; gap: 2px; padding: 5px 0; border-bottom: 1px solid var(--line); }

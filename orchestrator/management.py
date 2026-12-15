@@ -300,7 +300,8 @@ def install(app,admin):
         data=unseal(row['secret'])
         from .operations import storage_policy
         selected_quality=media.quality(data['candidate']['title'])['resolution']
-        chosen_policy=storage_policy(body.policy)|{'quality':selected_quality if selected_quality!='unknown' else data['quality'],'upgrade':body.upgrade}
+        selected_source={k:v for k,v in data.get('source_policy',{}).items() if k in ('source_mode','site_ids')}
+        chosen_policy=storage_policy(body.policy|selected_source)|{'quality':selected_quality if selected_quality!='unknown' else data['quality'],'upgrade':body.upgrade}
         if body.subscribe and (data['identity'].get('media_type')!='tv' or not data['identity'].get('season')):raise HTTPException(400,'追新需指定剧集季数')
         identity=dict(data['identity'])
         if body.collection_only:

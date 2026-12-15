@@ -625,7 +625,7 @@ WantedBy=multi-user.target
             config = '{\n email ' + email + '\n admin off\n}\n' + domain + ' {\n encode gzip\n @private path /media/* /emby/*\n respond @private 404\n reverse_proxy lite:8080\n header Strict-Transport-Security "max-age=31536000"\n}\n'
             playback_hosts=self.playback_hosts(config_value)
             if playback_hosts:
-                config += ', '.join(row['host'] for row in playback_hosts) + ' {\n @playing path /emby/* /health\n handle @playing {\n reverse_proxy lite:8080\n }\n handle {\n respond 404\n }\n}\n'
+                config += ', '.join(row['host'] for row in playback_hosts) + ' {\n @playing path /emby/* /health\n handle @playing {\n reverse_proxy lite:8080\n }\n @original path_regexp original (?i)^/(?:(?:videos|audio)/[A-Za-z0-9_-]{1,100}/(?:stream|original)(?:\\.[a-z0-9]+)?|audio/[A-Za-z0-9_-]{1,100}/universal|items/[A-Za-z0-9_-]{1,100}/download)$\n handle @original {\n rewrite /emby{uri}\n reverse_proxy lite:8080\n }\n handle {\n respond 404\n }\n}\n'
             write(path, config, 0o644)
         try:
             if values!=old or mode=='managed':
