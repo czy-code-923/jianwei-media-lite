@@ -470,7 +470,7 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     media=result.json()['MediaSources'][0]
     assert media['SupportsDirectPlay'] and not media['SupportsTranscoding']
     url=urlsplit(media['Path'])
-    assert url.path=='/emby/line/phone/Videos/77/stream.mkv' and media['DirectStreamUrl']==media['Path']
+    assert url.path=='/emby/line/phone/Videos/77/stream' and media['DirectStreamUrl']==media['Path']
     item=household.get(prefix+'/Users/tester/Items/77',headers=headers).json()
     assert not item['Path'] and item['MediaSources'][0]['Path'].startswith('http://testserver/emby/line/phone/')
     assert household.head(media['Path']).headers['content-length']=='128'

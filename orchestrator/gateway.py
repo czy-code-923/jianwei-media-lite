@@ -196,7 +196,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         from .play_deadline import remaining,SlowResolution
         try:remaining()
         except SlowResolution:slow=True;break
-        if method=='HEAD' and mode=='redirect' and r['size']>0:
+        if method=='HEAD' and r['size']>0 and (mode=='redirect' or r['verified_at']):
             return {'mode':'metadata','size':r['size'],'content_type':mimetypes.guess_type(r['path'])[0] or 'application/octet-stream'}
         wait_background=index>=immediate_count or immediate_count==1
         admitted=reserve(r['connector_id'],item_id,viewer,r['emby_source_id'],r['id'],wait_background=wait_background) if enforce else True

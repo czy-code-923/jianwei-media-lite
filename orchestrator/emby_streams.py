@@ -23,8 +23,9 @@ def private_path(value):
 def playback_url(request,prefix,item,source,token, *, audio=False):
     sid=str(source.get('Id') or '')
     if not re.fullmatch(ITEM,item) or not re.fullmatch(ITEM,sid):return ''
-    extension=str(source.get('Container') or '').lower()
-    raw_path='/'+('Audio' if audio else 'Videos')+'/'+item+'/stream.'+(extension if extension in EXTENSIONS else ('mp3' if audio else 'mkv'))
+    # A media extension can make a CDN turn a metadata HEAD into a full
+    # origin GET. The container is already carried in the native response.
+    raw_path='/'+('Audio' if audio else 'Videos')+'/'+item+'/stream'
     address=prefix.rstrip('/')+raw_path
     origin=request.url
     proof=seal({'purpose':'emby-stream-v1','host':origin.netloc.lower(),'path':address.lower(),

@@ -27,6 +27,10 @@ def test_proxy_range_head_binding_revocation_and_secret_isolation(monkeypatch):
     monkeypatch.setattr(stream_proxy.httpx,'Client',lambda **k:real(transport=httpx.MockTransport(upstream)))
     headers={'X-JW-Resolver':'s'*40};body={'emby_item_id':'native','viewer':'a'*64,'ua':'Player','ip':'1.2.3.4','media_source_id':'version'}
     with TestClient(gateway.app) as client:
+        metadata=client.post('/internal/resolve',json=body|{'method':'HEAD'},headers=headers).json()
+        assert metadata=={'mode':'metadata','size':100,'content_type':'video/mp4'} and not calls
+        with db.tx() as c:
+            assert c.execute('SELECT count(*) AS n FROM playback_leases').fetchone()['n']==0
         data=client.post('/internal/resolve',json=body,headers=headers).json()
         assert data['mode']=='proxy' and 'url' not in data and 'private' not in str(data)
         p={'ticket':data['ticket'],'viewer':body['viewer'],'ua':body['ua'],'ip':body['ip'],'range':'bytes=3-3'}
