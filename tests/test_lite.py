@@ -125,7 +125,9 @@ def test_scan_estimate_uses_persisted_utc_backoff_and_shanghai_window(household,
     db.save_setting('system',{'paused':False})
     db.save_setting('automation',{'scan_window_start':9,'scan_window_end':16,'scan_spacing_seconds':60,'scan_pages_per_hour':1})
     db.save_setting('scan_account_budget',{str(cid):{'turns':[int(now.timestamp())-5],'next':int(now.timestamp())+30}})
-    with db.tx() as c:c.execute("INSERT INTO index_cursors(connector_id,path,next_run) VALUES(%s,'/drive',%s)",(cid,now))
+    with db.tx() as c:
+        c.execute('UPDATE connectors SET next_allowed=%s WHERE id=%s',(now,cid))
+        c.execute("INSERT INTO index_cursors(connector_id,path,next_run) VALUES(%s,'/drive',%s)",(cid,now))
     response=household.get('/api/resources/scan-settings');assert response.status_code==200,response.text
     value=response.json()
     assert value['now']==int(now.timestamp()*1000) and value['timezone']=='Asia/Shanghai'
