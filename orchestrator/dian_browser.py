@@ -1,5 +1,8 @@
 """Isolated UI collector: no database, no media mounts, no public listener."""
-import asyncio,base64,hashlib,hmac,json,os,re,time
+import asyncio,base64,hashlib,hmac,json,os,re
+from contextlib import asynccontextmanager
+from pathlib import Path
+from shutil import which
 from urllib.parse import urlsplit
 from fastapi import FastAPI,HTTPException,Request
 from pydantic import BaseModel,Field
@@ -21,8 +24,7 @@ class Query(BaseModel):
 
 @app.get('/health')
 def health():
-    from pathlib import Path
-    return {'ok':len(os.getenv('JW_BROWSER_TOKEN',''))>=32 and Path('/tmp/.X11-unix/X99').exists()}
+    return {'ok':len(os.getenv('JW_BROWSER_TOKEN',''))>=32 and Path('/usr/bin/chromium').is_file() and bool(which('Xvfb'))}
 
 def signature(title,scope,size,author):return hashlib.sha256('\0'.join((title,scope,str(size),author)).encode()).hexdigest()
 
@@ -58,11 +60,38 @@ def cached_login_identity(values):
         return {'id':int(uid),'nickname':'已授权账号'}
     except (StopIteration,KeyError,IndexError,ValueError,TypeError):raise ValueError('登录Cookie缺少导航身份，请重新授权') from None
 
-async def perform(q):
+@asynccontextmanager
+async def display_for(headless):
+    if headless:
+        yield
+        return
+    socket_dir=Path('/tmp/.X11-unix')
+    socket_dir.mkdir(exist_ok=True)
+    socket_dir.chmod(0o1777)
+    display=await asyncio.create_subprocess_exec('Xvfb',':99','-screen','0','1280x900x24','-nolisten','tcp',
+            stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+    try:
+        for _ in range(30):
+            if (socket_dir/'X99').exists():break
+            if display.returncode is not None:raise RuntimeError('Browser display startup failed')
+            await asyncio.sleep(.1)
+        else:raise TimeoutError('Browser display startup timed out')
+        yield
+    finally:
+        if display.returncode is None:
+            display.terminate()
+            try:await asyncio.wait_for(display.wait(),5)
+            except asyncio.TimeoutError:
+                display.kill()
+                await display.wait()
+
+
+async def perform(q,compact=False):
     from playwright.async_api import async_playwright
-    async with async_playwright() as p:
-        browser=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=[*BROWSER_ARGS,'--disable-background-networking','--disable-extensions'])
-        context=await browser.new_context(accept_downloads=False,viewport={'width':1280,'height':900})
+    async with display_for(compact),async_playwright() as p:
+        browser=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=compact,chromium_sandbox=True,
+            env=os.environ|{'DISPLAY':':99'},args=[*BROWSER_ARGS,'--disable-background-networking','--disable-extensions'])
+        context=await browser.new_context(accept_downloads=False,viewport={'width':1000 if compact else 1280,'height':750 if compact else 900})
         try:
             values=normalize_cookies(q.cookies);await context.add_cookies(values)
             profile=cached_login_identity(values)
@@ -132,7 +161,7 @@ async def perform(q):
 async def collect(request:Request):
     expected=os.getenv('JW_BROWSER_TOKEN','')
     if len(expected)<32 or not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+expected):raise HTTPException(401,'采集器鉴权失败')
-    from .resource_budget import browser_enabled,heavy_lane,ResourceBusy
+    from .resource_budget import browser_enabled,heavy_lane,ResourceBusy,snapshot
     if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
     raw=await request.body()
     if len(raw)>65536:raise HTTPException(413,'请求过大')
@@ -140,22 +169,15 @@ async def collect(request:Request):
     if lock.locked():raise HTTPException(429,'采集器忙，请稍后重试')
     async with lock:
         if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
+        budget=snapshot(reclaim_clean_cache=True)
+        compact=q.action=='search' and 0<budget.get('memory_limit_bytes',0)<=1024*1024**2
         try:
-            with heavy_lane(416,reclaim_clean_cache=True):return await asyncio.wait_for(perform(q),75)
+            with heavy_lane(352 if compact else 416,reclaim_clean_cache=True):
+                return await asyncio.wait_for(perform(q,compact),75)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
         except (ValueError,asyncio.TimeoutError) as e:raise HTTPException(409,str(e)[:180] or '页面等待超时，请检查登录或验证') from None
         except Exception:raise HTTPException(409,'页面读取未完成，请检查登录、验证码或站点页面变化；未绕过验证') from None
 
 if __name__=='__main__':
-    import uvicorn,subprocess
-    from pathlib import Path
-    socket_dir=Path('/tmp/.X11-unix');socket_dir.mkdir(exist_ok=True);socket_dir.chmod(0o1777)
-    os.environ['DISPLAY']=':99'
-    display=subprocess.Popen(['Xvfb',':99','-screen','0','1280x900x24','-nolisten','tcp'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    try:
-        for _ in range(30):
-            if Path('/tmp/.X11-unix/X99').exists():break
-            if display.poll() is not None:raise RuntimeError('Browser display startup failed')
-            time.sleep(.1)
-        uvicorn.run(app,host='0.0.0.0',port=8087,access_log=False,timeout_graceful_shutdown=78)
-    finally:display.terminate();display.wait(timeout=5)
+    import uvicorn
+    uvicorn.run(app,host='0.0.0.0',port=8087,access_log=False,timeout_graceful_shutdown=78)
