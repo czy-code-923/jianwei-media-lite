@@ -143,6 +143,23 @@ def test_incremental_import_refresh_uses_only_own_physical_root_and_has_cooldown
  assert calls[-1][2]['Recursive']=='false' and calls[-1][2]['MetadataRefreshMode']=='ValidationOnly'
 
 
+def test_existing_series_recovers_only_the_matching_season():
+ from orchestrator.workflow import refresh_missing_episodes
+ from types import SimpleNamespace
+ root='/media/jianwei/catalog/western_tv/Series'
+ paths={root+'/Season 02/Series - S02E03.strm'}
+ calls=[]
+ def api(method,path,**kwargs):
+  calls.append((method,path))
+  return SimpleNamespace(json=lambda:{'Items':[{'Id':'same-season-wrong-path','IndexNumber':2,'Path':'/wrong'},
+      {'Id':'exact-season','IndexNumber':2,'Path':root+'/Season 02'}]})
+ emby=SimpleNamespace(api=api)
+ refresh_missing_episodes(emby,{'Id':'series','Path':root},paths,2)
+ assert calls==[('GET','/Shows/series/Seasons'),('POST','/Items/exact-season/Refresh')]
+ with pytest.raises(Deferred,match='已通知'):refresh_missing_episodes(emby,{'Id':'series','Path':root},paths,2)
+ assert len(calls)==2
+
+
 def test_deleting_the_last_episode_schedules_one_scoped_root_refresh(monkeypatch):
  from orchestrator import workflow
  root='/media/jianwei/catalog/japanese_animation'

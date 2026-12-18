@@ -75,6 +75,29 @@ def notify_new_files(emby,library,files,new_folders=()):
     for start in range(0,len(changes),100):emby.changed(changes[start:start+100])
 
 
+def refresh_missing_episodes(emby,series,native_paths,season):
+    from .background_budget import busy,playback_active
+    if busy() or playback_active():raise Deferred('播放或主机负载优先，稍后核对缺失集数',retry_after=60)
+    parent=str(series['Id'])
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',parent) or not all(path.startswith(series['Path'].rstrip('/')+'/') for path in native_paths):
+        raise Deferred('无法核实剧集目录，等待原生增量识别',retry_after=120)
+    key=f'emby_episode_refresh:{parent}:{season or "series"}'
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,108))',(key,))
+        last=c.execute('SELECT value FROM settings WHERE key=%s',(key,)).fetchone()
+        if last and time.time()-last['value']<300:raise Deferred('已通知 Emby 核对缺失集数，等待识别',retry_after=60)
+        folder=parent
+        if season:
+            expected={str(Path(path).parent) for path in native_paths}
+            seasons=emby.api('GET','/Shows/'+parent+'/Seasons',params={'Fields':'Path','Limit':100}).json().get('Items',[])
+            matches=[x for x in seasons if x.get('IndexNumber')==season and x.get('Path') in expected
+                     and re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(x.get('Id','')))]
+            if len(matches)==1:folder=str(matches[0]['Id'])
+        emby.api('POST','/Items/'+folder+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'Default',
+            'ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
+        c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,Jsonb(int(time.time()))))
+
+
 def transferred_share_files(job):
     from .security import unseal
     with db.tx() as c:
@@ -670,6 +693,8 @@ def step(job):
                     raise Deferred('同一入库路径对应多个 Emby 条目，等待完成对账',retry_after=60)
                 by_path[path]=item
         if len(by_path)!=len(native_paths):
+            if identity['media_type']=='tv' and time.time()-ctx.get('paths_notified_at',0)>=90:
+                refresh_missing_episodes(emby,parent,native_paths-set(by_path),int(identity.get('season') or 0))
             raise Deferred('等待 Emby 识别已整理文件的准确路径',retry_after=60)
         if identity['media_type']=='tv':
             present={int(x.get('IndexNumber',0)) if identity.get('season') else int(x.get('ParentIndexNumber',0))*100000+int(x.get('IndexNumber',0)) for x in by_path.values()}
