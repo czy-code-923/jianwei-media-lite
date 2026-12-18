@@ -260,7 +260,7 @@ def install(app, admin):
         where=" WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s)"
         args=(info['role']=='admin',info.get('owner_key',info['username']),'%'+q[:100]+'%',status,status)
         with db.tx() as c:
-            items=c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,j.policy->>'mode' AS storage_mode,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester"+where+" ORDER BY r.updated_at DESC,r.require_key LIMIT 30 OFFSET %s",args+((page-1)*30,)).fetchall()
+            items=c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,j.policy->>'mode' AS storage_mode,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,coalesce(j.state='searching' AND j.last_error=%s,false) AS awaiting_share FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester"+where+" ORDER BY greatest(r.updated_at,j.updated_at) DESC,r.require_key LIMIT 30 OFFSET %s",(workflow.WAITING_VERIFIED_SHARE,)+args+((page-1)*30,)).fetchall()
             total=c.execute('SELECT count(*) AS n FROM requests r'+where,args).fetchone()['n']
         if info['role']!='admin':
             for item in items:
@@ -276,9 +276,10 @@ def install(app, admin):
         with db.tx() as c:
             totals=c.execute('SELECT status,count(*) AS n FROM requests WHERE requester=%s AND archived_at IS NULL GROUP BY status',(key,)).fetchall()
             latest=c.execute("""SELECT r.payload->>'title' AS title,r.status,j.state,j.progress,
-                coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,greatest(r.updated_at,j.updated_at) AS updated_at
+                coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,greatest(r.updated_at,j.updated_at) AS updated_at,
+                coalesce(j.state='searching' AND j.last_error=%s,false) AS awaiting_share
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.requester=%s AND r.archived_at IS NULL
-                ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(key,)).fetchall()
+                ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(workflow.WAITING_VERIFIED_SHARE,key)).fetchall()
         return {'requests':latest,'counts':{x['status']:x['n'] for x in totals},'recent':recent(info)}
 
     @app.get('/api/lite/metadata-search')

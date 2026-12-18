@@ -144,7 +144,7 @@ let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
-const requestStatus=x=>x.awaiting_dispatch?'等待管理员确认':x.state==='blocked'?'等待管理员处理':(['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:stateNames[x.state]||stateNames[x.status])||'已接收';
+const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.awaiting_share?'等待可用分享 · 自动复查':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
 function compactActions(root){
@@ -282,7 +282,8 @@ function storageChoice(global, current='', help=''){
     `<p class="muted">${esc(help||'沿用全局时，新任务将使用提交时的设置。')}</p>`);
 }
 const qualityOptions=[['','沿用默认'],['any','不限'],['2160p','2160p'],['1080p','1080p'],['720p','720p']];
-const automaticQualityOptions=[['highest','最高可用画质'],['4320p','优先 4320p（8K）'],['2160p','优先 2160p（4K）'],['1440p','优先 1440p'],['1080p','优先 1080p'],['720p','优先 720p']];
+const automaticQualityOptions=[['highest','最高可用画质'],['4320p','优先 4320p（8K）'],['2160p','优先 2160p（4K）'],['1440p','优先 1440p'],['1080p','优先 1080p'],['720p','优先 720p'],['576p','优先 576p'],['480p','优先 480p']];
+const automaticQualityHelp='<p class="muted">首选画质缺货时选最高可用画质。同档优先大文件，合集按每集平均体积比较。</p>';
 const torrentStates={downloading:'下载中',stalledDL:'等待连接',queuedDL:'下载排队',stoppedDL:'已暂停',pausedDL:'已暂停',uploading:'保种中',stalledUP:'等待上传',stoppedUP:'已停止保种',pausedUP:'已停止保种',queuedUP:'保种排队',checkingDL:'校验中',checkingUP:'校验中',error:'下载错误',missingFiles:'文件缺失'};
 const processStates={queued:'待处理',running:'处理中',pending:'待处理',detached:'正在清理',completed:'已完成',failed:'需处理',unmatched:'待确认',recognized:'已识别',submitted:'已提交',review:'待核对',skipped:'已跳过'};
 Object.assign(processStates,{matched:'身份已确认',manual:'需要人工确认',waiting:'延后重试',merged:'已与现有媒体合并',cancelled:'已取消'});
@@ -703,7 +704,7 @@ if(a==='request-rules'){
   const [policy,rows,connections]=await Promise.all([api('tracking/dispatch'),downloadSources(),api('connectors')]);
   const drives=connections.items.filter(x=>x.kind==='openlist'&&x.enabled&&!x.config.read_only&&!x.config.playback_helper_for&&!x.config.provider_capabilities?.no_upload);
   return modal('求片规则',select('mode','新求片如何处理',[['manual','先等管理员确认'],['auto','自动匹配并获取']],policy.mode)+
-    select('quality','自动获取的首选画质',automaticQualityOptions,policy.quality==='any'?'highest':policy.quality||'highest')+
+    select('quality','自动获取的首选画质',automaticQualityOptions,policy.quality==='any'?'highest':policy.quality||'highest')+automaticQualityHelp+
     box('存储方式',select('storage_mode','求片默认存储',[['','沿用全局存储策略'],...Object.entries(storageModes)],policy.storage_mode||'')+
       '<p class="muted">可选一个或多个网盘，多个按可用性与负载择优。留空沿用全局网盘；PT 种子优先先下后传。</p>'+
       drives.map(x=>field('storage_accounts',x.name,policy.storage_accounts?.includes(x.id),'checkbox')).join(''))+
@@ -923,7 +924,7 @@ if(a==='subscription-rules'){
   const d=await api('subscriptions/dispatch-policy');
   return modal('追新默认执行规则',select('mode','匹配到资源后',[['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.mode)+
     select('quality','默认首选画质',automaticQualityOptions,d.quality==='any'?'highest':d.quality||'highest')+
-    '<p class="muted">同档画质优先较大的文件。合集按每集平均体积比较。</p>',
+    automaticQualityHelp,
     f=>api('subscriptions/dispatch-policy','PUT',{mode:f.get('mode'),quality:f.get('quality')}));
 }
 if(a==='check-subscription'||a==='toggle-subscription'){const x=windowItems.find(x=>x.id===id);return api('subscriptions/'+id+'/'+(a==='check-subscription'?'check':x.enabled?'pause':'resume'),'POST',{})}

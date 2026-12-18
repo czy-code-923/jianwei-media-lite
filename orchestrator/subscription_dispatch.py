@@ -4,7 +4,7 @@ from fastapi import Depends
 from pydantic import BaseModel
 from . import db
 
-Quality=Literal['highest','4320p','2160p','1440p','1080p','720p','any']
+Quality=Literal['highest','4320p','2160p','1440p','1080p','720p','576p','480p','any']
 
 
 def policy():return {'mode':'auto','quality':'highest'}|db.setting('subscription_dispatch',{})

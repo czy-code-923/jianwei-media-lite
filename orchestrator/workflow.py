@@ -16,6 +16,7 @@ from .security import local_path, redacted_error, safe_name, seal
 TERMINAL={'completed','failed','cancelled','blocked'}
 STAGE={'searching':'searching','downloading':'downloading','uploading':'importing','verifying':'importing','importing':'importing','completed':'completed','failed':'failed'}
 LABEL={'searching':'正在检索本地库与多源资源','downloading':'下载中，保留保种源','uploading':'待上传 / 上传中','verifying':'校验中，尚未删除本地','importing':'整理并识别本次新增文件','completed':'已核实 Emby 入库','failed':'任务失败，请查看媒体管家'}
+WAITING_VERIFIED_SHARE='暂未找到唯一且已解锁的替代分享，原求片保留，稍后继续复查'
 
 def series_for_paths(items,native_paths):
     matches=[item for item in items if item.get('Path') and all(path.startswith(item['Path'].rstrip('/')+'/') for path in native_paths)]
@@ -281,8 +282,10 @@ def step(job):
         ctx['expected']=sorted(media.expected_episodes(meta,identity))
         if identity['media_type']=='tv' and not identity.get('episode') and not job['policy'].get('collection_only') and meta.get('status') in ('Returning Series','In Production','Planned'):
             sid=uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-auto-follow:'+media.asset_key(identity))
+            follow_policy=job['policy']|{'start_episode':1}
+            if follow_policy.get('_request_origin'):follow_policy.pop('quality',None)
             with db.tx() as c:
-                c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true) ON CONFLICT DO NOTHING',(sid,job['title'],Jsonb(identity),Jsonb(job['policy']|{'start_episode':1})))
+                c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true) ON CONFLICT DO NOTHING',(sid,job['title'],Jsonb(identity),Jsonb(follow_policy)))
         if identity['media_type']=='tv' and not ctx['expected']:
             raise UpstreamError('缺少完整季集资料，需指定单集或补全资料',permanent=True)
         with db.tx() as c:
@@ -355,7 +358,7 @@ def step(job):
         source_policy=job['policy']|{'_dian_existing_only':True} if ctx.get('dian_existing_only') else job['policy']
         candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
         if not candidates:
-            if ctx.get('dian_existing_only'):raise Deferred('暂未找到唯一且已解锁的替代分享，原求片保留，稍后继续复查',retry_after=900)
+            if ctx.get('dian_existing_only'):raise Deferred(WAITING_VERIFIED_SHARE,retry_after=900)
             if job['policy'].get('_subscription_id'):
                 ctx['_waiting_sources']=True
                 transition(job,'searching',0,ctx,min(21600,int(job['policy'].get('rss_interval_seconds',900))))
@@ -845,9 +848,11 @@ def work_once(owner,manual_only=False):
         delay=max(getattr(e,'retry_after',0),min(21600,30*2**min(attempt,9)))+random.randint(0,15)
         msg=redacted_error(e)
         with db.tx() as c:
-            c.execute("UPDATE jobs SET state=%s,last_error=%s,attempt=%s,next_run=now()+%s*interval '1 second',context=%s,updated_at=now() WHERE id=%s AND lease_owner=%s",(state,msg,attempt,delay,Jsonb(job['context']),job['id'],owner))
-            if failed:
+            updated=c.execute("UPDATE jobs SET state=%s,last_error=%s,attempt=%s,next_run=now()+%s*interval '1 second',context=%s,updated_at=now() WHERE id=%s AND lease_owner=%s",(state,msg,attempt,delay,Jsonb(job['context']),job['id'],owner))
+            if updated.rowcount and failed:
                 emit(c,job,'failed',job['progress'],msg)
+            elif updated.rowcount and state=='searching' and msg==WAITING_VERIFIED_SHARE and job['last_error']!=msg:
+                emit(c,job,state,job['progress'],msg)
             from .observability import error
             error('task',e,job['id'],conn=c)
     finally:

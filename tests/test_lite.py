@@ -428,6 +428,21 @@ def test_local_outbox_survives_worker_restart(household):
         assert c.execute('SELECT count(*) AS n FROM outbox WHERE sent_at IS NULL').fetchone()['n'] == 0
 
 
+def test_family_sees_share_retry(household,monkeypatch):
+    from orchestrator.adapters import Deferred
+    client,_=member_client(household,'alice')
+    result=client.post('/api/lite/requests',json=body()).json()
+    def wait_for_share(job):
+        raise Deferred(workflow.WAITING_VERIFIED_SHARE,retry_after=900)
+    monkeypatch.setattr(workflow,'step',wait_for_share)
+    assert workflow.work_once('retry-test')
+    while tracking.dispatch_one():pass
+    item=client.get('/api/lite/requests').json()['items'][0]
+    assert item['job_id']==result['job_id'] and item['awaiting_share'] and 'last_error' not in item
+    recent=client.get('/api/lite/household').json()['requests'][0]
+    assert recent['awaiting_share'] and recent['status']=='accepted'
+
+
 def test_recovery_rotates_code_and_revokes_sessions(household):
     client, code = member_client(household, 'alice')
     data = {'username': 'alice', 'recovery_code': code, 'new_password': 'new-member-password-long'}
