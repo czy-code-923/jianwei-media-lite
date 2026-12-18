@@ -99,6 +99,14 @@ def test_manual_subdirectory_stays_in_scope(household,monkeypatch):
         c.execute("DELETE FROM settings WHERE key='scan_account_budget'")
     assert indexer.one(manual_only=True) and calls==['/drive/Show','/drive/Show/Season 1']
 
+
+def test_stale_dian_card_never_resolves_another_record():
+    from orchestrator.dian_browser import CandidateChanged,selected_card
+    card={'id':'one','unlocked':True,'cost':0}
+    assert selected_card([{'id':'other'},card],'one')==(1,card)
+    with pytest.raises(CandidateChanged):selected_card([{'id':'other'}],'one')
+    with pytest.raises(CandidateChanged):selected_card([card,card],'one')
+
 def test_overview_counts_unique_verified_live_media_versions(household):
     from test_automation import resource
     pending=resource('/drive/pending.mkv')

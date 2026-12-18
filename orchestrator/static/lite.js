@@ -569,7 +569,7 @@ else if(view==='automation'){
     card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
 }
 else if(view==='gateway'){
-  const [d,r,h,connections,lines,region,startup]=await Promise.all([read('gateway/status'),read('playback/relay'),read('system/status'),read('connectors'),read('playback/lines'),read('playback/regions'),read('playback/startup')]);
+  const [d,r,h,connections,lines,region,startup,replicas]=await Promise.all([read('gateway/status'),read('playback/relay'),read('system/status'),read('connectors'),read('playback/lines'),read('playback/regions'),read('playback/startup'),read('replicas')]);
   const names=new Map(connections.items.map(x=>[x.id,x.name]));
   const titles={...lineModes,auto:'双持 · 302 优先',off:'不参与播放'};
   const host=h.domain?.enabled&&validHost(h.domain?.playback)?h.domain.playback:'';
@@ -597,6 +597,9 @@ else if(view==='gateway'){
       const row=connections.items.find(cx=>cx.id===x.id);
       return [esc(names.get(x.id)||'已移除网盘'),esc(titles[row?.config.delivery_mode||'off']),esc(x.transfers+' / '+(row?.config.relay_max_transfers||row?.config.playback_limit||2)),esc(x.starts),esc(x.downloads),esc(x.probes),btn('调整','gateway',x.id)];
     })),connections.items.some(x=>x.kind==='openlist')?btn('调整账号预算','gateway'):'')+
+    card('播放副本',list([['播放压力分流',toggleLabel(replicas.policy.dynamic_enabled)],['热播副本池',toggleLabel(replicas.policy.hot_pool_enabled)],
+      ['每个版本最多盘数',replicas.policy.max_replicas],['副本上限',replicas.policy.mirror_budget_gb+' GiB / 目标盘']])+
+      table(['目标网盘','状态','更新时间'],replicas.items.slice(0,8).map(x=>[esc(x.target),esc(processStates[x.state]||x.state),date(x.updated_at)])),btn('编辑副本策略','replica-policy'))+
     card('当前播放',d.leases.length?list([['活跃资源组',d.leases.length],['正在播放人数',d.hot.reduce((sum,x)=>sum+Number(x.viewers||0),0)]]):'<p class="muted">当前没有播放会话。</p>');
 }
 else if(view==='users'){
@@ -1093,6 +1096,20 @@ if(a==='playback-similar-items'){
   const settings=await api('playback/startup');
   return modal('详情页类似作品',field('enabled','显示类似作品',settings.similar_items_enabled,'checkbox','应用到所有播放线路。'),
     f=>api('playback/similar-items','PUT',{enabled:f.has('enabled')}));
+}
+if(a==='replica-policy'){
+  const [replicas,connections]=await Promise.all([api('replicas'),api('connectors')]);
+  const p=replicas.policy;
+  const drives=connections.items.filter(x=>x.kind==='openlist'&&x.enabled&&!x.config.playback_helper_for);
+  const flags={dynamic_enabled:'播放槽位紧张时准备副本',warm_on_play:'只有一盘可播时提前准备副本',hot_pool_enabled:'滚动保留热播副本',baseline_enabled:'低频准备基础覆盖',auto_targets:'自动选择目标网盘',allow_server_copy:'允许服务器中转跨盘复制'};
+  const numbers={pressure_ratio:'开始分流的槽位使用率（0.25–1）',spillover_wait_seconds:'播放等待副本的最长秒数',max_replicas:'每个版本最多盘数',
+    min_free_gb:'目标网盘保底空间（GiB）',mirror_budget_gb:'每个目标盘副本预算（GiB）',daily_budget_gb:'每日复制预算（GiB）',
+    hot_retention_days:'热播副本保留天数',cold_retention_days:'普通副本保留天数',hot_pool_limit:'热播作品上限',hot_pool_budget_gb:'热播池容量（GiB）'};
+  return modal('播放副本策略',Object.entries(flags).map(([key,label])=>field(key,label,p[key],'checkbox')).join('')+
+    Object.entries(numbers).map(([key,label])=>key==='pressure_ratio'?field(key,label,p[key]):field(key,label,p[key],'number')).join('')+
+    box('手动指定可接收副本的网盘',drives.map(x=>field('target_accounts',x.name,p.target_accounts.includes(x.id),'checkbox')).join('')||'<p class="muted">没有可选择的网盘。</p>'),
+    f=>api('gateway/policy','PUT',{...p,...Object.fromEntries(Object.keys(flags).map(key=>[key,f.has(key)])),
+      ...Object.fromEntries(Object.keys(numbers).map(key=>[key,Number(f.get(key))])),target_accounts:f.getAll('target_accounts')}));
 }
 if(a==='playback-route-check'&&validHost(id)){window.open('https://'+id+'/emby/route-status','_blank','noopener,noreferrer');return;}
 if(a==='playback-cloudflare'){

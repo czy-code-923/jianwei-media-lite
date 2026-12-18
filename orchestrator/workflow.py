@@ -365,6 +365,7 @@ def step(job):
             candidates=[x for x in candidates if media.resolution_rank(media.quality(x['title'])['resolution'])>=media.resolution_rank(desired)]
             if not candidates:raise Deferred('尚未检索到目标高清版本，保留现有资源并等待下一轮',retry_after=21600)
         ctx['candidate']=dict(candidates[0])
+        if ctx.get('dian_existing_only'):ctx['candidate']['dian_existing_only']=True
         source=sources.catalog().get(str(ctx['candidate']['source']))
         effective_mode=sources.delivery_mode(source,ctx['candidate'],job['policy'])
         if effective_mode and effective_mode!=job['policy']['mode']:

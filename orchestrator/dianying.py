@@ -115,6 +115,8 @@ class Dianying(Adapter):
         if type(probe.get('unlocked')) is not bool or type(probe.get('cost')) is not int:
             raise Deferred('站点未返回明确的解锁状态，保留原预算凭证',retry_after=600)
         candidate=dict(candidate,dian_unlocked=probe['unlocked'],dian_cost=probe['cost'])
+        if candidate.get('dian_existing_only') and not probe['unlocked']:
+            raise CandidateChanged('分享并未解锁，本次恢复不会扣分；继续核对其他来源',status=409,permanent=True)
         if not probe['unlocked']:
             with db.tx() as c:
                 c.execute("UPDATE dian_unlocks SET state='not_charged' WHERE connector_id=%s AND candidate=%s AND state='intent'",(self.row['id'],key))
