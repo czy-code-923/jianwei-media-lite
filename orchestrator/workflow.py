@@ -44,7 +44,8 @@ def refresh_import_root(emby,library,native_paths,*,register_new=False):
         native_root=Path(roots[0])
         if not native_root.is_relative_to('/media/jianwei'):
             raise Deferred('当前显式媒体库没有可核对的 Lite 物理目录',retry_after=120)
-        local_root=local_path(config.ROOT/'library'/native_root.relative_to('/media/jianwei'),[config.ROOT/'library'])
+        local_root=local_path(config.ROOT/'library'/native_root.relative_to('/media/jianwei'),[config.ROOT/'library'],exists=False)
+        if not local_root.is_dir():raise Deferred('Lite 媒体目录尚未准备就绪',retry_after=120)
         wanted={Path(path).relative_to(native_root).parts[0] for path in native_paths}
         # A populated library needs only a direct-child check at its root.
         # Recurse when that physical folder contains just the incoming title.

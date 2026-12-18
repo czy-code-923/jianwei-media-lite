@@ -7,7 +7,7 @@ from . import db
 _activity=None
 LANES={'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1}
 FOREGROUND_INTAKE={'foreground-workflow','foreground-transfer','foreground-feed','subscription'}
-BACKGROUND_INTAKE={'workflow','recognition','transfer','feed','index','auto-import'}
+BACKGROUND_INTAKE={'workflow','recognition','transfer','feed','index','auto-import','subtitles'}
 
 
 def activity():
@@ -52,7 +52,7 @@ def run(stop):
         ('deleted-library-folders', 30, libraries.refresh_deleted_directories, True),
         ('source-cleanup', 30, seed_sources.one, True),
         ('mapping', 60, mappings.one, True),
-        ('subtitles', 60, subtitles.one, True),
+        ('subtitles', 15, subtitles.one, True),
         ('mirrors', 30, mirror_service.tick, False),
         ('primary-lifecycle', 120, primary_lifecycle.watch, False),
         ('path-repair', 30, path_repair.one, True),
