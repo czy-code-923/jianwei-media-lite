@@ -19,6 +19,7 @@ USER_RESUME=re.compile(r'Users/('+ITEM+r')/Items/Resume',re.I)
 SIMILAR_ITEMS=re.compile(r'(?:(?:Items|Shows|Movies|Trailers)/'+ITEM+r'|Users/('+ITEM+r')/Items/('+ITEM+r'))/Similar/?',re.I)
 MOVIE_RECOMMENDATIONS=re.compile(r'Movies/Recommendations/?',re.I)
 APPENDED_URL=re.compile(r'(?:emby)?(https?):/{1,2}([^/]+)(/.*)',re.I)
+NAMED_STREAM=re.compile(r'/emby/line/([a-z][a-z0-9-]{1,29})/(.+)')
 STREAM_FIELDS=frozenset(('Type','Index','Codec','Profile','Level','Language','DisplayTitle','Title',
     'Width','Height','BitRate','BitDepth','PixelFormat','ColorSpace','ColorTransfer','ColorPrimaries',
     'RealFrameRate','AverageFrameRate','VideoRange','VideoRangeType','AspectRatio','IsInterlaced',
@@ -72,10 +73,12 @@ def playback_url(request,prefix,item,source,token, *, audio=False):
     raw_path='/'+('Audio' if audio else 'Videos')+'/'+item+'/stream'
     address=prefix.rstrip('/')+raw_path
     origin=request.url
-    proof=seal({'purpose':'emby-stream-v1','host':origin.netloc.lower(),'path':address.lower(),
-                'source':sid,'token':token,'until':int(time.time())+3600})
-    query=urlencode({'Static':'true','MediaSourceId':sid,'jw_stream':proof})
-    return f'{origin.scheme}://{origin.netloc}{address}?{query}',f'{raw_path}?{query}'
+    claim={'purpose':'emby-stream-v1','host':origin.netloc.lower(),'path':address.lower(),
+           'source':sid,'token':token,'until':int(time.time())+3600}
+    def query(value):return urlencode({'Static':'true','MediaSourceId':sid,'jw_stream':seal(value)})
+    canonical=query(claim)
+    relative=query(claim|{'relative':True}) if prefix.startswith('/emby/line/') else canonical
+    return f'{origin.scheme}://{origin.netloc}{address}?{canonical}',f'{raw_path}?{relative}'
 
 
 def recover_appended_url(path,prefix,request):
@@ -92,22 +95,36 @@ def recover_appended_url(path,prefix,request):
     return original
 
 
-def restore_token(request,prefix,path,token):
+def stream_reference(request,path):
     references=[v for k,v in request.query_params.multi_items() if k.casefold()=='jw_stream']
-    if not references:return token
+    if not references:return None
     media=ORIGINAL.fullmatch(path)
     if not media or request.method not in ('GET','HEAD') or len(references)!=1 or len(references[0])>4096:
         raise HTTPException(403,'播放引用仅可用于原文件读取')
     try:claim=unseal(references[0])
     except (InvalidToken,ValueError,TypeError):claim={}
-    source_id=query_source(request)
     if (claim.get('purpose')!='emby-stream-v1' or not claim.get('token')
         or not time.time()<=claim.get('until',0)<=time.time()+3600
         or claim.get('host')!=request.url.netloc.lower()
-        or claim.get('path')!=(prefix+path).lower() or claim.get('source')!=source_id
-        or token and token!=claim['token']):
+        or claim.get('source')!=query_source(request)):
         raise HTTPException(403,'播放引用已过期或与线路、文件版本不匹配')
-    return claim['token']
+    return claim
+
+
+def recover_relative_line(reference,path):
+    # Some clients resolve a leading slash against the host, dropping the
+    # configured line. Only the separate, signed DirectStreamUrl can do that.
+    if not reference or reference.get('relative') is not True:return None
+    named=NAMED_STREAM.fullmatch(reference.get('path',''))
+    if named and named[2]==path.lower():return named[1]
+
+
+def restore_token(request,prefix,path,token,reference=None):
+    if reference is None:reference=stream_reference(request,path)
+    if reference is None:return token
+    if reference.get('path')!=(prefix+path).lower() or token and token!=reference['token']:
+        raise HTTPException(403,'播放引用已过期或与线路、文件版本不匹配')
+    return reference['token']
 
 
 def query_source(request):

@@ -181,3 +181,15 @@ def test_proxy_switch_updates_native_storage_and_keeps_credentials(monkeypatch):
     assert storage['web_proxy'] and storage['addition']=='{"cookie":"private"}' and storage['proxy_range']
     cloud.sync_stream_proxy(cid,False)
     assert not storage['web_proxy'] and 'status' not in calls[0]
+def test_relay_range_cache_reuses_verified_subrange():
+    from orchestrator import playback_ranges
+    total=1048576
+    proof=('fixture-relay-range',1,'a'*40,total)
+    data=b'abcdefgh'
+    playback_ranges.store((*proof,4,11),data,{'content-range':f'bytes 4-11/{total}',
+                           'content-length':'8','content-type':'video/x-matroska'},4096,30)
+    payload,headers=playback_ranges.get((*proof,6,9),4096)
+    assert payload==b'cdef' and headers['content-range']==f'bytes 6-9/{total}' and headers['content-length']=='4'
+    assert playback_ranges.get((*proof,3,10),4096) is None
+    assert playback_ranges.get((proof[0],2,*proof[2:],6,9),4096) is None
+    playback_ranges.get(None,0)

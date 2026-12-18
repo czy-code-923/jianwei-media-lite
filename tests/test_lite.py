@@ -705,8 +705,13 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert not calls
     url=urlsplit(media['Path'])
     assert url.path=='/emby/line/phone/Videos/77/stream'
-    assert media['DirectStreamUrl']=='/Videos/77/stream?'+url.query
+    direct_url=urlsplit(media['DirectStreamUrl'])
+    assert direct_url.path=='/Videos/77/stream' and direct_url.query!=url.query
     assert household.head(prefix+media['DirectStreamUrl']).headers['content-length']=='128'
+    assert household.head('/emby'+media['DirectStreamUrl']).headers['content-length']=='128'
+    assert household.head('/emby'+media['DirectStreamUrl'].replace('/77/','/78/')).status_code==403
+    assert household.head('/emby'+media['DirectStreamUrl'],headers={'X-Emby-Token':'other'}).status_code==403
+    assert household.head('/emby'+media['DirectStreamUrl'].replace('media1','other')).status_code==403
     assert household.head(prefix+media['Path']).headers['content-length']=='128'
     assert household.head(prefix+media['Path'].replace('testserver','invalid.example')).status_code==403
     assert household.head(prefix+media['Path'].replace('/line/phone/','/line/other/')).status_code==403
@@ -736,6 +741,10 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert not calls[-1]['enforce'] and calls[-1]['media_source_id']=='media1'
     assert household.head(media['Path'].replace('media1','other')).status_code==403
     assert household.head(media['Path'].replace('/line/phone','')).status_code==403
+    db.save_setting('playback_lines',[{'key':'phone','enabled':True,'mode':'direct'},{'key':'other','enabled':True,'mode':'proxy'}])
+    assert household.get('/emby'+media['DirectStreamUrl'],follow_redirects=False).status_code==302
+    assert calls[-1]['route_mode']=='direct'
+    assert household.head('/emby/line/other'+media['DirectStreamUrl']).status_code==403
     assert household.head(prefix+'/Videos/77/original.mkv?mediaSourceId=media1',headers=headers).status_code==200
     with db.tx() as c:c.execute("UPDATE resources SET provider_hash='changed' WHERE id=%s",(rid,))
     assert not household.get(prefix+'/Users/tester/Items/77',headers=headers).json()['MediaSources'][0].get('MediaStreams')
@@ -828,6 +837,11 @@ def test_playback_regions_routes_unknown_and_unselected_ip_through_relay(househo
     assert regions.mode_for('direct',{'regional':False},'8.8.8.8')=='direct'
     assert household.put(path,json={'enabled':True,'provinces':['四川'],'apply_to_default':True}).status_code==200
     assert regions.mode_for('auto',None,'8.8.8.8')=='proxy'
+    assert household.put(path,json={'enabled':False}).status_code==200
+    assert regions.mode_for('auto',{'regional':True},'14.196.0.0')=='proxy'
+    strict={'regional':True,'regional_direct_only':True,'provinces':['四川']}
+    assert regions.mode_for('auto',strict,'14.196.0.0')=='direct'
+    assert regions.mode_for('auto',strict,'2001:250:2000::')=='direct'
 
 
 def test_named_host_pins_policy_and_allows_10_gigabit_cap(household):
@@ -861,6 +875,7 @@ def test_default_host_and_explicit_playback_lines_use_independent_policies(house
     assert payload.json()['regional_mode']=='direct'
     assert payload.headers['cloudflare-cdn-cache-control']=='no-store'
     assert household.get('/emby/route-status?line=relay').json()['regional_mode']=='proxy'
+    assert household.get('/emby/line/relay/route-status').json()['regional_mode']=='proxy'
     assert household.delete('/api/playback/lines/sichuan').status_code==409
     monkeypatch.setattr(playback_regions,'identify',lambda ip:'')
     assert household.get('/emby/route-status').json()['regional_mode']=='proxy'

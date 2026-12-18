@@ -26,6 +26,15 @@ def rate_limit(account,global_limit):
     return min(global_limit,int(account.get('relay_limit_kib') or global_limit))
 
 
+def pace(next_byte,length,rate):
+    now=time.monotonic()
+    # Let the first socket read go out immediately. Charge those bytes to the
+    # pace of the subsequent reads, and avoid tiny sleeps at high configured rates.
+    delay=next_byte-now
+    if delay>=.002:time.sleep(delay)
+    return max(next_byte,now)+length/(rate*1024)
+
+
 def requested_span(value,size):
     start,stop=value.removeprefix('bytes=').split('-',1) if value else ('0','')
     if not start:
@@ -156,8 +165,12 @@ def response(body,admit=None,alternate=False):
             if admit:admit()
             payload,cached_headers=cached
             def cached_chunks():
-                time.sleep(len(payload)/(rate_limit(row['config'],cfg['limit_kib'])*1024))
-                yield payload
+                next_byte=time.monotonic()
+                rate=rate_limit(row['config'],cfg['limit_kib'])
+                for start in range(0,len(payload),16*1024):
+                    data=payload[start:start+16*1024]
+                    next_byte=pace(next_byte,len(data),rate)
+                    yield data
             return RelayResponse(cached_chunks(),cleanup,status_code=206,headers=cached_headers|{'X-JW-Range-Cache':'hit'})
         headers={'User-Agent':body.ua,'Accept-Encoding':'identity'}
         if body.range:headers['Range']=body.range
@@ -226,9 +239,7 @@ def response(body,admit=None,alternate=False):
                 sent+=len(data)
                 if cache_bytes is not None and len(cache_bytes)+len(data)<=playback_ranges.MAX_RANGE:
                     cache_bytes.extend(data)
-                next_byte=max(next_byte,now)+len(data)/(rate*1024)
-                delay=next_byte-time.monotonic()
-                if delay>0:time.sleep(delay)
+                next_byte=pace(next_byte,len(data),rate)
                 yield data
             if cache_bytes is not None and len(cache_bytes)==sent==key[-1]-key[-2]+1:
                 current=settings()

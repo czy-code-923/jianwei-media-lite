@@ -7,7 +7,7 @@ import time
 _entries=OrderedDict()
 _lock=threading.Lock()
 _used=0
-MAX_RANGE=128*1024
+MAX_RANGE=512*1024
 
 
 def scope(row,ticket,body):
@@ -38,9 +38,16 @@ def _trim(capacity,now):
 def get(key,capacity):
     with _lock:
         _trim(capacity,time.monotonic())
-        if key in _entries:
-            _entries.move_to_end(key)
-            return _entries[key][1:]
+        if key is None:return None
+        found=key if key in _entries else next((other for other in reversed(_entries)
+            if other[:-2]==key[:-2] and other[-2]<=key[-2]<=key[-1]<=other[-1]),None)
+        if found is None:return None
+        _entries.move_to_end(found)
+        _,payload,headers=_entries[found]
+        if found==key:return payload,headers
+        total,start,end=key[-3:]
+        return payload[start-found[-2]:end-found[-2]+1],headers|{
+            'content-range':f'bytes {start}-{end}/{total}','content-length':str(end-start+1)}
 
 
 def store(key,payload,headers,capacity,seconds):

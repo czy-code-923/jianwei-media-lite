@@ -48,11 +48,16 @@ def _data(path,width):
     except (OSError,ValueError):return None
 
 
-def identify(address):
+def public_address(address):
     try:ip=ipaddress.ip_address(address)
-    except ValueError:return ''
+    except ValueError:return None
     if getattr(ip,'ipv4_mapped',None):ip=ip.ipv4_mapped
-    if not ip.is_global:return ''
+    return ip if ip.is_global else None
+
+
+def identify(address):
+    ip=public_address(address)
+    if ip is None:return ''
     needle=ip.packed;width=len(needle);stride=width*2+1
     data=_data(paths()[ip.version==6],width)
     if data is None:return ''
@@ -70,17 +75,17 @@ def identify(address):
 def policy():return RegionPolicy().model_dump()|db.setting('playback_regions',{})
 
 
-def mode_for(mode, line, ip):
+def mode_for(mode, line, ip, *, province=None):
     if mode!='auto':return mode
-    overrides=(line or {}).get('provinces')
+    if line and not line.get('regional'):return mode
     allowed='direct' if (line or {}).get('regional_direct_only') else 'auto'
-    if overrides:return allowed if identify(ip) in overrides else 'proxy'
-    if not line or line.get('regional'):
+    selected=(line or {}).get('provinces')
+    if selected is None:
         settings=policy()
-        if settings['enabled'] and (line or settings['apply_to_default']):
-            return allowed if identify(ip) in settings['provinces'] else 'proxy'
-        if line and line.get('regional_direct_only'):return 'proxy'
-    return mode
+        if not line and not (settings['enabled'] and settings['apply_to_default']):return mode
+        selected=settings['provinces'] if settings['enabled'] else []
+    if province is None:province=identify(ip)
+    return allowed if province and province in selected else 'proxy'
 
 
 def install(app, admin):
@@ -111,6 +116,7 @@ def install(app, admin):
         return {'ok':True}
 
     @app.get('/emby/route-status')
+    @app.get('/emby/line/{line}/route-status')
     async def probe(request:Request,line:str=''):
         # No IP value or credentials are returned. This is diagnostic only;
         # media access still requires Emby authorization on every route.
@@ -118,6 +124,8 @@ def install(app, admin):
         province=await run_in_threadpool(identify,ip)
         from .playback_lines import match
         route,_,_=await run_in_threadpool(match,'line/'+line+'/route-status' if line else 'route-status',request.url.hostname)
-        decision=await run_in_threadpool(mode_for,route['mode'] if route else 'auto',route,ip)
+        decision=await run_in_threadpool(mode_for,route['mode'] if route else 'auto',route,ip,province=province)
+        address=public_address(ip)
         return {'province':province,'regional_mode':decision,'line':route['key'] if route else '',
+                'address_family':f'IPv{address.version}' if address else '',
                 'dataset':VERSION,'description':{'direct':'仅302直链','proxy':'仅服务器代理','auto':'302优先，允许已启用的代理兜底'}[decision]}

@@ -434,7 +434,10 @@ def install(app, admin):
         tokens.discard('')
         if len(tokens) > 1:
             raise HTTPException(401, 'Emby 授权不一致')
-        token = emby_streams.restore_token(request,stream_prefix,path,next(iter(tokens),''))
+        reference=emby_streams.stream_reference(request,path)
+        if stream_prefix=='/emby/' and (relative_line:=emby_streams.recover_relative_line(reference,path)):
+            line,path,stream_prefix=await run_in_threadpool(playback_lines.match,'line/'+relative_line+'/'+path,request.url.hostname)
+        token = emby_streams.restore_token(request,stream_prefix,path,next(iter(tokens),''),reference)
         image=emby_images.IMAGE.fullmatch(path) if read_only else None
         public_image=False
         native_tag=None
@@ -500,7 +503,7 @@ def install(app, admin):
                 from .standalone import rate
                 rate('emby-login:' + request.client.host)
             viewer = ('emby:' + user['Id'] + ':' + session['device_key'][:24]) if user else ''
-            session_entry=(session['token_hash'],request.url.netloc.casefold(),stream_prefix) if user else None
+            session_entry=(session['token_hash'],request.url.netloc.casefold()) if user else None
             media = emby_streams.ORIGINAL.fullmatch(path)
             if media:
                 if not read_only:raise HTTPException(405,'原文件入口仅支持读取')

@@ -646,7 +646,7 @@ else if(view==='gateway'){
       const path='/emby/line/'+x.key;
       const link=host?'https://'+host+path:path;
       const links=[link,...aliases.filter(a=>validHost(a.host)&&(!a.line||a.line===x.key)).map(a=>'https://'+a.host+(a.line?'/emby':path))];
-      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(lineRule(x)),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),links.map(value=>'<div><code class="playback-url">'+esc(value)+'</code>'+btn('复制','copy-playback-line',value)+'</div>').join(''),btn('编辑','playback-line',x.key)+btn('移除','remove-line',x.key)];
+      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(lineRule(x)),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),links.map(value=>'<div><code class="playback-url">'+esc(value)+'</code>'+btn('复制','copy-playback-line',value)+'</div>').join(''),btn('编辑','playback-line',x.key)+(host&&x.enabled?btn('检测线路','playback-route-check',host+'/'+x.key):'')+btn('移除','remove-line',x.key)];
     })]),btn('新建线路','playback-line'))+
     card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入'],['IPv4 / IPv6 数据日期',Object.values(region.dataset?.source_dates||{}).map(x=>date(x)).join(' / ')||'安装包内置快照'],['更新状态',region.requested_at>(region.update?.checked_at||0)?'已排队':({current:'已确认最新',failed:'上次检查失败，继续使用当前数据'}[region.update?.status]||'待检查')],['自动更新',region.settings.auto_update?'每 30 天检查':'已关闭']]),btn('编辑地区规则','playback-regions')+btn('检查数据更新','playback-region-update'))+
     card('传输方式',list([['网盘代理流量','视频原文件经过服务器'],['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',(d.active_transfers||0)+' / '+r.max_transfers+' 路'],['每路传输限速',rateMbps(r.limit_kib)+' Mbps'],['同设备拖动等待',r.seek_wait_seconds+' 秒']]),btn('代理与本地传输','relay-settings'))+
@@ -1178,7 +1178,13 @@ if(a==='replica-policy'){
     f=>api('gateway/policy','PUT',{...p,...Object.fromEntries(Object.keys(flags).map(key=>[key,f.has(key)])),
       ...Object.fromEntries(Object.keys(numbers).map(key=>[key,Number(f.get(key))])),target_accounts:f.getAll('target_accounts')}));
 }
-if(a==='playback-route-check'&&validHost(id)){window.open('https://'+id+'/emby/route-status','_blank','noopener,noreferrer');return;}
+if(a==='playback-route-check'){
+  const [host,line]=id.split('/');
+  if(validHost(host)&&(!line||/^[a-z][a-z0-9-]{1,29}$/.test(line))){
+    window.open('https://'+host+'/emby'+(line?'/line/'+line:'')+'/route-status','_blank','noopener,noreferrer');
+  }
+  return;
+}
 if(a==='playback-cloudflare'){
   const value=await api('playback/cloudflare');
   const summary=table(['播放域名','Cloudflare 规则','上次验证'],value.hosts.map(host=>{
