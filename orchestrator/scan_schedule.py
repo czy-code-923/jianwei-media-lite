@@ -80,9 +80,23 @@ def estimate(account,cfg,gate,cursor,now,paused,zone):
     return int(due*1000),'scheduled'
 
 
+def queue_directory(conn,account,path,manual_until=None,*,allow_new=True):
+    if allow_new and conn.execute("""INSERT INTO index_cursors(connector_id,path,manual_until)
+        VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""",(account,path,manual_until)).rowcount:
+        return 1
+    if manual_until is not None:
+        conn.execute("""UPDATE index_cursors SET manual_until=greatest(manual_until,%s),
+            next_run=CASE WHEN failures=0 AND last_error='' AND page=1
+                AND (manual_until IS NULL OR manual_until<now()) AND (lease_until IS NULL OR lease_until<now())
+                THEN least(next_run,now()) ELSE next_run END
+            WHERE connector_id=%s AND path=%s AND %s>now()""",(manual_until,account,path,manual_until))
+    return 0
+
+
 def install(app,admin):
     @app.get('/api/resources/scan-settings',dependencies=[Depends(admin)])
     def view():
+        from .background_budget import playback_active
         cfg=automation.settings();gates=db.setting('scan_account_budget',{});now=time.time()
         system=db.system();zone=ZoneInfo(system['timezone']);rows=accounts();items=[]
         with db.tx() as c:
@@ -98,7 +112,7 @@ def install(app,admin):
             next_at,state=estimate(row,cfg,gate,cursors.get(row['id'],{}),now,system['paused'],zone)
             items.append({'id':row['id'],'name':row['name'],'root':row['config'].get('root','/'),'limits':row['config'].get('index_limits',{}),
                           'effective':limits(row,cfg),'used':len(recent(gate,now)),'next_at':next_at,'state':state})
-        return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'now':int(now*1000),'timezone':zone.key,'items':items}
+        return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'playback_active':playback_active(),'now':int(now*1000),'timezone':zone.key,'items':items}
 
     @app.put('/api/resources/scan-settings/{cid}',dependencies=[Depends(admin)])
     def save(cid:uuid.UUID,body:Limits):
@@ -118,17 +132,13 @@ def install(app,admin):
         if body.path and not body.account_id:raise HTTPException(400,'指定目录前请先选择网盘')
         with db.tx() as c:
             c.execute('SELECT pg_advisory_xact_lock(67922156)')
+            deadline=c.execute("SELECT now()+interval '2 hours' AS deadline").fetchone()['deadline']
             for row in rows:
                 root=row['config'].get('root','/')
                 try:path=account_path(body.path,root) if body.path else root
                 except GuardError as error:raise HTTPException(400,str(error)) from None
                 if '/见微副本/' in path or path.endswith('/见微副本'):raise HTTPException(400,'副本保留目录不参与扫描')
-                c.execute("""INSERT INTO index_cursors(connector_id,path,manual_until) VALUES(%s,%s,now()+interval '2 hours')
-                  ON CONFLICT(connector_id,path) DO UPDATE SET manual_until=greatest(index_cursors.manual_until,excluded.manual_until),
-                    next_run=CASE WHEN index_cursors.failures=0 AND index_cursors.last_error='' AND index_cursors.page=1
-                      AND (index_cursors.manual_until IS NULL OR index_cursors.manual_until<now())
-                      AND (index_cursors.lease_until IS NULL OR index_cursors.lease_until<now())
-                      THEN least(index_cursors.next_run,now()) ELSE index_cursors.next_run END""",(row['id'],path))
+                queue_directory(c,row['id'],path,deadline)
             db.audit('scan_requested','已预约所选网盘目录的限速扫描',details={'accounts':len(rows)},conn=c)
         return {'ok':True,'message':'已预约所选目录。扫描继续遵守网盘间隔、滑动小时额度和失败退避。'}
 
@@ -141,7 +151,7 @@ def recent(gate,now):
 
 
 def claim(manual_only=False):
-    from .background_budget import busy
+    from .background_budget import busy,playback_active
     if busy():return None
     cfg=automation.settings()
     if not cfg['scan_enabled']:return None
@@ -150,6 +160,7 @@ def claim(manual_only=False):
     if not rows:return None
     now=int(time.time())
     with db.tx() as c:
+        if playback_active(c):return None
         c.execute('SELECT pg_advisory_xact_lock(67922156)')
         gates=c.execute("SELECT value FROM settings WHERE key='scan_account_budget'").fetchone()
         active_keys={str(r['id']) for r in rows}

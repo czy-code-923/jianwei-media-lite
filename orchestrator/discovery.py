@@ -1,0 +1,89 @@
+"""Title search combining the viewer's native library and canonical metadata."""
+from fastapi import HTTPException
+
+from . import catalog, db
+from .adapters import Emby, UpstreamError
+
+KINDS={'movie':'Movie','tv':'Series'}
+
+
+def year(value):
+    text=str(value or '')[:4]
+    return int(text) if text.isdigit() and 1888<=int(text)<=2200 else None
+
+
+def provider_ids(item):
+    kind={'Movie':'movie','Series':'tv'}.get(item.get('Type'))
+    return {(k.lower(),kind,int(v)) for k,v in (item.get('ProviderIds') or {}).items()
+            if kind and k.lower() in ('tmdb','tvdb') and str(v).isascii() and str(v).isdigit() and 0<int(v)<=2147483647}
+
+
+def native_lookup(viewer):
+    accounts=db.connectors('emby')
+    if len(accounts)!=1:return None,None
+    account=accounts[0]
+    try:client=Emby(account)
+    except (UpstreamError,ValueError):return None,None
+    if viewer['role']=='admin':return client,'/Items'
+    prefix=f'emby:{account["id"]}:'
+    owner=viewer.get('owner_key','')
+    if not owner.startswith(prefix) or not owner[len(prefix):]:return None,None
+    return client,'/Users/'+owner[len(prefix):]+'/Items'
+
+
+def recent(viewer):
+    client,path=native_lookup(viewer)
+    if not client:return []
+    try:
+        data=client.api('GET',path,params={'IncludeItemTypes':'Movie,Series,Episode','Recursive':'true','SortBy':'DateCreated',
+                         'SortOrder':'Descending','EnableUserData':'false','EnableImages':'false','Limit':10}).json()
+    except UpstreamError:return []
+    return [{'title':item['Name'],'type':item.get('Type'),'series':item.get('SeriesName'),
+             'season':item.get('ParentIndexNumber'),'episode':item.get('IndexNumber'),'year':item.get('ProductionYear')}
+            for item in data.get('Items',[]) if item.get('Name')]
+
+def titles(query,kind,viewer):
+    if kind not in ('all',*KINDS) or not 2<=len(query)<=100:raise HTTPException(400,'请输入 2–100 字的片名并选择类型')
+    kinds=list(KINDS) if kind=='all' else [kind]
+    client,path=native_lookup(viewer)
+    parameters={'IncludeItemTypes':','.join(KINDS[k] for k in kinds),'Recursive':'true',
+                'Fields':'ProviderIds,OriginalTitle','EnableUserData':'false','EnableImages':'false','Limit':24}
+    owned=[];external={};catalog_partial=False
+    library_checked=client is not None
+    if client:
+        try:owned=client.api('GET',path,params=parameters|{'SearchTerm':query}).json().get('Items',[])
+        except UpstreamError:library_checked=False
+    for media_type in kinds:
+        try:matches=catalog.canonical_search(query,media_type)['items']
+        except (UpstreamError,HTTPException):
+            catalog_partial=True
+            continue
+        for item in matches[:14]:
+            source=item.get('source')
+            value=str(item.get('id',''))
+            title=item.get('title') or item.get('name')
+            if source not in ('tmdb','tvdb') or not title or not value.isascii() or not value.isdigit() or not 0<int(value)<=2147483647:continue
+            external.setdefault((source,media_type,int(value)),{'title':title,'original':item.get('original_title') or item.get('original_name'),
+                'year':year(item.get('release_date') or item.get('first_air_date') or item.get('year')),
+                'source':source,'media_type':media_type,'media_id':int(value)})
+    # Translated titles can differ from Emby's display name. Verify candidates
+    # using provider identity in the same authorized native library scope.
+    ids=set().union(*(provider_ids(item) for item in owned))
+    missing=sorted(external.keys()-ids)
+    if client and library_checked and missing:
+        try:
+            proven=client.api('GET',path,params=parameters|{'AnyProviderIdEquals':','.join(f'{source}.{value}' for source,_,value in missing)}).json().get('Items',[])
+            owned.extend(item for item in proven if provider_ids(item).intersection(missing))
+        except UpstreamError:library_checked=False
+    result=[];native_seen=set();identities_seen=set()
+    for item in owned:
+        uid=item.get('Id');identities=provider_ids(item)
+        media_type={'Movie':'movie','Series':'tv'}.get(item.get('Type'))
+        if not uid or uid in native_seen or not item.get('Name') or media_type not in kinds:continue
+        native_seen.add(uid)
+        identities_seen.update(identities)
+        key=next(iter(sorted(identities)),None)
+        result.append({'title':item['Name'],'original':item.get('OriginalTitle'),'year':year(item.get('ProductionYear')),
+                       'source':key[0] if key else None,'media_id':key[2] if key else None,'media_type':media_type,'available':True})
+    result.extend(item|{'available':False if library_checked else None} for key,item in external.items() if key not in identities_seen)
+    return {'items':result[:48],'catalog_partial':catalog_partial,'library_checked':library_checked}

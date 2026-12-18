@@ -251,7 +251,9 @@ def install(app,admin):
 
 def one(manual_only=False):
     import threading
+    from .background_budget import playback_active
     with db.tx() as c:
+        if playback_active(c):return False
         batch=c.execute("SELECT * FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now() AND (NOT %s OR coalesce(options->>'automatic','false')<>'true') AND (lease_until IS NULL OR lease_until<now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1",(manual_only,)).fetchone()
         if not batch:return False
         c.execute("UPDATE resource_automation SET state='running',lease_until=now()+interval '5 minutes' WHERE id=%s",(batch['id'],))

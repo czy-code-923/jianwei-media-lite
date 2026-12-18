@@ -51,6 +51,8 @@ def delivery_mode(row,candidate,policy):
     if not mode:return None
     if candidate.get('kind')=='cloud_share':return mode if mode=='cloud_direct' else None
     if mode!='cloud_direct':return mode
+    if policy.get('_request_pt_upload') and (policy.get('primary_account') or policy.get('account_ids')):
+        return 'upload_then_delete'
     fallback=(row or {}).get('config',{}).get('torrent_storage_fallback')
     if (row or {}).get('kind')=='mteam' and policy.get('_storage_inherited') and fallback in ('local','upload_then_delete'):
         return fallback

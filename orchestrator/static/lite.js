@@ -9,6 +9,7 @@ const navGroups = [
   ['自动任务', ['automation', 'jobs', 'audit']],
   ['系统', ['users', 'security', 'system']],
 ];
+const familyViews=new Set(['overview','requests','search']);
 const descriptions = {
   overview: '查看媒体库、任务和主机预算。', requests: '提交求片，跟踪进度和处理结果。',
   search: '按作品身份查找可用资源。', subscriptions: '从指定集数开始追更，灵活选择下载来源。',
@@ -44,15 +45,14 @@ document.addEventListener('keydown', event => {
 mobileNav.addEventListener('change', () => setNav(false, false));
 function renderNav(role) {
   if(window.JianweiUI){
-    const groups=navGroups.map(([name,keys])=>({name,items:keys.filter(key=>role==='admin'||key==='requests').map(key=>({key,label:pages[key]}))}));
+    const groups=navGroups.map(([name,keys])=>({name,items:keys.filter(key=>role==='admin'||familyViews.has(key)).map(key=>({key,label:pages[key]}))}));
     window.JianweiUI.showNavigation($('#nav'),groups.filter(group=>group.items.length));
   } else $('#nav').innerHTML = navGroups.map(([label, links]) => {
-    const visible = links.filter(key => role === 'admin' || key === 'requests');
+    const visible = links.filter(key => role === 'admin' || familyViews.has(key));
     return visible.length ? '<div class="nav-group"><div class="nav-group-title">' + esc(label) + '</div>' +
       visible.map(key => '<a href="#' + key + '" aria-label="' + esc(pages[key]) + '" title="' + esc(pages[key]) + '"><span class="nav-icon" aria-hidden="true"></span><span>' + esc(pages[key]) + '</span></a>').join('') + '</div>' : '';
   }).join('');
-  $('#global-search')?.toggleAttribute('hidden',role!=='admin');
-  document.querySelectorAll('#mobile-nav a:not([href="#requests"])').forEach(a=>a.hidden=role!=='admin');
+  document.querySelectorAll('#mobile-nav a').forEach(a=>a.hidden=role!=='admin'&&!familyViews.has(a.hash.slice(1)));
 }
 function syncPageControls(view,states){
   document.querySelectorAll('#mobile-nav a').forEach(a=>{
@@ -140,9 +140,11 @@ const selectedRows=new Map();
 const selectionLimit=100;
 let pageCount=1, archivedList=false;
 let torrentRows=[], lookupQuery='', searchOptions={};
+let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
+const requestStatus=x=>x.awaiting_dispatch?'等待管理员确认':x.state==='blocked'?'等待管理员处理':(['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:stateNames[x.state]||stateNames[x.status])||'已接收';
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
 function compactActions(root){
@@ -220,7 +222,7 @@ function updateScanTimes(data){
     const node=document.querySelector(`[data-scan-next="${CSS.escape(String(row.id))}"]`);
     if(!node)continue;
     const seconds=Math.max(0,Math.ceil((row.next_at-current)/1000));
-    const status={disabled:'已停用',paused:'已暂停',running:'正在扫描'}[row.state];
+    const status={disabled:'已停用',paused:'已暂停',running:'正在扫描'}[row.state]||(scan.playback_active?'播放优先 · 等待空闲':'');
     const countdown=seconds>=3600?Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分':seconds>=60?Math.floor(seconds/60)+' 分 '+seconds%60+' 秒':seconds+' 秒';
     node.querySelector('time').textContent=status||(row.next_at?format.format(row.next_at):'等待调度');
     node.querySelector('small').textContent=status||!row.next_at?'':seconds?'约 '+countdown:'到时，等待空闲';
@@ -397,10 +399,16 @@ function showPage(result,view){
   node.innerHTML=result.html;
   compactActions(node);syncSelection();
   if(view==='resources')updateScanTimes();
+  if(view==='search'){
+    if(queuedTitle){
+      const q=queuedTitle;queuedTitle='';$('#title-discovery [name=q]').value=q;
+      void findTitles(q);
+    }else if(titleQuery){$('#title-discovery [name=q]').value=titleQuery;showTitleResults();}
+  }
   const query=$('#query').value.trim().toLocaleLowerCase();
   if(query&&!pagedViews.has(view))node.querySelectorAll('tbody tr').forEach(row=>row.hidden=!row.textContent.toLocaleLowerCase().includes(query));
 }
-async function load({navigate=false}={}){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!['requests'].includes(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});const content=$('#content'),key=JSON.stringify([view,pageNo,archivedList,$('#query').value,$('#state').value]);
+async function load({navigate=false}={}){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!familyViews.has(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});const content=$('#content'),key=JSON.stringify([view,pageNo,archivedList,$('#query').value,$('#state').value]);
 loadController?.abort();
 const controller=new AbortController();
 loadController=controller;
@@ -418,7 +426,14 @@ content.dataset.refreshing='';
 content.setAttribute('aria-busy','true');
 try{let html='',items=[],connectors=windowConnectors,listPaging=null,downloads=torrentRows;
 syncPageControls(view,states);
-if(view==='overview'){
+if(view==='overview'&&me.role!=='admin'){
+  const d=await read('lite/household');
+  const c=d.counts;
+  html=card('家庭媒体库','<div class="stats">'+[['最近入库',d.recent.length],['进行中求片',(c.accepted||0)+(c.downloading||0)],['已完成求片',c.completed||0]].map(([name,value])=>'<div class="stat card"><span>'+esc(name)+'</span><strong>'+esc(value)+'</strong></div>').join('')+'</div>','<a href="#search">搜索片名</a>')+
+    '<div class="dashboard-grid">'+card('最近入库',table(['作品','类型'],d.recent.map(x=>[esc(x.series||x.title)+(x.series?'<br><small>'+esc(x.title+(x.episode?' · 第 '+x.episode+' 集':''))+'</small>':''),esc(({Movie:'电影',Series:'剧集',Episode:'单集'})[x.type]||x.type)])))+
+    card('我的求片',table(['作品','状态','进度'],d.requests.map(x=>[esc(x.title),requestStatus(x),progress(x.progress||0)])),'<a href="#requests">查看求片</a>')+'</div>';
+}
+else if(view==='overview'){
   const [d,r,connections]=await Promise.all([read('overview'),read('lite/status'),read('overview/connections')]);
   const links=overviewConnections(connections);
   if(n===loading&&window.JianweiUI){
@@ -442,8 +457,13 @@ if(view==='overview'){
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
-else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
-else if(view==='search'){html=card('资源检索',`<p class="muted">按片名或资料编号检索指定季集、合集和画质。</p><div class="actions search-actions">${btn('按片名查找','search-by-name')}${btn('按资料编号检索','resource-search')}</div>`)}
+else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(requestStatus(x)),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
+else if(view==='search'){
+  html=card('按片名搜索','<form id="title-discovery" class="title-discovery" role="search">'+
+    field('q','片名',titleQuery,'search')+select('kind','类型',[['all','电影与剧集'],['movie','电影'],['tv','剧集']],'all')+
+    '<button class="primary">搜索</button></form><div id="title-search-status" role="status"></div><div id="title-results"></div>',
+    me.role==='admin'?btn('按编号检索下载源','resource-search'):'');
+}
 else if(view==='downloaders'){
   const [d,c]=await Promise.all([read('downloads'),read('connectors')]);
   connectors=c.items;downloads=d.items;
@@ -522,7 +542,7 @@ else if(view==='resources'){
 else if(view==='libraries'){
   const d=await read('libraries');items=d.items;
   const tracking=d.tracking||{};
-  html=card('Emby 原生库',table(['名称','类型','目录','封面状态'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排'])),
+  html=card('Emby 原生库',table(['名称','类型','目录','封面状态','操作'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排',btn('观看权限','library-viewers',x.id)])),
     btn('新建媒体库','library-new')+btn('创建媒体库组','provision')+btn('补齐封面','library-covers')+btn('同步显示顺序','library-order')+
     (d.complete_catalog&&d.emby.some(x=>x.paths.some(p=>/^\/media\/jianwei\/basic\/(movies|tv|animation)$/.test(p)))?btn('收起重复空库','library-retire'):''))+
     card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),x.compatible?esc(x.library_name):'待核对绑定'])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'))+
@@ -642,19 +662,21 @@ if(a==='detail'){
   const x=windowItems.find(x=>x.require_key===id);
   if(!x)throw Error('这条求片记录已变化，请刷新列表');
   return modal('求片详情',`<h3 class="record-title">${esc(x.payload.title)}</h3>`+
-    list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],['存储方式',storageModes[x.storage_mode]],['状态',x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]],['最后更新',date(x.updated_at)]])+
+    list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],...(me.role==='admin'?[['存储方式',storageModes[x.storage_mode]]]:[]),['状态',requestStatus(x)],['最后更新',date(x.updated_at)]])+
     `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''));
 }
-if(a==='request'){
+if(a==='request'||a==='title-request'){
   lookupTarget='request';
-  const key=uuid(), x=id?metadataItems[Number(id)]:{};
+  const fromDiscovery=a==='title-request';
+  const key=uuid(),x=fromDiscovery?titleResults[Number(id)]:id?metadataItems[Number(id)]:{};
   lookupQuery=x?.title||'';
   const canChoose=me.role==='admin';
-  const [storage,rows,rule]=await Promise.all([api('lite/storage-policy'),canChoose?downloadSources():[],canChoose?api('tracking/dispatch'):{}]);
-  return modal('提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+storageChoice(storage)+(canChoose?box('下载来源',sourceSelection(rule,rows)):'')+
-    '<p class="muted">相同作品和集数会合并处理，不会重复下载。</p>',
-    f=>api('lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,storage_mode:f.get('storage_mode')||null,...(canChoose?readSources(f):{})}),
-    {label:'提交求片',pending:'正在提交求片，确认后可在列表查看进度。'});
+  const [rows,rule]=await Promise.all([canChoose?downloadSources():[],canChoose?api('tracking/dispatch'):{}]);
+  return modal(canChoose&&fromDiscovery?'确认获取作品':'提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+
+    (canChoose?box('下载来源',sourceSelection(rule,rows)):'<p class="muted">提交后由管理员处理，可在「求片」查看进度。</p>')+
+    '<p class="muted">相同作品和集数会合并处理。</p>',
+    f=>api(fromDiscovery||!canChoose?'lite/discovery/request':'lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,...(canChoose?readSources(f):{})}),
+    {label:canChoose&&fromDiscovery?'提交入库任务':'提交求片',pending:'正在提交，可在求片列表查看进度。'});
 }
 if(a==='search-by-name'){lookupTarget='resource-search-picked';lookupQuery='';return action('metadata-lookup')}
 if(a==='metadata-lookup'){
@@ -674,12 +696,16 @@ if(a==='metadata-lookup'){
 if(a==='archive-request')return api('lite/requests/'+id+'/archive','POST',{});
 if(a==='cancel-request')return api('lite/requests/'+id+'/cancel','POST',{});
 if(a==='request-rules'){
-  const [policy,rows]=await Promise.all([api('tracking/dispatch'),downloadSources()]);
+  const [policy,rows,connections]=await Promise.all([api('tracking/dispatch'),downloadSources(),api('connectors')]);
+  const drives=connections.items.filter(x=>x.kind==='openlist'&&x.enabled&&!x.config.read_only&&!x.config.playback_helper_for&&!x.config.provider_capabilities?.no_upload);
   return modal('求片规则',select('mode','新求片如何处理',[['manual','先等管理员确认'],['auto','自动匹配并获取']],policy.mode)+
+    box('存储方式',select('storage_mode','求片默认存储',[['','沿用全局存储策略'],...Object.entries(storageModes)],policy.storage_mode||'')+
+      '<p class="muted">可选一个或多个网盘，多个按可用性与负载择优。留空沿用全局网盘；PT 种子优先先下后传。</p>'+
+      drives.map(x=>field('storage_accounts',x.name,policy.storage_accounts?.includes(x.id),'checkbox')).join(''))+
     sourceSelection(policy,rows)+box('先查已入库资源',field('reconcile_enabled','匹配已入库的同版资源',policy.reconcile_enabled,'checkbox')+
     field('reconcile_seconds','现库检查间隔（秒）',policy.reconcile_seconds,'number'))+field('apply_unstarted','同时更新尚未选源且未下单的旧求片',false,'checkbox'),
     f=>api('tracking/dispatch','PUT',{...readSources(f),mode:f.get('mode'),reconcile_enabled:f.has('reconcile_enabled'),
-      reconcile_seconds:Number(f.get('reconcile_seconds')),apply_unstarted:f.has('apply_unstarted')}));
+      reconcile_seconds:Number(f.get('reconcile_seconds')),apply_unstarted:f.has('apply_unstarted'),storage_mode:f.get('storage_mode')||null,storage_accounts:f.getAll('storage_accounts')}));
 }
 if(a==='request-execute'){
   const [policy,rows]=await Promise.all([api('tracking/dispatch'),downloadSources()]);
@@ -688,8 +714,9 @@ if(a==='request-execute'){
 }
 if(a==='execute')return api('jobs/'+id+'/execute','POST',{});
 if(a==='pause'){const d=await api('settings');return api('settings','PUT',{system:{paused:!d.system.paused}})}
-if(a==='resource-search'||a==='resource-search-picked'){
-  const x=a==='resource-search-picked'?metadataItems[Number(id)]:{},rows=await downloadSources();
+if(a==='resource-search'||a==='resource-search-picked'||a==='title-download-sources'){
+  if(me.role!=='admin')return;
+  const x=a==='resource-search-picked'?metadataItems[Number(id)]:a==='title-download-sources'?titleResults[Number(id)]:{},rows=await downloadSources();
   lookupTarget='resource-search-picked';lookupQuery=x.title||'';
   return modal('检索资源',btn('按片名查找','metadata-lookup')+identityFields(x)+
     pair(select('quality','画质',qualityOptions.slice(1),'any'),select('scope','检索范围',[['any','合集与单集'],['collection','仅合集'],['episode','仅单集']],'any'))+
@@ -983,6 +1010,19 @@ if(a==='library-retire')return modal('收起重复空库','<p>逐一核对电影
 if(a==='library-new')return modal('新建 Emby 媒体库',field('name','媒体库名称')+select('kind','内容类型',Object.entries(libraryTypes).filter(([key])=>key),'movies')+
   field('cover','生成竖版封面与横版背景',true,'checkbox')+'<p>系统为新库建立独立 SSD 目录。创建后可绑定媒体分类或指定网盘目录。</p>',f=>api('libraries/custom','POST',{name:f.get('name'),kind:f.get('kind'),cover:f.has('cover')}));
 if(a==='library-covers')return api('libraries/covers','POST',{});
+if(a==='library-viewers'){
+  const [accounts,libraries]=await Promise.all([api('lite/emby/users'),api('libraries')]);
+  const library=libraries.emby.find(x=>x.id===id);
+  if(!library)throw Error('媒体库已移除，请刷新列表');
+  const users=accounts.items.filter(x=>!x.administrator);
+  return modal('观看权限 · '+library.name,(users.length?
+    '<div class="actions">'+btn('全选','library-viewers-all')+btn('全不选','library-viewers-none')+'</div>'+
+    users.map(x=>field('library_viewers',x.name,x.all_libraries||x.libraries.includes(id),'checkbox',x.enabled?'':'账号已停用')).join(''):
+    '<p class="muted">还没有家庭账号。</p>'),f=>api('lite/emby/libraries/'+encodeURIComponent(id)+'/viewers','PUT',{user_ids:f.getAll('library_viewers')}));
+}
+if(a==='library-viewers-all'||a==='library-viewers-none'){
+  document.querySelectorAll('#editor [name=library_viewers]').forEach(input=>input.checked=a==='library-viewers-all');return;
+}
 if(a==='library-sync'||a==='library-order')return api('libraries/'+(a==='library-sync'?'tracking':'order'),'POST',{});
 if(a==='bindings'){const d=await api('libraries');return modal('分类绑定到原生库',select('category','分类',d.items.map(x=>[x.key||x.category,x.name]),d.items[0]?.key||d.items[0]?.category)+select('library_id','Emby媒体库',[['','解除绑定'],...d.emby.map(x=>[x.id,x.name])],''),f=>api('libraries/bindings','PUT',{category:f.get('category'),library_id:f.get('library_id')}))}
 if(a==='folder-routes'){const d=await api('libraries/folder-routes'),c=(await api('connectors')).items.filter(x=>x.kind==='openlist');return modal('添加专属目录绑定',select('account_id','网盘',c.map(x=>[x.id,x.name]),c[0]?.id)+field('path','网盘目录','/')+select('library_id','目标专属媒体库',d.libraries.map(x=>[x.id,x.name]),d.libraries[0]?.id)+field('prepare','为目标库添加独占SSD目录',false,'checkbox')+'<p>旧规则保留；同一网盘目录不能重复。不会扩大该库的观看权限。</p>',async f=>{if(f.has('prepare'))await api('libraries/'+f.get('library_id')+'/ssd-directory','POST',{});return api('libraries/folder-routes','PUT',{items:[...d.items,{account_id:f.get('account_id'),path:f.get('path'),library_id:f.get('library_id'),enabled:true}]})})}
@@ -1238,19 +1278,62 @@ $('#filter-drawer')?.addEventListener('click',()=>{
     $('#state').value=f.get('filter_state');pageNo=1;selectedRows.clear();return {message:'筛选已应用'};
   });
 });
+let queuedTitle='';
+function showTitleResults(){
+  const out=$('#title-results');
+  if(!out)return;
+  out.innerHTML=titleResults.length?table(['作品','类型','馆藏','操作'],titleResults.map((x,i)=>[
+    '<strong>'+esc(x.title)+'</strong>'+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':'')+(x.year?'<br><small>'+esc(x.year)+'</small>':''),
+    x.media_type==='tv'?'剧集':'电影',x.available===true?'已入库':x.available===false?'可见库未入库':'馆藏暂未核对',
+    x.available===true||!x.media_id?'':btn(me.role==='admin'?'提交入库任务':'填写求片','title-request',String(i))+
+      (me.role==='admin'?btn('查下载源','title-download-sources',String(i)):'')
+  ])):'<p class="muted">未找到匹配的作品。</p>';
+}
+async function findTitles(q,kind='all'){
+  const node=$('#title-search-status'),out=$('#title-results');
+  if(!node||!out||!q)return;
+  titleQuery=q;titleResults=[];
+  node.textContent='正在查询媒体库与资料源…';out.replaceChildren();
+  try{
+    const d=await api('lite/discovery?'+new URLSearchParams({q,kind}));
+    if(node!==$('#title-search-status')||q!==titleQuery)return;
+    titleResults=d.items;
+    node.textContent=d.catalog_partial?'部分资料源暂时不可用，已显示查到的结果。':'';
+    showTitleResults();
+  }catch(error){if(node===$('#title-search-status'))node.textContent=error.message}
+}
+$('#content').addEventListener('submit',event=>{
+  if(event.target.id!=='title-discovery')return;
+  event.preventDefault();
+  const f=new FormData(event.target);
+  void findTitles(f.get('q').trim(),f.get('kind'));
+});
 $('#global-search')?.addEventListener('submit',event=>{
   event.preventDefault();
-  if(me?.role!=='admin')return;
-  lookupTarget='resource-search-picked';lookupQuery=new FormData(event.target).get('title').trim();
-  if(lookupQuery)return action('metadata-lookup');
+  const title=new FormData(event.target).get('title').trim();
+  if(!title)return;
+  if(page==='search'){
+    $('#title-discovery [name=q]').value=title;
+    void findTitles(title);
+  }else{
+    queuedTitle=title;
+    location.hash='search';
+  }
 });
+setInterval(async()=>{
+  if(familyPoll||document.hidden||!me||$('#shell').hidden||$('#dialog').open)return;
+  if((page==='overview'&&me.role!=='admin')||page==='requests'){
+    familyPoll=true;
+    try{await load()}finally{familyPoll=false;}
+  }
+},10000);
 async function boot(){
   try{
     me=await api('lite/me');
     $('#identity').textContent=me.username;
     $('#avatar').textContent=Array.from(me.username)[0]?.toUpperCase()||'·';
     $('#version').textContent='v'+me.version;
-    $('#home-link').hash=me.role==='admin'?'overview':'requests';
+    $('#home-link').hash='overview';
     document.querySelector('.aside-foot a').href='https://github.com/czy-code-923/jianwei-media-lite/tree/v'+encodeURIComponent(me.version);
     renderNav(me.role);
     $('#login').hidden=true;

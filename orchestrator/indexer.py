@@ -84,8 +84,7 @@ def one(manual_only=False):
             path=posixpath.join(cursor['path'],name)
             if '/见微副本/' in path or path.endswith('/见微副本'):continue
             if entry.get('is_dir'):
-                if directory_count<directory_limit:
-                    directory_count+=c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(row['id'],path)).rowcount
+                directory_count+=scan_schedule.queue_directory(c,row['id'],path,cursor.get('manual_until'),allow_new=directory_count<directory_limit)
             elif Path(name).suffix.lower() in media.VIDEO:
                 reconcile.observed(c,row,path,entry)
             else:

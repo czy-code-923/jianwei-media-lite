@@ -166,12 +166,14 @@ def transition(job, state, progress, context=None, wait=1):
         db.audit('task',LABEL.get(state,state),job['id'],{'state':state,'progress':progress},conn=c)
 
 def claim(owner,manual_only=False):
+    from .background_budget import playback_active
     with db.tx() as c:
         row=c.execute("""SELECT * FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
+          AND (NOT %s OR state<>'importing' OR cancel_requested)
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=jobs.asset_key AND earlier.generation<jobs.generation
             AND earlier.cancel_requested AND earlier.state NOT IN ('completed','failed','cancelled'))
-          ORDER BY cancel_requested DESC,(context ? 'dian_feed_id' AND EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state='completed') AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state IN ('pending','transferring','importing'))) DESC,(context->>'manual_run'='true') DESC NULLS LAST,(context->>'share_origin'='true') DESC NULLS LAST,(policy ? '_subscription_id') DESC,(context->>'dedup_dependency'='true') DESC NULLS LAST,next_run,created_at FOR UPDATE SKIP LOCKED LIMIT 1""",(manual_only,)).fetchone()
+          ORDER BY cancel_requested DESC,(context ? 'dian_feed_id' AND EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state='completed') AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state IN ('pending','transferring','importing'))) DESC,(context->>'manual_run'='true') DESC NULLS LAST,(context->>'share_origin'='true') DESC NULLS LAST,(policy ? '_subscription_id') DESC,(context->>'dedup_dependency'='true') DESC NULLS LAST,next_run,created_at FOR UPDATE SKIP LOCKED LIMIT 1""",(manual_only,playback_active(c))).fetchone()
         if not row:
             return None
         return c.execute("UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds' WHERE id=%s RETURNING *",(owner,row['id'])).fetchone()
@@ -183,6 +185,21 @@ def heartbeat(job, stop):
                 c.execute("UPDATE jobs SET lease_until=now()+interval '120 seconds' WHERE id=%s AND lease_owner=%s",(job['id'],job['lease_owner']))
         except Exception:
             pass  # 租约失效后 transition 会再次验证所有权。
+
+def select_storage(accounts,job):
+    fixed=job['context'].get('intake_storage_account') or job['policy'].get('primary_account')
+    if fixed:return next((a for a in accounts if str(a['id'])==str(fixed)),None)
+    with db.tx() as c:
+        rows=c.execute("""SELECT a.id,a.failures,a.next_allowed,a.circuit_until,a.health,
+             (SELECT count(*) FROM playback_leases p WHERE p.connector_id=a.id AND p.expires_at>now())+
+             (SELECT count(*) FROM account_leases l WHERE l.connector_id=a.id AND l.expires_at>now()) AS active
+             FROM connectors a WHERE a.id=ANY(%s::uuid[]) AND a.enabled""",([str(a['id']) for a in accounts],)).fetchall()
+    now=time.time()
+    live=[r for r in rows if not r['circuit_until'] or r['circuit_until'].timestamp()<=now]
+    if not live:return None
+    best=min(live,key=lambda r:(r['failures'],r['active'],max(0,r['next_allowed'].timestamp()-now),r['health'].get('latency_ms',0),str(r['id'])))
+    return next(a for a in accounts if str(a['id'])==str(best['id']))
+
 
 def step(job):
     with db.tx() as c:
@@ -334,7 +351,8 @@ def step(job):
         from . import sources
         if ctx.get('source_retry_at') and time.time()>=ctx['source_retry_at']:
             ctx.pop('rejected_candidates',None);ctx.pop('source_retry_at',None)
-        candidates=sources.collect(identity,job['title'],titles,job['policy'],ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]))
+        search_options={'force_api':True} if ctx.pop('refresh_stale_source',False) else {}
+        candidates=sources.collect(identity,job['title'],titles,job['policy'],ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
         if not candidates:
             if job['policy'].get('_subscription_id'):
                 ctx['_waiting_sources']=True
@@ -367,10 +385,20 @@ def step(job):
                 raise UpstreamError('所选分享只支持云端直存；请改用云端直存或选择支持当前存储方式的下载来源',permanent=True)
             site=next((r for r in db.connectors('dianying') if str(r['id'])==ctx['candidate']['source']),None)
             if not site:raise UpstreamError('癫影网页来源已停用',permanent=True)
-            choices=share_intake.account_options();target=job['policy'].get('primary_account') or next(iter(job['policy'].get('account_ids') or []),None) or site['config'].get('target_account')
-            choice=next((a for a in choices if a['id']==target and a['native_share']),None)
+            choices=share_intake.account_options()
+            targets=job['policy'].get('account_ids') or [site['config'].get('target_account')]
+            choice=select_storage([a for a in choices if a['id'] in targets and a['native_share']],job)
             if not choice:raise UpstreamError('请为癫影任务指定已授权的115主盘，未消耗解锁额度',permanent=True)
-            url=adapter(site).acquire(ctx['candidate'],identity)
+            target=choice['id']
+            from .dianying import CandidateChanged
+            try:url=adapter(site).acquire(ctx['candidate'],identity)
+            except CandidateChanged:
+                if ctx.get('selected_candidate'):raise
+                ctx['rejected_candidates']=[*ctx.get('rejected_candidates',[]),sources.fingerprint(ctx.pop('candidate'))][-100:]
+                ctx.update(source_retry_at=int(time.time())+21600,refresh_stale_source=True)
+                transition(job,'searching',0,ctx,30)
+                with db.tx() as c:emit(c,job,'searching',0,'所选分享无法唯一复核，已跳过并预约重新检索')
+                return
             bound=dict(identity)
             if identity.get('episode'):bound.update(episode_start=identity['episode'],episode_end=identity['episode'])
             result=share_intake.submit(share_intake.Intake(url=url,account_id=uuid.UUID(target),title_hint=job['title'],identity=bound))
@@ -379,9 +407,9 @@ def step(job):
             with db.tx() as c:
                 options={k:v for k,v in job['policy'].items() if k in ('primary_account','secondary_accounts','quality','max_size_gb')}
                 options['automatic_intake']=not bool(ctx.get('manual_run'))
-                options['intake_job_id']=str(job['id'])
+                options['intake_job_id']=str(job['id']);options['primary_account']=target
                 c.execute('UPDATE feeds SET manual_requested=%s,config=config||%s WHERE id=%s',(bool(ctx.get('manual_run')),Jsonb(options),uuid.UUID(feed_id)))
-            ctx['dian_feed_id']=str(feed_id);transition(job,'searching',10,ctx,30);return
+            ctx.update(dian_feed_id=str(feed_id),intake_storage_account=target);transition(job,'searching',10,ctx,30);return
         if job['policy']['mode']=='cloud_direct':
             raise UpstreamError('直存网盘需驱动提供官方转存/离线下载能力；当前候选为种子，未降级到本地下载',permanent=True)
         transition(job,'downloading',10,ctx)
@@ -510,7 +538,11 @@ def step(job):
         for f in ctx['files']:
             if any(x.get('source')==f['path'] for x in uploaded):
                 continue
-            row=next((a for a in accounts if str(a['id'])==job['policy'].get('primary_account')),accounts[0])
+            row=select_storage(accounts,job)
+            if not row:raise Deferred('所选网盘暂不可用，保留本地源等待恢复',retry_after=60)
+            if not ctx.get('intake_storage_account'):
+                ctx['intake_storage_account']=str(row['id'])
+                transition(job,'uploading',job['progress'],ctx,1);return
             cloud=OpenList(row)
             p=local_path(f['path'],[config.ROOT/'downloads',config.ROOT/'staging'])
             staging=stage_upload(job,p,int(f['size']))
@@ -551,6 +583,8 @@ def step(job):
             raise UpstreamError('资源覆盖不完整，未标记完成',permanent=True)
         transition(job,'importing',80,ctx)
     elif job['state']=='importing':
+        from .background_budget import playback_active
+        if playback_active():raise Deferred('播放优先，等待空闲后继续刮削和入库',retry_after=30)
         refresh_file_references(job)
         from . import library_routes
         identity.update(library_routes.apply_job(job))

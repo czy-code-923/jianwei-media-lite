@@ -110,8 +110,8 @@ def one():
     from . import artwork,library_collage
     from .adapters import Emby,Deferred
     from .security import redacted_error
-    from .background_budget import busy
-    if busy():return False
+    from .background_budget import busy,playback_active
+    if busy() or playback_active():return False
     emby=db.connectors('emby')
     if len(emby)!=1:return False
     with db.tx() as c:

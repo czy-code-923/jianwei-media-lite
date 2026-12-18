@@ -42,8 +42,8 @@ def in_window(cfg=None,hour=None):
     return start==end or (start<=hour<end if start<end else hour>=start or hour<end)
 
 def one():
-    from .background_budget import busy
-    if busy():return False
+    from .background_budget import busy,playback_active
+    if busy() or playback_active():return False
     cfg=settings()
     if not cfg['auto_import'] or db.system()['paused'] or not in_window(cfg):return False
     if time.time()-db.setting('automation_last_submit',0)<60:return False

@@ -4,7 +4,7 @@ import { Activity, ArrowUpRight, ChevronDown, CircleHelp, Clapperboard, Cloud, D
 import './styles.css'
 
 const nav = [
-  ['overview', '总览', LayoutDashboard], ['requests', '求片', Clapperboard],
+  ['overview', '总览', LayoutDashboard], ['requests', '求片', Clapperboard], ['search', '检索', Search],
   ['subscriptions', '追新', Tv], ['jobs', '任务', ListTodo],
 ] as const
 

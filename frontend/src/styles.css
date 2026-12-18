@@ -245,3 +245,11 @@ body:has(.modern-ui) { background: var(--page); }
 .overview-list .connection-reading { display: flex; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: .2rem .65rem; text-align: right; font-variant-numeric: tabular-nums; }
 .overview-list .connection-reading strong { font-size: .8rem; white-space: nowrap; }
 #form-status { margin: .75rem 0 0; font-size: .9rem; }
+
+.title-discovery { display: grid; grid-template-columns: minmax(0, 1fr) minmax(112px, 170px) auto; align-items: end; gap: 10px; margin-block: 8px 12px; }
+.title-discovery > label { margin: 0; min-width: 0; }
+#title-search-status:not(:empty) { padding-block: 6px; color: var(--muted); }
+@media (max-width: 520px) {
+  .title-discovery { grid-template-columns: minmax(0, 1fr) auto; }
+  .title-discovery > label:first-child { grid-column: 1 / -1; }
+}

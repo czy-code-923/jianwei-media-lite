@@ -3,6 +3,15 @@ import os,time,threading
 from pathlib import Path
 _lock=threading.Lock();_last=None;_busy=False;_shared_last=None
 
+def playback_active(conn=None):
+    from . import db
+    query="""SELECT EXISTS(SELECT 1 FROM playback_leases WHERE expires_at>now()) OR
+        EXISTS(SELECT 1 FROM emby_active_devices WHERE expires_at>now()) OR
+        EXISTS(SELECT 1 FROM proxy_transfers WHERE expires_at>now()) OR
+        EXISTS(SELECT 1 FROM account_waiters WHERE expires_at>now()) AS active"""
+    if conn is not None:return conn.execute(query).fetchone()['active']
+    with db.tx() as c:return c.execute(query).fetchone()['active']
+
 def io_pressure():
     try:
         lines=Path('/proc/pressure/io').read_text().splitlines()

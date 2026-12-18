@@ -9,6 +9,8 @@ from .adapters import Adapter,UpstreamError,Deferred,account_slot
 from .security import unseal,seal
 from .dian_codec import route
 
+class CandidateChanged(UpstreamError):pass
+
 class Budget(BaseModel):
     allow_unlock:bool=False
     max_unlock_points:int=Field(default=0,ge=0,le=1000,strict=True)
@@ -59,7 +61,11 @@ class Dianying(Adapter):
             raise Deferred(detail[:180] or '网页采集器忙，已合并等待',retry_after=min(int(wait),300) if wait.isdecimal() else 30)
         if r.status_code==503:raise Deferred('癫影浏览器服务正在关闭，请稍后重试',retry_after=300)
         if r.status_code!=200:
-            try:message=str(r.json().get('detail','页面读取失败'))[:180]
+            try:
+                detail=r.json().get('detail','页面读取失败')
+                if r.status_code==409 and (isinstance(detail,dict) and detail.get('code')=='candidate_changed' or detail=='目标分享已变化或存在歧义，请重新检索'):
+                    raise CandidateChanged('无法唯一复核此分享，未转存；请换其他已核验来源',status=409,permanent=True)
+                message=str(detail)[:180]
             except ValueError:message='页面读取失败，请检查登录或采集器'
             raise UpstreamError(message,retry_after=3600,permanent=r.status_code in (401,403,409))
         return r.json()

@@ -96,9 +96,10 @@ class Require(BaseModel):
     site_ids: list[uuid.UUID] = Field(default_factory=list,max_length=100)
 
 
-def create_request(body, username, allow_source_override=False):
+def create_request(body, username, allow_source_override=False, dispatch_mode=None):
     ident = body.model_dump(exclude={'title','idempotency_key','storage_mode','source_mode','site_ids'}, exclude_none=True)
     storage={'mode':body.storage_mode} if body.storage_mode else {}
+    if not allow_source_override and storage:raise HTTPException(403,'求片存储方式由管理员设置')
     selection={}
     if body.source_mode or body.site_ids:
         if not allow_source_override:raise HTTPException(403,'求片下载来源由管理员设置')
@@ -126,21 +127,31 @@ def create_request(body, username, allow_source_override=False):
         active = c.execute("SELECT count(*) AS n FROM requests WHERE requester=%s AND status IN ('accepted','downloading')", (username,)).fetchone()['n']
         if active >= db.system()['user_active_quota']:
             raise HTTPException(409, '活动求片已达配额，请等待前序任务结束')
-        dispatch = tracking.dispatch_policy()
+        dispatch=tracking.dispatch_policy()
+        storage=tracking.request_storage(dispatch)|storage
+        mode=dispatch_mode or dispatch['mode']
         try:
             job = workflow.create_job(body.title, ident, {'_request_origin': True, 'execution_mode': 'auto',
-                **{k: dispatch[k] for k in ('source_mode', 'site_ids')},**selection,**storage}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual',
-                recheck_completed=True,context={'manual_run':True} if dispatch['mode']=='auto' else None)
+                **{k: dispatch[k] for k in ('source_mode', 'site_ids')},**selection,**storage}, conn=c, hold_for_dispatch=mode=='manual',
+                recheck_completed=True,context={'manual_run':True} if mode=='auto' else None)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
+        if dispatch_mode=='auto' and job['state']=='blocked' and job['context'].get('dispatch_hold'):
+            state=job['context'].get('_resume_state','searching')
+            if selection and any(job['policy'].get(k)!=v for k,v in selection.items()):
+                if state!='searching' or any(job['context'].get(k) for k in ('candidate','selected_candidate','dian_feed_id','torrent_hash')):
+                    raise HTTPException(409,'这条任务已绑定来源，请在求片详情继续原任务')
+                c.execute('UPDATE jobs SET policy=policy||%s WHERE id=%s',(Jsonb(selection),job['id']))
+            job=c.execute("""UPDATE jobs SET state=%s,next_run=now(),context=context||'{"dispatch_hold":false,"manual_run":true,"execution_confirmed":true}'::jsonb
+                WHERE id=%s RETURNING *""",(state,job['id'])).fetchone()
         state = 'completed' if job['state'] == 'completed' else 'accepted'
         c.execute('INSERT INTO requests(require_key,job_id,requester,status,payload) VALUES(%s,%s,%s,%s,%s)',
                   (key, job['id'], username, state, Jsonb({'title':body.title,'identity':ident,'storage_mode':body.storage_mode,'source_selection':selection})))
-        workflow.emit(c, job, job['state'] if job['state'] != 'blocked' else 'searching', job['progress'], '求片已接收，先查现库，等待管理员确认执行' if dispatch['mode'] == 'manual' else '求片已接收，先查现库')
+        workflow.emit(c, job, job['state'] if job['state'] != 'blocked' else 'searching', job['progress'], '求片已接收，先查现库，等待管理员确认执行' if job['context'].get('dispatch_hold') else '求片已接收，先查现库')
         db.audit('request', '已提交独立求片', key, {'username': username}, conn=c)
     from .operations import storage_summary
     return {'ok':True,'key':key,'job_id':job['id'],'storage':storage_summary({'mode':job['policy']['mode']}),
-            'message':'求片已接收，等待管理员确认' if job['state']=='blocked' else '求片已接收，可在求片列表查看进度'}
+            'message':'求片已接收，等待管理员确认' if job['state']=='blocked' else '已提交入库任务' if dispatch_mode=='auto' else '求片已接收，可在求片列表查看进度'}
 
 
 def install(app, admin):
@@ -231,7 +242,9 @@ def install(app, admin):
     @app.post('/api/lite/requests')
     def require(body: Require, request: Request):
         info=me(request)
-        return create_request(body,info.get('owner_key',info['username']),allow_source_override=info['role']=='admin')
+        administrator=info['role']=='admin'
+        return create_request(body,info.get('owner_key',info['username']),allow_source_override=administrator,
+                              dispatch_mode=None if administrator else 'manual')
 
     @app.get('/api/lite/storage-policy')
     def effective_storage(request: Request):
@@ -249,7 +262,24 @@ def install(app, admin):
         with db.tx() as c:
             items=c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,j.policy->>'mode' AS storage_mode,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester"+where+" ORDER BY r.updated_at DESC,r.require_key LIMIT 30 OFFSET %s",args+((page-1)*30,)).fetchall()
             total=c.execute('SELECT count(*) AS n FROM requests r'+where,args).fetchone()['n']
+        if info['role']!='admin':
+            for item in items:
+                item.pop('storage_mode',None);item.pop('last_error',None)
+                allowed=('title','identity')
+                item['payload']={key:item['payload'][key] for key in allowed if key in item['payload']}
         return {'items':items,'total':total,'page':page,'page_size':30}
+
+    @app.get('/api/lite/household')
+    def household_overview(request:Request):
+        from .discovery import recent
+        info=me(request);key=info.get('owner_key',info['username'])
+        with db.tx() as c:
+            totals=c.execute('SELECT status,count(*) AS n FROM requests WHERE requester=%s AND archived_at IS NULL GROUP BY status',(key,)).fetchall()
+            latest=c.execute("""SELECT r.payload->>'title' AS title,r.status,j.state,j.progress,
+                coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,greatest(r.updated_at,j.updated_at) AS updated_at
+                FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.requester=%s AND r.archived_at IS NULL
+                ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(key,)).fetchall()
+        return {'requests':latest,'counts':{x['status']:x['n'] for x in totals},'recent':recent(info)}
 
     @app.get('/api/lite/metadata-search')
     def metadata_search(request:Request,q:str='',kind:str='movie',source:str='auto'):
@@ -258,6 +288,19 @@ def install(app, admin):
         if kind not in ('movie','tv') or not 1<=len(q.strip())<=100:raise HTTPException(400,'请输入作品名和正确类型')
         from .catalog import canonical_search
         return canonical_search(q.strip(),kind,source)
+
+    @app.get('/api/lite/discovery')
+    def discover(request:Request,q:str='',kind:str='all'):
+        from .discovery import titles
+        info=me(request)
+        rate('title-discovery:'+info.get('owner_key',info['username']),30)
+        return titles(q.strip(),kind,info)
+
+    @app.post('/api/lite/discovery/request')
+    def discover_request(body:Require,request:Request):
+        info=me(request);administrator=info['role']=='admin'
+        return create_request(body,info.get('owner_key',info['username']),allow_source_override=administrator,
+                              dispatch_mode='auto' if administrator else 'manual')
 
     @app.post('/api/lite/requests/{key}/cancel')
     def cancel(key: uuid.UUID, request: Request):

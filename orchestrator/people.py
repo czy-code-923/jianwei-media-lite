@@ -181,8 +181,8 @@ def enqueue(item_id,meta):
         c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()', (key,Jsonb(value)))
 
 def one():
-    from .background_budget import busy
-    if busy() or not enabled():return False
+    from .background_budget import busy,playback_active
+    if not enabled() or busy() or playback_active():return False
     with db.tx() as c:
         row=c.execute("SELECT key,value FROM settings WHERE key LIKE 'people_queue:%%' AND value->>'state'='queued' AND (value->>'next_run')::bigint<extract(epoch FROM now()) ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
         if not row:return False

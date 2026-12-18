@@ -13,6 +13,16 @@ ITEM_READ=re.compile(r'(?:Items(?:/[^/]+)?|Users/'+ITEM_ID+r'/(?:Views|Items(?:/
 LIFETIME=6*3600
 
 
+def user_secret(secret,uid):
+    version=db.setting('emby-image-acl:'+uid)
+    return secret+':'+version if version else secret
+
+
+def invalidate_user_grants(uid):
+    import uuid
+    db.save_setting('emby-image-acl:'+uid,uuid.uuid4().hex)
+
+
 def cast_visibility(value):
     """Remove people from item DTOs and result lists while preserving other metadata."""
     if isinstance(value,list):
@@ -70,10 +80,13 @@ def claim(secret,connector,match,tag):
     now=time.time()
     if not now<=int(expires)<=now+LIFETIME:return None
     item,role,index=match.groups()
-    expected=signature(secret,connector,item,role,int(index or 0),original,expires,session)
-    if not hmac.compare_digest(proof,expected):return None
     with db.tx() as c:
-        if not c.execute('SELECT 1 FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s AND expires_at>now()',(connector,session)).fetchone():return None
+        row=c.execute("""SELECT s.value AS version FROM emby_playback_sessions p
+          LEFT JOIN settings s ON s.key='emby-image-acl:'||p.user_id
+          WHERE p.connector_id=%s AND p.token_hash=%s AND p.expires_at>now()""",(connector,session)).fetchone()
+    if not row:return None
+    expected=signature(secret+':'+row['version'] if row['version'] else secret,connector,item,role,int(index or 0),original,expires,session)
+    if not hmac.compare_digest(proof,expected):return None
     return original
 
 

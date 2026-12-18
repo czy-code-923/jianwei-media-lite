@@ -28,6 +28,15 @@ def health():
 
 def signature(title,scope,size,author):return hashlib.sha256('\0'.join((title,scope,str(size),author)).encode()).hexdigest()
 
+
+class CandidateChanged(ValueError):pass
+
+
+def selected_card(values,candidate):
+    matches=[(i,value) for i,value in enumerate(values) if value['id']==candidate]
+    if len(matches)!=1:raise CandidateChanged('分享已变化或无法唯一核实，未获取或扣分')
+    return matches[0]
+
 def card_value(value):
     text=value['text'];titles=[s for s in value['titles'] if s and s not in ('已解锁次数','解锁积分','115 网盘分享')]
     title=titles[0] if titles else ''
@@ -134,9 +143,7 @@ async def perform(q):
             title=await page.get_by_role('heading',level=1).inner_text()
             if q.action=='search':return {'items':values,'title':title}
             if q.action not in ('acquire','probe'):raise ValueError('不支持的操作')
-            found=[(i,v) for i,v in enumerate(values) if v['id']==q.candidate]
-            if len(found)!=1:raise ValueError('目标分享已变化或存在歧义，请重新检索')
-            index,v=found[0];card=page.locator('li.hd-share-card').nth(index)
+            index,v=selected_card(values,q.candidate);card=page.locator('li.hd-share-card').nth(index)
             if q.action=='probe':return {'candidate':v['id'],'unlocked':v['unlocked'],'cost':v['cost'],'title':title}
             if not v['unlocked'] and (not q.allow_unlock or v['cost']>q.max_points):raise ValueError('分享未解锁或超过积分预算，请先在站点解锁或调整授权预算')
             await card.get_by_role('button',name='查看' if v['unlocked'] else '获取',exact=True).click()
@@ -170,6 +177,7 @@ async def collect(request:Request):
             with heavy_lane(416,reclaim_clean_cache=True):
                 return await asyncio.wait_for(perform(q),75)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
+        except CandidateChanged as error:raise HTTPException(409,{'code':'candidate_changed','message':str(error)}) from None
         except (ValueError,asyncio.TimeoutError) as e:raise HTTPException(409,str(e)[:180] or '页面等待超时，请检查登录或验证') from None
         except Exception:raise HTTPException(409,'页面读取未完成，请检查登录、验证码或站点页面变化；未绕过验证') from None
 

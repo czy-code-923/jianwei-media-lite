@@ -35,6 +35,70 @@ def member_client(admin, name):
 def body(**kw):
     return {'title': '测试作品', 'media_type': 'movie', 'media_id': 123, 'idempotency_key': str(uuid.uuid4())} | kw
 
+
+def test_household_discovery_review_and_private_overview(household,monkeypatch):
+    from orchestrator import catalog,discovery,sources
+    from test_sources_and_retention import source
+    disk=source('openlist')
+    db.save_setting('request_dispatch',{'mode':'auto','storage_mode':'cloud_direct','storage_accounts':[disk]})
+    member,_=member_client(household,'viewer')
+    monkeypatch.setattr(discovery,'native_lookup',lambda viewer:(None,None))
+    monkeypatch.setattr(catalog,'canonical_search',lambda *_:{'items':[{'id':123,'title':'检索作品','source':'tmdb'}]})
+    found=member.get('/api/lite/discovery?q=检索作品&kind=movie').json()
+    assert found['items'][0]['available'] is None
+    assert member.post('/api/lite/discovery/request',json=body(storage_mode='local')).status_code==403
+    result=member.post('/api/lite/discovery/request',json=body())
+    assert result.status_code==200,result.text
+    record=member.get('/api/lite/requests').json()['items'][0]
+    assert record['awaiting_dispatch'] and 'storage_mode' not in record and 'source_selection' not in record['payload']
+    home=member.get('/api/lite/household').json()
+    assert set(home)=={'recent','requests','counts'} and len(home['requests'])==1
+    assert member.post('/api/search/execute',json={'result_id':str(uuid.uuid4())}).status_code==401
+    execute=household.post('/api/lite/discovery/request',json=body())
+    assert execute.status_code==200,execute.text
+    with db.tx() as c:
+        job=c.execute('SELECT * FROM jobs WHERE id=%s',(result.json()['job_id'],)).fetchone()
+    assert str(job['id'])==execute.json()['job_id'] and job['state']=='searching'
+    assert job['policy']['account_ids']==[disk]
+    assert sources.delivery_mode({'kind':'mteam','config':{}},{'kind':'torrent'},job['policy'])=='upload_then_delete'
+
+
+def test_playback_defers_scan_and_ingest_without_consuming_queue(household):
+    from orchestrator import automation,recognition,scan_schedule
+    from test_sources_and_retention import source
+    account=source('openlist')
+    job=workflow.create_job('待入库',{'source':'tmdb','media_id':125,'media_type':'movie'})
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET state='importing' WHERE id=%s",(job['id'],))
+        c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,expires_at) VALUES('viewer','item',%s,now()+interval '1 minute')",(account,))
+    assert scan_schedule.claim() is None and not db.setting('scan_account_budget')
+    assert not automation.one() and not recognition.one()
+    assert workflow.claim('priority') is None
+    with db.tx() as c:c.execute('DELETE FROM playback_leases')
+    assert workflow.claim('priority')['id']==job['id']
+
+
+def test_manual_subdirectory_stays_in_scope(household,monkeypatch):
+    from orchestrator import automation,indexer,scan_schedule
+    from test_sources_and_retention import source
+    account=source('openlist',root='/drive')
+    calls=[]
+    class Drive:
+        def __init__(self,*args):pass
+        def list(self,path,page):
+            calls.append(path)
+            return {'total':1,'content':[{'name':'Season 1','is_dir':True}]} if path=='/drive/Show' else {'total':0,'content':[]}
+    monkeypatch.setattr(indexer,'OpenList',Drive)
+    monkeypatch.setattr(automation,'in_window',lambda *args:False)
+    with db.tx() as c:c.execute("INSERT INTO index_cursors(connector_id,path) VALUES(%s,'/drive/Other')",(account,))
+    assert household.post('/api/resources/scan',json={'account_id':account,'path':'/drive/Show'}).status_code==200
+    assert indexer.one(manual_only=True)
+    with db.tx() as c:
+        rows=c.execute('SELECT path,manual_until FROM index_cursors ORDER BY path').fetchall()
+        assert [r['path'] for r in rows if r['manual_until']]==['/drive/Show/Season 1']
+        c.execute("DELETE FROM settings WHERE key='scan_account_budget'")
+    assert indexer.one(manual_only=True) and calls==['/drive/Show','/drive/Show/Season 1']
+
 def test_overview_counts_unique_verified_live_media_versions(household):
     from test_automation import resource
     pending=resource('/drive/pending.mkv')

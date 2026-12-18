@@ -180,6 +180,20 @@ class HouseholdUser(BaseModel):
     store_password: bool | None = None
 
 
+class LibraryViewers(BaseModel):
+    user_ids: list[str] = Field(max_length=200)
+
+
+def library_policy_ids(emby):
+    rows=emby.api('GET','/Library/VirtualFolders/Query',params={'Limit':200}).json()
+    return {str(row['ItemId']):str(row['Guid']) for row in (rows.get('Items',[]) if isinstance(rows,dict) else rows)
+            if row.get('ItemId') and row.get('Guid')}
+
+
+def library_membership(policy,folder):
+    return bool(policy.get('EnableAllFolders') or folder in (policy.get('EnabledFolders') or []))
+
+
 class DeleteHouseholdUser(BaseModel):
     name:str=Field(min_length=1,max_length=64)
 
@@ -263,12 +277,14 @@ def install(app, admin):
     @app.get('/api/lite/emby/users', dependencies=[Depends(admin)])
     def users():
         connector=connection();emby=HouseholdEmby(connector)
+        folders=library_policy_ids(emby)
         with db.tx() as c:
             devices=c.execute('SELECT user_id,device_name,expires_at FROM emby_active_devices WHERE connector_id=%s AND expires_at>now() ORDER BY expires_at DESC',(connector['id'],)).fetchall()
             retrievable={u['user_id'] for u in c.execute('SELECT user_id FROM lite_emby_saved_passwords WHERE connector_id=%s',(connector['id'],))}
         return {'items': [{'id':u['Id'],'name':u['Name'],'enabled':not u.get('Policy',{}).get('IsDisabled'),
             'administrator':u.get('Policy',{}).get('IsAdministrator',False),'all_libraries':u.get('Policy',{}).get('EnableAllFolders',False),
-            'libraries':u.get('Policy',{}).get('EnabledFolders',[]),'has_password':bool(u.get('HasConfiguredPassword',u.get('HasPassword'))),
+            'libraries':[id for id,native in folders.items() if native in (u.get('Policy',{}).get('EnabledFolders') or [])],
+            'has_password':bool(u.get('HasConfiguredPassword',u.get('HasPassword'))),
             'password_saved':u['Id'] in retrievable and not u.get('Policy',{}).get('IsAdministrator'),
             'device_limit':int(u.get('Policy',{}).get('SimultaneousStreamLimit') or 0),
             'active_devices':[{'name':d['device_name'],'expires_at':d['expires_at']} for d in devices if d['user_id']==u['Id']]} for u in emby.api('GET','/Users').json()]}
@@ -287,9 +303,11 @@ def install(app, admin):
         native=emby.api('GET','/Users').json()
         user=next((u for u in native if u['Id']==uid),None)
         if any(u['Name'].casefold()==body.name.casefold() and u['Id']!=uid for u in native):raise HTTPException(409,'Emby 账号已存在')
+        selected=[]
         if body.libraries and not body.all_libraries:
-            known={str(folder.get('ItemId')) for folder in emby.api('GET','/Library/VirtualFolders').json()}
+            known=library_policy_ids(emby)
             if not set(body.libraries).issubset(known):raise HTTPException(400,'选中的媒体库已变化，请刷新后重试')
+            selected=[known[k] for k in dict.fromkeys(body.libraries)]
         if uid=='new':
             if not body.password:raise HTTPException(400,'新账号必须设置密码')
             user=emby.api('POST','/Users/New',json={'Name':body.name}).json()
@@ -307,10 +325,12 @@ def install(app, admin):
             forget_password(connector['id'],uid)
             emby.api('POST','/Users/'+uid+'/Password',json={'ResetPassword':True})
             emby.api('POST','/Users/'+uid+'/Password',json={'CurrentPw':'','NewPw':body.password})
-        policy.update(IsDisabled=not body.enabled,EnableAllFolders=body.all_libraries,EnabledFolders=body.libraries,
+        policy.update(IsDisabled=not body.enabled,EnableAllFolders=body.all_libraries,EnabledFolders=selected,
             EnableVideoPlaybackTranscoding=False,EnableAudioPlaybackTranscoding=False,EnablePlaybackRemuxing=False)
         if body.device_limit is not None:policy['SimultaneousStreamLimit']=body.device_limit
         emby.api('POST','/Users/'+uid+'/Policy',json=policy)
+        if any(user.get('Policy',{}).get(k)!=policy.get(k) for k in ('EnableAllFolders','EnabledFolders')):
+            emby_images.invalidate_user_grants(uid)
         if body.store_password and body.password:
             from .security import seal
             with db.tx() as c:
@@ -324,6 +344,23 @@ def install(app, admin):
             with db.tx() as c:c.execute('UPDATE lite_emby_members SET username=%s WHERE owner_key=%s',(body.name,owner(connector['id'],uid)))
         db.audit('emby_user','Emby家庭账号已维护',uid)
         return {'ok':True,'id':uid}
+
+    @app.put('/api/lite/emby/libraries/{lid}/viewers',dependencies=[Depends(admin)])
+    def save_library_viewers(lid:str,body:LibraryViewers):
+        emby=HouseholdEmby(connection());folders=library_policy_ids(emby)
+        if lid not in folders:raise HTTPException(404,'媒体库未找到或权限编号未就绪')
+        folder=folders[lid];selection=set(body.user_ids)
+        users=[u for u in emby.api('GET','/Users').json() if not u.get('Policy',{}).get('IsAdministrator')]
+        if selection-{u['Id'] for u in users}:raise HTTPException(409,'家庭账号已更新，请刷新列表')
+        for user in users:
+            policy=user.get('Policy',{});allow=user['Id'] in selection
+            if library_membership(policy,folder)==allow:continue
+            enabled=set(folders.values()) if policy.get('EnableAllFolders') else set(policy.get('EnabledFolders') or [])
+            enabled.add(folder) if allow else enabled.discard(folder)
+            emby.api('POST','/Users/'+user['Id']+'/Policy',json=policy|{'EnableAllFolders':False,'EnabledFolders':sorted(enabled)})
+            emby_images.invalidate_user_grants(user['Id'])
+        db.audit('emby_library_access','已更新媒体库的家庭观看权限',lid)
+        return {'ok':True,'message':'媒体库观看权限已保存'}
 
     @app.post('/api/lite/emby/users/{uid}/password',dependencies=[Depends(admin)])
     def user_password(uid:str,body:HouseholdPasswordAccess,request:Request):
@@ -443,6 +480,16 @@ def install(app, admin):
                     raise HTTPException(403, 'Emby 账号已停用')
                 if path_lower == 'users/me' and read_only:
                     return Response(verified.content, media_type='application/json', headers={'Cache-Control': 'no-store'})
+                media=emby_streams.ORIGINAL.fullmatch(path)
+                details=emby_streams.ITEM_DETAILS.fullmatch(path)
+                playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
+                protected_id=(media[2] or media[4] or media[5]) if media else image[1] if image else playback_info[1] if playback_info else details[1] if details else None
+                policy=user.get('Policy',{})
+                if protected_id and not policy.get('IsAdministrator') and policy.get('EnableAllFolders') is False:
+                    lookup=await client.get(base+'/Users/'+user['Id']+'/Items',headers=headers,
+                                            params={'Ids':protected_id,'Recursive':'true','Limit':1,'EnableImages':'false','EnableUserData':'false'})
+                    if lookup.status_code!=200 or not any(str(x.get('Id'))==protected_id for x in lookup.json().get('Items',[])):
+                        raise HTTPException(403,'此账号没有该媒体库的观看权限')
                 if image:
                     allowed=await client.get(base+'/Users/'+user['Id']+'/Items/'+image[1],headers=headers)
                     if allowed.status_code!=200 or (not expose_people and allowed.json().get('Type')=='Person'):
@@ -543,6 +590,7 @@ def install(app, admin):
                     secret=await run_in_threadpool(gateway.shared_secret)
                     if secret:
                         image_secret=secret if expose_people else secret+':cast-off'
+                        image_secret=await run_in_threadpool(emby_images.user_secret,image_secret,user['Id'])
                         emby_images.image_tags(data,image_secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
                     item=data.get('Id') if isinstance(data,dict) else None
                     missing={s['Id'] for s in (data.get('MediaSources') or []) if s.get('Id') and not s.get('MediaStreams')} if item else set()

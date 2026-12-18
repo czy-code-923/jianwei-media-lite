@@ -83,8 +83,8 @@ def landscape(source,target,title='',placeholder=False):
     out=io.BytesIO();canvas.save(out,'JPEG',quality=87);atomic_write(target,out.getvalue())
 
 def first_frame(entry,target):
-    from .background_budget import busy
-    if busy():return False
+    from .background_budget import busy,playback_active
+    if busy() or playback_active():return False
     with db.tx() as conn:
         if not conn.execute('SELECT pg_try_advisory_xact_lock(67922123) AS ok').fetchone()['ok']:return False
         return _first_frame(entry,target)
