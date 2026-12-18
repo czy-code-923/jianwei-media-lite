@@ -87,7 +87,7 @@ function Workspace() {
       </div>
     </div>
     <dialog id="dialog" aria-labelledby="dialog-title"><form id="editor">
-      <h2 id="dialog-title"/><div id="fields"/><p id="form-error" role="alert"/>
+      <h2 id="dialog-title"/><div id="fields"/><p id="form-status" role="status" hidden/><p id="form-error" role="alert"/>
       <div className="dialog-actions"><button type="button" id="cancel">关闭</button><button id="save" className="primary">保存</button></div>
     </form></dialog>
     <div id="toast" hidden role="status"/>

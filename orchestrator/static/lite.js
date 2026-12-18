@@ -343,7 +343,9 @@ $('#dialog').addEventListener('close',()=>{if(!$('#dialog').open)$('#revealed-fa
 $('#editor').onsubmit=async e=>{
   e.preventDefault();
   if(!callback||$('#save').disabled)return;
-  const save=$('#save'), status=$('#form-status'), label=save.textContent, form=new FormData(e.target);
+  const save=$('#save'), label=save.textContent, form=new FormData(e.target);
+  if(!$('#form-status'))$('#form-error').insertAdjacentHTML('beforebegin','<p id="form-status" role="status" hidden></p>');
+  const status=$('#form-status');
   save.disabled=$('#cancel').disabled=true;
   $('#fields').inert=true;$('#editor').setAttribute('aria-busy','true');$('#form-error').textContent='';
   save.textContent='处理中…';status.textContent=save.dataset.pending;status.hidden=false;
