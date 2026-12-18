@@ -108,6 +108,17 @@ def test_stale_dian_card_never_resolves_another_record():
     with pytest.raises(CandidateChanged):selected_card([{'id':'other'}],'one')
     with pytest.raises(CandidateChanged):selected_card([card,card],'one')
 
+
+def test_independent_automatic_quality_defaults(household):
+    request='/api/tracking/dispatch';follow='/api/subscriptions/dispatch-policy'
+    assert household.get(request).json()['quality']==household.get(follow).json()['quality']=='highest'
+    assert household.put(request,json={'quality':'1080p'}).status_code==200
+    assert household.put(follow,json={'quality':'2160p'}).status_code==200
+    created=household.post('/api/lite/discovery/request',json=body())
+    with db.tx() as c:
+        assert c.execute('SELECT policy FROM jobs WHERE id=%s',(created.json()['job_id'],)).fetchone()['policy']['quality']=='1080p'
+    assert household.get(follow).json()['quality']=='2160p'
+
 def test_overview_counts_unique_verified_live_media_versions(household):
     from test_automation import resource
     pending=resource('/drive/pending.mkv')

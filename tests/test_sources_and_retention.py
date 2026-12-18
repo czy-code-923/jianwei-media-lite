@@ -48,6 +48,17 @@ def test_preferred_fallback_and_quality_priority_are_deterministic():
     with db.tx() as c:c.execute('UPDATE connectors SET enabled=false WHERE id=%s',(uuid.UUID(a),))
     assert sources.rank(choices,{'source_mode':'prefer','site_ids':[a]},sources.catalog())[0]['source']==b
 
+def test_automatic_policy_prefers_resolution_then_comparable_size():
+    sid=source();rows=sources.catalog();base={'_prefer_large_release':True}
+    large=candidate(sid,'Fixture.S01E01.2160p')|{'size':90,'seeders':1}
+    light=candidate(sid,'Fixture.S01E01.2160p.WEB')|{'size':20,'seeders':99}
+    pack=candidate(sid,'Fixture.S01E01-E10.2160p')|{'size':500,'seeders':55}
+    lower=candidate(sid,'Fixture.S01E01.1080p')|{'size':120}
+    choices=[light,pack,large,lower]
+    assert sources.rank(choices,base|{'quality':'highest'},rows)==[large,pack,light,lower]
+    assert sources.rank(choices,base|{'quality':'1080p'},rows)[0]==lower
+
+
 def test_episode_policy_snapshot_and_repeated_checks_do_not_rewrite_old_deadlines(monkeypatch):
     main=source('openlist',root='/main',redirect_compatible=True);second=source('openlist',root='/second',redirect_compatible=True)
     ident={'source':'tmdb','media_id':123,'media_type':'tv','season':1,'episode':1}

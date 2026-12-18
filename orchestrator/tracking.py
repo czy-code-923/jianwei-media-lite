@@ -5,7 +5,7 @@ from . import db, workflow
 def dispatch_policy():
     from .sources import normalize
     default = normalize(db.setting('policy', {}))
-    return {'mode': 'auto', 'reconcile_enabled': True, 'reconcile_seconds': 120,'storage_mode':None,'storage_accounts':[],
+    return {'mode': 'auto', 'reconcile_enabled': True, 'reconcile_seconds': 120,'quality':'highest','storage_mode':None,'storage_accounts':[],
             **{k: default[k] for k in ('source_mode', 'site_ids')}} | db.setting('request_dispatch', {})
 
 

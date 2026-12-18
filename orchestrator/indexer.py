@@ -133,12 +133,15 @@ def subscriptions(manual_only=False):
                 parent={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}
                 identities=[parent | {'season':int(ep['season_number']),'episode':int(ep['episode_number'])} for ep in episodes[:2000]]
             from . import subscription_dispatch
-            execution=subscription_dispatch.mode(row['policy'])
+            defaults=subscription_dispatch.policy()
+            execution=row['policy'].get('execution_mode') or defaults['mode']
             for ident in identities:
                 from . import subscription_plan
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
                 if last and last['state']=='cancelled' and subscription_plan.cancelled_is_current(last,row):continue
                 policy=dict(row['policy'])|{'_subscription_id':str(row['id'])}
+                policy['quality']=policy.get('quality') or defaults['quality']
+                policy['_prefer_large_release']=True
                 policy['execution_mode']='manual' if manual_only and row['manual_requested'] else execution
                 versions=subscription_plan.mapped_versions(c,ident)
                 if subscription_plan.sufficient(versions,policy):continue

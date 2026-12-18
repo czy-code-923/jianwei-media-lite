@@ -282,6 +282,7 @@ function storageChoice(global, current='', help=''){
     `<p class="muted">${esc(help||'沿用全局时，新任务将使用提交时的设置。')}</p>`);
 }
 const qualityOptions=[['','沿用默认'],['any','不限'],['2160p','2160p'],['1080p','1080p'],['720p','720p']];
+const automaticQualityOptions=[['highest','最高可用画质'],['4320p','优先 4320p（8K）'],['2160p','优先 2160p（4K）'],['1440p','优先 1440p'],['1080p','优先 1080p'],['720p','优先 720p']];
 const torrentStates={downloading:'下载中',stalledDL:'等待连接',queuedDL:'下载排队',stoppedDL:'已暂停',pausedDL:'已暂停',uploading:'保种中',stalledUP:'等待上传',stoppedUP:'已停止保种',pausedUP:'已停止保种',queuedUP:'保种排队',checkingDL:'校验中',checkingUP:'校验中',error:'下载错误',missingFiles:'文件缺失'};
 const processStates={queued:'待处理',running:'处理中',pending:'待处理',detached:'正在清理',completed:'已完成',failed:'需处理',unmatched:'待确认',recognized:'已识别',submitted:'已提交',review:'待核对',skipped:'已跳过'};
 Object.assign(processStates,{matched:'身份已确认',manual:'需要人工确认',waiting:'延后重试',merged:'已与现有媒体合并',cancelled:'已取消'});
@@ -676,9 +677,9 @@ if(a==='request'||a==='title-request'){
   const canChoose=me.role==='admin';
   const [rows,rule]=await Promise.all([canChoose?downloadSources():[],canChoose?api('tracking/dispatch'):{}]);
   return modal(canChoose&&fromDiscovery?'确认获取作品':'提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+
-    (canChoose?box('下载来源',sourceSelection(rule,rows)):'<p class="muted">提交后由管理员处理，可在「求片」查看进度。</p>')+
+    (canChoose?box('下载来源',sourceSelection(rule,rows)):'<p class="muted">'+(fromDiscovery?'提交后等待管理员确认。':'提交后按管理员设定的求片规则处理。')+'可在「求片」查看进度。</p>')+
     '<p class="muted">相同作品和集数会合并处理。</p>',
-    f=>api(fromDiscovery||!canChoose?'lite/discovery/request':'lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,...(canChoose?readSources(f):{})}),
+    f=>api(fromDiscovery?'lite/discovery/request':'lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,...(canChoose?readSources(f):{})}),
     {label:canChoose&&fromDiscovery?'提交入库任务':'提交求片',pending:'正在提交，可在求片列表查看进度。'});
 }
 if(a==='search-by-name'){lookupTarget='resource-search-picked';lookupQuery='';return action('metadata-lookup')}
@@ -702,13 +703,14 @@ if(a==='request-rules'){
   const [policy,rows,connections]=await Promise.all([api('tracking/dispatch'),downloadSources(),api('connectors')]);
   const drives=connections.items.filter(x=>x.kind==='openlist'&&x.enabled&&!x.config.read_only&&!x.config.playback_helper_for&&!x.config.provider_capabilities?.no_upload);
   return modal('求片规则',select('mode','新求片如何处理',[['manual','先等管理员确认'],['auto','自动匹配并获取']],policy.mode)+
+    select('quality','自动获取的首选画质',automaticQualityOptions,policy.quality==='any'?'highest':policy.quality||'highest')+
     box('存储方式',select('storage_mode','求片默认存储',[['','沿用全局存储策略'],...Object.entries(storageModes)],policy.storage_mode||'')+
       '<p class="muted">可选一个或多个网盘，多个按可用性与负载择优。留空沿用全局网盘；PT 种子优先先下后传。</p>'+
       drives.map(x=>field('storage_accounts',x.name,policy.storage_accounts?.includes(x.id),'checkbox')).join(''))+
     sourceSelection(policy,rows)+box('先查已入库资源',field('reconcile_enabled','匹配已入库的同版资源',policy.reconcile_enabled,'checkbox')+
     field('reconcile_seconds','现库检查间隔（秒）',policy.reconcile_seconds,'number'))+field('apply_unstarted','同时更新尚未选源且未下单的旧求片',false,'checkbox'),
     f=>api('tracking/dispatch','PUT',{...readSources(f),mode:f.get('mode'),reconcile_enabled:f.has('reconcile_enabled'),
-      reconcile_seconds:Number(f.get('reconcile_seconds')),apply_unstarted:f.has('apply_unstarted'),storage_mode:f.get('storage_mode')||null,storage_accounts:f.getAll('storage_accounts')}));
+      reconcile_seconds:Number(f.get('reconcile_seconds')),apply_unstarted:f.has('apply_unstarted'),storage_mode:f.get('storage_mode')||null,storage_accounts:f.getAll('storage_accounts'),quality:f.get('quality')}));
 }
 if(a==='request-execute'){
   const [policy,rows]=await Promise.all([api('tracking/dispatch'),downloadSources()]);
@@ -901,7 +903,7 @@ if(a==='subscription'||a==='subscription-new'){
     field('enabled','开启自动追新',x.enabled,'checkbox','关闭后仍可手动点「立即追新」')+
     pair(field('check_hours','每隔几小时检查',Math.round((x.interval_seconds||21600)/3600*100)/100,'number'),
     select('execution_mode','匹配到资源后',[['','沿用全局默认'],['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.execution_mode||'')))+
-    box('下载来源',pair(select('quality','画质',qualityOptions,d.quality||''),field('api_hours','资料刷新（小时）',d.api_interval_seconds?d.api_interval_seconds/3600:'','number','留空使用自动化页面的默认间隔'))+sourceSelection(d,rows))+storageChoice(storage,d.mode),
+    box('下载来源',pair(select('quality','首选画质',[['','沿用追新默认画质'],...automaticQualityOptions],d.quality==='any'?'highest':d.quality||''),field('api_hours','资料刷新（小时）',d.api_interval_seconds?d.api_interval_seconds/3600:'','number','留空使用自动化页面的默认间隔'))+sourceSelection(d,rows))+storageChoice(storage,d.mode),
     f=>{
       const info={source:f.get('source'),media_type:'tv',media_id:Number(f.get('media_id'))};
       const season=Number(f.get('season')),first=Number(f.get('start_episode')),interval=Math.round(Number(f.get('check_hours'))*3600);
@@ -919,7 +921,10 @@ if(a==='subscription'||a==='subscription-new'){
 }
 if(a==='subscription-rules'){
   const d=await api('subscriptions/dispatch-policy');
-  return modal('追新默认下载方式',select('mode','匹配到资源后',[['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.mode),f=>api('subscriptions/dispatch-policy','PUT',{mode:f.get('mode')}));
+  return modal('追新默认执行规则',select('mode','匹配到资源后',[['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.mode)+
+    select('quality','默认首选画质',automaticQualityOptions,d.quality==='any'?'highest':d.quality||'highest')+
+    '<p class="muted">同档画质优先较大的文件。合集按每集平均体积比较。</p>',
+    f=>api('subscriptions/dispatch-policy','PUT',{mode:f.get('mode'),quality:f.get('quality')}));
 }
 if(a==='check-subscription'||a==='toggle-subscription'){const x=windowItems.find(x=>x.id===id);return api('subscriptions/'+id+'/'+(a==='check-subscription'?'check':x.enabled?'pause':'resume'),'POST',{})}
 if(a==='archive-subscription'||a==='restore-subscription'){

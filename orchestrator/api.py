@@ -503,6 +503,9 @@ def subscriptions(page:int=1,q:str='',state:str='',archived:bool=False):
 def subscription(sid:uuid.UUID,body:Subscription):
     from .operations import storage_policy,storage_summary
     body.policy=storage_policy(body.policy)
+    from typing import get_args
+    if body.policy.get('quality') is not None and body.policy['quality'] not in get_args(subscription_dispatch.Quality):
+        raise HTTPException(400,'请选择有效的追新画质')
     from . import sources
     eligible_sources=sources.catalog()
     if any(source not in eligible_sources or eligible_sources[source]['config'].get('deleted')

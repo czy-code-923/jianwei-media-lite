@@ -132,6 +132,7 @@ def create_request(body, username, allow_source_override=False, dispatch_mode=No
         mode=dispatch_mode or dispatch['mode']
         try:
             job = workflow.create_job(body.title, ident, {'_request_origin': True, 'execution_mode': 'auto',
+                'quality':dispatch['quality'],'_prefer_large_release':True,
                 **{k: dispatch[k] for k in ('source_mode', 'site_ids')},**selection,**storage}, conn=c, hold_for_dispatch=mode=='manual',
                 recheck_completed=True,context={'manual_run':True} if mode=='auto' else None)
         except ValueError as error:
@@ -237,7 +238,7 @@ def install(app, admin):
 
     def submit_for_viewer(body,request, *, discovery=False):
         info=me(request);administrator=info['role']=='admin'
-        mode=('auto' if discovery else None) if administrator else 'manual'
+        mode=('auto' if administrator else 'manual') if discovery else None
         result=create_request(body,info.get('owner_key',info['username']),allow_source_override=administrator,dispatch_mode=mode)
         if not administrator:result.pop('storage',None)
         return result

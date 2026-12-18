@@ -73,6 +73,17 @@ def acquired_collections(identity):
           ORDER BY j.updated_at DESC LIMIT 100""",(identity.get('source'),str(identity.get('media_id')),identity.get('media_type'),str(identity.get('season',0)))).fetchall()
     return [r['candidate']|{'dian_unlocked':True} for r in rows if media.candidate_scope(r['candidate']).get('pack')]
 
+
+def comparable_size(candidate):
+    size=int(candidate.get('size') or 0)
+    scope=media.candidate_scope(candidate)
+    if not scope.get('pack'):return size
+    count=len(set(scope.get('episodes') or []))
+    if not count and scope.get('start') and scope.get('end'):
+        count=max(0,scope['end']-scope['start']+1)
+    return size//count if count else 0
+
+
 def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
     selected=[];seen=set();preferred=policy.get('site_ids',[]);desired=policy.get('quality','2160p')
     for x in candidates:
@@ -94,6 +105,9 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
         quality=media.quality(x['title'])['resolution']
         unlocked_pack=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked') and media.candidate_scope(x).get('pack'))
         unlocked=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked'))
+        if policy.get('_prefer_large_release'):
+            return ((prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,media.resolution_rank(quality),
+                    comparable_size(x),unlocked_pack,unlocked,int(cfg.get('download_priority',50)),int(x['seeders']),fingerprint(x))
         return ((prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,unlocked_pack,unlocked,media.resolution_rank(quality),int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
     return sorted(selected,key=key,reverse=True)
 
@@ -150,7 +164,7 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
     candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
     # A suitable already-fetched release avoids extra PT search requests. If it
     # fails or misses requested quality, search all allowed APIs with rate limits.
-    if not force_api and candidates and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p'):
+    if not force_api and not policy.get('_prefer_large_release') and candidates and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p'):
         preferred=policy.get('site_ids',[])
         winner=rows[candidates[0]['source']]
         if policy.get('source_mode')!='prefer' or candidates[0]['source'] in preferred or winner['config'].get('download_site_id') in preferred:return candidates

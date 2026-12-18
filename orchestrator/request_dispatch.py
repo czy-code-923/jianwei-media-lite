@@ -5,6 +5,7 @@ from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
 from . import db,tracking,sources
 import uuid
+from .subscription_dispatch import Quality
 
 class Policy(BaseModel):
     mode:Literal['auto','manual']='auto'
@@ -17,6 +18,7 @@ class Policy(BaseModel):
     release_waiting:bool=False
     storage_mode:Literal['local','cloud_direct','upload_then_delete']|None=None
     storage_accounts:list[uuid.UUID]|None=Field(default=None,max_length=30)
+    quality:Quality|None=None
 
 def install(app,admin):
     @app.get('/api/tracking/dispatch',dependencies=[Depends(admin)])
@@ -39,12 +41,13 @@ def install(app,admin):
             accounts=list(dict.fromkeys(storage['storage_accounts'] or []))
             if set(accounts)-{row['id'] for row in account_options()}:raise HTTPException(400,'所选网盘不可写或已停用，请刷新后重选')
             storage['storage_accounts']=accounts if storage['storage_mode']!='local' else []
-            c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()',('request_dispatch',Jsonb({'mode':body.mode,'reconcile_enabled':body.reconcile_enabled,'reconcile_seconds':body.reconcile_seconds,**selection,**storage})))
+            quality=body.quality or previous['quality']
+            c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()',('request_dispatch',Jsonb({'mode':body.mode,'reconcile_enabled':body.reconcile_enabled,'reconcile_seconds':body.reconcile_seconds,'quality':quality,**selection,**storage})))
             changed=[]
             if body.apply_unstarted:
                 from . import config
                 defaults=config.DEFAULT_POLICY|db.setting('policy',{})|tracking.request_storage(storage)
-                update=selection|{k:defaults[k] for k in ('mode','account_ids','primary_account','secondary_accounts','_request_pt_upload') if k in defaults}
+                update=selection|{k:defaults[k] for k in ('mode','account_ids','primary_account','secondary_accounts','_request_pt_upload') if k in defaults}|{'quality':quality,'_prefer_large_release':True}
                 changed=c.execute("UPDATE jobs j SET policy=policy||%s,updated_at=now() WHERE (state='searching' OR state='blocked' AND context->>'dispatch_hold'='true' AND coalesce(context->>'_resume_state','searching')='searching') AND progress=0 AND archived_at IS NULL AND NOT cancel_requested AND NOT(context ?| array['candidate','selected_candidate','torrent_hash','dian_feed_id']) AND (lease_until IS NULL OR lease_until<now()) AND EXISTS(SELECT 1 FROM requests r WHERE r.job_id=j.id AND r.status IN ('accepted','downloading')) RETURNING id",(Jsonb(update),)).fetchall()
             if body.hold_unstarted:
                 held=c.execute("UPDATE jobs j SET state='blocked',context=context||'{\"dispatch_hold\":true,\"_resume_state\":\"searching\"}',updated_at=now() WHERE state='searching' AND progress=0 AND archived_at IS NULL AND NOT cancel_requested AND NOT(context ? 'candidate') AND (lease_until IS NULL OR lease_until<now()) AND EXISTS(SELECT 1 FROM requests r WHERE r.job_id=j.id AND r.status IN ('accepted','downloading')) RETURNING *").fetchall()
