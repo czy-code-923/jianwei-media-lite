@@ -140,7 +140,7 @@ def subscriptions(manual_only=False):
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
                 if last and last['state']=='cancelled' and subscription_plan.cancelled_is_current(last,row):continue
                 policy=dict(row['policy'])|{'_subscription_id':str(row['id'])}
-                policy['execution_mode']='manual' if manual_only and row['manual_requested'] else execution
+                policy['execution_mode']=execution
                 versions=subscription_plan.mapped_versions(c,ident)
                 if subscription_plan.sufficient(versions,policy):continue
                 if policy.get('upgrade_quality'):
@@ -154,7 +154,7 @@ def subscriptions(manual_only=False):
                     recheck=True
                 created=workflow.create_job(row['title'],ident,policy,conn=c,recheck_completed=recheck)
                 if row['manual_requested']:
-                    c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND policy->>'execution_mode'='manual' AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now())",(created['id'],str(row['id'])))
+                    c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now())",(created['id'],str(row['id'])))
                 c.execute("UPDATE jobs SET next_run=now() WHERE id=%s AND state='searching' AND context->>'_waiting_sources'='true'",(created['id'],))
             if refresh:c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb({'_metadata_checked':int(time.time())}),row['id']))
             c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE now()+interval_seconds*interval '1 second' END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(len(episodes),row['id']))

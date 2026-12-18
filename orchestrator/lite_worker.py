@@ -57,7 +57,7 @@ def run(stop):
         ('library-covers', 12, library_art.one, True),
         ('region-data', 240, region_update.one, False),
         ('native-playback-hint', 90, cloud_links.prepare_one, False),
-        ('connection-latency', 20, connector_health.one, False),
+        ('connection-latency', 20, connector_health.one, True),
         ('share-probe', 60, share_mirrors.probe_one, False),
         ('share-revoke', 60, share_mirrors.cleanup_one, True),
         ('people-policy', 20, people.policy_one, True),

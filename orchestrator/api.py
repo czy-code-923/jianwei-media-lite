@@ -159,7 +159,7 @@ def overview():
         recent=c.execute("SELECT id,title,state,progress,identity,policy,last_error,updated_at,coalesce(context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM jobs WHERE archived_at IS NULL ORDER BY (state IN ('cancelled','failed')),updated_at DESC LIMIT 5").fetchall()
         subscriptions=overview_subscriptions(c)
         accounts=c.execute("SELECT c.id,count(l.viewer) FILTER(WHERE l.expires_at>now()) AS active FROM connectors c LEFT JOIN playback_leases l ON l.connector_id=c.id GROUP BY c.id").fetchall()
-        today=c.execute("SELECT count(*) AS count FROM jobs WHERE state='completed' AND updated_at>=date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'").fetchone()['count']
+        today=c.execute("SELECT count(*) AS count FROM jobs WHERE state='completed' AND NOT context ? 'duplicate_of' AND updated_at>=date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'").fetchone()['count']
     disk=shutil.disk_usage(config.ROOT)
     return {'version':config.VERSION,'counts':counts,'resources':resources,'outbox':outbox,'errors':errors,
             'free_gb':round(disk.free/1024**3,1),'total_gb':round(disk.total/1024**3,1),'system':db.system(),'audit':audit,
@@ -266,6 +266,8 @@ def save_connector(cid:uuid.UUID,body:Connector):
     url=endpoint(cfg.get('url',''),bool(cfg.get('allow_private')))
     if body.kind in ('mteam','tmdb','tvdb','musicbrainz',*providers.REGISTRY) and cfg.get('allow_private'):
         raise HTTPException(400,'公共资料源不允许私网地址')
+    if body.kind=='mteam' and cfg.get('torrent_storage_fallback') not in (None,'','local','upload_then_delete'):
+        raise HTTPException(400,'馒头种子存储方式无效')
     cfg['url']=url
     if not 1<=int(cfg.get('concurrency',1))<=8 or not 1<=int(cfg.get('interval_seconds',5))<=3600:
         raise HTTPException(400,'并发需为 1–8，请求间隔需为 1–3600 秒')
