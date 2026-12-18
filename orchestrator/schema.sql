@@ -52,6 +52,8 @@ ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS last_error text NOT NULL DEFA
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS scan_state jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS lease_until timestamptz;
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS manual_until timestamptz;
+ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS refresh_requested_at timestamptz;
+ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS provider_modified timestamptz;
 CREATE INDEX IF NOT EXISTS index_cursors_due ON index_cursors(connector_id,next_run);
 CREATE TABLE IF NOT EXISTS library_cover_tasks(
  library_id text PRIMARY KEY, template text NOT NULL, title text NOT NULL,
@@ -183,6 +185,7 @@ CREATE INDEX IF NOT EXISTS account_task_waiters_live ON account_task_waiters(con
 CREATE TABLE IF NOT EXISTS recovery_codes(key text PRIMARY KEY,username text NOT NULL,purpose text NOT NULL,code_hash text NOT NULL,address_hash text NOT NULL,attempts integer NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS subtitle_files(connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,path text NOT NULL,size bigint NOT NULL,fingerprint text NOT NULL,seen_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(connector_id,path));
 CREATE TABLE IF NOT EXISTS subtitle_jobs(resource_id uuid PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,state text NOT NULL DEFAULT 'queued',error text NOT NULL DEFAULT '',attempts integer NOT NULL DEFAULT 0,next_run timestamptz NOT NULL DEFAULT now(),lease_until timestamptz,updated_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE subtitle_jobs ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS mirror_demands(source_id uuid PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,reason text NOT NULL,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
 
 ALTER TABLE mirror_demands ADD COLUMN IF NOT EXISTS next_run timestamptz NOT NULL DEFAULT now();

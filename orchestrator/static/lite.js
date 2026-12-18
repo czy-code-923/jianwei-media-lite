@@ -216,6 +216,25 @@ const detail=x=>`<pre>${esc(JSON.stringify(x,null,2))}</pre>`;
 const timeDisplay=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
 const date=x=>{const value=x?new Date(x):null;return value&&Number.isFinite(+value)?timeDisplay.format(value):'—'};
 let scanSnapshot=null;
+function scanSummary(scan){
+  const zone=scan.timezone==='Asia/Shanghai'?'北京时间（UTC+8）':scan.timezone||'后台时区';
+  const cells=scan.items.map(x=>`<article class="scan-account" data-scan-next="${esc(x.id)}">
+    <div class="scan-account-head"><h3>${esc(x.name)}</h3><span class="scan-pill" data-scan-state></span></div>
+    <div class="scan-clock"><time></time><small data-scan-countdown></small></div>
+    <div class="scan-path" data-scan-path></div>
+    <div class="scan-account-meta"><span data-scan-last></span><span data-scan-used></span><span data-scan-due></span></div>
+    <div class="actions scan-account-actions">${btn('扫描指定目录','resource-scan',x.id)}${btn('限流设置','resource-scan-limit',x.id)}</div>
+  </article>`).join('');
+  return `<section class="card scan-overview" aria-label="下次网盘扫描">
+    <div class="card-header"><div><h2>下次网盘扫描</h2><p class="muted">${esc(zone)} · 自动入库${scan.auto_import?'已开启':'已关闭'}</p></div>
+    <div class="actions">${btn('刷新状态','resource-scan-refresh')}</div></div>
+    ${cells?'<div class="scan-grid">'+cells+'</div>':'<p class="muted">接入可扫描网盘后，这里会显示目录计划。</p>'}
+  </section>`;
+}
+function scanText(node,selector,value){
+  const target=node.querySelector(selector);
+  if(target.textContent!==value)target.textContent=value;
+}
 function updateScanTimes(data){
   if(data)scanSnapshot={data,received:performance.now(),format:new Intl.DateTimeFormat('zh-CN',{timeZone:data.timezone||'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'})};
   if(!scanSnapshot||location.hash!=='#resources')return;
@@ -224,11 +243,17 @@ function updateScanTimes(data){
     const node=document.querySelector(`[data-scan-next="${CSS.escape(String(row.id))}"]`);
     if(!node)continue;
     const seconds=Math.max(0,Math.ceil((row.next_at-current)/1000));
-    const status={disabled:'已停用',paused:'已暂停',running:'正在扫描'}[row.state]||(scan.playback_active?'播放优先 · 等待空闲':'');
     const countdown=seconds>=3600?Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分':seconds>=60?Math.floor(seconds/60)+' 分 '+seconds%60+' 秒':seconds+' 秒';
-    node.querySelector('time').textContent=status||(row.next_at?format.format(row.next_at):'等待调度');
-    node.querySelector('small').textContent=status||!row.next_at?'':seconds?'约 '+countdown:'到时，等待空闲';
-    node.closest('tr').querySelector('[data-scan-used]').textContent=row.used+' / '+row.effective.pages_per_hour+' 页';
+    const state={disabled:'已停用',paused:'已暂停',running:'正在扫描'}[row.state]||
+      (scan.playback_active?'播放优先':scan.host_busy?'主机繁忙':row.errors?'有目录退避':'等待调度');
+    scanText(node,'[data-scan-state]',state);
+    node.dataset.scanState=row.state;
+    scanText(node,'time',row.next_at?format.format(row.next_at):state);
+    scanText(node,'[data-scan-countdown]',row.next_at?(seconds?'约 '+countdown:'已到计划时间'):'');
+    scanText(node,'[data-scan-path]',row.next_path||row.root||'');
+    scanText(node,'[data-scan-last]',row.last_scan?'最近扫到 '+format.format(new Date(row.last_scan)):'还没有成功记录');
+    scanText(node,'[data-scan-used]',row.used+' / '+row.effective.pages_per_hour+' 页 · 近一小时');
+    scanText(node,'[data-scan-due]',(row.due_count||0)+' 个目录待扫'+(row.errors?' · '+row.errors+' 个退避':''));
   }
 }
 let scanRefreshing=false;
@@ -584,14 +609,15 @@ else if(view==='shares'){items=(await read('feeds?kind=share')).items;html=card(
 else if(view==='feeds'){items=(await read('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
 else if(view==='resources'){
   const [d,b,removals,scan]=await Promise.all([read(payload('resources')),read('resources/automation'),read('resources/deletions/list'),read('resources/scan-settings')]);
-  items=d.items;listPaging=paging(d);html=card('资源与映射',selectionBar('resource-batch','批量识别 / 入库')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>[
-    x.available&&!x.emby_item_id?rowChoice(x.id,x.path.split('/').pop()):'',
-    esc(x.path),bytes(x.size),(x.imported??!!x.emby_item_id)?'已入库':x.available?(x.emby_item_id?'待核验':x.identity?.media_id?'身份已确认':'待识别'):'待修复',
-    btn('位置与详情','resource-detail',x.id)+(x.available?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
-      more((!x.emby_item_id&&x.available?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id))
-  ]))+listPaging.html,btn('本地导入','import-local')+btn('扫描目录','resource-scan'))+
-    card('网盘扫描限流',`<p class="muted scan-zone">预计时间按 ${esc(scan.timezone==='Asia/Shanghai'?'北京时间（UTC+8）':scan.timezone||'后台时区')} 显示。播放优先、账号退避或扫描窗口会影响实际开始时间。</p>`+
-      table(['网盘','扫描状态','最短分页间隔','最近一小时','重访间隔','下次预计扫描','操作'],scan.items.map(x=>[esc(x.name),toggleLabel(scan.enabled&&x.effective.enabled),esc(x.effective.spacing_seconds)+' 秒',`<span data-scan-used>${esc(x.used)} / ${esc(x.effective.pages_per_hour)} 页</span>`,esc(x.effective.revisit_seconds/3600)+' 小时',`<span class="scan-next" data-scan-next="${esc(x.id)}"><time></time><small></small></span>`,btn('编辑限流','resource-scan-limit',x.id)])))+
+  items=d.items;listPaging=paging(d);html=scanSummary(scan)+card('资源与映射',selectionBar('resource-batch','批量识别 / 入库')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>{
+    const disc=x.labels?.disc_image,canImport=x.available&&!disc,recognized=x.labels?.recognition?.state;
+    const state=(x.imported??!!x.emby_item_id)?'已入库':!x.available?'待修复':disc?'原盘待处理':x.emby_item_id?'待核验':recognized==='manual'?'待确认':x.identity?.media_id?'身份已确认':'待识别';
+    const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
+    const subtitle=x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
+    return [canImport&&!x.emby_item_id?rowChoice(x.id,x.path.split('/').pop()):'',esc(x.path),bytes(x.size),state+(subtitle?'<br><small>'+esc(subtitle)+'</small>':''),
+      btn('位置与详情','resource-detail',x.id)+(canImport?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
+      more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+(disc?'':btn('修复网盘路径','relocate',x.id)):'')+btn('删除','resource-delete',x.id))];
+  }))+listPaging.html,btn('本地导入','import-local'))+
     card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))+
     card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error)])));
   if(n===loading)updateScanTimes(scan);
@@ -1000,7 +1026,12 @@ if(a==='check-feed')return api('feeds/'+id+'/check','POST',{});
 if(a==='organize')return api('resources/auto-organize','POST',{ids:[id],organize:true});
 if(a==='resource-detail'){
   const x=windowItems.find(row=>row.id===id), l=x.labels||{}, art=x.artwork||{};
-  return modal('资源位置与识别结果',list([['源文件',x.path],['存储账号',x.account||'本地'],['SSD 媒体入口',l.library_path||'尚未入库'],['元数据目录',l.metadata_path||'尚未生成'],['Emby 媒体 / 版本',[x.emby_item_id,x.emby_source_id].filter(Boolean).join(' / ')||'待识别'],['文件识别',l.recognition?.reason||'等待识别结果'],['副盘到期',date(x.expires_at)],...Object.entries(art).map(([key,source])=>[({poster:'竖版海报',backdrop:'横版背景',season:'季海报',episode:'单集图'})[key]||key,source]) ]));
+  const subtitles=Object.values(l.subtitles||{}).map(entry=>(entry.source_path||'').split('/').pop()).filter(Boolean);
+  return modal('资源位置与识别结果',list([['源文件',x.path],['存储账号',x.account||'本地'],['SSD 媒体入口',l.library_path||'尚未入库'],['元数据目录',l.metadata_path||'尚未生成'],['Emby 媒体 / 版本',[x.emby_item_id,x.emby_source_id].filter(Boolean).join(' / ')||'待识别'],['文件识别',l.recognition?.reason||'等待识别结果'],
+    ...(x.emby_item_id?[['外挂字幕',x.subtitle_error||subtitles.join('、')||(x.subtitle_state==='queued'?'等待检查':'暂无已导入字幕')]]:[]),
+    ['副盘到期',date(x.expires_at)],...Object.entries(art).map(([key,source])=>[({poster:'竖版海报',backdrop:'横版背景',season:'季海报',episode:'单集图'})[key]||key,source]) ]),
+    x.emby_item_id&&l.library_path?()=>api('resources/subtitles','POST',{ids:[x.id]}):undefined,
+    {label:'重新检查外挂字幕',pending:'正在预约检查…'});
 }
 if(a==='resource-match'||a==='rescrape'){
   const x=windowItems.find(row=>row.id===id), name=x.labels?.title||x.path.split('/').pop();
@@ -1013,10 +1044,15 @@ if(a==='resource-match'||a==='rescrape'){
 if(a==='resource-scan'){
   const d=await api('resources/scan-settings'),rows=d.items.filter(x=>x.effective.enabled);
   if(!d.enabled||!rows.length)throw Error('请先启用目录扫描，至少选择一个允许扫描的网盘');
-  return modal('预约目录扫描',select('account_id','网盘',rows.map(x=>[x.id,x.name]),rows[0].id)+field('path','盘内目录','','text','留空检查挂载根目录；例如 /电影/片名')+
-    '<p class="muted">每次只预约所选目录，继续遵守分页间隔、滚动小时额度和失败退避。系统暂停时也可处理本次预约。</p>',
-    f=>api('resources/scan','POST',{account_id:f.get('account_id'),path:f.get('path').trim()}));
+  const account=rows.find(x=>x.id===id)||rows[0];
+  return modal('预约目录扫描',`<p class="muted">网盘 ${esc(account.name)}</p>`+
+    select('scan_scope','常用目录',[['','挂载根目录'],...(account.media_roots||[]).map(path=>[path,path.split('/').pop()])],'')+
+    field('path','其他盘内目录','','text','填写后优先检查此目录，例如 /见微媒体库/欧美剧/片名。')+
+    '<p class="muted">指定目录会刷新一次列表，子目录继续限速扫描。播放、账号退避和滚动小时额度优先。</p>',
+    f=>api('resources/scan','POST',{account_id:account.id,path:f.get('path').trim()||f.get('scan_scope')}),
+    {label:'加入扫描队列',pending:'正在预约目录扫描…'});
 }
+if(a==='resource-scan-refresh'){await refreshScanTimes();return;}
 if(a==='resource-scan-limit'){
   const d=await api('resources/scan-settings'),x=d.items.find(row=>row.id===id);
   if(!x)throw Error('网盘连接已变化，请刷新。');
@@ -1025,8 +1061,9 @@ if(a==='resource-scan-limit'){
     field('spacing_seconds','最短分页间隔（秒）',p.spacing_seconds??'','number','15–3600，当前生效 '+x.effective.spacing_seconds+' 秒')+
     field('pages_per_hour','任意连续一小时最多分页',p.pages_per_hour??'','number','1–120，当前生效 '+x.effective.pages_per_hour+' 页')+
     field('revisit_hours','单个目录重访间隔（小时）',p.revisit_hours??'','number','1–168，当前生效 '+x.effective.revisit_seconds/3600+' 小时')+
-    '<p class="muted">留空沿用全局设置。网盘限流可收紧全局预算。</p>',f=>api('resources/scan-settings/'+id,'PUT',{
-      enabled:f.has('enabled'),...Object.fromEntries(['spacing_seconds','pages_per_hour','revisit_hours'].map(k=>[k,f.get(k)===''?null:Number(f.get(k))]))}));
+    field('media_revisit_minutes','媒体库目录重访间隔（分钟）',p.media_revisit_minutes??'','number','30–1440，当前生效 '+x.effective.media_revisit_seconds/60+' 分钟')+
+    '<p class="muted">已绑定媒体目录使用独立重访间隔，两类目录共用网盘分页额度。</p>',f=>api('resources/scan-settings/'+id,'PUT',{
+      enabled:f.has('enabled'),...Object.fromEntries(['spacing_seconds','pages_per_hour','revisit_hours','media_revisit_minutes'].map(k=>[k,f.get(k)===''?null:Number(f.get(k))]))}));
 }
 if(a==='resource-batch'){
   const ids=[...selectedRows.keys()];

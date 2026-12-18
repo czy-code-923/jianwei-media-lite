@@ -17,6 +17,7 @@ def mark(resource,state,reason,**details):
 
 def identify(resource,options=None):
     options=options or {}
+    if Path(resource['path']).suffix.lower() in media.DISC_IMAGES:return mark(resource,'manual',media.DISC_IMAGE_NOTE)
     from .library_routes import require_active
     require_active(resource)
     from . import title_identity
@@ -101,7 +102,7 @@ def alias_one():
     """Automatically attach a later copy only when its content proves equivalence."""
     with db.tx() as c:
         row=c.execute("""SELECT r.* FROM resources r WHERE r.available AND r.retired_at IS NULL
-          AND r.emby_item_id='' AND r.provider_hash<>''
+          AND r.emby_item_id='' AND r.provider_hash<>'' AND NOT r.labels?'disc_image'
           AND coalesce((r.labels->>'alias_retry_at')::bigint,0)<extract(epoch FROM now())
           AND EXISTS (SELECT 1 FROM resources p WHERE p.id<>r.id AND p.provider_hash=r.provider_hash
             AND p.size=r.size AND p.available AND p.retired_at IS NULL AND p.verified_at IS NOT NULL
@@ -128,6 +129,7 @@ def alias_one():
 def queue_resource(rid,merge_only=False,automatic=False):
     with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
     if not resource:raise HTTPException(404,'资源不存在、不可用或已移除')
+    if Path(resource['path']).suffix.lower() in media.DISC_IMAGES:raise HTTPException(409,media.DISC_IMAGE_NOTE)
     from .library_routes import require_active
     require_active(resource)
     if resource['labels'].get('content_changed'):raise HTTPException(409,'文件内容已变化，请先手动重新确认资料身份')

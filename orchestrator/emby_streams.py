@@ -11,6 +11,8 @@ ITEM=r'[A-Za-z0-9_-]{1,100}'
 EXTENSIONS=('mkv','mp4','m4v','avi','mov','ts','m2ts','webm','mpg','mpeg','wmv','asf','flv','flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape')
 AUDIO=frozenset(('flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape'))
 ORIGINAL=re.compile(r'(Videos?|Audio)/('+ITEM+r')/(?:stream|original)(?:\.('+'|'.join(EXTENSIONS)+r'))?|Items/('+ITEM+r')/Download|Audio/('+ITEM+r')/universal',re.I)
+SUBTITLE=re.compile(r'(?:Videos?|Items)/('+ITEM+r')/('+ITEM+r')/Subtitles/(\d{1,5})(?:/\d{1,19})?/Stream\.(srt|vtt|ass|ssa|sub|idx|sup|ttml|smi)',re.I)
+SUBTITLE_EXT={'subrip':'srt','srt':'srt','webvtt':'vtt','vtt':'vtt','ass':'ass','ssa':'ssa','vobsub':'sub','pgssub':'sup','microdvd':'sub'}
 PLAYBACK_INFO=re.compile(r'Items/('+ITEM+r')/PlaybackInfo',re.I)
 ITEM_DETAILS=re.compile(r'(?:Users/'+ITEM+r'/)?Items/('+ITEM+r')',re.I)
 NATIVE_ITEM_ID=r'(?:[0-9]{1,20}|[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})'
@@ -90,23 +92,24 @@ def recover_appended_url(path,prefix,request):
     if scheme.lower()!=request.url.scheme or host.lower()!=request.url.netloc.lower() or not address.startswith(prefix):
         raise HTTPException(403,'播放地址与当前域名或线路不匹配')
     original=address[len(prefix):]
-    if not ORIGINAL.fullmatch(original):
-        raise HTTPException(403,'此播放地址不指向原文件')
+    if not (ORIGINAL.fullmatch(original) or SUBTITLE.fullmatch(original)):
+        raise HTTPException(403,'此播放地址不指向原文件或字幕')
     return original
 
 
 def stream_reference(request,path):
     references=[v for k,v in request.query_params.multi_items() if k.casefold()=='jw_stream']
     if not references:return None
-    media=ORIGINAL.fullmatch(path)
-    if not media or request.method not in ('GET','HEAD') or len(references)!=1 or len(references[0])>4096:
-        raise HTTPException(403,'播放引用仅可用于原文件读取')
+    subtitle=SUBTITLE.fullmatch(path)
+    if not (ORIGINAL.fullmatch(path) or subtitle) or request.method not in ('GET','HEAD') or len(references)!=1 or len(references[0])>4096:
+        raise HTTPException(403,'播放引用仅可用于原文件或字幕读取')
     try:claim=unseal(references[0])
     except (InvalidToken,ValueError,TypeError):claim={}
-    if (claim.get('purpose')!='emby-stream-v1' or not claim.get('token')
+    purpose,source=('emby-subtitle-v1',subtitle[2]) if subtitle else ('emby-stream-v1',query_source(request))
+    if (claim.get('purpose')!=purpose or not claim.get('token')
         or not time.time()<=claim.get('until',0)<=time.time()+3600
         or claim.get('host')!=request.url.netloc.lower()
-        or claim.get('source')!=query_source(request)):
+        or claim.get('source')!=source):
         raise HTTPException(403,'播放引用已过期或与线路、文件版本不匹配')
     return claim
 
@@ -131,6 +134,23 @@ def query_source(request):
     values={v for k,v in request.query_params.multi_items() if k.casefold()=='mediasourceid' and v}
     if len(values)>1:raise HTTPException(400,'重复指定了不同播放版本')
     return next(iter(values),'')
+
+
+def subtitle_tracks(tracks,request,prefix,item,source,token):
+    for track in tracks or []:
+        if track.get('Type')!='Subtitle' or not track.get('IsExternal'):continue
+        track.pop('Path',None)
+        track.pop('DeliveryUrl',None)
+        codec=SUBTITLE_EXT.get(str(track.get('Codec','')).lower())
+        index=track.get('Index')
+        if not codec or not isinstance(index,int) or not 0<=index<=99999 or not re.fullmatch(ITEM,item) or not re.fullmatch(ITEM,source):
+            continue
+        path=f'Videos/{item}/{source}/Subtitles/{index}/Stream.{codec}'
+        proof=seal({'purpose':'emby-subtitle-v1','host':request.url.netloc.lower(),'path':(prefix+path).lower(),
+                    'source':source,'token':token,'until':int(time.time())+3600,'relative':True})
+        query=urlencode({'jw_stream':proof})
+        track.update(DeliveryMethod='External',DeliveryUrl=f'/{path}?{query}',IsExternalUrl=True,
+                     Path=f'{request.url.scheme}://{request.url.netloc}{prefix}{path}?{query}')
 
 
 def personal_read(path,params,user_id):
@@ -182,11 +202,14 @@ def project(data,request,prefix,token,requested='',playback=False,tracks=None):
                               SupportsDirectPlay=True,SupportsDirectStream=True)
                 if tracks and not source.get('MediaStreams') and source.get('Id') in tracks:
                     source['MediaStreams']=tracks[source['Id']]
+                subtitle_tracks(source.get('MediaStreams'),request,prefix,item,str(source.get('Id') or ''),token)
             else:
                 source.pop('DirectStreamUrl',None)
                 source.pop('Path',None)
                 source.update(SupportsDirectPlay=False,SupportsDirectStream=False)
         if private_path(value.get('Path')):value['Path']=''
+        if len(sources)==1:
+            subtitle_tracks(value.get('MediaStreams'),request,prefix,item,str(sources[0].get('Id') or ''),token)
         for key in ('Items','SearchHints'):walk(value.get(key))
     walk(data)
     return data

@@ -15,6 +15,8 @@ from .records import tracked
 
 AUDIO={'.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
 VIDEO = AUDIO | {'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov'}
+DISC_IMAGES = {'.iso'}
+DISC_IMAGE_NOTE = '已发现 ISO 原盘。请将正片提取为逐集或单片视频后再入库，此文件保留在网盘。'
 
 def valid_identity(identity):
     if identity.get('source') in ('musicbrainz','local_music'):

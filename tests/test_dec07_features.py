@@ -88,7 +88,7 @@ def test_dedup_does_not_merge_across_library_permission_boundaries():
 
 @pytest.mark.parametrize('sub,ok',[
  ('Breaking.Bad.S02E13.chs.ass',True),('Breaking.Bad.S02E12.chs.ass',False),
- ('other.S02E13.eng.srt',True),('random.srt',False)])
+ ('other.S02E13.eng.srt',False),('S02E13.eng.srt',True),('random.srt',False)])
 def test_episode_subtitle_association(sub,ok):
     assert subtitles.matches({'path':'/drive/season/Breaking.Bad.S02E13.mkv'},'/drive/season/'+sub)==ok
     assert not subtitles.matches({'path':'/drive/season/Breaking.Bad.S02E13.mkv'},'/drive/unrelated/'+sub)
@@ -103,7 +103,22 @@ def test_subtitle_is_local_idempotent_and_refreshes_only_item(monkeypatch,tmp_pa
     monkeypatch.setattr(subtitles,'discover',lambda *args:None);monkeypatch.setattr(subtitles,'media_refresh',lambda *args:calls.append(args));source('emby')
     assert subtitles.process(row(rid))==1
     assert subtitles.process(row(rid))==0
-    assert len(list(mapping.parent.glob('Movie.chi.*.srt')))==1 and len(calls)==1
+    assert len(list(mapping.parent.glob('Movie.*.chi.srt')))==1 and len(calls)==1
+
+
+def test_new_subtitles_requeue_only_the_matching_accepted_episode():
+    a=account()
+    ident={'source':'tmdb','media_id':1396,'media_type':'tv','season':2,'episode':13}
+    rid=resource('/A/Breaking.Bad.S02E13.4K.mkv',ident,a['id'],'a'*40,100)
+    other=resource('/A/Other.Series.S02E13.4K.mkv',ident|{'media_id':2288},a['id'],'b'*40,100)
+    with db.tx() as c:
+        c.execute("UPDATE resources SET emby_item_id='fixture' WHERE id=ANY(%s::uuid[])",([rid,other],))
+        c.execute("INSERT INTO subtitle_jobs(resource_id,state) VALUES(%s,'completed'),(%s,'completed')",(rid,other))
+        path='/A/Subs/Breaking.Bad.S02E13.zh-Hans.srt'
+        subtitles.observe(c,a,path,{'size':65,'modified':'first'})
+        subtitles.observe(c,a,path,{'size':65,'modified':'first'})
+        assert c.execute('SELECT state,revision FROM subtitle_jobs WHERE resource_id=%s',(rid,)).fetchone()=={'state':'queued','revision':1}
+        assert c.execute('SELECT state,revision FROM subtitle_jobs WHERE resource_id=%s',(other,)).fetchone()=={'state':'completed','revision':0}
 
 
 def test_cold_resource_pressure_demand_dedup_and_runtime_slot_change():

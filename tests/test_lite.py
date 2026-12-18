@@ -109,8 +109,8 @@ def test_manual_subdirectory_stays_in_scope(household,monkeypatch):
     calls=[]
     class Drive:
         def __init__(self,*args):pass
-        def list(self,path,page):
-            calls.append(path)
+        def list(self,path,page,*,refresh=False):
+            calls.append((path,refresh))
             return {'total':1,'content':[{'name':'Season 1','is_dir':True}]} if path=='/drive/Show' else {'total':0,'content':[]}
     monkeypatch.setattr(indexer,'OpenList',Drive)
     monkeypatch.setattr(automation,'in_window',lambda *args:False)
@@ -121,7 +121,38 @@ def test_manual_subdirectory_stays_in_scope(household,monkeypatch):
         rows=c.execute('SELECT path,manual_until FROM index_cursors ORDER BY path').fetchall()
         assert [r['path'] for r in rows if r['manual_until']]==['/drive/Show/Season 1']
         c.execute("DELETE FROM settings WHERE key='scan_account_budget'")
-    assert indexer.one(manual_only=True) and calls==['/drive/Show','/drive/Show/Season 1']
+    assert indexer.one(manual_only=True) and calls==[('/drive/Show',True),('/drive/Show/Season 1',False)]
+
+
+def test_media_scan_revisits_bound_dirs_and_exposes_disc_image(household,monkeypatch):
+    from orchestrator import automation,indexer,scan_schedule
+    from test_sources_and_retention import source
+    cid=source('openlist',root='/drive')
+    target='/drive/见微媒体库/欧美剧'
+    db.save_setting('cloud_folders:'+cid,{'western':target})
+    with db.tx() as c:
+        for folder in ('/drive',target,target+'/Show',target+'/Backoff',target+'-other'):
+            c.execute("""INSERT INTO index_cursors(connector_id,path,last_success,next_run,last_error)
+                VALUES(%s,%s,now()-interval '80 minutes',now()+interval '3 hours',%s)""",
+                (cid,folder,'等待退避' if folder.endswith('Backoff') else ''))
+    view=household.get('/api/resources/scan-settings').json()['items'][0]
+    assert view['media_roots']==[target] and view['due_count']==2 and view['next_path'] in (target,target+'/Show')
+    assert view['effective']['media_revisit_seconds']==3600
+    calls=[]
+    class Cloud:
+        def __init__(self,*a):pass
+        def list(self,path,page):
+            calls.append(path)
+            return {'total':1,'content':[{'name':'Show.iso','size':50000}]} if path==target+'/Show' else {'total':0,'content':[]}
+    monkeypatch.setattr(indexer,'OpenList',Cloud)
+    assert indexer.one()
+    with db.tx() as c:c.execute("DELETE FROM settings WHERE key='scan_account_budget'")
+    assert indexer.one() and set(calls)=={target,target+'/Show'}
+    item=household.get('/api/resources?q=Show.iso').json()['items'][0]
+    assert item['labels']['disc_image'] and not item['imported'] and item['identity']=={}
+    assert household.post('/api/resources/'+item['id']+'/organize',json={}).status_code==409
+    db.save_setting('automation',{'auto_import':True})
+    assert not automation.one()
 
 
 def test_stale_dian_card_never_resolves_another_record():
@@ -750,6 +781,38 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert not household.get(prefix+'/Users/tester/Items/77',headers=headers).json()['MediaSources'][0].get('MediaStreams')
     with db.tx() as c:c.execute('DELETE FROM emby_playback_sessions WHERE connector_id=%s',(emby_id,))
     assert household.head(media['Path']).status_code==401
+
+
+def test_external_subtitle_delivery_keeps_exact_item_version_and_viewer(household,monkeypatch):
+    from orchestrator import lite_emby
+    from test_sources_and_retention import source
+    source('emby')
+    db.save_setting('playback_lines',[{'key':'phone','enabled':True,'mode':'direct'},{'key':'other','enabled':True,'mode':'proxy'}])
+    real_client=httpx.AsyncClient
+    track={'Index':4,'Type':'Subtitle','Codec':'subrip','IsExternal':True,'IsTextSubtitleStream':True,'Path':'/media/jianwei/hidden.srt'}
+    media_source={'Id':'version','Path':'http://lite:8080/media/internal/source/private','MediaStreams':[track]}
+    native_path='/Videos/77/version/Subtitles/4/Stream.srt'
+    sample=b'1\n00:00:00,000 --> 00:00:01,000\nFixture\n'
+    def native(request):
+        if request.url.path=='/Users/AuthenticateByName':return httpx.Response(200,json={'AccessToken':'test-sub-token','User':{'Id':'u'}})
+        assert request.headers['X-Emby-Token']=='test-sub-token'
+        if request.url.path=='/Users/u':return httpx.Response(200,json={'Id':'u','Policy':{}})
+        if request.url.path in ('/Items/77/PlaybackInfo','/Users/u/Items/77'):return httpx.Response(200,json={'MediaSources':[media_source]})
+        if request.url.path==native_path:return httpx.Response(200,content=sample)
+        raise AssertionError(request.url.path)
+    monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
+    prefix='/emby/line/phone'
+    assert household.post(prefix+'/Users/AuthenticateByName',json={'Username':'test','Pw':'fixture'}).status_code==200
+    info=household.post(prefix+'/Items/77/PlaybackInfo',json={},headers={'X-Emby-Token':'test-sub-token'})
+    assert info.status_code==200 and '/media/jianwei/hidden.srt' not in info.text
+    projected=info.json()['MediaSources'][0]['MediaStreams'][0]
+    assert projected['IsExternalUrl'] and projected['DeliveryMethod']=='External'
+    assert household.get(projected['Path']).content==sample
+    assert household.get('/emby'+projected['DeliveryUrl']).content==sample
+    assert household.get('/emby/line/other'+projected['DeliveryUrl']).status_code==403
+    assert household.get(projected['Path'].replace('/version/','/different/')).status_code==403
+    assert household.get(projected['Path'].replace('/4/','/5/')).status_code==403
+    assert household.get(prefix+native_path).status_code==401
 
 
 def test_dianying_preserves_separate_share_password():

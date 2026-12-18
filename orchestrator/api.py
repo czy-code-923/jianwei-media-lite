@@ -421,7 +421,7 @@ def resources(page:int=1,status:str='all',category:str='',q:str=''):
     with db.tx() as c:
         where=f"r.retired_at IS NULL AND (%s='all' OR (%s='pending' AND r.emby_item_id='') OR (%s='unmatched' AND NOT (r.identity ? 'media_id')) OR (%s='imported' AND {IMPORTED_RESOURCE})) AND (%s='' OR coalesce(r.identity->>'category',r.labels->>'category')=%s) AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
         args=(status,status,status,status,category,category,*(['%'+q[:200]+'%']*3))
-        rows=c.execute('SELECT r.*,c.name AS account,('+IMPORTED_RESOURCE+') AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id WHERE '+where+' ORDER BY r.updated_at DESC,r.id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
+        rows=c.execute('SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,('+IMPORTED_RESOURCE+') AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id LEFT JOIN subtitle_jobs s ON s.resource_id=r.id WHERE '+where+' ORDER BY r.updated_at DESC,r.id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM resources r WHERE '+where,args).fetchone()['n']
     for row in rows:
         folder=row['labels'].get('metadata_path')

@@ -416,6 +416,7 @@ def install(app, admin):
         base = row['config']['url'].rstrip('/')
         path_lower = path.lower()
         read_only = request.method in ('GET', 'HEAD')
+        subtitle=emby_streams.SUBTITLE.fullmatch(path)
         similar=read_only and emby_streams.SIMILAR_ITEMS.fullmatch(path)
         from .people import enabled as people_enabled
         expose_people=await run_in_threadpool(people_enabled)
@@ -486,7 +487,7 @@ def install(app, admin):
                 media=emby_streams.ORIGINAL.fullmatch(path)
                 details=emby_streams.ITEM_DETAILS.fullmatch(path)
                 playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
-                protected_id=(media[2] or media[4] or media[5]) if media else image[1] if image else playback_info[1] if playback_info else details[1] if details else None
+                protected_id=(media[2] or media[4] or media[5]) if media else subtitle[1] if subtitle else image[1] if image else playback_info[1] if playback_info else details[1] if details else None
                 policy=user.get('Policy',{})
                 if protected_id and not policy.get('IsAdministrator') and policy.get('EnableAllFolders') is False:
                     lookup=await client.get(base+'/Users/'+user['Id']+'/Items',headers=headers,
@@ -504,6 +505,30 @@ def install(app, admin):
                 rate('emby-login:' + request.client.host)
             viewer = ('emby:' + user['Id'] + ':' + session['device_key'][:24]) if user else ''
             session_entry=(session['token_hash'],request.url.netloc.casefold()) if user else None
+            if subtitle:
+                if not read_only:raise HTTPException(405,'字幕入口仅支持读取')
+                item,source,index,fmt=subtitle.groups()
+                item_reply=await client.get(base+'/Users/'+user['Id']+'/Items/'+item,headers=headers)
+                if item_reply.status_code!=200:raise HTTPException(403,'无权访问此资源的字幕')
+                candidates=[s for s in item_reply.json().get('MediaSources',[]) if str(s.get('Id'))==source]
+                if len(candidates)!=1:raise HTTPException(403,'字幕版本不属于此资源')
+                streams=candidates[0].get('MediaStreams') or []
+                if streams and not any(track.get('Type')=='Subtitle' and track.get('Index')==int(index) for track in streams):
+                    raise HTTPException(404,'该字幕轨道尚未就绪')
+                from .subtitles import MAX_BYTES
+                allowed=[(k,v) for k,v in params if k.lower() in ('startpositionticks','endpositionticks') and re.fullmatch(r'\d{1,19}',v)]
+                async with client.stream(request.method,base+'/'+path,params=allowed,headers=headers) as upstream:
+                    if upstream.status_code!=200:return Response(status_code=upstream.status_code if upstream.status_code in (400,401,403,404) else 502)
+                    declared=upstream.headers.get('content-length','')
+                    if declared.isdecimal() and int(declared)>MAX_BYTES:raise HTTPException(413,'字幕超出读取大小预算')
+                    body=bytearray()
+                    if request.method=='GET':
+                        async for chunk in upstream.aiter_bytes():
+                            body.extend(chunk)
+                            if len(body)>MAX_BYTES:raise HTTPException(413,'字幕超出读取大小预算')
+                    content_type={'vtt':'text/vtt','srt':'application/x-subrip','ass':'text/x-ssa','ssa':'text/x-ssa'}.get(fmt.lower(),'application/octet-stream')
+                    outgoing={'Content-Length':declared} if request.method=='HEAD' and declared.isdecimal() else {}
+                    return Response(bytes(body),media_type=content_type,headers=outgoing)
             media = emby_streams.ORIGINAL.fullmatch(path)
             if media:
                 if not read_only:raise HTTPException(405,'原文件入口仅支持读取')

@@ -10,17 +10,29 @@ from .security import cloud_path,digest,endpoint,local_path,redacted_error
 
 EXT={'.srt','.ass','.ssa','.vtt','.sub','.idx'}
 MAX_BYTES=8*1024*1024
-FOLDERS={'subs','subtitles','subtitle','字幕','外挂字幕'}
+FOLDERS={'subs','sub','subtitles','subtitle','字幕','外挂字幕','外掛字幕'}
 
 
 def observe(c,account,path,entry):
     size=int(entry.get('size') or 0)
     if Path(path).suffix.lower() not in EXT or not 0<size<=MAX_BYTES:return
     stamp=digest(json.dumps([size,entry.get('modified'),entry.get('hash_info',{})],sort_keys=True))
-    c.execute('INSERT INTO subtitle_files(connector_id,path,size,fingerprint) VALUES(%s,%s,%s,%s) ON CONFLICT(connector_id,path) DO UPDATE SET size=excluded.size,fingerprint=excluded.fingerprint,seen_at=now()',(account['id'],path,size,stamp))
+    changed=c.execute("""INSERT INTO subtitle_files(connector_id,path,size,fingerprint) VALUES(%s,%s,%s,%s)
+        ON CONFLICT(connector_id,path) DO UPDATE SET size=excluded.size,fingerprint=excluded.fingerprint,seen_at=now()
+        WHERE subtitle_files.fingerprint<>excluded.fingerprint""",(account['id'],path,size,stamp)).rowcount
+    if not changed:return
     parent=Path(path).parent
     if parent.name.casefold() in FOLDERS:parent=parent.parent
-    c.execute("INSERT INTO subtitle_jobs(resource_id) SELECT id FROM resources WHERE connector_id=%s AND available AND retired_at IS NULL AND emby_item_id<>'' AND path LIKE %s ON CONFLICT(resource_id) DO UPDATE SET state='queued',next_run=now() WHERE subtitle_jobs.state='completed' AND subtitle_jobs.updated_at<now()-interval '6 hours'",(account['id'],str(parent).replace('%','\\%').replace('_','\\_')+'/%'))
+    prefix=str(parent).rstrip('/')+'/'
+    resources=c.execute("""SELECT id,path,identity,labels FROM resources WHERE connector_id=%s
+        AND available AND retired_at IS NULL AND emby_item_id<>'' AND NOT labels?'owned_replica'
+        AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0
+        ORDER BY id LIMIT 1000""",(account['id'],prefix,prefix)).fetchall()
+    matched=[r['id'] for r in resources if matches(r,path)]
+    if matched:
+        c.execute("""INSERT INTO subtitle_jobs(resource_id) SELECT unnest(%s::uuid[])
+            ON CONFLICT(resource_id) DO UPDATE SET state='queued',next_run=now(),error='',attempts=0,
+            revision=subtitle_jobs.revision+1""",(matched,))
 
 
 
@@ -71,11 +83,21 @@ def language(name):
 def matches(resource,path):
     original=Path(resource['path']);sub=Path(path)
     if sub.parent!=original.parent and not(sub.parent.parent==original.parent and sub.parent.name.casefold() in FOLDERS):return False
-    def norm(s):return re.sub(r'[\W_]+','',s.casefold())
+    from .release_names import normalize,scope,titles,title_matches
+    def norm(s):return re.sub(r'[\W_]+','',normalize(s).casefold())
     if sub.stem.casefold()==original.stem.casefold() or sub.stem.casefold().startswith(original.stem.casefold()+'.'):return True
-    a=media.episode_number(original.name);b=media.episode_number(sub.name)
-    if a and b:return a==b
-    if a or b:return False
+    identity=resource.get('identity') or {}
+    expected=(identity.get('season'),identity.get('episode')) if identity.get('episode') else media.episode_number(original.name)
+    hint=scope(sub.stem)
+    if hint.get('pack') or hint.get('conflict'):return False
+    if expected:
+        bare=re.fullmatch(r'(?i)(?:\[(\d{1,4})\]|(\d{1,4}))(?:v\d+)?(?:[ ._-].*)?',sub.stem)
+        number=hint.get('start') or (int(bare[1] or bare[2]) if bare else None)
+        if number!=expected[1] or hint.get('season') not in (None,expected[0]):return False
+        if bare or re.match(r'(?i)^(?:S\d+[ ._-]*E\d+|E(?:P)?[ ._-]*\d+|第\s*\d+\s*[集話话])(?:\W|$)',sub.stem):return True
+        names=titles(original.stem)+titles(original.parent.name)+[resource.get('labels',{}).get('title','')]
+        return any(name and title_matches(sub.stem,name) for name in names)
+    if hint.get('start'):return False
     # A single-film sidecar must actually share the title; no arbitrary srt.
     stripped=re.sub(r'(?i)[ ._-]+(?:chs|cht|zh|zh-hans|zh-hant|chi|eng|en|forced|default|sdh)(?:[ ._-].*)?$','',sub.stem)
     return norm(stripped)==norm(original.stem)
@@ -117,16 +139,24 @@ def process(resource,discover_missing=True):
         files=[f for f in files if matches(resource,f['path'])][:24]
     else:
         original=local_path(resource['path'],[config.ROOT/'downloads',config.ROOT/'staging',config.ROOT/'library'])
-        files=[{'path':str(p),'size':p.stat().st_size,'fingerprint':digest(str(p.stat().st_mtime_ns))} for p in original.parent.iterdir() if p.is_file() and p.suffix.lower() in EXT and p.stat().st_size<=MAX_BYTES and matches(resource,str(p))][:24]
+        folders=[original.parent,*[p for p in original.parent.iterdir() if p.is_dir() and not p.is_symlink() and p.name.casefold() in FOLDERS][:3]]
+        files=[{'path':str(p),'size':p.stat().st_size,'fingerprint':digest(str(p.stat().st_mtime_ns))}
+            for folder in folders for p in folder.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.lower() in EXT
+            and 0<p.stat().st_size<=MAX_BYTES and matches(resource,str(p))][:24]
     saved=dict(resource['labels'].get('subtitles',{}));changed=0
+    pairs={Path(f['path']).with_suffix('') for f in files if Path(f['path']).suffix.lower()=='.idx'}
+    bitmaps={Path(f['path']).with_suffix('') for f in files if Path(f['path']).suffix.lower()=='.sub'}
     for f in files:
         key=digest(f['path']);track=digest(str(Path(f['path']).with_suffix('')))[:8];prior=saved.get(key,{});suffix=Path(f['path']).suffix.lower()
         sub_stem=Path(f['path']).stem;original_stem=Path(resource['path']).stem
         suffix_text=sub_stem[len(original_stem):] if sub_stem.casefold().startswith(original_stem.casefold()) else sub_stem
-        tags=language(suffix_text);name=target.stem+'.'+'.'.join([*tags,track])+suffix;dest=target.with_name(name)
+        stem=Path(f['path']).with_suffix('')
+        if suffix=='.idx' and stem not in bitmaps:continue
+        tags=language(suffix_text);name=target.stem+'.'+'.'.join([track,*tags])+suffix;dest=target.with_name(name)
         if prior.get('fingerprint')==f['fingerprint'] and prior.get('local_path') and Path(prior['local_path']).is_file():continue
         raw=read(account,f['path'],f['size']) if account else local_path(f['path'],[original.parent]).read_bytes()
-        if suffix in {'.srt','.ass','.ssa','.vtt'}:
+        if suffix=='.sub' and stem not in pairs and raw.startswith(b'\x00\x00\x01'):continue
+        if suffix in {'.srt','.ass','.ssa','.vtt'} or suffix=='.sub' and stem not in pairs:
             text=None
             for encoding in ('utf-8-sig','utf-16','gb18030','big5'):
                 try:text=raw.decode(encoding);break
@@ -135,7 +165,7 @@ def process(resource,discover_missing=True):
             raw=text.encode('utf-8')
             dialogue=' '.join(line.split(',',9)[-1] for line in text.splitlines() if line.casefold().startswith('dialogue:')) if suffix in ('.ass','.ssa') else text
             if not any(t in tags for t in ('chi','eng','jpn','kor','rus')) and re.search(r'[\u3400-\u9fff]',dialogue):
-                tags=['chi',*tags];dest=target.with_name(target.stem+'.'+'.'.join([*tags,track])+suffix)
+                tags=['chi',*tags];dest=target.with_name(target.stem+'.'+'.'.join([track,*tags])+suffix)
         media.atomic_write(dest,raw);saved[key]={'fingerprint':f['fingerprint'],'local_path':str(dest),'source_path':f['path'],'bytes':len(raw)};changed+=1
     patch={'subtitles':saved,'subtitles_checked_at':int(time.time())}
     if changed:patch['subtitles_notified_at']=0
@@ -155,21 +185,27 @@ def media_refresh(row,item,target):
 
 
 def one():
-    from .background_budget import busy
+    from .background_budget import busy,playback_active
     if busy():return False
     with db.tx() as c:
-        row=c.execute("SELECT s.*,r.id,r.path,r.connector_id,r.emby_item_id,r.labels FROM subtitle_jobs s JOIN resources r ON r.id=s.resource_id WHERE s.state='queued' AND s.next_run<=now() AND (s.lease_until IS NULL OR s.lease_until<now()) AND r.available AND r.retired_at IS NULL ORDER BY s.next_run FOR UPDATE OF s SKIP LOCKED LIMIT 1").fetchone()
+        if playback_active(c):return False
+        row=c.execute("SELECT s.*,r.id,r.path,r.identity,r.connector_id,r.emby_item_id,r.labels FROM subtitle_jobs s JOIN resources r ON r.id=s.resource_id WHERE s.state='queued' AND s.next_run<=now() AND (s.lease_until IS NULL OR s.lease_until<now()) AND r.available AND r.retired_at IS NULL AND r.emby_item_id<>'' ORDER BY s.next_run FOR UPDATE OF s SKIP LOCKED LIMIT 1").fetchone()
         if not row:return False
         c.execute("UPDATE subtitle_jobs SET lease_until=now()+interval '3 minutes' WHERE resource_id=%s",(row['resource_id'],))
     try:
         n=process(row)
         with db.tx() as c:
-            c.execute("UPDATE subtitle_jobs SET state='completed',error='',lease_until=NULL,updated_at=now() WHERE resource_id=%s",(row['resource_id'],))
+            c.execute("""UPDATE subtitle_jobs SET state=CASE WHEN revision=%s THEN 'completed' ELSE 'queued' END,
+                error='',lease_until=NULL,updated_at=now() WHERE resource_id=%s""",(row['revision'],row['resource_id']))
             if n:db.audit('subtitles_imported','外挂字幕已按STRM标准名保存SSD并定向刷新Emby',row['resource_id'],{'count':n},conn=c)
     except Exception as error:
         waiting=isinstance(error,Deferred);attempt=row['attempts']+(not waiting)
         if attempt>=5 or getattr(error,'permanent',False):db.audit('subtitles_error',redacted_error(error),row['resource_id'])
-        with db.tx() as c:c.execute("UPDATE subtitle_jobs SET state=%s,attempts=%s,error=%s,lease_until=NULL,next_run=now()+%s*interval '1 second',updated_at=now() WHERE resource_id=%s",('failed' if attempt>=5 or getattr(error,'permanent',False) else 'queued',attempt,redacted_error(error),max(30,getattr(error,'retry_after',60)),row['resource_id']))
+        with db.tx() as c:
+            c.execute("UPDATE subtitle_jobs SET lease_until=NULL WHERE resource_id=%s",(row['resource_id'],))
+            c.execute("""UPDATE subtitle_jobs SET state=%s,attempts=%s,error=%s,
+                next_run=now()+%s*interval '1 second',updated_at=now() WHERE resource_id=%s AND revision=%s""",
+                ('failed' if attempt>=5 or getattr(error,'permanent',False) else 'queued',attempt,redacted_error(error),max(30,getattr(error,'retry_after',60)),row['resource_id'],row['revision']))
     return True
 
 

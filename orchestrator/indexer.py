@@ -25,10 +25,12 @@ def one(manual_only=False):
     if not claimed:return False
     row,cursor=claimed
     limits=scan_schedule.limits(row,automation.settings())
+    refresh=cursor['page']==1 and cursor.get('refresh_requested_at') is not None
     try:
         cloud=OpenList(row)
         from .scan_schedule import page_turn
-        with page_turn(row):data=cloud.list(cursor['path'],cursor['page'])
+        with page_turn(row):
+            data=cloud.list(cursor['path'],cursor['page'],refresh=True) if refresh else cloud.list(cursor['path'],cursor['page'])
         content=data.get('content')
         # OpenList 成功响应的空目录使用 content:null,total:0。
         # 缺少总数、非零总数或上游失败均不能作为空目录处理。
@@ -82,10 +84,11 @@ def one(manual_only=False):
             if not name or '/' in name or '\\' in name or name in ('.','..'):
                 continue
             path=posixpath.join(cursor['path'],name)
-            if '/见微副本/' in path or path.endswith('/见微副本'):continue
+            if scan_schedule.is_replica(path):continue
             if entry.get('is_dir'):
-                directory_count+=scan_schedule.queue_directory(c,row['id'],path,cursor.get('manual_until'),allow_new=directory_count<directory_limit)
-            elif Path(name).suffix.lower() in media.VIDEO:
+                directory_count+=scan_schedule.queue_directory(c,row['id'],path,cursor.get('manual_until'),
+                    allow_new=directory_count<directory_limit,modified=scan_schedule.modified_at(entry.get('modified')))
+            elif Path(name).suffix.lower() in media.VIDEO|media.DISC_IMAGES:
                 reconcile.observed(c,row,path,entry)
             else:
                 from . import subtitles
@@ -96,7 +99,14 @@ def one(manual_only=False):
         c.execute("UPDATE index_cursors SET page=%s,scan_state=%s,next_run=now()+%s*interval '1 second',last_success=now(),fingerprint=%s,failures=0,last_error=%s,lease_until=NULL WHERE connector_id=%s AND path=%s",
                   (1 if restart or not more else cursor['page']+1,Jsonb(saved),delay,
                    hashlib.sha256(json.dumps(content,sort_keys=True).encode()).hexdigest(),'分页快照变化或未完整，保留索引并重新核对本目录' if restart else '',row['id'],cursor['path']))
-        if complete:c.execute('UPDATE index_cursors SET manual_until=NULL WHERE connector_id=%s AND path=%s',(row['id'],cursor['path']))
+        if complete:
+            c.execute("""UPDATE index_cursors SET next_run=CASE WHEN manual_until>now() AND manual_until IS DISTINCT FROM %s::timestamptz
+                THEN least(next_run,now()) ELSE next_run END,
+                manual_until=CASE WHEN manual_until IS NOT DISTINCT FROM %s::timestamptz THEN NULL ELSE manual_until END
+                WHERE connector_id=%s AND path=%s""",(cursor.get('manual_until'),cursor.get('manual_until'),row['id'],cursor['path']))
+        if refresh:
+            c.execute("""UPDATE index_cursors SET refresh_requested_at=NULL WHERE connector_id=%s AND path=%s
+                AND refresh_requested_at=%s""",(row['id'],cursor['path'],cursor['refresh_requested_at']))
     # 不支持变化游标的驱动做有界低频分页对账；删除由单资源可用性复核处理。
     return True
 

@@ -341,9 +341,9 @@ class OpenList(Adapter):
             'password':self.secret.get('path_password',''),'page':1,'per_page':100,'refresh':True}) or {}
         return {'ok': True, 'entries': len(result.get('content') or []), 'capabilities': CAPABILITIES['openlist']}
 
-    def list(self, path, page=1):
+    def list(self, path, page=1, *, refresh=False):
         return self.call('list', {'path': self.path(path), 'password': self.secret.get('path_password',''),
-                                 'page': page, 'per_page': 100, 'refresh': False}) or {}
+                                 'page': page, 'per_page': 100, 'refresh': refresh}) or {}
 
     def stat(self, path):
         return self.call('get', {'path': self.path(path), 'password': self.secret.get('path_password','')}) or {}

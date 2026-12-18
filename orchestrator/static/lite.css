@@ -251,3 +251,15 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
   .page-loading::before { animation: page-loading-spin .8s linear infinite; }
 }
 @keyframes page-loading-spin { to { transform: rotate(1turn); } }
+.scan-overview .card-header p { margin: .25rem 0 0; }
+.scan-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,290px),1fr)); gap: 12px; }
+.scan-account { min-width: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); display: grid; gap: .6rem; }
+.scan-account-head,.scan-clock,.scan-account-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem .8rem; }
+.scan-account-head { justify-content: space-between; }
+.scan-account-head h3 { margin: 0; font-size: .95rem; }
+.scan-clock time { color: var(--ink); font-size: 1.26rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.scan-clock small,.scan-account-meta,.scan-path { color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.scan-path { overflow-wrap: anywhere; }
+.scan-pill { padding: .12rem .48rem; border: 1px solid var(--line); border-radius: 999px; font-size: .74rem; color: var(--muted); background: var(--white); }
+.scan-account[data-scan-state="running"] .scan-pill { color: var(--teal); }
+.scan-account-actions { padding-top: .25rem; }

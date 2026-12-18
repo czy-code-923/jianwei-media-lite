@@ -1,8 +1,8 @@
-"""Persistent per-account page budgets; no force-refresh and no catch-up bursts."""
+"""Persistent per-account page budgets and bounded directory rechecks."""
 import time,uuid
 from contextvars import ContextVar
 from contextlib import contextmanager
-from datetime import datetime,timedelta
+from datetime import datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
@@ -34,6 +34,7 @@ class Limits(BaseModel):
     spacing_seconds:int|None=Field(default=None,ge=15,le=3600)
     pages_per_hour:int|None=Field(default=None,ge=1,le=120)
     revisit_hours:int|None=Field(default=None,ge=1,le=168)
+    media_revisit_minutes:int|None=Field(default=None,ge=30,le=1440)
 
 
 class Scan(BaseModel):
@@ -44,9 +45,33 @@ class Scan(BaseModel):
 def limits(row,cfg):
     saved=row['config'].get('index_limits') or {}
     seconds=max(cfg['scan_spacing_seconds'],int(row['config'].get('interval_seconds',5)),saved.get('spacing_seconds') or 0)
+    revisit=max(cfg['scan_seconds'],(saved.get('revisit_hours') or 0)*3600)
     return {'enabled':saved.get('enabled',True),'spacing_seconds':seconds,
             'pages_per_hour':min(cfg['scan_pages_per_hour'],saved.get('pages_per_hour') or 120),
-            'revisit_seconds':max(cfg['scan_seconds'],(saved.get('revisit_hours') or 0)*3600)}
+            'revisit_seconds':revisit,'media_revisit_seconds':max(seconds,min(revisit,(saved.get('media_revisit_minutes') or 60)*60))}
+
+
+def media_roots(account):
+    root=account['config'].get('root','/').rstrip('/')+'/'
+    saved=db.setting('cloud_folders:'+str(account['id']),{})
+    return sorted({path for path in saved.values() if isinstance(path,str) and path.startswith(root) and path!=root and not is_replica(path)})
+
+
+def is_replica(path):
+    return '见微副本' in path.split('/')
+
+
+MEDIA_DUE="""CASE WHEN page=1 AND failures=0 AND last_error='' AND last_success IS NOT NULL
+    AND EXISTS(SELECT 1 FROM unnest(%s::text[]) prefix(folder) WHERE path=folder OR starts_with(path,folder||'/'))
+    THEN least(next_run,last_success+%s*interval '1 second') ELSE next_run END"""
+
+
+def modified_at(value):
+    if not isinstance(value,str) or len(value)>64:return None
+    try:stamp=datetime.fromisoformat(value)
+    except ValueError:return None
+    if stamp.tzinfo is None or stamp.year<1970:return None
+    return stamp.astimezone(timezone.utc)
 
 
 def accounts():
@@ -80,9 +105,9 @@ def estimate(account,cfg,gate,cursor,now,paused,zone):
     return int(due*1000),'scheduled'
 
 
-def queue_directory(conn,account,path,manual_until=None,*,allow_new=True):
-    if allow_new and conn.execute("""INSERT INTO index_cursors(connector_id,path,manual_until)
-        VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""",(account,path,manual_until)).rowcount:
+def queue_directory(conn,account,path,manual_until=None,*,allow_new=True,modified=None):
+    if allow_new and conn.execute("""INSERT INTO index_cursors(connector_id,path,manual_until,provider_modified)
+        VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING""",(account,path,manual_until,modified)).rowcount:
         return 1
     if manual_until is not None:
         conn.execute("""UPDATE index_cursors SET manual_until=greatest(manual_until,%s),
@@ -90,29 +115,46 @@ def queue_directory(conn,account,path,manual_until=None,*,allow_new=True):
                 AND (manual_until IS NULL OR manual_until<now()) AND (lease_until IS NULL OR lease_until<now())
                 THEN least(next_run,now()) ELSE next_run END
             WHERE connector_id=%s AND path=%s AND %s>now()""",(manual_until,account,path,manual_until))
+    if modified is not None:
+        conn.execute("""UPDATE index_cursors SET provider_modified=%s,
+            next_run=CASE WHEN provider_modified IS NOT NULL AND provider_modified<%s
+                AND last_success<%s AND failures=0 AND last_error='' AND page=1 AND (lease_until IS NULL OR lease_until<now())
+                THEN least(next_run,now()) ELSE next_run END
+            WHERE connector_id=%s AND path=%s AND (provider_modified IS NULL OR provider_modified<%s)""",
+            (modified,modified,modified,account,path,modified))
     return 0
 
 
 def install(app,admin):
     @app.get('/api/resources/scan-settings',dependencies=[Depends(admin)])
     def view():
-        from .background_budget import playback_active
+        from .background_budget import busy,playback_active
         cfg=automation.settings();gates=db.setting('scan_account_budget',{});now=time.time()
         system=db.system();zone=ZoneInfo(system['timezone']);rows=accounts();items=[]
-        with db.tx() as c:
-            outcomes=c.execute("""SELECT connector_id,min(greatest(next_run,lease_until)) AS next_at,
-              bool_or(lease_until>now()) AS running,
-              min(greatest(next_run,lease_until)) FILTER (WHERE manual_until>greatest(now(),next_run,lease_until)) AS manual_at,
-              max(manual_until) FILTER (WHERE manual_until>greatest(now(),next_run,lease_until)) AS manual_until
-              FROM index_cursors WHERE connector_id=ANY(%s::uuid[]) AND path NOT LIKE '%%/见微副本/%%' AND path NOT LIKE '%%/见微副本'
-              GROUP BY connector_id""",([row['id'] for row in rows],)).fetchall()
-        cursors={row['connector_id']:row for row in outcomes}
         for row in rows:
             gate=gates.get(str(row['id']),{})
-            next_at,state=estimate(row,cfg,gate,cursors.get(row['id'],{}),now,system['paused'],zone)
+            rule=limits(row,cfg);roots=media_roots(row)
+            with db.tx() as c:
+                cursor=c.execute(f"""WITH folders AS (
+                    SELECT path,last_success,last_error,lease_until,manual_until,greatest({MEDIA_DUE},lease_until) AS due
+                    FROM index_cursors WHERE connector_id=%s AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
+                ) SELECT min(due) AS next_at,bool_or(lease_until>now()) AS running,
+                    min(due) FILTER (WHERE manual_until>greatest(now(),due)) AS manual_at,
+                    max(manual_until) FILTER (WHERE manual_until>greatest(now(),due)) AS manual_until,
+                    (array_agg(path ORDER BY due,path))[1] AS next_path,
+                    (array_agg(path ORDER BY due,path) FILTER (WHERE manual_until>greatest(now(),due)))[1] AS manual_path,
+                    (array_agg(path ORDER BY lease_until) FILTER (WHERE lease_until>now()))[1] AS running_path,
+                    max(last_success) AS last_scan,
+                    (array_agg(path ORDER BY last_success DESC NULLS LAST) FILTER (WHERE last_success IS NOT NULL))[1] AS last_path,
+                    count(*) AS directories,count(*) FILTER (WHERE due<=now()) AS due_count,
+                    count(*) FILTER (WHERE last_error<>'') AS errors FROM folders""",(roots,rule['media_revisit_seconds'],row['id'])).fetchone()
+            next_at,state=estimate(row,cfg,gate,cursor,now,system['paused'],zone)
             items.append({'id':row['id'],'name':row['name'],'root':row['config'].get('root','/'),'limits':row['config'].get('index_limits',{}),
-                          'effective':limits(row,cfg),'used':len(recent(gate,now)),'next_at':next_at,'state':state})
-        return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'playback_active':playback_active(),'now':int(now*1000),'timezone':zone.key,'items':items}
+                          'effective':rule,'used':len(recent(gate,now)),'next_at':next_at,'state':state,'media_roots':roots,
+                          'next_path':cursor['running_path'] or (cursor['manual_path'] if system['paused'] else cursor['next_path']) or row['config'].get('root','/'),
+                          **{key:cursor[key] for key in ('last_scan','last_path','directories','due_count','errors')}})
+        return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'playback_active':playback_active(),
+                'host_busy':busy(),'auto_import':cfg['auto_import'],'now':int(now*1000),'timezone':zone.key,'items':items}
 
     @app.put('/api/resources/scan-settings/{cid}',dependencies=[Depends(admin)])
     def save(cid:uuid.UUID,body:Limits):
@@ -137,10 +179,14 @@ def install(app,admin):
                 root=row['config'].get('root','/')
                 try:path=account_path(body.path,root) if body.path else root
                 except GuardError as error:raise HTTPException(400,str(error)) from None
-                if '/见微副本/' in path or path.endswith('/见微副本'):raise HTTPException(400,'副本保留目录不参与扫描')
+                if is_replica(path):raise HTTPException(400,'副本保留目录不参与扫描')
                 queue_directory(c,row['id'],path,deadline)
+                if body.path:
+                    c.execute("""UPDATE index_cursors SET refresh_requested_at=now()
+                        WHERE connector_id=%s AND path=%s AND (refresh_requested_at IS NULL OR refresh_requested_at<now()-interval '60 seconds')""",
+                        (row['id'],path))
             db.audit('scan_requested','已预约所选网盘目录的限速扫描',details={'accounts':len(rows)},conn=c)
-        return {'ok':True,'message':'已预约所选目录。扫描继续遵守网盘间隔、滑动小时额度和失败退避。'}
+        return {'ok':True,'message':'已预约所选目录。指定目录会限速刷新首个列表，子目录继续按原有额度增量扫描。'}
 
 
 def recent(gate,now):
@@ -158,6 +204,7 @@ def claim(manual_only=False):
     manual_only=manual_only or not automation.in_window(cfg)
     rows=accounts()
     if not rows:return None
+    roots={row['id']:media_roots(row) for row in rows}
     now=int(time.time())
     with db.tx() as c:
         if playback_active(c):return None
@@ -169,12 +216,13 @@ def claim(manual_only=False):
             key=str(account['id']);gate=gates.get(key,{});rule=limits(account,cfg);turns=recent(gate,now)
             if not rule['enabled'] or gate.get('next',0)>now or turns and turns[-1]+rule['spacing_seconds']>now or len(turns)>=rule['pages_per_hour']:continue
             if account.get('circuit_until') and account['circuit_until'].timestamp()>time.time():continue
+            if account.get('next_allowed') and account['next_allowed'].timestamp()>time.time():continue
             if not manual_only:c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(account['id'],account['config'].get('root','/')))
-            cursor=c.execute("""SELECT * FROM index_cursors WHERE connector_id=%s AND next_run<=now()
+            cursor=c.execute(f"""SELECT *,{MEDIA_DUE} AS due_at FROM index_cursors WHERE connector_id=%s AND ({MEDIA_DUE})<=now()
                 AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR manual_until>now())
-                AND path NOT LIKE '%%/见微副本/%%' AND path NOT LIKE '%%/见微副本'
-                ORDER BY (manual_until>now()) DESC NULLS LAST,(page>1) DESC,next_run,path LIMIT 1 FOR UPDATE SKIP LOCKED""",
-                (account['id'],manual_only)).fetchone()
+                AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
+                ORDER BY (manual_until>now()) DESC NULLS LAST,due_at,(page>1) DESC,path LIMIT 1 FOR UPDATE SKIP LOCKED""",
+                (roots[account['id']],rule['media_revisit_seconds'],account['id'],roots[account['id']],rule['media_revisit_seconds'],manual_only)).fetchone()
             if not cursor:continue
             # Admission failures do not discover a page. Avoid spending the
             # entire hourly scan budget on requests known to be blocked before
