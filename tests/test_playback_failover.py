@@ -92,7 +92,8 @@ def test_proxy_header_failure_fails_over_before_sending_any_bytes(monkeypatch):
     finally:response.finish()
 
 
-def test_proxy_reconnect_after_partial_body_uses_verified_copy_for_the_same_viewer(monkeypatch):
+@pytest.mark.parametrize('source_id',['version',''])
+def test_proxy_reconnect_after_partial_body_uses_verified_copy_for_the_same_viewer(monkeypatch,source_id):
     first,second=copies()
 
     class Cloud:
@@ -121,7 +122,7 @@ def test_proxy_reconnect_after_partial_body_uses_verified_copy_for_the_same_view
         def relay(ticket,alternate):
             body=stream_proxy.Request(ticket=ticket,viewer=viewer,ua='Player',ip='client',range=span)
             return stream_proxy.response(body,alternate=alternate)
-        answer=gateway.choose('77','Player','client',viewer,media_source_id='version',delivery=True,route_mode='proxy',open_relay=relay)
+        answer=gateway.choose('77','Player','client',viewer,media_source_id=source_id,delivery=True,route_mode='proxy',open_relay=relay)
         return unseal(answer['ticket'])['connector'],answer['response']
 
     async def read(response,payload):

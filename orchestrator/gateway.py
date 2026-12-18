@@ -150,7 +150,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     if not media_source_id and any(r['labels'].get('primary_source') for r in rows):
         rows=[r for r in rows if r['labels'].get('primary_source')]
     recovery_scope=''
-    if open_relay and enforce and method=='GET' and connector_id is None and viewer and media_source_id and route_mode!='direct':
+    if open_relay and enforce and method=='GET' and connector_id is None and viewer and route_mode!='direct':
         recovery_scope=stream_proxy.recovery_scope(viewer,item_id,media_source_id)
         interrupted=stream_proxy.interrupted_origins(recovery_scope,source_item_id or item_id,media_source_id)
         if interrupted:

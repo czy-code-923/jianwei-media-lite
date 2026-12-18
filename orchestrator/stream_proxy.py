@@ -43,7 +43,7 @@ def interrupted_origins(scope,item,source):
             SELECT split_part(owner,':',1)::uuid AS id,split_part(owner,':',2) AS version
             FROM operation_leases WHERE key LIKE %s AND expires_at>now() ORDER BY expires_at DESC LIMIT 20
         ) SELECT r.* FROM failures f JOIN resources r ON r.id=f.id AND r.mapping_version::text=f.version
-        WHERE r.emby_item_id=%s AND r.emby_source_id=%s AND r.verified_at IS NOT NULL""",(scope+'%',item,source)).fetchall()
+        WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND r.verified_at IS NOT NULL""",(scope+'%',item,source,source)).fetchall()
 
 
 def remember_interruption(ticket):
