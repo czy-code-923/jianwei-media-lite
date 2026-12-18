@@ -135,6 +135,7 @@ function browserCard(browser) {
 }
 let connectorDraft=null, lookupTarget='request';
 let me, page='overview', pageNo=1, windowItems=[], callback, loading=0, windowConnectors=[], searchItems=[], metadataItems=[], driveSchemas={}, authSchema=null,gatewayRows=[],statePage='';
+let sessionRevision=0, sessionProbe=null;
 const pagedViews=new Set(['jobs','requests','resources','audit','subscriptions']);
 const selectedRows=new Map();
 const selectionLimit=100;
@@ -144,7 +145,8 @@ let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
-const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.awaiting_share?'等待可用分享 · 自动复查':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
+const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.review_in_progress?'正在复查分享':x.awaiting_share?'等待可用分享 · 自动复查':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
+const requestStatusCell=x=>esc(requestStatus(x))+(x.next_review_at?'<br><small>预计复查 <time datetime="'+esc(x.next_review_at)+'">'+esc(date(x.next_review_at))+'</time>（北京时间）</small>':'');
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
 function compactActions(root){
@@ -231,7 +233,7 @@ function updateScanTimes(data){
 }
 let scanRefreshing=false;
 async function refreshScanTimes(){
-  if(location.hash!=='#resources'||document.hidden||$('#shell').hidden||scanRefreshing)return;
+  if(me?.role!=='admin'||page!=='resources'||document.hidden||$('#shell').hidden||scanRefreshing)return;
   scanRefreshing=true;
   try{const data=await api('resources/scan-settings');updateScanTimes(data)}catch{}finally{scanRefreshing=false}
 }
@@ -253,7 +255,7 @@ function overviewConnections(data){
 }
 const connectionRows=rows=>table(['服务','状态','实测延迟','最后检测'],rows.map(x=>[esc(x.name),esc(x.status),esc(x.latency||'—'),esc(x.checked||'—')]));
 async function refreshOverviewFollow(){
-  if((location.hash&&location.hash!=='#overview')||document.hidden||$('#shell').hidden||page!=='overview'||
+  if(me?.role!=='admin'||document.hidden||$('#shell').hidden||page!=='overview'||
     followRefreshing||$('#content').hasAttribute('aria-busy'))return;
   const generation=loading;
   followRefreshing=true;
@@ -339,7 +341,48 @@ function jobDetails(job){
     (job.history?.length?box('近期执行记录',`<ol class="job-history">${job.history.map(x=>`<li><time>${esc(date(x.created_at))}</time><span>${esc(x.message)}</span></li>`).join('')}</ol>`):'');
 }
 function toast(msg){$('#toast').textContent=msg;$('#toast').hidden=false;setTimeout(()=>$('#toast').hidden=true,7000)}
-async function api(path,method='GET',body,signal){const r=await fetch('/api/'+path,{signal,method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});let d;try{d=await r.json()}catch{throw Error('服务未返回有效响应')}if(!r.ok){if(r.status===401){pageSnapshots.clear();$('#shell').hidden=true;$('#login').hidden=false}throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'))}if(method!=='GET')pageSnapshots.clear();return d}
+async function api(path,method='GET',body,signal){
+  const revision=sessionRevision;
+  const r=await fetch('/api/'+path,{signal,method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});
+  const sessionEndpoint=path==='lite/me';
+  if(r.status===401&&!sessionEndpoint&&me&&revision===sessionRevision&&!signal?.aborted&&!['lite/login','lite/recover'].includes(path)){
+    confirmSession(revision);
+  }
+  let d;
+  try{d=await r.json()}catch{throw Error('服务未返回有效响应')}
+  if(!r.ok){
+    const error=Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'));
+    error.sessionExpired=sessionEndpoint&&r.status===401&&r.headers.get('X-JW-Session')==='expired';
+    throw error;
+  }
+  if(method!=='GET')pageSnapshots.clear();
+  return d;
+}
+function confirmSession(revision){
+  if(sessionProbe?.revision===revision)return;
+  const probe={revision};
+  sessionProbe=probe;
+  api('lite/me').catch(error=>{
+    if(revision===sessionRevision&&error.sessionExpired)showLogin('登录会话已过期，请重新登录。');
+  }).finally(()=>{if(sessionProbe===probe)sessionProbe=null});
+}
+function showLogin(message=''){
+  sessionRevision++;
+  me=null;
+  loading++;
+  loadController?.abort();
+  pageSnapshots.clear();
+  clearOverview();
+  $('#content').replaceChildren();
+  delete $('#content').dataset.view;
+  $('#dialog').close();
+  $('#toast').hidden=true;
+  $('#shell').hidden=true;
+  $('#session-check').hidden=true;
+  $('#login-form').hidden=false;
+  $('#login-error').textContent=message;
+  $('#login').hidden=false;
+}
 function modal(title,html,fn,options={}){const save=$('#save');$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';save.hidden=!fn;save.textContent=options.label||'保存';save.dataset.pending=options.pending||'正在保存，请稍候…';callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
 $('#cancel').onclick=()=>$('#dialog').close();
 $('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault()});
@@ -373,15 +416,15 @@ function identity(f){const x={source:f.get('source'),media_id:Number(f.get('medi
 function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&state='+encodeURIComponent(state):page==='requests'?'&status='+encodeURIComponent(state):page==='resources'?'&status='+encodeURIComponent(state||'all'):'';return path+(path.includes('?')?'&':'?')+'page='+pageNo+'&q='+encodeURIComponent($('#query').value)+extra+(['jobs','subscriptions'].includes(page)&&archivedList?'&archived=true':'')}
 const pageSnapshots=new Map();
 let loadController=null;
-function rememberPage(key,result,view){
+function rememberPage(key,result,view,keepMarkup=false){
   if(!['users','security'].includes(view)){
     pageSnapshots.delete(key);
     pageSnapshots.set(key,{...result,at:performance.now()});
     if(pageSnapshots.size>8)pageSnapshots.delete(pageSnapshots.keys().next().value);
   }
-  showPage(result,view);
+  showPage(result,view,keepMarkup);
 }
-function showPage(result,view){
+function showPage(result,view,keepMarkup=false){
   const node=$('#content');
   node.dataset.view=view;
   windowItems=result.items;windowConnectors=result.connectors;torrentRows=result.downloads;
@@ -398,8 +441,10 @@ function showPage(result,view){
     $('#prev').disabled=pageNo<=1;
     $('#next').disabled=pageNo>=pageCount;
   }
-  node.innerHTML=result.html;
-  compactActions(node);syncSelection();
+  if(!keepMarkup){
+    node.innerHTML=result.html;
+    compactActions(node);syncSelection();
+  }
   if(view==='resources')updateScanTimes();
   if(view==='search'){
     if(queuedTitle){
@@ -410,7 +455,15 @@ function showPage(result,view){
   const query=$('#query').value.trim().toLocaleLowerCase();
   if(query&&!pagedViews.has(view))node.querySelectorAll('tbody tr').forEach(row=>row.hidden=!row.textContent.toLocaleLowerCase().includes(query));
 }
-async function load({navigate=false}={}){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!familyViews.has(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});const content=$('#content'),key=JSON.stringify([view,pageNo,archivedList,$('#query').value,$('#state').value]);
+async function load({navigate=false,passive=false}={}){
+if(!me)return;
+const n=++loading;
+page=location.hash.slice(1)||'overview';
+if(!pages[page]||me.role!=='admin'&&!familyViews.has(page)){
+  page='overview';
+  history.replaceState(history.state,'','#overview');
+}
+const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});const content=$('#content'),key=JSON.stringify([view,pageNo,archivedList,$('#query').value,$('#state').value]);
 loadController?.abort();
 const controller=new AbortController();
 loadController=controller;
@@ -433,7 +486,7 @@ if(view==='overview'&&me.role!=='admin'){
   const c=d.counts;
   html=card('家庭媒体库','<div class="stats">'+[['最近入库',d.recent.length],['进行中求片',(c.accepted||0)+(c.downloading||0)],['已完成求片',c.completed||0]].map(([name,value])=>'<div class="stat card"><span>'+esc(name)+'</span><strong>'+esc(value)+'</strong></div>').join('')+'</div>','<a href="#search">搜索片名</a>')+
     '<div class="dashboard-grid">'+card('最近入库',table(['作品','类型'],d.recent.map(x=>[esc(x.series||x.title)+(x.series?'<br><small>'+esc(x.title+(x.episode?' · 第 '+x.episode+' 集':''))+'</small>':''),esc(({Movie:'电影',Series:'剧集',Episode:'单集'})[x.type]||x.type)])))+
-    card('我的求片',table(['作品','状态','进度'],d.requests.map(x=>[esc(x.title),requestStatus(x),progress(x.progress||0)])),'<a href="#requests">查看求片</a>')+'</div>';
+    card('我的求片',table(['作品','状态','进度'],d.requests.map(x=>[esc(x.title),requestStatusCell(x),progress(x.progress||0)])),'<a href="#requests">查看求片</a>')+'</div>';
 }
 else if(view==='overview'){
   const [d,r,connections]=await Promise.all([read('overview'),read('lite/status'),read('overview/connections')]);
@@ -459,7 +512,7 @@ else if(view==='overview'){
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
-else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(requestStatus(x)),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
+else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),requestStatusCell(x),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
 else if(view==='search'){
   html=card('按片名搜索','<form id="title-discovery" class="title-discovery" role="search">'+
     field('q','片名',titleQuery,'search')+select('kind','类型',[['all','电影与剧集'],['movie','电影'],['tv','剧集']],'all')+
@@ -626,7 +679,7 @@ else if(view==='system'){
 else if(view==='audit'){const d=await read(payload('audit'));items=d.items;listPaging=paging(d);html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)]))+listPaging.html)}
 if(n===loading){
   if(listPaging&&pageNo>listPaging.max){pageNo=listPaging.max;return load();}
-  rememberPage(key,{html,items,connectors,listPaging,downloads},view);
+  rememberPage(key,{html,items,connectors,listPaging,downloads},view,passive&&previous?.html===html);
 }
 }catch(err){
   if(n===loading&&err.name!=='AbortError'){
@@ -667,7 +720,8 @@ if(a==='detail'){
   const x=windowItems.find(x=>x.require_key===id);
   if(!x)throw Error('这条求片记录已变化，请刷新列表');
   return modal('求片详情',`<h3 class="record-title">${esc(x.payload.title)}</h3>`+
-    list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],...(me.role==='admin'?[['存储方式',storageModes[x.storage_mode]]]:[]),['状态',requestStatus(x)],['最后更新',date(x.updated_at)]])+
+    list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],...(me.role==='admin'?[['存储方式',storageModes[x.storage_mode]]]:[]),['状态',requestStatus(x)],
+      ...(x.next_review_at?[['预计复查（北京时间）',date(x.next_review_at)]]:[]),['最后更新',date(x.updated_at)]])+
     `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''));
 }
 if(a==='request'||a==='title-request'){
@@ -1274,7 +1328,8 @@ if(['domain-disable','certificate-delete','certificate-renew','backup','check-up
 }
 document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','custom_regions','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{b.disabled=false}});
-$('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
+$('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));e.target.elements.password.value='';await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
+$('#retry-session').onclick=async e=>{const button=e.currentTarget;button.disabled=true;try{await boot()}finally{button.disabled=false}};
 $('#recover').onclick=()=>modal('通过一次性恢复码找回',field('username','账号')+field('recovery_code','恢复码','','password')+field('new_password','新密码（至少12位）','','password')+'<p>管理员也可在服务器使用 lite-manager reset-admin 通过本机恢复。</p>',f=>api('lite/recover','POST',Object.fromEntries(f.entries())));
 $('#logout').onclick=async()=>{await api('lite/logout','POST',{});location.reload()};
 function resetPage(){pageNo=1;selectedRows.clear();return load()}
@@ -1347,21 +1402,33 @@ setInterval(async()=>{
   if(familyPoll||document.hidden||!me||$('#shell').hidden||$('#dialog').open)return;
   if((page==='overview'&&me.role!=='admin')||page==='requests'){
     familyPoll=true;
-    try{await load()}finally{familyPoll=false;}
+    try{await load({passive:true})}finally{familyPoll=false;}
   }
 },10000);
 async function boot(){
+  let viewer;
   try{
-    me=await api('lite/me');
-    $('#identity').textContent=me.username;
-    $('#avatar').textContent=Array.from(me.username)[0]?.toUpperCase()||'·';
-    $('#version').textContent='v'+me.version;
-    $('#home-link').hash='overview';
-    document.querySelector('.aside-foot a').href='https://github.com/czy-code-923/jianwei-media-lite/tree/v'+encodeURIComponent(me.version);
-    renderNav(me.role);
-    $('#login').hidden=true;
-    $('#shell').hidden=false;
-    await load();
-  }catch{$('#shell').hidden=true;$('#login').hidden=false}
+    viewer=await api('lite/me');
+  }catch(error){
+    if(error.sessionExpired)showLogin(me?'登录会话已过期，请重新登录。':'');
+    else if(me)toast('暂时无法确认登录状态，请稍后重试。');
+    else{
+      $('#login-form').hidden=true;
+      $('#session-check').hidden=false;
+      $('#login').hidden=false;
+    }
+    return;
+  }
+  sessionRevision++;
+  me=viewer;
+  $('#identity').textContent=me.username;
+  $('#avatar').textContent=Array.from(me.username)[0]?.toUpperCase()||'·';
+  $('#version').textContent='v'+me.version;
+  $('#home-link').hash='overview';
+  document.querySelector('.aside-foot a').href='https://github.com/czy-code-923/jianwei-media-lite/tree/v'+encodeURIComponent(me.version);
+  renderNav(me.role);
+  $('#login').hidden=true;
+  $('#shell').hidden=false;
+  await load();
 }
 boot();

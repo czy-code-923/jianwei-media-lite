@@ -57,6 +57,16 @@ def member(request: Request):
     return row
 
 
+REQUEST_REVIEW_COLUMNS="""CASE WHEN j.state='searching' AND NOT j.cancel_requested AND j.last_error=%s
+    THEN j.next_run END AS next_review_at, coalesce(j.lease_until>now(),false) AS worker_active"""
+
+
+def request_review_fields(items):
+    for item in items:
+        item['awaiting_share']=item['next_review_at'] is not None
+        item['review_in_progress']=item.pop('worker_active') and item['awaiting_share']
+
+
 class Credentials(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=200)
@@ -188,7 +198,12 @@ def install(app, admin):
         except HTTPException as error:
             if error.status_code != 401:
                 raise
-        return {'role':'member','version':config.VERSION}|member(request)
+        try:
+            viewer=member(request)
+        except HTTPException as error:
+            if error.status_code!=401:raise
+            raise HTTPException(401,'请登录',headers={'X-JW-Session':'expired'}) from None
+        return {'role':'member','version':config.VERSION}|viewer
 
     @app.post('/api/lite/logout')
     def logout(request: Request, response: Response):
@@ -260,8 +275,14 @@ def install(app, admin):
         where=" WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s)"
         args=(info['role']=='admin',info.get('owner_key',info['username']),'%'+q[:100]+'%',status,status)
         with db.tx() as c:
-            items=c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,j.policy->>'mode' AS storage_mode,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,coalesce(j.state='searching' AND j.last_error=%s,false) AS awaiting_share FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester"+where+" ORDER BY greatest(r.updated_at,j.updated_at) DESC,r.require_key LIMIT 30 OFFSET %s",(workflow.WAITING_VERIFIED_SHARE,)+args+((page-1)*30,)).fetchall()
+            items=c.execute(f"""SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,
+                greatest(r.updated_at,j.updated_at) AS updated_at,j.state,j.progress,j.last_error,j.policy->>'mode' AS storage_mode,
+                coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,{REQUEST_REVIEW_COLUMNS}
+                FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester
+                {where} ORDER BY greatest(r.updated_at,j.updated_at) DESC,r.require_key LIMIT 30 OFFSET %s""",
+                (workflow.WAITING_VERIFIED_SHARE,)+args+((page-1)*30,)).fetchall()
             total=c.execute('SELECT count(*) AS n FROM requests r'+where,args).fetchone()['n']
+        request_review_fields(items)
         if info['role']!='admin':
             for item in items:
                 item.pop('storage_mode',None);item.pop('last_error',None)
@@ -275,11 +296,12 @@ def install(app, admin):
         info=me(request);key=info.get('owner_key',info['username'])
         with db.tx() as c:
             totals=c.execute('SELECT status,count(*) AS n FROM requests WHERE requester=%s AND archived_at IS NULL GROUP BY status',(key,)).fetchall()
-            latest=c.execute("""SELECT r.payload->>'title' AS title,r.status,j.state,j.progress,
+            latest=c.execute(f"""SELECT r.payload->>'title' AS title,r.status,j.state,j.progress,
                 coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,greatest(r.updated_at,j.updated_at) AS updated_at,
-                coalesce(j.state='searching' AND j.last_error=%s,false) AS awaiting_share
+                {REQUEST_REVIEW_COLUMNS}
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.requester=%s AND r.archived_at IS NULL
                 ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(workflow.WAITING_VERIFIED_SHARE,key)).fetchall()
+        request_review_fields(latest)
         return {'requests':latest,'counts':{x['status']:x['n'] for x in totals},'recent':recent(info)}
 
     @app.get('/api/lite/metadata-search')

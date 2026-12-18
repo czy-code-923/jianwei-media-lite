@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 import httpx
 import pytest
 from concurrent.futures import ThreadPoolExecutor
@@ -437,10 +438,39 @@ def test_family_sees_share_retry(household,monkeypatch):
     monkeypatch.setattr(workflow,'step',wait_for_share)
     assert workflow.work_once('retry-test')
     while tracking.dispatch_one():pass
+    with db.tx() as c:
+        run_at=c.execute('SELECT next_run FROM jobs WHERE id=%s',(result['job_id'],)).fetchone()['next_run']
     item=client.get('/api/lite/requests').json()['items'][0]
     assert item['job_id']==result['job_id'] and item['awaiting_share'] and 'last_error' not in item
+    assert datetime.fromisoformat(item['next_review_at'])==run_at and not item['review_in_progress']
     recent=client.get('/api/lite/household').json()['requests'][0]
-    assert recent['awaiting_share'] and recent['status']=='accepted'
+    assert recent['awaiting_share'] and recent['status']=='accepted' and recent['next_review_at']==item['next_review_at']
+    other,_=member_client(household,'other-viewer')
+    assert other.get('/api/lite/requests').json()['items']==[]
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET lease_until=now()+interval '1 minute' WHERE id=%s",(result['job_id'],))
+    assert client.get('/api/lite/requests').json()['items'][0]['review_in_progress']
+    with db.tx() as c:
+        c.execute('UPDATE jobs SET cancel_requested=true WHERE id=%s',(result['job_id'],))
+    assert client.get('/api/lite/requests').json()['items'][0]['next_review_at'] is None
+
+
+def test_only_session_endpoint_confirms_expiry(household,monkeypatch):
+    from fastapi import HTTPException
+    client,_=member_client(household,'alice')
+    forbidden=client.get('/api/overview/subscriptions')
+    assert forbidden.status_code==401 and 'X-JW-Session' not in forbidden.headers
+    assert client.get('/api/lite/me').status_code==200
+    def temporarily_unavailable(request):
+        raise HTTPException(503,'暂时无法核实')
+    with monkeypatch.context() as patch:
+        patch.setattr(standalone,'member',temporarily_unavailable)
+        unverified=client.get('/api/lite/me')
+        assert unverified.status_code==503 and 'X-JW-Session' not in unverified.headers
+    assert client.post('/api/lite/logout',json={}).status_code==200
+    expired=client.get('/api/lite/me')
+    assert expired.status_code==401 and expired.headers['X-JW-Session']=='expired'
+    assert 'no-store' in expired.headers['Cache-Control']
 
 
 def test_recovery_rotates_code_and_revokes_sessions(household):
