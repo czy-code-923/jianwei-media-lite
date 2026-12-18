@@ -466,9 +466,18 @@ def transfer_entry(entry):
         db.audit('share_transfer','分享文件转存与大小校验完成'+('，已排队入库' if job else '，等待确认资料编号'),entry['id'],conn=c)
     return True
 
-def transfer_one(manual_only=False):
+def transfer_one(manual_only=False,foreground_only=False):
+    from .background_budget import playback_active
     with db.tx() as c:
-        entry=c.execute("SELECT e.*,f.config,f.secret AS feed_secret,f.name AS feed_name,f.provider,f.kind FROM feed_entries e JOIN feeds f ON f.id=e.feed_id WHERE f.config->>'deleted' IS DISTINCT FROM 'true' AND (f.config->>'automatic_intake' IS DISTINCT FROM 'true' OR EXISTS(SELECT 1 FROM jobs j WHERE j.id::text=f.config->>'intake_job_id' AND NOT j.cancel_requested AND j.state NOT IN ('failed','cancelled','blocked','completed'))) AND (e.manual_run OR (NOT %s AND (f.enabled OR f.config->>'automatic_intake'='true') AND f.config->>'auto_transfer'='true')) AND e.state IN ('pending','transferring') AND e.next_run<=now() AND (e.lease_until IS NULL OR e.lease_until<now()) ORDER BY e.next_run FOR UPDATE OF e SKIP LOCKED LIMIT 1",(manual_only,)).fetchone()
+        if playback_active(c):return False
+        entry=c.execute("""SELECT e.*,f.config,f.secret AS feed_secret,f.name AS feed_name,f.provider,f.kind FROM feed_entries e JOIN feeds f ON f.id=e.feed_id
+            WHERE f.config->>'deleted' IS DISTINCT FROM 'true'
+            AND (f.config->>'automatic_intake' IS DISTINCT FROM 'true' OR EXISTS(SELECT 1 FROM jobs j WHERE j.id::text=f.config->>'intake_job_id' AND NOT j.cancel_requested AND j.state NOT IN ('failed','cancelled','blocked','completed')))
+            AND (e.manual_run OR (NOT %s AND (f.enabled OR f.config->>'automatic_intake'='true') AND f.config->>'auto_transfer'='true'))
+            AND (NOT %s OR e.manual_run OR f.config ? 'intake_job_id')
+            AND e.state IN ('pending','transferring') AND e.next_run<=now() AND (e.lease_until IS NULL OR e.lease_until<now())
+            ORDER BY (e.manual_run OR f.config ? 'intake_job_id') DESC,e.next_run FOR UPDATE OF e SKIP LOCKED LIMIT 1""",
+            (manual_only,foreground_only)).fetchone()
         if not entry:return False
         # Serialize daily reservation per feed; concurrent lanes must count
         # in-flight entries as well as completed transfers before admitting more.
@@ -485,7 +494,7 @@ def transfer_one(manual_only=False):
     thread=threading.Thread(target=heartbeat,daemon=True);thread.start()
     try:
         from .task_priority import operation
-        with operation(entry['manual_run'] or (entry['config'].get('share_intake',False) and not entry['config'].get('automatic_intake'))):
+        with operation(entry['manual_run'] or entry['config'].get('intake_job_id') or (entry['config'].get('share_intake',False) and not entry['config'].get('automatic_intake'))):
             transfer_entry(entry)
         with db.tx() as c:c.execute("UPDATE feed_entries SET lease_until=NULL,next_run=now()+%s*interval '1 second' WHERE id=%s",(15 if entry['config'].get('share_intake') else 60,entry['id']))
     except Deferred as e:
@@ -499,14 +508,22 @@ def transfer_one(manual_only=False):
         stop.set();thread.join(timeout=1)
     return True
 
-def one(manual_only=False):
+def one(manual_only=False,foreground_only=False):
+    from .background_budget import playback_active
     with db.tx() as c:
-        feed=c.execute("SELECT * FROM feeds WHERE config->>'deleted' IS DISTINCT FROM 'true' AND (config->>'automatic_intake' IS DISTINCT FROM 'true' OR EXISTS(SELECT 1 FROM jobs j WHERE j.id::text=feeds.config->>'intake_job_id' AND NOT j.cancel_requested AND j.state NOT IN ('failed','cancelled','blocked','completed'))) AND (manual_requested OR ((enabled OR (config->>'automatic_intake'='true' AND config->>'intake_scan_complete' IS DISTINCT FROM 'true')) AND NOT %s)) AND next_run<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_run FOR UPDATE SKIP LOCKED LIMIT 1",(manual_only,)).fetchone()
+        if playback_active(c):return False
+        feed=c.execute("""SELECT * FROM feeds WHERE config->>'deleted' IS DISTINCT FROM 'true'
+            AND (config->>'automatic_intake' IS DISTINCT FROM 'true' OR EXISTS(SELECT 1 FROM jobs j WHERE j.id::text=feeds.config->>'intake_job_id' AND NOT j.cancel_requested AND j.state NOT IN ('failed','cancelled','blocked','completed')))
+            AND (manual_requested OR ((enabled OR (config->>'automatic_intake'='true' AND config->>'intake_scan_complete' IS DISTINCT FROM 'true')) AND NOT %s))
+            AND (NOT %s OR manual_requested OR config ? 'intake_job_id')
+            AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())
+            ORDER BY (manual_requested OR config ? 'intake_job_id') DESC,next_run FOR UPDATE SKIP LOCKED LIMIT 1""",
+            (manual_only,foreground_only)).fetchone()
         if not feed:return False
         c.execute("UPDATE feeds SET lease_until=now()+interval '5 minutes',manual_requested=false WHERE id=%s",(feed['id'],))
     try:
         from .task_priority import operation
-        with operation(feed['manual_requested'] or (feed['config'].get('share_intake',False) and not feed['config'].get('automatic_intake'))):
+        with operation(feed['manual_requested'] or feed['config'].get('intake_job_id') or (feed['config'].get('share_intake',False) and not feed['config'].get('automatic_intake'))):
             delay=scan(feed)
         with db.tx() as c:
             updated=c.execute('SELECT config FROM feeds WHERE id=%s',(feed['id'],)).fetchone()

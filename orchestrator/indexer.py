@@ -101,11 +101,13 @@ def one(manual_only=False):
     return True
 
 def subscriptions(manual_only=False):
+    from .background_budget import playback_active
     import time
     from datetime import datetime
     from zoneinfo import ZoneInfo
     from .security import redacted_error
     with db.tx() as c:
+        if playback_active(c):return False
         row=c.execute('SELECT * FROM subscriptions WHERE archived_at IS NULL AND (lease_until IS NULL OR lease_until<now()) AND (manual_requested OR (enabled AND NOT %s)) AND next_run<=now() ORDER BY next_run FOR UPDATE SKIP LOCKED LIMIT 1',(manual_only,)).fetchone()
         if not row:
             return False
@@ -157,7 +159,6 @@ def subscriptions(manual_only=False):
                 created=workflow.create_job(row['title'],ident,policy,conn=c,recheck_completed=recheck)
                 if row['manual_requested']:
                     c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now())",(created['id'],str(row['id'])))
-                c.execute("UPDATE jobs SET next_run=now() WHERE id=%s AND state='searching' AND context->>'_waiting_sources'='true'",(created['id'],))
             if refresh:c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb({'_metadata_checked':int(time.time())}),row['id']))
             c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE now()+interval_seconds*interval '1 second' END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(len(episodes),row['id']))
             db.audit('subscription','已核实播出集数，重复剧集自动去重',row['id'],{'episodes':len(episodes)},conn=c)

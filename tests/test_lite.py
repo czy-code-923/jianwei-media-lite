@@ -80,6 +80,28 @@ def test_playback_defers_scan_and_ingest_without_consuming_queue(household):
     assert workflow.claim('priority')['id']==job['id']
 
 
+def test_request_search_and_follow_share_one_priority_above_automatic_intake(household):
+    from test_sources_and_retention import source
+    account=source('openlist')
+    def job(media_id,policy=None,context=None):
+        return workflow.create_job(str(media_id),{'source':'tmdb','media_id':media_id,'media_type':'movie'},policy,context=context)
+    automatic=job(180,context={'automatic_origin':True})
+    following=job(181,{'_subscription_id':str(uuid.uuid4())})
+    search=job(182,context={'search_result_id':'fixture','manual_run':True})
+    request=job(183,{'_request_origin':True},context={'manual_run':True})
+    expected=[following,search,request]
+    with db.tx() as c:
+        for delay,row in enumerate([automatic,*expected]):
+            c.execute("UPDATE jobs SET next_run=now()-interval '2 minutes'+%s*interval '1 second' WHERE id=%s",(delay,row['id']))
+        c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,expires_at) VALUES('viewer','item',%s,now()+interval '1 minute')",(account,))
+    assert workflow.claim('priority',foreground_only=True) is None
+    assert workflow.claim('automatic') is None
+    with db.tx() as c:c.execute('DELETE FROM playback_leases')
+    for row in expected:assert workflow.claim('priority',foreground_only=True)['id']==row['id']
+    assert workflow.claim('priority',foreground_only=True) is None
+    assert workflow.claim('automatic')['id']==automatic['id']
+
+
 def test_manual_subdirectory_stays_in_scope(household,monkeypatch):
     from orchestrator import automation,indexer,scan_schedule
     from test_sources_and_retention import source
@@ -453,6 +475,42 @@ def test_family_sees_share_retry(household,monkeypatch):
     with db.tx() as c:
         c.execute('UPDATE jobs SET cancel_requested=true WHERE id=%s',(result['job_id'],))
     assert client.get('/api/lite/requests').json()['items'][0]['next_review_at'] is None
+
+
+def test_admin_can_recheck_failed_or_waiting_request_in_place(household):
+    from test_sources_and_retention import source
+    client,_=member_client(household,'retry-owner')
+    created=client.post('/api/lite/requests',json=body()).json()
+    jid=created['job_id']
+    account=source('openlist')
+    endpoint='/api/jobs/'+jid+'/retry'
+    assert client.post(endpoint,json={}).status_code==401
+    with db.tx() as c:
+        c.execute("""UPDATE jobs SET state='failed',last_error=%s,next_run=now()+interval '1 hour',
+            attempt=8,context=context||%s WHERE id=%s""",(workflow.WAITING_VERIFIED_SHARE,Jsonb({'_resume_state':'searching','dian_existing_only':True,'rejected_candidates':['fixture']}),jid))
+        failed=c.execute('SELECT * FROM jobs WHERE id=%s',(jid,)).fetchone()
+        workflow.emit(c,failed,'failed',0,'旧失败回执')
+        c.execute("UPDATE requests SET status='failed' WHERE job_id=%s",(jid,))
+        c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,expires_at) VALUES('viewer','item',%s,now()+interval '1 minute')",(account,))
+    assert household.get('/api/lite/requests').json()['items'][0]['can_retry']
+    assert household.post(endpoint,json={}).status_code==200
+    assert '刚刚' in household.post(endpoint,json={}).json()['message']
+    assert workflow.claim('during-playback') is None
+    with db.tx() as c:
+        assert c.execute('SELECT count(*) AS n FROM jobs').fetchone()['n']==1
+        c.execute('DELETE FROM playback_leases')
+    job=workflow.claim('after-playback',foreground_only=True)
+    assert str(job['id'])==jid and job['attempt']==0 and job['context']['dian_existing_only']
+    assert job['context']['rejected_candidates']==['fixture']
+    while tracking.dispatch_one():pass
+    assert client.get('/api/lite/requests').json()['items'][0]['status']=='accepted'
+    assert '正在处理' in household.post(endpoint,json={}).json()['message']
+    with db.tx() as c:
+        c.execute("""UPDATE jobs SET lease_until=NULL,lease_owner=NULL,last_error=%s,
+            context=context-'run_now_requested_at',next_run=now()+interval '1 hour' WHERE id=%s""",(workflow.WAITING_VERIFIED_SHARE,jid))
+    assert household.get('/api/lite/requests').json()['items'][0]['can_retry']
+    assert household.post(endpoint,json={}).status_code==200
+    assert workflow.claim('recheck',foreground_only=True)['context']['dian_existing_only']
 
 
 def test_only_session_endpoint_confirms_expiry(household,monkeypatch):

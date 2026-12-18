@@ -57,14 +57,22 @@ def member(request: Request):
     return row
 
 
-REQUEST_REVIEW_COLUMNS="""CASE WHEN j.state='searching' AND NOT j.cancel_requested AND j.last_error=%s
-    THEN j.next_run END AS next_review_at, coalesce(j.lease_until>now(),false) AS worker_active"""
+REQUEST_REVIEW_COLUMNS="""CASE WHEN j.state NOT IN ('blocked','failed','completed','cancelled') AND NOT j.cancel_requested AND j.last_error<>''
+    THEN j.next_run END AS next_review_at, coalesce(j.lease_until>now(),false) AS worker_active,
+    coalesce(j.cancel_requested,false) AS cancelling,coalesce(j.last_error=%s,false) AS share_issue,
+    coalesce(j.last_error=%s,false) AS source_issue"""
+REQUEST_REVIEW_ARGS=(workflow.WAITING_VERIFIED_SHARE,workflow.WAITING_SOURCE)
 
 
-def request_review_fields(items):
+def request_review_fields(items,admin=False):
     for item in items:
-        item['awaiting_share']=item['next_review_at'] is not None
-        item['review_in_progress']=item.pop('worker_active') and item['awaiting_share']
+        waiting=item['next_review_at'] is not None
+        item['awaiting_share']=item.pop('share_issue') and waiting
+        item['waiting_source']=item.pop('source_issue') and waiting
+        active=item.pop('worker_active')
+        cancelling=item.pop('cancelling')
+        item['review_in_progress']=active and waiting
+        item['can_retry']=admin and not active and not cancelling and not item['awaiting_dispatch'] and (waiting or item['state'] in ('blocked','failed'))
 
 
 class Credentials(BaseModel):
@@ -280,9 +288,9 @@ def install(app, admin):
                 coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,{REQUEST_REVIEW_COLUMNS}
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester
                 {where} ORDER BY greatest(r.updated_at,j.updated_at) DESC,r.require_key LIMIT 30 OFFSET %s""",
-                (workflow.WAITING_VERIFIED_SHARE,)+args+((page-1)*30,)).fetchall()
+                REQUEST_REVIEW_ARGS+args+((page-1)*30,)).fetchall()
             total=c.execute('SELECT count(*) AS n FROM requests r'+where,args).fetchone()['n']
-        request_review_fields(items)
+        request_review_fields(items,admin=info['role']=='admin')
         if info['role']!='admin':
             for item in items:
                 item.pop('storage_mode',None);item.pop('last_error',None)
@@ -300,7 +308,7 @@ def install(app, admin):
                 coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,greatest(r.updated_at,j.updated_at) AS updated_at,
                 {REQUEST_REVIEW_COLUMNS}
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.requester=%s AND r.archived_at IS NULL
-                ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(workflow.WAITING_VERIFIED_SHARE,key)).fetchall()
+                ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(*REQUEST_REVIEW_ARGS,key)).fetchall()
         request_review_fields(latest)
         return {'requests':latest,'counts':{x['status']:x['n'] for x in totals},'recent':recent(info)}
 

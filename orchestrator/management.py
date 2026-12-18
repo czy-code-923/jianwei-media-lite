@@ -181,7 +181,7 @@ def install(app,admin):
     def job_detail(jid:uuid.UUID):
         with db.tx() as c:
             row=c.execute("""SELECT id,title,identity,policy,state,progress,last_error,attempt,generation,created_at,updated_at,
-              next_run,archived_at,cancel_requested,context FROM jobs WHERE id=%s""",(jid,)).fetchone()
+              next_run,archived_at,cancel_requested,coalesce(lease_until>now(),false) AS worker_active,context FROM jobs WHERE id=%s""",(jid,)).fetchone()
             if not row:raise HTTPException(404,'任务不存在')
             context=row.pop('context')
             candidate=context.get('candidate') or context.get('selected_candidate') or {}

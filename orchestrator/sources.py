@@ -1,5 +1,5 @@
 """Download eligibility is separate from search credentials and cloud storage."""
-import time,uuid
+import math,time,uuid
 from fastapi import HTTPException
 from . import db,media
 from .adapters import adapter,UpstreamError,Deferred
@@ -60,6 +60,27 @@ def delivery_mode(row,candidate,policy):
 
 def fingerprint(candidate):return digest(str(candidate['source'])+'\0'+str(candidate['id']))
 
+
+def search_key(row,identity,title):
+    if row['kind']=='dianying':
+        scope=':'.join(str(identity.get(k,'')) for k in ('source','media_type','media_id','season'))
+        credential=digest(row.get('secret') or '')
+        return digest('dian-search:'+str(row['id'])+':'+credential+':'+scope)
+    return digest('source-poll:'+str(row['id'])+':'+('rss' if row['kind']=='rss' else title))
+
+
+def next_search_delay(identity,title,policy,selected=None):
+    rows=catalog()
+    keys={search_key(row,identity,title) for row in rows.values() if eligible(row,policy,rows)
+          and not row['config'].get('subscription_only') and (not policy.get('_dian_existing_only') or row['kind']=='dianying')}
+    if not keys or selected:return 300
+    with db.tx() as c:
+        result=c.execute("""SELECT count(*) AS cached,min(extract(epoch FROM expires_at-now())) AS seconds
+            FROM source_search_cache WHERE key=ANY(%s) AND expires_at>now()""",(list(keys),)).fetchone()
+    wait=math.ceil(result['seconds']) if result['seconds'] is not None else 300
+    return max(30,wait if result['cached']==len(keys) else min(300,wait))
+
+
 def acquired_collections(identity):
     """Reuse a successfully acquired pack across episodes, without a site visit."""
     with db.tx() as c:
@@ -117,11 +138,9 @@ def query(row,identity,title,policy,force=False):
     cfg=settings();rss=row['kind']=='rss'
     interval=int(policy.get('rss_interval_seconds',cfg['rss_seconds']) if rss else policy.get('api_interval_seconds',cfg['api_seconds']))
     interval=max(600 if rss else 3600,min(604800,interval))
+    key=search_key(row,identity,title)
     if row['kind']=='dianying':
         interval=max(900,min(86400,int(row['config'].get('poll_seconds',1800))))
-        scope=':'.join(str(identity.get(k,'')) for k in ('source','media_type','media_id','season'))
-        credential=digest(row.get('secret') or '')
-        key=digest('dian-search:'+str(row['id'])+':'+credential+':'+scope)
         owner=str(uuid.uuid4())
         with db.tx() as c:
             cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',(key,)).fetchone()
@@ -140,7 +159,6 @@ def query(row,identity,title,policy,force=False):
             return items
         finally:
             with db.tx() as c:c.execute('DELETE FROM operation_leases WHERE key=%s AND owner=%s',(key,owner))
-    key=digest('source-poll:'+str(row['id'])+':'+('rss' if rss else title))
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,52))',(key,))
         cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',(key,)).fetchone()

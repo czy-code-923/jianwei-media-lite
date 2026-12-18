@@ -59,6 +59,17 @@ def test_automatic_policy_prefers_resolution_then_comparable_size():
     assert sources.rank(choices,base|{'quality':'1080p'},rows)[0]==lower
 
 
+def test_empty_search_waits_for_the_first_actual_source_refresh():
+    a=source('dianying');b=source('dianying')
+    rows=sources.catalog()
+    for sid,seconds in ((a,71),(b,460)):
+        with db.tx() as c:c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second')",
+            (sources.search_key(rows[sid],IDENT,'Fixture'),seal([]),seconds))
+    assert 68<=sources.next_search_delay(IDENT,'Fixture',{'_dian_existing_only':True})<=71
+    assert 457<=sources.next_search_delay(IDENT,'Fixture',{'source_mode':'only','site_ids':[b]})<=460
+    assert sources.next_search_delay(IDENT,'Fixture',{},selected={'source':a})==300
+
+
 def test_episode_policy_snapshot_and_repeated_checks_do_not_rewrite_old_deadlines(monkeypatch):
     main=source('openlist',root='/main',redirect_compatible=True);second=source('openlist',root='/second',redirect_compatible=True)
     ident={'source':'tmdb','media_id':123,'media_type':'tv','season':1,'episode':1}

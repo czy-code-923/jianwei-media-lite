@@ -6,6 +6,8 @@ from . import db
 
 _activity=None
 LANES={'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1}
+FOREGROUND_INTAKE={'foreground-workflow','foreground-transfer','foreground-feed','subscription'}
+BACKGROUND_INTAKE={'workflow','recognition','transfer','feed','index','auto-import'}
 
 
 def activity():
@@ -31,13 +33,18 @@ def run(stop):
     due = {}
     next_heartbeat=0
     _activity=''
+    def manual_only():return db.system()['paused'] or not automation.in_window()
+
     actions = [
         ('outbox', 3, tracking.dispatch_one, True),
-        ('workflow', 3, lambda: workflow.work_once(owner, manual_only=db.system()['paused'] or not automation.in_window()), True),
-        ('recognition', 5, lambda: recognition.one(manual_only=db.system()['paused'] or not automation.in_window()), True),
-        ('transfer', 5, lambda: feeds.transfer_one(manual_only=db.system()['paused'] or not automation.in_window()), True),
-        ('feed', 30, lambda: feeds.one(manual_only=db.system()['paused'] or not automation.in_window()), True),
-        ('subscription', 30, lambda: indexer.subscriptions(manual_only=db.system()['paused'] or not automation.in_window()), True),
+        ('foreground-workflow', 3, lambda: workflow.work_once(owner,manual_only=manual_only(),foreground_only=True), True),
+        ('foreground-transfer', 5, lambda: feeds.transfer_one(manual_only=manual_only(),foreground_only=True), True),
+        ('foreground-feed', 5, lambda: feeds.one(manual_only=manual_only(),foreground_only=True), True),
+        ('subscription', 15, lambda: indexer.subscriptions(manual_only=manual_only()), True),
+        ('workflow', 3, lambda: workflow.work_once(owner,manual_only=manual_only()), True),
+        ('recognition', 5, lambda: recognition.one(manual_only=manual_only()), True),
+        ('transfer', 5, lambda: feeds.transfer_one(manual_only=manual_only()), True),
+        ('feed', 30, lambda: feeds.one(manual_only=manual_only()), True),
         ('index', 15, lambda: indexer.one(manual_only=db.system()['paused']), True),
         ('auto-import', 60, automation.one, False),
         ('request-inventory', 30, request_inventory.one, True),
@@ -74,18 +81,22 @@ def run(stop):
             if time.monotonic()>=next_heartbeat:
                 db.save_setting('worker_seen',int(time.time()))
                 next_heartbeat=time.monotonic()+12
+            ran_foreground=False
             for name, interval, action, manual in actions:
                 if stop.is_set():
                     break
+                if ran_foreground and name in BACKGROUND_INTAKE:
+                    continue
                 if due.get(name, 0) > time.monotonic():
                     continue
                 due[name] = time.monotonic() + interval
                 if not manual and (db.system()['paused'] or not automation.in_window()):
                     continue
                 # All browser/download/index operations share this one lane.
-                _activity=name
+                _activity=name.removeprefix('foreground-')
                 try:
-                    action()
+                    handled=action()
+                    if handled and name in FOREGROUND_INTAKE:ran_foreground=True
                 except Exception as error:
                     record_error(name, error)
                 finally:_activity=''

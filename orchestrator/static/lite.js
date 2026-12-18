@@ -145,7 +145,7 @@ let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
-const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.review_in_progress?'正在复查分享':x.awaiting_share?'等待可用分享 · 自动复查':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
+const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.review_in_progress?'正在复查':x.awaiting_share?'等待可用分享 · 自动复查':x.waiting_source?'等待下载来源 · 自动复查':x.next_review_at?'等待重试':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
 const requestStatusCell=x=>esc(requestStatus(x))+(x.next_review_at?'<br><small>预计复查 <time datetime="'+esc(x.next_review_at)+'">'+esc(date(x.next_review_at))+'</time>（北京时间）</small>':'');
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
@@ -310,12 +310,14 @@ function jobStatus(job){
 function jobActions(job){
   const view=btn('详情','job-detail',job.id);
   if(job.archived_at)return view+btn('恢复','restore-job',job.id);
-  if(terminalJob.has(job.state))return view+(job.state==='failed'&&!job.request_linked?btn('重试','retry-job',job.id):'')+btn('归档','archive-job',job.id);
+  if(terminalJob.has(job.state))return view+(canRunJob(job)?btn('立即重试','retry-job',job.id):'')+btn('归档','archive-job',job.id);
   if(job.cancel_requested)return view;
   const next=job.awaiting_dispatch?job.request_linked?'<a class="row-action-link" href="#requests">前往求片</a>':btn('确认执行','execute',job.id):
-    job.state==='blocked'?btn('重试','retry-job',job.id):'';
+    canRunJob(job)?btn('立即复查','retry-job',job.id):'';
   return view+next+btn('取消任务','cancel-job',job.id);
 }
+const canRunJob=x=>!x.archived_at&&!x.cancel_requested&&!x.worker_active&&!x.awaiting_dispatch&&
+  (x.state==='failed'||x.state==='blocked'||!terminalJob.has(x.state)&&(x.last_error||x.waiting_sources||Date.parse(x.next_run)>Date.now()));
 const jobOrigin=(p={})=>p._request_origin?'求片':p._subscription_id?'追新':p.collection_only?'合集':null;
 function jobDetails(job){
   const i=job.identity||{},p=job.policy||{},source=job.candidate;
@@ -512,7 +514,7 @@ else if(view==='overview'){
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
-else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),requestStatusCell(x),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
+else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),requestStatusCell(x),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+(x.can_retry?btn(x.state==='failed'?'立即重试':'立即复查','retry-job',x.job_id):'')+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
 else if(view==='search'){
   html=card('按片名搜索','<form id="title-discovery" class="title-discovery" role="search">'+
     field('q','片名',titleQuery,'search')+select('kind','类型',[['all','电影与剧集'],['movie','电影'],['tv','剧集']],'all')+
@@ -722,7 +724,8 @@ if(a==='detail'){
   return modal('求片详情',`<h3 class="record-title">${esc(x.payload.title)}</h3>`+
     list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],...(me.role==='admin'?[['存储方式',storageModes[x.storage_mode]]]:[]),['状态',requestStatus(x)],
       ...(x.next_review_at?[['预计复查（北京时间）',date(x.next_review_at)]]:[]),['最后更新',date(x.updated_at)]])+
-    `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''));
+    `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''),
+    x.can_retry?()=>api('jobs/'+x.job_id+'/retry','POST',{}):undefined,{label:x.state==='failed'?'立即重试':'立即复查',pending:'正在提交原任务…'});
 }
 if(a==='request'||a==='title-request'){
   lookupTarget='request';
@@ -916,7 +919,11 @@ if(a==='browse'){
   return modal('网盘根目录',list([['当前路径',result.path],['条目数',result.total]])+
     table(['名称','类型','大小','修改时间'],result.items.map(x=>[esc(x.name),x.is_dir?'文件夹':'文件',x.is_dir?'—':bytes(x.size),date(x.modified)])));
 }
-if(a==='job-detail')return modal('任务详情',jobDetails(await api('jobs/'+id)));
+if(a==='job-detail'){
+  const x=await api('jobs/'+id);
+  return modal('任务详情',jobDetails(x),canRunJob(x)?()=>api('jobs/'+id+'/retry','POST',{}):undefined,
+    {label:x.state==='failed'?'立即重试':'立即复查',pending:'正在提交原任务…'});
+}
 if(a==='archive-job'||a==='restore-job'){
   const result=await api('jobs/'+id+'/'+(a==='archive-job'?'archive':'restore'),'POST',{});
   selectedRows.delete(id);

@@ -3,6 +3,7 @@ import json
 import os
 import secrets
 import shutil
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -327,6 +328,7 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
     with db.tx() as c:
         rows=c.execute("""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
             context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,next_run,
+            coalesce(lease_until>now(),false) AS worker_active,
             context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
             source.name AS source_name,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs
             LEFT JOIN LATERAL (SELECT name FROM connectors WHERE id::text=coalesce(jobs.context->'candidate'->>'source',jobs.context->'selected_candidate'->>'source') LIMIT 1) source ON true
@@ -354,16 +356,34 @@ def cancel(jid:uuid.UUID):
 @app.post('/api/jobs/{jid}/retry',dependencies=[Depends(admin)])
 def retry(jid:uuid.UUID):
     with db.tx() as c:
-        job=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(jid,)).fetchone()
-        if c.execute("SELECT 1 FROM download_deletions WHERE job_id=%s AND state IN ('queued','detached')",(jid,)).fetchone():raise HTTPException(409,'本地源处理正在执行，请等待完成后重试任务')
-        linked=c.execute('SELECT 1 FROM requests WHERE job_id=%s',(jid,)).fetchone()
-        if not job or job['state'] not in ('blocked','failed') or (job['state']=='failed' and linked):
-            raise HTTPException(409,'待配置与独立失败任务可恢复；已失败求片请在Lite审核重试')
+        job=c.execute('SELECT *,coalesce(lease_until>now(),false) AS worker_active FROM jobs WHERE id=%s FOR UPDATE',(jid,)).fetchone()
+        if not job:raise HTTPException(404,'任务不存在')
         if job['archived_at']:raise HTTPException(409,'请先恢复归档记录，再重试任务')
+        if job['cancel_requested'] or job['state'] in ('completed','cancelled'):raise HTTPException(409,'任务已完成或取消，请重新提交需要处理的资源')
         if job['context'].get('dispatch_hold'):raise HTTPException(409,'此求片正在等待分派，请选择匹配已有网盘或执行检索与下载')
-        state=job['context'].get('_resume_state','searching')
-        c.execute("UPDATE jobs SET state=%s,cancel_requested=false,attempt=0,last_error='',next_run=now(),context=context||'{\"manual_run\":true}'::jsonb WHERE id=%s",(state,jid))
-    return {'ok':True}
+        if job['worker_active']:return {'ok':True,'message':'原任务正在处理，请稍等片刻'}
+        if c.execute("SELECT 1 FROM download_deletions WHERE job_id=%s AND state IN ('queued','detached')",(jid,)).fetchone():raise HTTPException(409,'本地源处理正在执行，请等待完成后重试任务')
+        now=int(time.time())
+        if now-int(job['context'].get('run_now_requested_at') or 0)<30:
+            return {'ok':True,'message':'刚刚已提交原任务，请等待调度'}
+        resetting=job['state'] in ('blocked','failed')
+        state=job['context'].get('_resume_state','searching') if resetting else job['state']
+        if state not in workflow.STAGE or state in workflow.TERMINAL:state='searching'
+        if job['state']=='failed':
+            c.execute("UPDATE outbox SET sent_at=now() WHERE job_id=%s AND sent_at IS NULL AND payload->>'stage'='failed'",(jid,))
+            c.execute("UPDATE requests SET status='accepted',updated_at=now() WHERE job_id=%s AND status='failed' AND archived_at IS NULL",(jid,))
+        patch={'manual_run':True,'run_now':True,'run_now_requested_at':now}
+        c.execute("UPDATE jobs SET state=%s,attempt=%s,last_error=%s,next_run=now(),context=context||%s,updated_at=now() WHERE id=%s",
+                  (state,0 if resetting else job['attempt'],'' if resetting else job['last_error'],Jsonb(patch),jid))
+        if job['context'].get('dian_feed_id'):
+            fid=uuid.UUID(job['context']['dian_feed_id'])
+            c.execute("""UPDATE feeds SET manual_requested=(config->>'intake_scan_complete' IS DISTINCT FROM 'true'),next_run=now()
+                WHERE id=%s AND (lease_until IS NULL OR lease_until<now()) AND config->>'deleted' IS DISTINCT FROM 'true'""",(fid,))
+            c.execute("""UPDATE feed_entries SET manual_run=true,next_run=now() WHERE feed_id=%s AND state IN ('pending','transferring')
+                AND (lease_until IS NULL OR lease_until<now()) AND error IS DISTINCT FROM '已达到订阅日转存容量预算'""",(fid,))
+        workflow.emit(c,job,state,job['progress'],'管理员已安排立即处理原任务，将等待播放空闲和下载来源可用')
+        db.audit('manual_retry','已安排原任务立即处理，沿用原来源和传输记录',jid,conn=c)
+    return {'ok':True,'message':'已安排立即处理原任务，播放与来源限流优先'}
 
 @app.get('/api/requests',dependencies=[Depends(admin)])
 def requests(page:int=1,q:str='',state:str='',archived:bool=False):

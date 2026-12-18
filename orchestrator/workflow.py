@@ -17,6 +17,11 @@ TERMINAL={'completed','failed','cancelled','blocked'}
 STAGE={'searching':'searching','downloading':'downloading','uploading':'importing','verifying':'importing','importing':'importing','completed':'completed','failed':'failed'}
 LABEL={'searching':'正在检索本地库与多源资源','downloading':'下载中，保留保种源','uploading':'待上传 / 上传中','verifying':'校验中，尚未删除本地','importing':'整理并识别本次新增文件','completed':'已核实 Emby 入库','failed':'任务失败，请查看媒体管家'}
 WAITING_VERIFIED_SHARE='暂未找到唯一且已解锁的替代分享，原求片保留，稍后继续复查'
+WAITING_SOURCE='暂未找到符合身份、季集和容量规则的资源，等待下载来源更新'
+FOREGROUND="""(coalesce(policy->>'_request_origin','false')='true' OR policy ? '_subscription_id'
+    OR context ? 'search_result_id' OR coalesce(context->>'manual_run','false')='true'
+    OR coalesce(context->>'dedup_dependency','false')='true'
+    OR EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id AND r.status IN ('accepted','downloading')))"""
 
 def series_for_paths(items,native_paths):
     matches=[item for item in items if item.get('Path') and all(path.startswith(item['Path'].rstrip('/')+'/') for path in native_paths)]
@@ -166,18 +171,21 @@ def transition(job, state, progress, context=None, wait=1):
             c.execute("UPDATE feed_entries SET state='completed',error='' WHERE job_id=%s",(job['id'],))
         db.audit('task',LABEL.get(state,state),job['id'],{'state':state,'progress':progress},conn=c)
 
-def claim(owner,manual_only=False):
+def claim(owner,manual_only=False,foreground_only=False):
     from .background_budget import playback_active
     with db.tx() as c:
-        row=c.execute("""SELECT * FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
+        row=c.execute(f"""SELECT id FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
-          AND (NOT %s OR state<>'importing' OR cancel_requested)
+          AND (NOT %s OR cancel_requested) AND (NOT %s OR cancel_requested OR {FOREGROUND})
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=jobs.asset_key AND earlier.generation<jobs.generation
             AND earlier.cancel_requested AND earlier.state NOT IN ('completed','failed','cancelled'))
-          ORDER BY cancel_requested DESC,(context ? 'dian_feed_id' AND EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state='completed') AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id::text=jobs.context->>'dian_feed_id' AND e.state IN ('pending','transferring','importing'))) DESC,(context->>'manual_run'='true') DESC NULLS LAST,(context->>'share_origin'='true') DESC NULLS LAST,(policy ? '_subscription_id') DESC,(context->>'dedup_dependency'='true') DESC NULLS LAST,next_run,created_at FOR UPDATE SKIP LOCKED LIMIT 1""",(manual_only,playback_active(c))).fetchone()
+          ORDER BY cancel_requested DESC,{FOREGROUND} DESC,(coalesce(context->>'run_now','false')='true') DESC,
+            next_run,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1""",
+          (manual_only,playback_active(c),foreground_only)).fetchone()
         if not row:
             return None
-        return c.execute("UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds' WHERE id=%s RETURNING *",(owner,row['id'])).fetchone()
+        return c.execute(f"UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds',context=context-'run_now' WHERE id=%s RETURNING *,{FOREGROUND} AS foreground",
+                         (owner,row['id'])).fetchone()
 
 def heartbeat(job, stop):
     while not stop.wait(25):
@@ -358,17 +366,15 @@ def step(job):
         source_policy=job['policy']|{'_dian_existing_only':True} if ctx.get('dian_existing_only') else job['policy']
         candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
         if not candidates:
-            if ctx.get('dian_existing_only'):raise Deferred(WAITING_VERIFIED_SHARE,retry_after=900)
-            if job['policy'].get('_subscription_id'):
-                ctx['_waiting_sources']=True
-                transition(job,'searching',0,ctx,min(21600,int(job['policy'].get('rss_interval_seconds',900))))
-                return
-            raise UpstreamError('当前下载来源策略下暂无身份、季集、画质和容量均合规的资源；请在下载源调度 / 任务处理检查暂停、分享率或指定来源',retry_after=600 if ctx.get('rejected_candidates') else 21600)
+            ctx['_waiting_sources']=True
+            note=WAITING_VERIFIED_SHARE if ctx.get('dian_existing_only') else WAITING_SOURCE
+            raise Deferred(note,retry_after=sources.next_search_delay(identity,job['title'],source_policy,ctx.get('selected_candidate')))
         ctx.pop('_waiting_sources',None)
         desired=job['policy'].get('quality','2160p')
         if job['policy'].get('upgrade') and job['policy'].get('upgrade_quality'):
             candidates=[x for x in candidates if media.resolution_rank(media.quality(x['title'])['resolution'])>=media.resolution_rank(desired)]
-            if not candidates:raise Deferred('尚未检索到目标高清版本，保留现有资源并等待下一轮',retry_after=21600)
+            if not candidates:raise Deferred('尚未检索到目标高清版本，保留现有资源并等待下一轮',
+                                              retry_after=sources.next_search_delay(identity,job['title'],source_policy))
         ctx['candidate']=dict(candidates[0])
         if ctx.get('dian_existing_only'):ctx['candidate']['dian_existing_only']=True
         source=sources.catalog().get(str(ctx['candidate']['source']))
@@ -828,8 +834,8 @@ def save_resource(job, connector_id, path, size):
                   (rid,key,connector_id,path,size,Jsonb(identity),Jsonb(media.quality(path))))
         return rid
 
-def work_once(owner,manual_only=False):
-    job=claim(owner,manual_only)
+def work_once(owner,manual_only=False,foreground_only=False):
+    job=claim(owner,manual_only,foreground_only)
     if not job:
         return False
     stop=threading.Event()
@@ -837,7 +843,7 @@ def work_once(owner,manual_only=False):
     thread.start()
     try:
         from .task_priority import operation
-        with operation(job['context'].get('manual_run',False) or job['context'].get('share_origin',False)):
+        with operation(job['foreground'] or job['context'].get('share_origin',False)):
             step(job)
     except Exception as e:
         permanent=isinstance(e,UpstreamError) and e.permanent
@@ -845,13 +851,14 @@ def work_once(owner,manual_only=False):
         failed=attempt>=job['max_attempts']
         state='failed' if failed else 'blocked' if permanent else job['state']
         job['context']['_resume_state']=job['state']
-        delay=max(getattr(e,'retry_after',0),min(21600,30*2**min(attempt,9)))+random.randint(0,15)
+        cap,base,jitter=(600,10,3) if job['foreground'] else (21600,30,15)
+        delay=max(getattr(e,'retry_after',0),min(cap,base*2**min(attempt,9)))+random.randint(0,jitter)
         msg=redacted_error(e)
         with db.tx() as c:
             updated=c.execute("UPDATE jobs SET state=%s,last_error=%s,attempt=%s,next_run=now()+%s*interval '1 second',context=%s,updated_at=now() WHERE id=%s AND lease_owner=%s",(state,msg,attempt,delay,Jsonb(job['context']),job['id'],owner))
             if updated.rowcount and failed:
                 emit(c,job,'failed',job['progress'],msg)
-            elif updated.rowcount and state=='searching' and msg==WAITING_VERIFIED_SHARE and job['last_error']!=msg:
+            elif updated.rowcount and state=='searching' and msg in (WAITING_VERIFIED_SHARE,WAITING_SOURCE) and job['last_error']!=msg:
                 emit(c,job,state,job['progress'],msg)
             from .observability import error
             error('task',e,job['id'],conn=c)
