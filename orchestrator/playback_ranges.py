@@ -20,8 +20,8 @@ def scope(row,ticket,body):
     end=min(int(span[2]),size-1) if span[2] else size-1
     length=end-start+1
     if not 0<length<=MAX_RANGE:return None
-    # Cache only startup and file-tail probes used by container readers.
-    if start>=MAX_RANGE and size-start>MAX_RANGE:return None
+    # Repeat seeks also reuse short exact spans. The same global byte cap
+    # covers startup, seeks and container-tail reads.
     return (ticket['resource'],ticket['mapping_version'],row['provider_hash'],size,start,end)
 
 

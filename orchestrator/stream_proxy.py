@@ -132,7 +132,9 @@ def response(body,admit=None):
             last=time.monotonic()
             rate=rate_limit(row['config'],cfg['limit_kib'])
             next_byte=last
-            for data in upstream.iter_raw(chunk_size=65536):
+            # Flush the first upstream bytes immediately, even when an origin
+            # has sent less than the usual 64 KiB transport read size.
+            for data in upstream.iter_raw():
                 now=time.monotonic()
                 if now-last>=10:
                     with db.tx() as c:

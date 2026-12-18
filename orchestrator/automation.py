@@ -52,6 +52,8 @@ def one():
         if c.execute("SELECT 1 FROM resource_automation WHERE state IN ('queued','running')").fetchone():return False
         rows=c.execute("""SELECT * FROM resources WHERE available AND retired_at IS NULL AND emby_item_id=''
           AND connector_id IS NOT NULL AND coalesce((labels->>'automation_retry_at')::bigint,0)<extract(epoch FROM now()) AND (labels->'automation_snapshot' IS DISTINCT FROM jsonb_build_array(path,size,provider_hash,identity,%s::int))
+          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id::text=resources.labels->>'intake_job_id'
+              AND NOT j.cancel_requested AND j.state NOT IN ('completed','failed','cancelled'))
           ORDER BY updated_at LIMIT 100""",(recognition.RECOGNITION_VERSION,)).fetchall()
     db.save_setting('automation_last_submit',int(time.time()))
     if not rows:return False

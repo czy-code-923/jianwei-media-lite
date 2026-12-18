@@ -82,7 +82,7 @@ function sourceSelection(policy,rows){
 async function downloadSources(){
   const [d,h]=await Promise.all([api('connectors'),api('system/status').catch(()=>({}))]);
   return d.items.filter(x=>['mteam','torznab','rss','dianying'].includes(x.kind)&&!x.config.deleted&&!x.config.deleting).map(x=>({...x,
-    status:!x.enabled?'连接已停用':x.kind==='dianying'&&h.browser?.enabled!==true?'浏览器未就绪':x.kind==='mteam'&&x.config.search_only?'仅检索':x.config.download_enabled===false?'已暂停下载':''}));
+    status:!x.enabled?'连接已停用':x.kind==='dianying'&&h.browser?.enabled!==true?'浏览器未就绪':x.kind==='mteam'&&x.config.search_only?'仅检索 · 下载来源可调整':x.config.download_enabled===false?'已暂停下载':x.kind==='mteam'?(x.config.torrent_storage_fallback?'可自动下载 · '+storageModes[x.config.torrent_storage_fallback]:'可自动下载'):''}));
 }
 function readSources(f){
   const mode=f.get('source_mode')||'auto',site_ids=mode==='auto'?[]:f.getAll('site_ids');
@@ -241,26 +241,44 @@ const overviewFollow=rows=>rows.map(x=>({...x,
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
 const overviewFollowRows=rows=>table(['剧集','最高已入库','追新状态'],rows.map(x=>[esc(x.title),esc(x.detail),esc(x.label)]));
 let overviewModel=null, followRefreshing=false;
+function overviewConnections(data){
+  return data.items.map(row=>{
+    const age=row.last_test?data.now-Date.parse(row.last_test)/1000:Infinity;
+    const stale=age>data.stale_seconds;
+    return {...row,normal:row.ok===true&&!stale,status:!row.last_test||row.latency_ms==null?'待测量':stale?'上次检测已过期':row.ok?'连接正常':'需检查',
+      latency:row.ok&&row.latency_ms!=null?`${row.latency_ms} ms`:'',checked:row.last_test?date(row.last_test):''};
+  });
+}
+const connectionRows=rows=>table(['服务','状态','实测延迟','最后检测'],rows.map(x=>[esc(x.name),esc(x.status),esc(x.latency||'—'),esc(x.checked||'—')]));
 async function refreshOverviewFollow(){
   if((location.hash&&location.hash!=='#overview')||document.hidden||$('#shell').hidden||page!=='overview'||
     followRefreshing||$('#content').hasAttribute('aria-busy'))return;
   const generation=loading;
   followRefreshing=true;
   try{
-    const data=await api('overview/subscriptions');
+    const [data,connections]=await Promise.all([api('overview/subscriptions'),api('overview/connections')]);
     if(page!=='overview'||generation!==loading)return;
     const rows=overviewFollow(data.items);
     if(overviewModel&&$('#content').hasAttribute('data-react-overview')){
       overviewModel.subscriptions=rows;
+      overviewModel.connections=overviewConnections(connections);
       window.JianweiUI.showOverview($('#content'),overviewModel);
-    }else if($('#overview-follow-rows'))$('#overview-follow-rows').innerHTML=overviewFollowRows(rows);
+    }else if($('#overview-follow-rows')){
+      $('#overview-follow-rows').innerHTML=overviewFollowRows(rows);
+      $('#overview-connection-rows').innerHTML=connectionRows(overviewConnections(connections));
+    }
   }catch{ /* Preserve the last available overview if refreshing fails. */ }
   finally{followRefreshing=false;}
 }
-setInterval(refreshOverviewFollow,30000);
+setInterval(refreshOverviewFollow,15000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshOverviewFollow()});
 const bytes=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GiB':(Number(n||0)/1048576).toFixed(1)+' MiB';
 const storageModes={cloud_direct:'优先云端直存',local:'本地保留',upload_then_delete:'先下后传'};
+const storageLabel=storage=>[storageModes[storage?.mode],storage?.primary].filter(Boolean).join(' · ');
+function storageChoice(global, current='', help=''){
+  return box('存储方式',select('storage_mode','入库位置',[['','沿用全局 · '+storageLabel(global)],...Object.entries(storageModes)],current)+
+    `<p class="muted">${esc(help||'沿用全局时，新任务将使用提交时的设置。')}</p>`);
+}
 const qualityOptions=[['','沿用默认'],['any','不限'],['2160p','2160p'],['1080p','1080p'],['720p','720p']];
 const torrentStates={downloading:'下载中',stalledDL:'等待连接',queuedDL:'下载排队',stoppedDL:'已暂停',pausedDL:'已暂停',uploading:'保种中',stalledUP:'等待上传',stoppedUP:'已停止保种',pausedUP:'已停止保种',queuedUP:'保种排队',checkingDL:'校验中',checkingUP:'校验中',error:'下载错误',missingFiles:'文件缺失'};
 const processStates={queued:'待处理',running:'处理中',pending:'待处理',detached:'正在清理',completed:'已完成',failed:'需处理',unmatched:'待确认',recognized:'已识别',submitted:'已提交',review:'待核对',skipped:'已跳过'};
@@ -318,28 +336,31 @@ function jobDetails(job){
 }
 function toast(msg){$('#toast').textContent=msg;$('#toast').hidden=false;setTimeout(()=>$('#toast').hidden=true,7000)}
 async function api(path,method='GET',body){const r=await fetch('/api/'+path,{method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});let d;try{d=await r.json()}catch{throw Error('服务未返回有效响应')}if(!r.ok){if(r.status===401){$('#shell').hidden=true;$('#login').hidden=false}throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'))}return d}
-function modal(title,html,fn){$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';$('#save').hidden=!fn;callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
+function modal(title,html,fn,options={}){const save=$('#save');$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';save.hidden=!fn;save.textContent=options.label||'保存';save.dataset.pending=options.pending||'正在保存，请稍候…';callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
 $('#cancel').onclick=()=>$('#dialog').close();
 $('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault()});
 $('#dialog').addEventListener('close',()=>{if(!$('#dialog').open)$('#revealed-family-password')?.remove()});
 $('#editor').onsubmit=async e=>{
   e.preventDefault();
   if(!callback||$('#save').disabled)return;
-  $('#save').disabled=$('#cancel').disabled=true;
+  const save=$('#save'), status=$('#form-status'), label=save.textContent, form=new FormData(e.target);
+  save.disabled=$('#cancel').disabled=true;
+  $('#fields').inert=true;$('#editor').setAttribute('aria-busy','true');$('#form-error').textContent='';
+  save.textContent='处理中…';status.textContent=save.dataset.pending;status.hidden=false;
   try{
-    const result=await callback(new FormData(e.target));
+    const result=await callback(form);
     $('#dialog').close();
     if(result?.family_password){
       modal('已保存的家庭密码','<p>20 秒后隐藏。若在 Emby 原生界面改过密码，这里仍是 Lite 最后保存的版本。</p><p id="revealed-family-password"><code>'+esc(result.family_password)+'</code></p>');
       const revealed=$('#revealed-family-password');setTimeout(()=>revealed.textContent='密码已隐藏',20000);
       return;
     }
-    await load();
     if(result?.recovery_code)modal('请保存恢复码',`<p>恢复码只显示这一次；找回密码后会轮换。</p>${detail(result.recovery_code)}`);
     else if(result?.report)modal('批量操作结果',result.report);
-    else toast(result?.message||'已保存');
+    else if(!result?.silent)toast((result?.message||'已保存')+(result?.storage?' · '+storageLabel(result.storage):''));
+    if(!result?.silent)void load();
   }catch(err){$('#form-error').textContent=err.message}
-  finally{$('#save').disabled=$('#cancel').disabled=false}
+  finally{if(save.textContent==='处理中…')save.textContent=label;save.disabled=$('#cancel').disabled=false;status.hidden=true;$('#fields').inert=false;$('#editor').removeAttribute('aria-busy')}
 };
 const identityFields=(x={})=>field('title','作品名',x.title||'')+select('source','资料源',[['tmdb','TMDB'],['tvdb','TVDB']],x.source||'tmdb')+field('media_id','资料编号',x.media_id||'','number','请先在资料源确认，未知作品不按片名盲猜。')+field('year','年份（电影建议填写）',x.year||'','number')+select('media_type','类型',[['movie','电影'],['tv','剧集']],x.media_type||'movie')+'<div data-episode-fields>'+field('season','季数（电影留空）',x.season||'','number')+field('episode','单集（整季留空）',x.episode||'','number')+field('episode_start','合集起始集（可选）',x.episode_start||'','number')+field('episode_end','合集结束集（可选）',x.episode_end||'','number')+'</div>';
 function identity(f){const x={source:f.get('source'),media_id:Number(f.get('media_id')),media_type:f.get('media_type')};for(const k of x.media_type==='tv'?['season','episode','episode_start','episode_end','year']:['year'])if(f.get(k))x[k]=Number(f.get(k));return x}
@@ -347,8 +368,8 @@ function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&s
 async function load(){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!['requests'].includes(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});$('#content').setAttribute('aria-busy','true');$('#content').inert=true;try{let html='',items=[],connectors=windowConnectors,listPaging=null;
 syncPageControls(view,states);
 if(view==='overview'){
-  const [d,r,connections]=await Promise.all([api('overview'),api('lite/status'),api('connectors')]);
-  const links=connections.items.filter(x=>x.enabled&&['emby','tmdb','tvdb','qbittorrent','openlist'].includes(x.kind));
+  const [d,r,connections]=await Promise.all([api('overview'),api('lite/status'),api('overview/connections')]);
+  const links=overviewConnections(connections);
   if(n===loading&&window.JianweiUI){
     const b=r.resource_budget||{}, mib=x=>Math.round(Number(x)/1048576);
     const node=$('#content');
@@ -359,7 +380,7 @@ if(view==='overview'){
       pipeline:[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>[label,d.counts[key]||0]),
       jobs:d.recent_jobs.map(x=>({...x,label:x.awaiting_dispatch?'等待确认':stateNames[x.state]||x.state})),
       subscriptions:overviewFollow(d.subscriptions),
-      connections:links.map(x=>({...x,normal:x.health?.ok,status:x.health?.ok?'连接正常':x.last_test?'需检查':'待检测'})),
+      connections:links,
     };
     window.JianweiUI.showOverview(node,overviewModel);
     return;
@@ -370,7 +391,7 @@ if(view==='overview'){
     card('任务流水线',`<ol class="pipeline">${[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>`<li><span>${label}</span><strong>${d.counts[key]||0}</strong></li>`).join('')}</ol>`+
       table(['任务','状态','进度'],d.recent_jobs.map(x=>[esc(x.title),x.awaiting_dispatch?'等待确认':esc(stateNames[x.state]||x.state),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
-    card('连接与刮削',table(['服务','状态','最后检测'],links.map(x=>[esc(x.name),esc(x.health?.ok?'连接正常':x.last_test?'需检查':'待检测'),date(x.last_test)]))+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
+    card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
 else if(view==='requests'){const d=await api(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
 else if(view==='search'){html=card('资源检索',`<p class="muted">按片名或资料编号检索指定季集、合集和画质。</p><div class="actions search-actions">${btn('按片名查找','search-by-name')}${btn('按资料编号检索','resource-search')}</div>`)}
@@ -425,10 +446,10 @@ else if(view==='jobs'){
   ]))+listPaging.html,btn(archivedList?'返回任务':'查看归档','toggle-archive-list'));
 }
 else if(view==='subscriptions'){
-  const d=await api(payload('subscriptions'));items=d.items;listPaging=paging(d);
+  const [d,storage]=await Promise.all([api(payload('subscriptions')),api('lite/storage-policy')]);items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','起始集','下载方式','状态','操作'],items.map(x=>[
     rowChoice(x.id,x.title),esc(x.title),x.enabled?'自动追新':'仅手动检查',esc(x.policy.start_episode||1),
-    esc(x.policy.execution_mode==='manual'?'找到后待确认':x.policy.execution_mode==='auto'?'自动下载':'沿用默认'),
+    esc(x.policy.execution_mode==='manual'?'找到后待确认':x.policy.execution_mode==='auto'?'自动下载':'沿用默认')+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
     esc(x.last_error?x.last_error:x.manual_requested?'等待检查':x.enabled?'下次 '+date(x.next_run):x.last_checked?'上次 '+date(x.last_checked):'由你触发'),
     archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
   ]))+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'));
@@ -549,7 +570,8 @@ function renderConnectorCredentials(){
   form.elements.allow_private.closest('label').hidden=kind==='dianying';
   if(kind==='qbittorrent')region.innerHTML=pair(field('username','下载器账号'),field('password','下载器密码','','password'));
   else if(kind==='dianying')region.innerHTML=field('cookie','癫影登录 Cookie','','password','使用 name=value; name=value 格式。留空保留此前凭据。');
-  else if(kind==='mteam')region.innerHTML=field('token','访问令牌 / API Key','','password','留空保留此前凭据')+field('search_only','仅检索，禁止下载',x.config.search_only??true,'checkbox');
+  else if(kind==='mteam')region.innerHTML=field('token','访问令牌 / API Key','','password','留空保留此前凭据')+field('search_only','仅检索，禁止下载',x.config.search_only??true,'checkbox')+
+    select('torrent_storage_fallback','沿用云端直存时，馒头种子怎么处理',[['','等待选用其他存储方式'],['upload_then_delete','先下后传'],['local','本地保留']],x.config.torrent_storage_fallback||'');
   else if(kind==='openlist')region.innerHTML=field('root','挂载目录',x.config.root||'/')+field('token','OpenList 令牌','','password');
   else if(kind==='tvdb')region.innerHTML=field('token','TheTVDB 项目 API Key','','password','留空保留此前凭据')+field('pin','订阅 PIN（项目密钥一般留空）','','password');
   else if(['bangumi','musicbrainz','tvmaze','openlibrary','rss'].includes(kind))region.innerHTML='';
@@ -563,16 +585,18 @@ if(a==='detail'){
   const x=windowItems.find(x=>x.require_key===id);
   if(!x)throw Error('这条求片记录已变化，请刷新列表');
   return modal('求片详情',`<h3 class="record-title">${esc(x.payload.title)}</h3>`+
-    list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],['状态',x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]],['最后更新',date(x.updated_at)]])+
+    list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],['存储方式',storageModes[x.storage_mode]],['状态',x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]],['最后更新',date(x.updated_at)]])+
     `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''));
 }
 if(a==='request'){
   lookupTarget='request';
   const key=uuid(), x=id?metadataItems[Number(id)]:{};
   lookupQuery=x?.title||'';
-  return modal('提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+
+  const storage=await api('lite/storage-policy');
+  return modal('提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+storageChoice(storage)+
     '<p class="muted">相同作品和集数会合并处理，不会重复下载。</p>',
-    f=>api('lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key}));
+    f=>api('lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,storage_mode:f.get('storage_mode')||null}),
+    {label:'提交求片',pending:'正在提交求片，确认后可在列表查看进度。'});
 }
 if(a==='search-by-name'){lookupTarget='resource-search-picked';lookupQuery='';return action('metadata-lookup')}
 if(a==='metadata-lookup'){
@@ -585,7 +609,8 @@ if(a==='metadata-lookup'){
       lookupQuery=q;
       metadataItems=d.items.map(x=>({title:x.title||x.name,original:x.original_title||x.original_name,source:x.source||d.source,media_id:x.id,media_type:kind,year:Number(String(x.release_date||x.first_air_date||x.year||'').slice(0,4))||undefined}));
       setTimeout(()=>modal('确认作品身份',table(['作品','年份','资料源','操作'],metadataItems.map((x,i)=>[esc(x.title)+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':''),esc(x.year),esc(x.source.toUpperCase()),btn('使用这部作品',target,String(i))]))+btn('重新查找','metadata-lookup')),0);
-    });
+      return {silent:true};
+    },{label:'查找作品',pending:'正在查询资料源，请稍候。'});
 }
 
 if(a==='archive-request')return api('lite/requests/'+id+'/archive','POST',{});
@@ -618,14 +643,21 @@ if(a==='resource-search'||a==='resource-search-picked'){
       setTimeout(()=>modal('检索结果',(note?`<p class="notice">${esc(note)}</p>`:'')+table(['内容','来源','大小 / 做种','操作'],d.items.map(x=>[
         esc(x.title)+(x.collection?'<br><small>合集</small>':''),esc(x.site),esc(bytes(x.size)+' · '+(x.seeders||0)+' 做种'),x.download_blocked?esc(x.download_blocked):btn('确认获取','search-execute',x.id)
       ]))),0);
-    });
+      return {silent:true};
+    },{label:'开始检索',pending:'正在查询现库和所选来源。癫影网页检索可能需要几十秒。'});
 }
 if(a==='search-execute'){
   const x=searchItems.find(x=>x.id===id);
-  return modal('确认获取资源',`<p>${esc(x.title)}</p>`+
-    select('mode','存储方式',[['','沿用全局'],...Object.entries(storageModes)],'')+field('subscribe','同时开启追新（剧集需指定季）',false,'checkbox')+
+  if(!x)throw Error('该候选已变化，请重新检索');
+  const storage=await api('lite/storage-policy');
+  const share=x.delivery_kind==='cloud_share';
+  const defaultStorage=!share&&storage.mode==='cloud_direct'&&x.storage_fallback?{...storage,mode:x.storage_fallback}:storage;
+  return modal('确认获取资源',`<p>${esc(x.title)}</p>`+storageChoice(defaultStorage,'',share?'此网盘分享使用云端直存。':defaultStorage!==storage?
+    '全局为云端直存。馒头种子使用本站设置的 '+storageModes[x.storage_fallback]+'。':'种子来源使用本地保留或先下后传。')+
+    field('subscribe','同时开启追新（剧集需指定季）',false,'checkbox')+
     (x.collection?field('collection_only','只处理这一份合集范围',false,'checkbox'):''),
-    f=>api('search/execute','POST',{result_id:id,upgrade:searchOptions.upgrade,subscribe:f.has('subscribe'),collection_only:f.has('collection_only'),policy:f.get('mode')?{mode:f.get('mode')}: {}}));
+    f=>api('search/execute','POST',{result_id:id,upgrade:searchOptions.upgrade,subscribe:f.has('subscribe'),collection_only:f.has('collection_only'),policy:f.get('storage_mode')?{mode:f.get('storage_mode')}: {}}),
+    {label:'确认并入队',pending:'正在提交。成功后可在任务列表查看进度。'});
 }
 if(a==='connector'||a==='metadata-connector'){
   const x=windowConnectors.find(x=>x.id===id)||{config:{},enabled:false};
@@ -641,7 +673,7 @@ if(a==='connector'||a==='metadata-connector'){
       const kind=f.get('kind'), credentials={};
       for(const k of ['token','username','password','cookie','pin'])if(f.get(k))credentials[k]=f.get(k);
       const cfg={...connectionFields(kind,x.config),url:kind==='dianying'?'https://m.dian115.com':f.get('url')||official[kind]||'',interval_seconds:Number(f.get('interval_seconds')),allow_private:kind!=='dianying'&&f.has('allow_private')};
-      if(kind==='mteam')cfg.search_only=f.has('search_only');
+      if(kind==='mteam'){cfg.search_only=f.has('search_only');cfg.torrent_storage_fallback=f.get('torrent_storage_fallback')||'';}
       if(kind==='openlist'&&f.has('root'))cfg.root=f.get('root')||'/';
       return api('connectors/'+(x.id||uuid()),'PUT',{kind,name:f.get('name'),enabled:f.has('enabled'),config:cfg,credentials:Object.keys(credentials).length?credentials:undefined});
     });
@@ -770,7 +802,8 @@ if(a==='previous-page'||a==='next-page')return turnPage(a==='next-page'?1:-1);
 if(a==='subscription'||a==='subscription-new'){
   const picked=a==='subscription-new'?metadataItems[Number(id)]:null;
   const x=(!picked&&windowItems.find(x=>x.id===id))||{title:picked?.title||'',identity:{source:picked?.source||'tmdb',media_type:'tv',media_id:picked?.media_id,season:1},policy:{},enabled:true};
-  const d=x.policy, y=x.identity, rows=await downloadSources(), sid=x.id||uuid();
+  const d=x.policy, y=x.identity, sid=x.id||uuid();
+  const [rows,storage]=await Promise.all([downloadSources(),api('lite/storage-policy')]);
   lookupTarget='subscription-new';lookupQuery=x.title||'';
   return modal(x.id?'编辑追新':'新建追新',(!x.id?btn('按剧名查找','metadata-lookup'):'')+
     box('剧集资料',field('title','剧名',x.title)+pair(select('source','资料来源',[['tmdb','TMDB'],['tvdb','TVDB']],y.source),field('media_id','资料编号',y.media_id,'number'))+
@@ -780,7 +813,7 @@ if(a==='subscription'||a==='subscription-new'){
     field('enabled','开启自动追新',x.enabled,'checkbox','关闭后仍可手动点「立即追新」')+
     pair(field('check_hours','每隔几小时检查',Math.round((x.interval_seconds||21600)/3600*100)/100,'number'),
     select('execution_mode','匹配到资源后',[['','沿用全局默认'],['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.execution_mode||'')))+
-    box('下载来源',pair(select('quality','画质',qualityOptions,d.quality||''),field('api_hours','资料刷新（小时）',d.api_interval_seconds?d.api_interval_seconds/3600:'','number','留空使用自动化页面的默认间隔'))+sourceSelection(d,rows)),
+    box('下载来源',pair(select('quality','画质',qualityOptions,d.quality||''),field('api_hours','资料刷新（小时）',d.api_interval_seconds?d.api_interval_seconds/3600:'','number','留空使用自动化页面的默认间隔'))+sourceSelection(d,rows))+storageChoice(storage,d.mode),
     f=>{
       const info={source:f.get('source'),media_type:'tv',media_id:Number(f.get('media_id'))};
       const season=Number(f.get('season')),first=Number(f.get('start_episode')),interval=Math.round(Number(f.get('check_hours'))*3600);
@@ -790,10 +823,11 @@ if(a==='subscription'||a==='subscription-new'){
       const mode=f.get('subscription_mode');
       if(mode==='collection'){info.episode_start=Number(f.get('episode_start'));info.episode_end=Number(f.get('episode_end'));}
       const p={...d,...readSources(f),start_episode:first,subscription_mode:mode,execution_mode:f.get('execution_mode')||null};
+      if(f.get('storage_mode'))p.mode=f.get('storage_mode');else delete p.mode;
       if(f.get('quality'))p.quality=f.get('quality');else delete p.quality;
       if(f.get('api_hours'))p.api_interval_seconds=Math.round(Number(f.get('api_hours'))*3600);else delete p.api_interval_seconds;
       return api('subscriptions/'+sid,'PUT',{title:f.get('title').trim(),identity:info,enabled:f.has('enabled'),interval_seconds:interval,policy:p});
-    });
+    },{label:'保存追新',pending:'正在保存追新。开启自动追新时，保存后会检查缺集。'});
 }
 if(a==='subscription-rules'){
   const d=await api('subscriptions/dispatch-policy');
@@ -960,16 +994,22 @@ if(a==='playback-startup'){
 if(a==='playback-route-check'&&validHost(id)){window.open('https://'+id+'/emby/route-status','_blank','noopener,noreferrer');return;}
 if(a==='playback-cloudflare'){
   const value=await api('playback/cloudflare');
-  return modal('Cloudflare 播放缓存',value.hosts.length?
-    '<p class="muted">为单个播放域名配置绕过缓存，让播放器的 HEAD 和 Range 直接传到源站。令牌在本次验证或保存后清除。</p>'+
+  const summary=table(['播放域名','Cloudflare 规则','上次验证'],value.hosts.map(host=>{
+    const check=value.checks?.[host];
+    return [esc(host),check?.configured?(check.last?'已确认旁路':'已找到旁路，规则后仍有其他规则'):check?.checked_at?'未找到对应旁路规则':'尚未通过 Cloudflare API 检查',date(check?.checked_at*1000)];
+  }));
+  return modal('Cloudflare 播放缓存','<p class="notice">源站已禁止缓存播放响应。Cloudflare 规则可进一步确保 HEAD 和 Range 直接传到源站。</p>'+(value.hosts.length?
+    summary+'<p class="muted">令牌仅用于本次验证或保存。也可直接在 Cloudflare 控制台管理规则。</p>'+
     select('host','播放域名',value.hosts.map(x=>[x,x]),value.hosts[0])+
     field('zone_id','Cloudflare 区域 ID','','text','在对应网站的 Cloudflare 概览中查看。')+
     field('token','区域 Cache Rules 编辑令牌','','password')+
     select('operation','操作',[['check','检查现有规则'],['apply','保存缓存旁路']],'check'):
-    '<p>请先配置播放域名。</p>',value.hosts.length?async f=>{
+    '<p>请先在「域名与维护」配置播放域名。</p>'),value.hosts.length?async f=>{
       const result=await api('playback/cloudflare/'+f.get('operation'),'POST',{host:f.get('host'),zone_id:f.get('zone_id').trim(),token:f.get('token').trim()});
-      return {...result,message:result.configured?(result.last?'播放域名已启用缓存旁路':'已找到旁路规则，仍有更靠后的规则'):'尚未设置 Lite 播放缓存旁路'};
-    }:undefined);
+      toast(result.configured?(result.last?'播放域名已启用缓存旁路':'已找到旁路规则，仍有更靠后的规则'):'尚未设置 Lite 播放缓存旁路');
+      setTimeout(()=>action('playback-cloudflare').catch(error=>toast(error.message)),0);
+      return {silent:true};
+    }:undefined,{label:'执行检查或保存',pending:'正在查询 Cloudflare 规则，请稍候。'});
 }
 if(a==='gateway'){
   gatewayRows=(await api('connectors')).items.filter(x=>x.kind==='openlist'&&!x.config.playback_helper_for);

@@ -1,5 +1,6 @@
 """Keep authenticated playback private at the edge and manage a scoped bypass."""
 import re
+import time
 
 import httpx
 from fastapi import Depends, HTTPException
@@ -91,13 +92,19 @@ def update(body, apply=False):
 
 def install(app,admin):
     @app.get('/api/playback/cloudflare',dependencies=[Depends(admin)])
-    def settings():return {'hosts':configured_hosts(),'origin_protected':True}
+    def settings():
+        hosts=configured_hosts()
+        return {'hosts':hosts,'origin_protected':True,'checks':{host:db.setting('playback_edge:'+host,{}) for host in hosts}}
 
     @app.post('/api/playback/cloudflare/check',dependencies=[Depends(admin)])
-    def check(body:Rule):return update(body)
+    def check(body:Rule):
+        result=update(body)|{'checked_at':int(time.time())}
+        db.save_setting('playback_edge:'+body.host,result)
+        return result
 
     @app.post('/api/playback/cloudflare/apply',dependencies=[Depends(admin)])
     def apply(body:Rule):
-        result=update(body,True)
+        result=update(body,True)|{'checked_at':int(time.time())}
+        db.save_setting('playback_edge:'+body.host,result)
         db.audit('playback_edge','已更新指定播放域名的 Cloudflare 缓存旁路',body.host)
         return result

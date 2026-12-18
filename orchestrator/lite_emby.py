@@ -19,6 +19,14 @@ _playback_warming=threading.Lock()
 _last_detail_warm=0.0
 
 
+class EmbyTransport(httpx.AsyncBaseTransport):
+    """Reuse upstream connections while keeping a separate cookie jar per call."""
+    def __init__(self, pool):self.pool=pool
+
+    async def handle_async_request(self,request):
+        return await self.pool.handle_async_request(request)
+
+
 def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
     global _last_detail_warm
     if not _playback_warming.acquire(blocking=False):
@@ -392,7 +400,8 @@ def install(app, admin):
             params=[(k,str(min(int(v),1920 if k.lower()!='quality' else 90))) for k,v in params
                     if k.lower() in ('width','height','maxwidth','maxheight','quality') and re.fullmatch(r'[1-9]\d{0,4}',v)]
         if native_tag is not None:params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',native_tag)]
-        async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False) as client:
+        pool=getattr(request.app.state,'emby_transport',None)
+        async with httpx.AsyncClient(timeout=20,follow_redirects=False,trust_env=False,transport=EmbyTransport(pool) if pool else None) as client:
             user = None
             if not (public or public_image):
                 if not token:
@@ -461,6 +470,7 @@ def install(app, admin):
                         # called as an ASGI response, including before headers.
                         await run_in_threadpool(relay.finish)
                         return Response(status_code=499)
+                    relay.headers['Server-Timing']=f'relay;dur={(time.monotonic()-resolve_started)*1000:.1f};desc="{relay.headers.get("X-JW-Range-Cache","miss")}"'
                     return relay
                 if result['mode']=='metadata':
                     return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})

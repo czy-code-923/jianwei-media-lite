@@ -15,7 +15,7 @@ from .security import local_path, redacted_error, safe_name, seal
 
 TERMINAL={'completed','failed','cancelled','blocked'}
 STAGE={'searching':'searching','downloading':'downloading','uploading':'importing','verifying':'importing','importing':'importing','completed':'completed','failed':'failed'}
-LABEL={'searching':'正在检索本地库与多源资源','downloading':'下载中，保留保种源','uploading':'待上传 / 上传中','verifying':'校验中，尚未删除本地','importing':'元数据整理与增量入库','completed':'已核实 Emby 入库','failed':'任务失败，请查看媒体管家'}
+LABEL={'searching':'正在检索本地库与多源资源','downloading':'下载中，保留保种源','uploading':'待上传 / 上传中','verifying':'校验中，尚未删除本地','importing':'整理并识别本次新增文件','completed':'已核实 Emby 入库','failed':'任务失败，请查看媒体管家'}
 
 def series_for_paths(items,native_paths):
     matches=[item for item in items if item.get('Path') and all(path.startswith(item['Path'].rstrip('/')+'/') for path in native_paths)]
@@ -26,6 +26,7 @@ def emby_paths(paths):
     return list(dict.fromkeys(str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in paths))
 
 def refresh_import_root(emby,library,native_paths):
+    """Reconcile a deleted last descendant, whose item no longer exists."""
     from .background_budget import busy
     if busy():raise Deferred('资源紧张，稍后核对目标媒体库目录',retry_after=60)
     roots=[p for p in library['paths'] if all(path.startswith(p.rstrip('/')+'/') for path in native_paths)]
@@ -41,6 +42,39 @@ def refresh_import_root(emby,library,native_paths):
         if len(matches)!=1:raise Deferred('Emby 尚未确认独立媒体库目录，暂不刷新其他库',retry_after=120)
         emby.api('POST','/Items/'+str(matches[0]['Id'])+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'Default','ImageRefreshMode':'Default','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
         c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,Jsonb(int(time.time()))))
+
+def notify_new_files(emby,library,files,new_folders=()):
+    paths=emby_paths(files)
+    folders=emby_paths([*new_folders,*(Path(file).parent for file in files)])
+    roots=library['paths'] if library else ['/media/jianwei']
+    def only_descendants(path):return any(path.startswith(root.rstrip('/')+'/') for root in roots)
+    if not paths or not all(map(only_descendants,paths)):
+        raise Deferred('新文件的媒体库归属尚未核实',retry_after=60)
+    changes=list(dict.fromkeys([*paths,*(p for p in folders if only_descendants(p))]))
+    for start in range(0,len(changes),100):emby.changed(changes[start:start+100])
+
+
+def transferred_share_files(job):
+    from .security import unseal
+    with db.tx() as c:
+        feed=c.execute('SELECT config FROM feeds WHERE id=%s',(job['context']['dian_feed_id'],)).fetchone()
+        if not feed or not feed['config'].get('intake_scan_complete'):return []
+        entries=c.execute('SELECT state,secret,job_id FROM feed_entries WHERE feed_id=%s',(job['context']['dian_feed_id'],)).fetchall()
+        if any(e['state'] in ('pending','transferring','importing','review') for e in entries):return []
+        files=[]
+        for entry in entries:
+            if entry['state']!='transferred' or entry['job_id']!=job['id']:continue
+            ref=unseal(entry['secret'])
+            resource=c.execute('SELECT * FROM resources WHERE id=%s AND connector_id=%s AND path=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL',
+                (ref.get('resource_id'),ref.get('account'),ref.get('remote_path'))).fetchone()
+            if not resource:raise Deferred('待核实已转存文件的当前路径',retry_after=30)
+            resource_identity=resource['identity']
+            if any(str(resource_identity.get(key,''))!=str(job['identity'].get(key,'')) for key in ('source','media_id','media_type')):
+                raise Deferred('转存文件的资料身份已变化，请核对原任务',retry_after=60)
+            file=resource_entry(resource)
+            file['name']=media.entry_name(file['name'],resource_identity,job['title'])
+            files.append(file)
+    return files
 
 def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False, *, recheck_completed=False, context=None):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
@@ -86,6 +120,7 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
         ident_id=uuid.uuid4()
         generation=old['generation']+1 if old else 1
         p=config.DEFAULT_POLICY | db.setting('policy',{}) | (policy or {})
+        p['_storage_inherited']=(policy or {}).get('_storage_inherited',not (policy or {}).get('mode'))
         if (policy or {}).get('site_ids') and 'source_mode' not in policy:p['source_mode']='only'
         from .sources import normalize
         p=normalize(p)
@@ -166,6 +201,26 @@ def step(job):
         raise UpstreamError('请先配置 Emby 连接',permanent=True)
     emby=adapter(emby_rows[0])
     if job['state']=='searching':
+        if ctx.get('dian_feed_id') and 'expected' in ctx:
+            transferred=transferred_share_files(job)
+            if transferred:
+                files=select_files(transferred,identity,ctx['expected'],job['policy'].get('quality','1080p'))
+                if identity['media_type']=='tv' and not coverage(files,identity,ctx['expected']):
+                    from .subscription_plan import mapped_versions
+                    existing=[]
+                    with db.tx() as c:
+                        for number in ctx['expected']:
+                            if identity.get('season'):season,episode=identity['season'],number
+                            else:season,episode=divmod(number,100000)
+                            existing.extend(resource_entry(r) for r in mapped_versions(c,identity|{'season':season,'episode':episode}))
+                    files=select_files(files+existing,identity,ctx['expected'],job['policy'].get('quality','1080p'))
+                if not coverage(files,identity,ctx['expected']):
+                    raise UpstreamError('转存文件未覆盖已确认的季集范围，保留文件供核对',permanent=True)
+                ctx['files']=files
+                with db.tx() as c:
+                    c.execute("UPDATE jobs SET policy=policy||'{\"organize_cloud\":true}'::jsonb WHERE id=%s AND lease_owner=%s",(job['id'],job['lease_owner']))
+                transition(job,'verifying',75,ctx)
+                return
         found=emby.find(identity)
         upgrade_pending=bool(job['policy'].get('upgrade'))
         if upgrade_pending and job['policy'].get('_subscription_id'):
@@ -290,6 +345,13 @@ def step(job):
             candidates=[x for x in candidates if media.resolution_rank(media.quality(x['title'])['resolution'])>=media.resolution_rank(desired)]
             if not candidates:raise Deferred('尚未检索到目标高清版本，保留现有资源并等待下一轮',retry_after=21600)
         ctx['candidate']=dict(candidates[0])
+        source=sources.catalog().get(str(ctx['candidate']['source']))
+        effective_mode=sources.delivery_mode(source,ctx['candidate'],job['policy'])
+        if effective_mode and effective_mode!=job['policy']['mode']:
+            patch={'mode':effective_mode,'delete_after_upload':effective_mode=='upload_then_delete','_storage_inherited':False}
+            with db.tx() as c:
+                c.execute('UPDATE jobs SET policy=policy||%s WHERE id=%s AND lease_owner=%s',(Jsonb(patch),job['id'],job['lease_owner']))
+            job['policy'].update(patch)
         if ctx['candidate'].get('url'):
             ctx['candidate']['url_secret']=seal({'url':ctx['candidate'].pop('url')})
         if job['policy'].get('execution_mode')=='manual' and not ctx.get('execution_confirmed'):
@@ -299,6 +361,8 @@ def step(job):
             return
         if ctx['candidate'].get('kind')=='cloud_share':
             from . import share_intake
+            if job['policy']['mode']!='cloud_direct':
+                raise UpstreamError('所选分享只支持云端直存；请改用云端直存或选择支持当前存储方式的下载来源',permanent=True)
             site=next((r for r in db.connectors('dianying') if str(r['id'])==ctx['candidate']['source']),None)
             if not site:raise UpstreamError('癫影网页来源已停用',permanent=True)
             choices=share_intake.account_options();target=job['policy'].get('primary_account') or next(iter(job['policy'].get('account_ids') or []),None) or site['config'].get('target_account')
@@ -503,8 +567,9 @@ def step(job):
                 from . import libraries
                 for entry in ctx['files']:libraries.place_resource(job,entry,meta)
             ctx['organized']=media.organize(job,ctx['files'],meta)
-            emby.changed(emby_paths(ctx.pop('new_episode_folders',[])+ctx['organized']))
-            transition(job,'importing',90,ctx,30)
+            notify_new_files(emby,library,ctx['organized'],ctx.pop('new_episode_folders',[]))
+            ctx['paths_notified']=True
+            transition(job,'importing',90,ctx)
             return
         organized=ctx['organized']
         if len(organized)!=len(ctx['files']) or not organized:
@@ -512,22 +577,16 @@ def step(job):
         native_paths=set(emby_paths(organized))
         found=emby.find(identity | {'episode':None} if identity['media_type']=='tv' else identity)
         if not found:
-            if identity['media_type']=='tv' and not ctx.get('series_paths_notified'):
-                parents=[]
-                for path in organized:
-                    folder=Path(path).parent
-                    if folder.name.startswith('Season '):parents.append(str(folder.parent))
-                    parents.append(str(folder))
-                emby.changed(emby_paths(parents+organized))
-                ctx['series_paths_notified']=True
-                transition(job,'importing',job['progress'],ctx,30)
+            if not ctx.get('paths_notified'):
+                notify_new_files(emby,library,organized)
+                ctx['paths_notified']=True
+                transition(job,'importing',job['progress'],ctx)
                 return
-            if identity['media_type']=='tv' and library and not ctx.get('library_root_refreshed'):
-                refresh_import_root(emby,library,native_paths)
-                ctx['library_root_refreshed']=True
-                transition(job,'importing',job['progress'],ctx,30)
+            if not ctx.get('waiting_new_item'):
+                ctx['waiting_new_item']=True
+                transition(job,'importing',job['progress'],ctx,8)
                 return
-            raise Deferred('等待 Emby 增量识别',retry_after=60)
+            raise Deferred('Emby 正在识别本次新增文件',retry_after=30)
         if identity['media_type']=='tv':
             parent=series_for_paths(found,native_paths)
             params={'Fields':'Path,ProviderIds,MediaSources,MediaStreams','Limit':1000}
@@ -570,7 +629,7 @@ def step(job):
             for item in imported[:100]:
                 emby.api('POST','/Items/'+str(item['Id'])+'/Refresh',params={'Recursive':'false','MetadataRefreshMode':'FullRefresh','ImageRefreshMode':'Default','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
             ctx['mapping_refreshed']=True
-            transition(job,'importing',95,ctx,30)
+            transition(job,'importing',95,ctx,2)
             return
         if not ctx.get('artwork_synced'):
             from . import artwork

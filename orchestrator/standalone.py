@@ -91,10 +91,12 @@ class Require(BaseModel):
     episode_end: int | None = Field(default=None, ge=1, le=10000)
     year: int | None = Field(default=None, ge=1888, le=2200)
     idempotency_key: uuid.UUID
+    storage_mode: str | None = Field(default=None,pattern=r'^(local|cloud_direct|upload_then_delete)$')
 
 
 def create_request(body, username):
-    ident = body.model_dump(exclude={'title', 'idempotency_key'}, exclude_none=True)
+    ident = body.model_dump(exclude={'title','idempotency_key','storage_mode'}, exclude_none=True)
+    storage={'mode':body.storage_mode} if body.storage_mode else {}
     if body.media_type == 'tv' and not body.season:
         raise HTTPException(400, '剧集需确认季数')
     if body.episode and (body.episode_start or body.episode_end):
@@ -107,7 +109,7 @@ def create_request(body, username):
         old = c.execute('SELECT * FROM requests WHERE require_key=%s', (key,)).fetchone()
         if old:
             previous = old['payload'].get('identity')
-            if previous != ident or old['payload'].get('title') != body.title:
+            if previous != ident or old['payload'].get('title') != body.title or old['payload'].get('storage_mode')!=body.storage_mode:
                 raise HTTPException(409, '同一提交编号已用于其他内容，请刷新后重新提交')
             return {'ok': True, 'key': key, 'job_id': old['job_id'], 'duplicate': True}
         active = c.execute("SELECT count(*) AS n FROM requests WHERE requester=%s AND status IN ('accepted','downloading')", (username,)).fetchone()['n']
@@ -116,15 +118,18 @@ def create_request(body, username):
         dispatch = tracking.dispatch_policy()
         try:
             job = workflow.create_job(body.title, ident, {'_request_origin': True, 'execution_mode': 'auto',
-                **{k: dispatch[k] for k in ('source_mode', 'site_ids')}}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual', recheck_completed=True)
+                **{k: dispatch[k] for k in ('source_mode', 'site_ids')},**storage}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual',
+                recheck_completed=True,context={'manual_run':True} if dispatch['mode']=='auto' else None)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         state = 'completed' if job['state'] == 'completed' else 'accepted'
         c.execute('INSERT INTO requests(require_key,job_id,requester,status,payload) VALUES(%s,%s,%s,%s,%s)',
-                  (key, job['id'], username, state, Jsonb({'title': body.title, 'identity': ident})))
+                  (key, job['id'], username, state, Jsonb({'title':body.title,'identity':ident,'storage_mode':body.storage_mode})))
         workflow.emit(c, job, job['state'] if job['state'] != 'blocked' else 'searching', job['progress'], '求片已接收，先查现库，等待管理员确认执行' if dispatch['mode'] == 'manual' else '求片已接收，先查现库')
         db.audit('request', '已提交独立求片', key, {'username': username}, conn=c)
-    return {'ok': True, 'key': key, 'job_id': job['id']}
+    from .operations import storage_summary
+    return {'ok':True,'key':key,'job_id':job['id'],'storage':storage_summary({'mode':job['policy']['mode']}),
+            'message':'求片已接收，等待管理员确认' if job['state']=='blocked' else '求片已接收，可在求片列表查看进度'}
 
 
 def install(app, admin):
@@ -216,6 +221,12 @@ def install(app, admin):
     def require(body: Require, request: Request):
         return create_request(body, requester(request))
 
+    @app.get('/api/lite/storage-policy')
+    def effective_storage(request: Request):
+        requester(request)
+        from .operations import storage_summary
+        return storage_summary()
+
     @app.get('/api/lite/requests')
     def requests(request: Request, page: int = 1, q: str = '', status: str = ''):
         info = me(request)
@@ -224,7 +235,7 @@ def install(app, admin):
         where=" WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s)"
         args=(info['role']=='admin',info.get('owner_key',info['username']),'%'+q[:100]+'%',status,status)
         with db.tx() as c:
-            items=c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester"+where+" ORDER BY r.updated_at DESC,r.require_key LIMIT 30 OFFSET %s",args+((page-1)*30,)).fetchall()
+            items=c.execute("SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,r.updated_at,j.state,j.progress,j.last_error,j.policy->>'mode' AS storage_mode,coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester"+where+" ORDER BY r.updated_at DESC,r.require_key LIMIT 30 OFFSET %s",args+((page-1)*30,)).fetchall()
             total=c.execute('SELECT count(*) AS n FROM requests r'+where,args).fetchone()['n']
         return {'items':items,'total':total,'page':page,'page_size':30}
 

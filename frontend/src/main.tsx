@@ -96,7 +96,7 @@ function Workspace() {
 
 type Job = { id?: string; title: string; label: string; progress?: number }
 type Subscription = { id?: string; title: string; detail: string; label: string }
-type Connection = { id: string; name: string; status: string; normal?: boolean }
+type Connection = { id: string; name: string; status: string; normal?: boolean; latency?: string; checked?: string }
 type Summary = {
   paused: boolean; worker: string; resources: number; free: number; completed: number; errors: number;
   memory?: { used: number; total: number; host: number; cpu: string };
@@ -142,7 +142,7 @@ function Overview({ value }: { value: Summary }) {
     </section>
     <section className="card overview-list">
       <div className="card-header"><h2>连接与刮削</h2><a href="#audit">查看记录 <ArrowUpRight size={14}/></a></div>
-      {value.connections.length ? <ul>{value.connections.slice(0,6).map(x => <li key={x.id}><span>{x.name}</span><small className={x.normal ? 'connection-ok' : ''}>{x.status}</small></li>)}</ul> : <p className="overview-empty">还没有启用服务连接。</p>}
+      {value.connections.length ? <ul>{value.connections.map(x => <li key={x.id}><span>{x.name}</span><span className="connection-reading" title={x.checked ? `检测于 ${x.checked}` : undefined}><small className={x.normal ? 'connection-ok' : ''}>{x.status}</small>{x.latency && <strong>{x.latency}</strong>}</span></li>)}</ul> : <p className="overview-empty">还没有启用服务连接。</p>}
     </section>
     {!value.jobs.length && <details className="card overview-example col-span-12">
       <summary>查看任务显示示例</summary><p>以下是示例数据，不会写入媒体库或触发任务。</p>

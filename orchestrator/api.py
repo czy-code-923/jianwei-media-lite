@@ -42,11 +42,15 @@ async def lifespan(app):
     from .standalone import bootstrap
     from .lite_worker import start
     bootstrap()
+    app.state.emby_transport=httpx.AsyncHTTPTransport(trust_env=False,
+        limits=httpx.Limits(max_connections=32,max_keepalive_connections=8,keepalive_expiry=25))
     stop,thread=start() if os.getenv('JW_LITE_WORKER','1') == '1' else (None,None)
-    yield
-    if stop:
-        stop.set()
-        thread.join(timeout=10)
+    try:yield
+    finally:
+        if stop:
+            stop.set()
+            thread.join(timeout=10)
+        await app.state.emby_transport.aclose()
 
 app=FastAPI(title='见微 · 媒体管家 Lite',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
 from . import playback_edge
@@ -198,6 +202,12 @@ def overview_subscriptions(c):
 def overview_follow():
     with db.tx() as c:return {'items':overview_subscriptions(c)}
 
+
+@app.get('/api/overview/connections',dependencies=[Depends(admin)])
+def overview_connections():
+    from . import connector_health
+    return connector_health.status()
+
 @app.get('/api/subscriptions/{sid}/poster',dependencies=[Depends(admin)])
 def subscription_poster(sid:uuid.UUID):
     with db.tx() as c:
@@ -296,10 +306,14 @@ def test_connector(cid:uuid.UUID):
         raise HTTPException(404,'连接不存在')
     # A connectivity test must never override the administrator's disabled state.
     try:
-        result=adapter(row).test()
-        with db.tx() as c:
-            c.execute('UPDATE connectors SET last_test=now(),health=health||%s WHERE id=%s',(Jsonb(result),cid))
+        from .connector_health import measure
+        result=measure(row)
+        if not result['ok']:
+            db.audit('connection_error',result['message'],cid)
+            raise HTTPException(400,result['message'])
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         with db.tx() as c:c.execute('UPDATE connectors SET health=health||%s,last_test=now() WHERE id=%s',(Jsonb({'ok':False,'message':redacted_error(e)}),cid))
         db.audit('connection_error',redacted_error(e),cid)
@@ -485,7 +499,7 @@ def subscriptions(page:int=1,q:str='',state:str='',archived:bool=False):
 
 @app.put('/api/subscriptions/{sid}',dependencies=[Depends(admin)])
 def subscription(sid:uuid.UUID,body:Subscription):
-    from .operations import storage_policy
+    from .operations import storage_policy,storage_summary
     body.policy=storage_policy(body.policy)
     from . import sources
     eligible_sources=sources.catalog()
@@ -516,7 +530,10 @@ def subscription(sid:uuid.UUID,body:Subscription):
         from .subscription_plan import save
         try:sid,state=save(c,sid,body.title,body.identity,body.policy,body.enabled,body.interval_seconds)
         except ValueError as error:raise HTTPException(409,str(error)) from None
-    return {'ok':True,'id':sid,'state':state,'message':{'existing':'已有同范围追新，已保留现有设置','restored':'已恢复同范围追新并重新检查','updated':'已更新追新','created':'已添加追新'}[state]}
+        saved=c.execute('SELECT policy,enabled FROM subscriptions WHERE id=%s',(sid,)).fetchone()
+    message={'existing':'已有同范围追新，使用已有订阅','restored':'已恢复同范围追新','updated':'已更新追新','created':'已添加追新'}[state]
+    if saved['enabled'] and state!='existing':message+='，已排队检查缺集'
+    return {'ok':True,'id':sid,'state':state,'storage':storage_summary(saved['policy']),'message':message}
 
 @app.post('/api/subscriptions/{sid}/{operation}',dependencies=[Depends(admin)])
 def subscription_action(sid:uuid.UUID,operation:str):

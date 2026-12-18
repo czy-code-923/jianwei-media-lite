@@ -424,6 +424,23 @@ def transfer_entry(entry):
     with db.tx() as c:c.execute('DELETE FROM lite_disk_reservations WHERE key=%s',('feed:'+str(entry['id']),))
     identity=entry['identity']
     job=None
+    parent_id=cfg.get('intake_job_id') if cfg.get('share_intake') else None
+    if parent_id and identity.get('media_id'):
+        # A search/request/subscription owns this share. Hand it the proven file
+        # directly instead of creating a second organizing job for the same bytes.
+        from .reconcile import fingerprint
+        resource_id=workflow.save_resource({'identity':identity},row['id'],remote,entry['size'])
+        fid,sha=fingerprint(info)
+        with db.tx() as c:
+            c.execute("UPDATE resources SET provider_file_id=coalesce(nullif(%s,''),provider_file_id),provider_hash=coalesce(nullif(%s,''),provider_hash),labels=labels||%s WHERE id=%s",
+                (fid,sha,Jsonb({'intake_job_id':parent_id}),resource_id))
+            parent=c.execute("UPDATE jobs SET next_run=now() WHERE id=%s AND state='searching' AND NOT cancel_requested AND context->>'dian_feed_id'=%s RETURNING id",
+                (uuid.UUID(parent_id),str(entry['feed_id']))).fetchone()
+            if not parent:raise Deferred('原任务尚未接收网盘转存结果，已保留原文件',retry_after=15)
+            c.execute("UPDATE feed_entries SET state='transferred',job_id=%s,secret=%s,transferred_at=now() WHERE id=%s",
+                (parent['id'],seal(secret|{'remote_path':remote,'account':str(row['id']),'resource_id':str(resource_id)}),entry['id']))
+            db.audit('share_transfer','分享文件已校验并交回原入库任务',entry['id'],conn=c)
+        return True
     if identity.get('media_id') and cfg.get('auto_import'):
         policy={k:cfg[k] for k in ('primary_account','secondary_accounts','max_size_gb','quality','source_mode','site_ids') if k in cfg}
         policy['organize_cloud']=True

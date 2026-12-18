@@ -19,6 +19,7 @@ def normalize(policy):
 def reason(row):
     cfg=row['config']
     if not row.get('enabled') or cfg.get('deleted') or cfg.get('deleting'):return '连接已停用'
+    if row['kind']=='mteam' and cfg.get('search_only'):return '馒头目前仅检索，需在下载来源开启自动获取'
     if not cfg.get('download_enabled',True):return cfg.get('download_reason') or '管理员已暂停下载，检索可继续'
     if float(cfg.get('download_paused_until',0) or 0)>time.time():return '下载暂停期限尚未结束'
     floor=float(cfg.get('ratio_floor',0) or 0)
@@ -44,6 +45,17 @@ def eligible(row,policy,rows):
     if parent and (parent not in rows or reason(rows[parent])):return False
     return True
 
+
+def delivery_mode(row,candidate,policy):
+    mode=policy.get('mode')
+    if not mode:return None
+    if candidate.get('kind')=='cloud_share':return mode if mode=='cloud_direct' else None
+    if mode!='cloud_direct':return mode
+    fallback=(row or {}).get('config',{}).get('torrent_storage_fallback')
+    if (row or {}).get('kind')=='mteam' and policy.get('_storage_inherited') and fallback in ('local','upload_then_delete'):
+        return fallback
+    return None
+
 def fingerprint(candidate):return digest(str(candidate['source'])+'\0'+str(candidate['id']))
 
 def acquired_collections(identity):
@@ -64,6 +76,7 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
     for x in candidates:
         row=rows.get(str(x.get('source')));key=fingerprint(x)
         if key in seen or key in rejected or not (searchable(row,policy) if browse_only else eligible(row,policy,rows)):continue
+        if not browse_only and policy.get('mode') and not delivery_mode(row,x,policy):continue
         from . import pt_accounting
         billing=pt_accounting.billing_source(row,rows)
         if not browse_only and pt_accounting.blocked_reason(billing,x):continue

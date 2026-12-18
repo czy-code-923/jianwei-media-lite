@@ -13,6 +13,7 @@ def storage_policy(value):
     from .sources import normalize
     value=normalize(value)
     if value.get('execution_mode') not in (None,'auto','manual'):raise HTTPException(400,'执行方式必须是自动或人工确认')
+    if 'mode' in value and value['mode'] not in ('local','cloud_direct','upload_then_delete'):raise HTTPException(400,'未知存储方式')
     primary=value.get('primary_account') or next(iter(value.get('account_ids',[])),None)
     second=value.get('secondary_accounts',[])
     if second and not primary:
@@ -30,6 +31,14 @@ def storage_policy(value):
         if not seen<=valid:raise HTTPException(400,'所选主盘或副盘不存在')
         value['primary_account']=str(uuid.UUID(primary));value['account_ids']=[str(primary)]
     return value
+
+
+def storage_summary(override=None):
+    effective=config.DEFAULT_POLICY|db.setting('policy',{})|(override or {})
+    target=effective.get('primary_account') or next(iter(effective.get('account_ids',[])),None)
+    names={str(row['id']):row['name'] for row in db.connectors('openlist')}
+    return {'mode':effective['mode'],'primary':names.get(str(target),'') if effective['mode']!='local' else '',
+            'inherited':not (override or {}).get('mode')}
 
 
 class Resolve(BaseModel):

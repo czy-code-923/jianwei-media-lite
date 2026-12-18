@@ -242,3 +242,6 @@ body:has(.modern-ui) { background: var(--page); }
   .modern-ui .row-actions { display: flex; justify-content: flex-start; flex-wrap: wrap; }
   .modern-ui .row-actions > button { max-width: 100%; white-space: normal; }
 }
+.overview-list .connection-reading { display: flex; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: .2rem .65rem; text-align: right; font-variant-numeric: tabular-nums; }
+.overview-list .connection-reading strong { font-size: .8rem; white-space: nowrap; }
+#form-status { margin: .75rem 0 0; font-size: .9rem; }

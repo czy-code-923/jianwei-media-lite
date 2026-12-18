@@ -111,7 +111,9 @@ def content_search(body):
         if not blocked and source['config'].get('download_site_id') and billed is source:blocked='RSS 关联的下载来源不可用'
         results.append({'id':str(rid),'title':candidate['title'],'size':candidate['size'],'seeders':candidate['seeders'],
                         'quality':media.quality(candidate['title']),'site':source['name'],'accounting':pt_accounting.estimate(billed,candidate),
-                        'download_blocked':blocked,'collection':scope if scope.get('pack') else None})
+                        'download_blocked':blocked,'delivery_kind':candidate.get('kind','torrent'),
+                        'storage_fallback':source['config'].get('torrent_storage_fallback') if source['kind']=='mteam' else None,
+                        'collection':scope if scope.get('pack') else None})
         receipts.append((rid,seal(payload)))
         if len(receipts)>=100:break
     if receipts:
@@ -300,7 +302,7 @@ def install(app,admin):
         with db.tx() as c:row=c.execute('SELECT secret FROM search_results WHERE id=%s AND expires_at>now()',(body.result_id,)).fetchone()
         if not row:raise HTTPException(410,'检索结果已过期，请重新搜索')
         data=unseal(row['secret'])
-        from .operations import storage_policy
+        from .operations import storage_policy,storage_summary
         selected_quality=media.quality(data['candidate']['title'])['resolution']
         selected_source={k:v for k,v in data.get('source_policy',{}).items() if k in ('source_mode','site_ids')}
         chosen_policy=storage_policy(body.policy|selected_source)|{'quality':selected_quality if selected_quality!='unknown' else data['quality'],'upgrade':body.upgrade}
@@ -313,6 +315,17 @@ def install(app,admin):
             identity.pop('episode',None);identity.update(season=scope['season'],episode_start=scope['start'],episode_end=scope['end'])
             chosen_policy['collection_only']=True
         candidate=dict(data['candidate'])
+        effective=storage_summary(chosen_policy)
+        from . import sources
+        source=sources.catalog().get(str(candidate['source']))
+        if candidate.get('kind')=='cloud_share' and effective['mode']!='cloud_direct':
+            raise HTTPException(400,'当前资源是网盘分享，请选择云端直存；也可返回检索选择其他下载来源')
+        mode=sources.delivery_mode(source,candidate,{'mode':effective['mode'],'_storage_inherited':effective['inherited']})
+        if source and candidate.get('kind')!='cloud_share' and not mode:
+            raise HTTPException(400,'当前资源需要下载器，请选择本地保留或先下后传')
+        if source and sources.reason(source):raise HTTPException(409,sources.reason(source))
+        if mode and mode!=effective['mode']:
+            chosen_policy.update(mode=mode,delete_after_upload=mode=='upload_then_delete')
         if candidate.get('url'):candidate['url_secret']=seal({'url':candidate.pop('url')})
         marker=str(body.result_id)
         with db.tx() as c:
@@ -332,7 +345,8 @@ def install(app,admin):
             submitted=job['state']=='searching' and job['context'].get('search_result_id')==marker
             if submitted:db.audit('manual_execute','已选定资源站点候选，仍先核实已有资源',job['id'],conn=c)
         message='已排队，先核实已有资源' if submitted else '已关联同媒体任务，保留原任务及来源'
-        return {'id':job['id'],'state':job['state'],'subscription_id':subscription_id,'message':message}
+        return {'id':job['id'],'state':job['state'],'subscription_id':subscription_id,
+                'storage':storage_summary({k:job['policy'][k] for k in ('mode','primary_account','account_ids') if k in job['policy']}),'message':message}
 
     @app.post('/api/jobs/{jid}/attach',dependencies=[Depends(admin)])
     def job_attach(jid:uuid.UUID,body:Attach):return attach(jid,body)
