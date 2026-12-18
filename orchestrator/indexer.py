@@ -140,7 +140,7 @@ def subscriptions(manual_only=False):
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
                 if last and last['state']=='cancelled' and subscription_plan.cancelled_is_current(last,row):continue
                 policy=dict(row['policy'])|{'_subscription_id':str(row['id'])}
-                policy['execution_mode']=execution
+                policy['execution_mode']='manual' if manual_only and row['manual_requested'] else execution
                 versions=subscription_plan.mapped_versions(c,ident)
                 if subscription_plan.sufficient(versions,policy):continue
                 if policy.get('upgrade_quality'):
