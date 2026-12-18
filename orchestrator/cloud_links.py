@@ -25,7 +25,7 @@ def remember(resource,account,fid,pc):
     db.save_setting(key,seal({'signature':signature,'fid':fid,'pc':pc,'at':time.time()}))
 
 
-def download(account,file_id,pickcode,name,size,ua,priority=False):
+def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=False):
     from p115cipher import rsa_encrypt,rsa_decrypt
     from .feeds import Share115
     from .network_pool import provider_client
@@ -58,6 +58,12 @@ def download(account,file_id,pickcode,name,size,ua,priority=False):
         raise UpstreamError('115取源身份与原资源不一致，未下发直链',permanent=True)
     url=value.get('url')
     if not isinstance(url,dict) or not url.get('url'):raise DirectFileDenied()
+    if relay:
+        # The relay validates the real requested Range before emitting headers.
+        # This signed upstream URL never travels to the player.
+        from urllib.parse import urlsplit
+        if urlsplit(url['url']).scheme!='https':raise DirectFileDenied()
+        return endpoint(url['url'])
     link=anonymous_media_link(url['url'],ua)
     if link.verified_total_size!=size:raise UpstreamError('115原文件大小校验不符，未下发直链',permanent=True)
     return link
@@ -84,7 +90,7 @@ def hint_scope(resource,account):
         resource['provider_hash'],resource['mapping_version'],account['config'].get('root'),account.get('secret','')]))
 
 
-def prepared(resource,account,ua,priority=True):
+def prepared(resource,account,ua,priority=True, *, relay=False):
     if account['config'].get('driver')!='115 Cloud' or not resource.get('provider_hash'):
         return None
     with db.tx() as c:
@@ -94,7 +100,7 @@ def prepared(resource,account,ua,priority=True):
     except (InvalidToken,ValueError):return None
     if not hint or str(resource.get('provider_file_id') or hint['file'])!=hint['file']:
         return None
-    return download(account,hint['file'],hint['pickcode'],posixpath.basename(resource['path']),resource['size'],ua,priority=priority)
+    return download(account,hint['file'],hint['pickcode'],posixpath.basename(resource['path']),resource['size'],ua,priority=priority,relay=relay)
 
 
 def queue_hint(resource,account, *, invalidate=False):

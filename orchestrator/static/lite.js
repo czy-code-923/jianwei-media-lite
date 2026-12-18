@@ -335,7 +335,7 @@ function jobDetails(job){
     (job.history?.length?box('近期执行记录',`<ol class="job-history">${job.history.map(x=>`<li><time>${esc(date(x.created_at))}</time><span>${esc(x.message)}</span></li>`).join('')}</ol>`):'');
 }
 function toast(msg){$('#toast').textContent=msg;$('#toast').hidden=false;setTimeout(()=>$('#toast').hidden=true,7000)}
-async function api(path,method='GET',body){const r=await fetch('/api/'+path,{method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});let d;try{d=await r.json()}catch{throw Error('服务未返回有效响应')}if(!r.ok){if(r.status===401){$('#shell').hidden=true;$('#login').hidden=false}throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'))}return d}
+async function api(path,method='GET',body,signal){const r=await fetch('/api/'+path,{signal,method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});let d;try{d=await r.json()}catch{throw Error('服务未返回有效响应')}if(!r.ok){if(r.status===401){pageSnapshots.clear();$('#shell').hidden=true;$('#login').hidden=false}throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'))}if(method!=='GET')pageSnapshots.clear();return d}
 function modal(title,html,fn,options={}){const save=$('#save');$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';save.hidden=!fn;save.textContent=options.label||'保存';save.dataset.pending=options.pending||'正在保存，请稍候…';callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
 $('#cancel').onclick=()=>$('#dialog').close();
 $('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault()});
@@ -367,16 +367,63 @@ $('#editor').onsubmit=async e=>{
 const identityFields=(x={})=>field('title','作品名',x.title||'')+select('source','资料源',[['tmdb','TMDB'],['tvdb','TVDB']],x.source||'tmdb')+field('media_id','资料编号',x.media_id||'','number','请先在资料源确认，未知作品不按片名盲猜。')+field('year','年份（电影建议填写）',x.year||'','number')+select('media_type','类型',[['movie','电影'],['tv','剧集']],x.media_type||'movie')+'<div data-episode-fields>'+field('season','季数（电影留空）',x.season||'','number')+field('episode','单集（整季留空）',x.episode||'','number')+field('episode_start','合集起始集（可选）',x.episode_start||'','number')+field('episode_end','合集结束集（可选）',x.episode_end||'','number')+'</div>';
 function identity(f){const x={source:f.get('source'),media_id:Number(f.get('media_id')),media_type:f.get('media_type')};for(const k of x.media_type==='tv'?['season','episode','episode_start','episode_end','year']:['year'])if(f.get(k))x[k]=Number(f.get(k));return x}
 function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&state='+encodeURIComponent(state):page==='requests'?'&status='+encodeURIComponent(state):page==='resources'?'&status='+encodeURIComponent(state||'all'):'';return path+(path.includes('?')?'&':'?')+'page='+pageNo+'&q='+encodeURIComponent($('#query').value)+extra+(['jobs','subscriptions'].includes(page)&&archivedList?'&archived=true':'')}
-async function load(){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!['requests'].includes(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});$('#content').setAttribute('aria-busy','true');$('#content').inert=true;try{let html='',items=[],connectors=windowConnectors,listPaging=null;
+const pageSnapshots=new Map();
+let loadController=null;
+function rememberPage(key,result,view){
+  if(!['users','security'].includes(view)){
+    pageSnapshots.delete(key);
+    pageSnapshots.set(key,{...result,at:performance.now()});
+    if(pageSnapshots.size>8)pageSnapshots.delete(pageSnapshots.keys().next().value);
+  }
+  showPage(result,view);
+}
+function showPage(result,view){
+  const node=$('#content');
+  node.dataset.view=view;
+  windowItems=result.items;windowConnectors=result.connectors;torrentRows=result.downloads;
+  if(result.model){
+    if(!node.hasAttribute('data-react-overview')){node.replaceChildren();node.setAttribute('data-react-overview','');}
+    overviewModel=result.model;
+    window.JianweiUI.showOverview(node,overviewModel);
+    return;
+  }
+  clearOverview();
+  pageCount=result.listPaging?.max||1;
+  if(result.listPaging){
+    $('#page').textContent=result.listPaging.label;
+    $('#prev').disabled=pageNo<=1;
+    $('#next').disabled=pageNo>=pageCount;
+  }
+  node.innerHTML=result.html;
+  compactActions(node);syncSelection();
+  if(view==='resources')updateScanTimes();
+  const query=$('#query').value.trim().toLocaleLowerCase();
+  if(query&&!pagedViews.has(view))node.querySelectorAll('tbody tr').forEach(row=>row.hidden=!row.textContent.toLocaleLowerCase().includes(query));
+}
+async function load({navigate=false}={}){const n=++loading;page=location.hash.slice(1)||'overview';if(me?.role!=='admin'&&!['requests'].includes(page))page='requests';if(!pages[page])page='overview';const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});const content=$('#content'),key=JSON.stringify([view,pageNo,archivedList,$('#query').value,$('#state').value]);
+loadController?.abort();
+const controller=new AbortController();
+loadController=controller;
+const read=resource=>api(resource,'GET',undefined,controller.signal);
+const previous=pageSnapshots.get(key);
+if(navigate&&previous){
+  showPage(previous,view);
+  if(performance.now()-previous.at<15000){content.removeAttribute('aria-busy');delete content.dataset.refreshing;return;}
+}else if(content.dataset.view!==view){
+  clearOverview();
+  content.innerHTML='<section class="card page-loading" role="status">正在加载'+esc(pages[view])+'…</section>';
+}
+content.dataset.view=view;
+content.dataset.refreshing='';
+content.setAttribute('aria-busy','true');
+try{let html='',items=[],connectors=windowConnectors,listPaging=null,downloads=torrentRows;
 syncPageControls(view,states);
 if(view==='overview'){
-  const [d,r,connections]=await Promise.all([api('overview'),api('lite/status'),api('overview/connections')]);
+  const [d,r,connections]=await Promise.all([read('overview'),read('lite/status'),read('overview/connections')]);
   const links=overviewConnections(connections);
   if(n===loading&&window.JianweiUI){
     const b=r.resource_budget||{}, mib=x=>Math.round(Number(x)/1048576);
-    const node=$('#content');
-    if(!node.hasAttribute('data-react-overview')){node.replaceChildren();node.setAttribute('data-react-overview','');}
-    overviewModel={
+    const model={
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
       memory:b.shared_ready?{used:mib(b.memory_current_bytes),total:mib(b.memory_limit_bytes),host:mib(b.host_available_bytes),cpu:b.cpus}:undefined,
       pipeline:[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>[label,d.counts[key]||0]),
@@ -384,7 +431,7 @@ if(view==='overview'){
       subscriptions:overviewFollow(d.subscriptions),
       connections:links,
     };
-    window.JianweiUI.showOverview(node,overviewModel);
+    rememberPage(key,{model,connectors,items,downloads},view);
     return;
   }
   html=`<section class="dashboard-banner"><div><small>媒体工作台</small><h2>媒体库与入库进度</h2><p>${d.system.paused?'自动调度已暂停，仍可手动处理。':'自动调度正在运行。'}<span>工作器 ${d.worker_seen?date(d.worker_seen*1000):'等待启动'}</span></p></div><div class="actions">${btn('创建求片','request')}${btn(d.system.paused?'恢复自动任务':'暂停自动任务','pause')}</div></section>`+
@@ -395,11 +442,11 @@ if(view==='overview'){
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
-else if(view==='requests'){const d=await api(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
+else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),esc(x.awaiting_dispatch?'等待管理员确认':stateNames[x.status]||x.status),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
 else if(view==='search'){html=card('资源检索',`<p class="muted">按片名或资料编号检索指定季集、合集和画质。</p><div class="actions search-actions">${btn('按片名查找','search-by-name')}${btn('按资料编号检索','resource-search')}</div>`)}
 else if(view==='downloaders'){
-  const [d,c]=await Promise.all([api('downloads'),api('connectors')]);
-  connectors=c.items; torrentRows=d.items;
+  const [d,c]=await Promise.all([read('downloads'),read('connectors')]);
+  connectors=c.items;downloads=d.items;
   html=card('下载与保种',list([['新任务继续保种',toggleLabel(d.seed_enabled)],['保留下载源',toggleLabel(d.retain_source)]])+
     table(['种子','状态 / 进度','下载 / 上传','分享率','操作'],d.items.map(x=>{
       const key=x.connector_id+'/'+x.hash;
@@ -412,7 +459,7 @@ else if(view==='downloaders'){
     card('下载器连接',table(['名称','状态','操作'],connectors.filter(x=>x.kind==='qbittorrent').map(x=>[esc(x.name),toggleLabel(x.enabled),btn('设置','connector',x.id)+btn('测试','test',x.id)])),btn('添加连接','connector'));
 }
 else if(view==='metadata'){
-  const [p,c,a]=await Promise.all([api('metadata/providers'),api('connectors'),api('automation')]);
+  const [p,c,a]=await Promise.all([read('metadata/providers'),read('connectors'),read('automation')]);
   connectors=c.items;
   html=card('刮削资料源',table(['资料源','授权要求','状态','操作'],p.items.map(x=>{
     const row=x.connections[0];
@@ -422,7 +469,7 @@ else if(view==='metadata'){
   card('封面与资料',list([['片库封面与剧照',toggleLabel(a.settings.media_artwork)],['演员资料与头像',toggleLabel(a.settings.people_images)],['简介、厂牌等扩展资料',toggleLabel(a.settings.rich_metadata)]]),btn('设置刮削范围','metadata-assets'));
 }
 else if(['sites','emby','drives'].includes(view)){
-  const [d,status]=await Promise.all([api('connectors'),view==='sites'?api('system/status').catch(()=>({})):null]);
+  const [d,status]=await Promise.all([read('connectors'),view==='sites'?read('system/status').catch(()=>({})):null]);
   connectors=d.items;
   const kinds={sites:['mteam','torznab','rss','dianying'],emby:['emby'],drives:['openlist']}[view];
   const labels={emby:'Emby',openlist:'OpenList',mteam:'馒头',torznab:'Torznab',rss:'RSS',dianying:'癫影'};
@@ -439,7 +486,7 @@ else if(['sites','emby','drives'].includes(view)){
   if(view==='sites')html+=card('癫影浏览器','<p class="muted">'+(status?.browser?.enabled?'已开启。自动解锁只在账号允许时按独立的次数与积分预算执行。':'已关闭。仍可编辑癫影连接和解锁预算。')+'</p>','<a href="#system">浏览器服务设置</a>');
 }
 else if(view==='jobs'){
-  const d=await api(payload('jobs'));items=d.items;listPaging=paging(d);
+  const d=await read(payload('jobs'));items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的任务':'持久任务',selectionBar('batch-jobs','批量操作')+table(['选择','内容','状态 / 进度','最后更新','操作'],items.map(x=>[
     rowChoice(x.id,x.title),
     `<div class="record-content"><strong>${esc(x.title)}</strong><small>${esc([mediaScope(x.identity),jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.release_title&&x.release_title!==x.title?`<small class="release-name">${esc(x.release_title)}</small>`:''}</div>`,
@@ -448,7 +495,7 @@ else if(view==='jobs'){
   ]))+listPaging.html,btn(archivedList?'返回任务':'查看归档','toggle-archive-list'));
 }
 else if(view==='subscriptions'){
-  const [d,storage]=await Promise.all([api(payload('subscriptions')),api('lite/storage-policy')]);items=d.items;listPaging=paging(d);
+  const [d,storage]=await Promise.all([read(payload('subscriptions')),read('lite/storage-policy')]);items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','起始集','下载方式','状态','操作'],items.map(x=>[
     rowChoice(x.id,x.title),esc(x.title),x.enabled?'自动追新':'仅手动检查',esc(x.policy.start_episode||1),
     esc(x.policy.execution_mode==='manual'?'找到后待确认':x.policy.execution_mode==='auto'?'自动下载':'沿用默认')+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
@@ -456,10 +503,10 @@ else if(view==='subscriptions'){
     archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
   ]))+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'));
 }
-else if(view==='shares'){items=(await api('feeds?kind=share')).items;html=card('分享即时入库',table(['名称','状态','错误'],items.map(x=>[esc(x.name),x.enabled?'持续检查':'仅本次',esc(x.last_error)])),btn('粘贴分享','share'))}
-else if(view==='feeds'){items=(await api('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
+else if(view==='shares'){items=(await read('feeds?kind=share')).items;html=card('分享即时入库',table(['名称','状态','错误'],items.map(x=>[esc(x.name),x.enabled?'持续检查':'仅本次',esc(x.last_error)])),btn('粘贴分享','share'))}
+else if(view==='feeds'){items=(await read('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
 else if(view==='resources'){
-  const [d,b,removals,scan]=await Promise.all([api(payload('resources')),api('resources/automation'),api('resources/deletions/list'),api('resources/scan-settings')]);
+  const [d,b,removals,scan]=await Promise.all([read(payload('resources')),read('resources/automation'),read('resources/deletions/list'),read('resources/scan-settings')]);
   items=d.items;listPaging=paging(d);html=card('资源与映射',selectionBar('resource-batch','批量识别 / 入库')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>[
     x.available&&!x.emby_item_id?rowChoice(x.id,x.path.split('/').pop()):'',
     esc(x.path),bytes(x.size),(x.imported??!!x.emby_item_id)?'已入库':x.available?(x.emby_item_id?'待核验':x.identity?.media_id?'身份已确认':'待识别'):'待修复',
@@ -473,7 +520,7 @@ else if(view==='resources'){
   if(n===loading)updateScanTimes(scan);
 }
 else if(view==='libraries'){
-  const d=await api('libraries');items=d.items;
+  const d=await read('libraries');items=d.items;
   const tracking=d.tracking||{};
   html=card('Emby 原生库',table(['名称','类型','目录','封面状态'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排'])),
     btn('新建媒体库','library-new')+btn('创建媒体库组','provision')+btn('补齐封面','library-covers')+btn('同步显示顺序','library-order')+
@@ -483,7 +530,7 @@ else if(view==='libraries'){
       ((tracking.errors||[]).length?table(['待处理的目录'],tracking.errors.map(x=>[esc(x)])):''),btn('同步分类目录','library-sync'));
 }
 else if(view==='storage'){
-  const [d,s,i,c]=await Promise.all([api('settings'),api('storage/status'),api('storage/inventory'),api('connectors')]);
+  const [d,s,i,c]=await Promise.all([read('settings'),read('storage/status'),read('storage/inventory'),read('connectors')]);
   const names=new Map(c.items.map(x=>[x.id,x.name])), p=d.policy;
   html=card('存储与空间',list([['可用于新任务',bytes(s.usable)],['磁盘保底',bytes(s.reserve)],['入库方式',storageModes[p.mode]],['主盘',names.get(p.primary_account||p.account_ids?.[0])||'未指定'],['副盘',p.secondary_accounts?.map(x=>(names.get(x.account_id)||'已移除')+' · '+(x.retention_days?x.retention_days+' 天':'永久')).join('、')||'未设置'],['本地单文件上限',p.local_max_file_gb+' GiB'],['继续保种',toggleLabel(p.seed_enabled)],['保留下载源',toggleLabel(p.retain_seeding)]]),btn('修改存储策略','storage')+btn('海报与缓存预算','storage-budget'))+
     card('文件保存位置',list([['索引、STRM、NFO 与封面','本机持久存储'],['新视频原文件',p.mode==='local'?'本机保留':p.mode==='upload_then_delete'?'先下载，再写入主盘并按保留源规则处理本机文件':'通过已授权的云端转存接口保存到主盘']]))+
@@ -492,7 +539,7 @@ else if(view==='storage'){
     card('失败副本的暂存',table(['内容','大小','检查结果','操作'],i.failed_replicas.map(x=>[esc(x.media_id),bytes(x.bytes),esc(x.reason),x.complete?btn('核验并清理','storage-replica-clean',x.id):'保留断点'])));
 }
 else if(view==='automation'){
-  const d=await api('automation'), a=d.settings;
+  const d=await read('automation'), a=d.settings;
   const hour=n=>String(n).padStart(2,'0')+':00';
   html=card('自动任务',list([['全局调度',d.paused?'已暂停':'运行中'],['网盘增量扫描',toggleLabel(a.scan_enabled)],
     ['确认身份后自动入库',toggleLabel(a.auto_import)],['每日允许时段',a.window_enabled?hour(a.scan_window_start)+'–'+hour(a.scan_window_end):'全天'],
@@ -502,22 +549,28 @@ else if(view==='automation'){
     card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
 }
 else if(view==='gateway'){
-  const [d,r,h,connections,lines,region,startup]=await Promise.all([api('gateway/status'),api('playback/relay'),api('system/status'),api('connectors'),api('playback/lines'),api('playback/regions'),api('playback/startup')]);
+  const [d,r,h,connections,lines,region,startup]=await Promise.all([read('gateway/status'),read('playback/relay'),read('system/status'),read('connectors'),read('playback/lines'),read('playback/regions'),read('playback/startup')]);
   const names=new Map(connections.items.map(x=>[x.id,x.name]));
   const titles={...lineModes,auto:'双持 · 302 优先',off:'不参与播放'};
   const host=h.domain?.enabled&&validHost(h.domain?.playback)?h.domain.playback:'';
   const aliases=h.domain?.enabled?h.domain.playback_aliases||[]:[];
-  const defaultLine=lines.items.find(x=>x.key===startup.default_line);
-  html=card('播放入口',domainLinks(h)+list([['只填主播放域名',defaultLine?.name||(region.settings.enabled&&region.settings.apply_to_default?'依全局地区规则':'自动选择 · 302 优先')]]),
+  const inheritedLine=lines.items.find(x=>x.key===startup.default_line);
+  const mainLine=lines.primary||inheritedLine;
+  const lineRule=x=>x?.regional?((x.provinces?.join('、')||'全局地区规则')+(x.regional_direct_only?' · 省内仅 302':'')):lineModes[x?.mode]||
+    (region.settings.enabled&&region.settings.apply_to_default?'依全局地区规则':'自动选择 · 302 优先');
+  html=card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)]]),
     btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+(host?btn('检测当前网络线路','playback-route-check',host):''))+
     card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],['Cloudflare CDN','播放接口、鉴权和视频请求绕过边缘缓存'],['网盘链接缓存','已验证的取源引用在 Lite 内复用'],['代理首尾片段缓存',r.range_cache_mib?r.range_cache_mib+' MiB / '+r.range_cache_seconds+' 秒':'已关闭']]),
       btn('起播与默认线路','playback-startup')+btn('Cloudflare 播放缓存','playback-cloudflare'))+
-    card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],lines.items.map(x=>{
+    card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],[
+      ...(host?[[`主播放域名${lines.primary?'':'<br><small>继承规则</small>'}`,esc(lineRule(mainLine)),esc(mainLine?.connector_id?names.get(mainLine.connector_id)||'网盘已移除':'自动选择网盘'),
+        '<code class="playback-url">'+esc('https://'+host)+'</code>'+btn('复制','copy-playback-line','https://'+host),btn('编辑规则','playback-line','@main')]]:[]),
+      ...lines.items.map(x=>{
       const path='/emby/line/'+x.key;
       const link=host?'https://'+host+path:path;
       const links=[link,...aliases.filter(a=>validHost(a.host)&&(!a.line||a.line===x.key)).map(a=>'https://'+a.host+(a.line?'/emby':path))];
-      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(x.regional?((x.provinces?.join('、')||'全局地区规则')+(x.regional_direct_only?' · 省内仅 302':'')):lineModes[x.mode]),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),links.map(value=>'<div><code class="playback-url">'+esc(value)+'</code>'+btn('复制','copy-playback-line',value)+'</div>').join(''),btn('编辑','playback-line',x.key)+btn('移除','remove-line',x.key)];
-    })),btn('新建线路','playback-line'))+
+      return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(lineRule(x)),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),links.map(value=>'<div><code class="playback-url">'+esc(value)+'</code>'+btn('复制','copy-playback-line',value)+'</div>').join(''),btn('编辑','playback-line',x.key)+btn('移除','remove-line',x.key)];
+    })]),btn('新建线路','playback-line'))+
     card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入'],['IPv4 / IPv6 数据日期',Object.values(region.dataset?.source_dates||{}).map(x=>date(x)).join(' / ')||'安装包内置快照'],['更新状态',region.requested_at>(region.update?.checked_at||0)?'已排队':({current:'已确认最新',failed:'上次检查失败，继续使用当前数据'}[region.update?.status]||'待检查')],['自动更新',region.settings.auto_update?'每 30 天检查':'已关闭']]),btn('编辑地区规则','playback-regions')+btn('检查数据更新','playback-region-update'))+
     card('传输方式',list([['网盘代理流量','视频原文件经过服务器'],['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',(d.active_transfers||0)+' / '+r.max_transfers+' 路'],['每路传输限速',rateMbps(r.limit_kib)+' Mbps'],['同设备拖动等待',r.seek_wait_seconds+' 秒']]),btn('代理与本地传输','relay-settings'))+
     card('网盘分配',table(['网盘','取源策略','代理传输','近期启动','后台任务','探测','操作'],d.account_load.map(x=>{
@@ -527,14 +580,14 @@ else if(view==='gateway'){
     card('当前播放',d.leases.length?list([['活跃资源组',d.leases.length],['正在播放人数',d.hot.reduce((sum,x)=>sum+Number(x.viewers||0),0)]]):'<p class="muted">当前没有播放会话。</p>');
 }
 else if(view==='users'){
-  const [household,emby]=await Promise.all([api('lite/users'),api('lite/emby/users').catch(error=>({items:[],error:error.message}))]);
+  const [household,emby]=await Promise.all([read('lite/users'),read('lite/emby/users').catch(error=>({items:[],error:error.message}))]);
   items=household.items;
   html=card('共享家庭账号',emby.error?'<p class="notice">'+esc(emby.error)+'</p>':embyUsers(emby.items),emby.error?'':btn('创建家庭账号','emby-user','new'))+
     (items.length?card('原有 Lite 账号',table(['账号','状态','密码','操作'],items.map(x=>[esc(x.username),toggleLabel(x.enabled),'已设置',btn('编辑账号','user',x.username)]))):'');
 }
-else if(view==='security'){const d=await api('security');html=card('独立管理员',`<p>当前账号：${esc(d.username)} · 动态验证码：${d.totp_enabled?'已启用':'未启用'}</p>`,btn('修改密码','password')+btn('设置动态验证码','totp'))}
+else if(view==='security'){const d=await read('security');html=card('独立管理员',`<p>当前账号：${esc(d.username)} · 动态验证码：${d.totp_enabled?'已启用':'未启用'}</p>`,btn('修改密码','password')+btn('设置动态验证码','totp'))}
 else if(view==='system'){
-  const d=await api('system/status');
+  const d=await read('system/status');
   const certs=certRows(d);
   const certificates=certs.length?table(['域名','源站证书到期时间'],certs.map(x=>[esc(x.domain),esc(expiry(x))])):'<p class="muted">本机未发现可读的源站证书，可执行公网 HTTPS 检查。</p>';
   const domain=domainLinks(d)+list([['证书方式',d.domain?.mode==='external'?'现有反向代理 / Certbot':'Lite 托管 / Caddy'],
@@ -545,17 +598,19 @@ else if(view==='system'){
     card('版本与数据','<dl class="settings-list"><dt>已安装版本</dt><dd>'+esc(d.version?.version)+'</dd><dt>加密备份</dt><dd>'+
       (d.backup_exists?'已有可用记录':'尚未创建')+'</dd></dl><p class="muted">升级使用同版本校验清单与离线安装包。只保留一份加密备份。</p>',btn('检查新版本','check-update')+btn('备份','backup'))
 }
-else if(view==='audit'){const d=await api(payload('audit'));items=d.items;listPaging=paging(d);html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)]))+listPaging.html)}
+else if(view==='audit'){const d=await read(payload('audit'));items=d.items;listPaging=paging(d);html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)]))+listPaging.html)}
 if(n===loading){
   if(listPaging&&pageNo>listPaging.max){pageNo=listPaging.max;return load();}
-  pageCount=listPaging?.max||1;
-  if(listPaging){$('#page').textContent=listPaging.label;$('#prev').disabled=pageNo<=1;$('#next').disabled=pageNo>=pageCount;}
-  clearOverview();windowItems=items;windowConnectors=connectors;$('#content').innerHTML=html;
-  compactActions($('#content'));syncSelection();if(view==='resources')updateScanTimes();
-  const q=$('#query').value.trim().toLocaleLowerCase();
-  if(q&&!pagedViews.has(view))document.querySelectorAll('#content tbody tr').forEach(r=>r.hidden=!r.textContent.toLocaleLowerCase().includes(q));
+  rememberPage(key,{html,items,connectors,listPaging,downloads},view);
 }
-}catch(err){if(n===loading){clearOverview();$('#content').innerHTML=card('暂未完成',`<p role="alert">${esc(err.message)}</p>`)}}finally{if(n===loading){$('#content').removeAttribute('aria-busy');$('#content').inert=false}}}
+}catch(err){
+  if(n===loading&&err.name!=='AbortError'){
+    if(previous&&content.dataset.view===view){toast(err.message);}
+    else{clearOverview();content.innerHTML=card('暂未完成',`<p role="alert">${esc(err.message)}</p>`);}
+  }
+}finally{
+  if(n===loading){content.removeAttribute('aria-busy');delete content.dataset.refreshing;}
+}}
 function clearOverview(){
   if($('#content').hasAttribute('data-react-overview')){window.JianweiUI.clearOverview();$('#content').removeAttribute('data-react-overview');}
 }
@@ -1036,9 +1091,11 @@ if(a==='gateway'){
 }
 if(a==='playback-line'){
   const [lines,connections,regions]=await Promise.all([api('playback/lines'),api('connectors'),api('playback/regions')]);
-  const row=lines.items.find(x=>x.key===id)||{};
+  const main=id==='@main';
+  const row=(main?lines.primary:lines.items.find(x=>x.key===id))||{};
   const drives=connections.items.filter(x=>x.kind==='openlist'&&!x.config.playback_helper_for);
-  return modal(id?'编辑播放线路':'新建播放线路',field('name','显示名称',row.name||'','text','例如 家庭直连、服务器代理')+
+  return modal(main?'主播放域名规则':id?'编辑播放线路':'新建播放线路',
+    (main?field('inherit_primary','沿用默认入口设置',!lines.primary,'checkbox','取消勾选后，可以为不带后缀的地址设置独立规则。'):field('name','显示名称',row.name||'','text','例如 家庭直连、服务器代理'))+
     (id?'':field('key','线路标识','','text','使用小写英文字母开头，可包含数字和连字符，例如 home-direct'))+
     select('mode','取源方式',Object.entries(lineModes),row.mode||'auto')+
     field('regional','自动线路使用地区规则',row.regional,'checkbox','只在自动选择时可用；其他地区与无法识别的 IP 走代理')+
@@ -1046,10 +1103,13 @@ if(a==='playback-line'){
     field('custom_regions','单独为这条线路选择省份',!!row.provinces,'checkbox','留空沿用全局地区规则')+
     '<div data-line-provinces>'+box('此线路允许直连的省份','<div class="province-choices">'+regions.provinces.map(x=>field('provinces',x,row.provinces?.includes(x),'checkbox')).join('')+'</div>')+'</div>'+
     select('connector_id','限定网盘',[['','使用所有符合条件的网盘'],...drives.map(x=>[x.id,x.name])],row.connector_id||'')+
-    field('enabled','启用线路',row.enabled??true,'checkbox'),f=>{
+    (main?'':field('enabled','启用线路',row.enabled??true,'checkbox')),f=>{
       const key=id||f.get('key').trim().toLowerCase();
       const regional=f.has('regional')&&f.get('mode')==='auto';
-      return api('playback/lines/'+encodeURIComponent(key),'PUT',{key,name:f.get('name'),mode:f.get('mode'),regional,regional_direct_only:regional&&f.has('regional_direct_only'),provinces:regional&&f.has('custom_regions')?f.getAll('provinces'):null,connector_id:f.get('connector_id')||null,enabled:f.has('enabled')});
+      const value={key:main?'primary-domain':key,name:main?'主播放域名':f.get('name'),mode:f.get('mode'),regional,
+        regional_direct_only:regional&&f.has('regional_direct_only'),provinces:regional&&f.has('custom_regions')?f.getAll('provinces'):null,
+        connector_id:f.get('connector_id')||null,enabled:main||f.has('enabled')};
+      return main?api('playback/default-line','PUT',f.has('inherit_primary')?null:value):api('playback/lines/'+encodeURIComponent(key),'PUT',value);
     });
 }
 if(a==='copy-playback-line'){
@@ -1166,7 +1226,7 @@ $('#refresh').onclick=load;
 $('.filters').onsubmit=event=>{event.preventDefault();resetPage()};
 $('#prev').onclick=()=>turnPage(-1);
 $('#next').onclick=()=>turnPage(1);
-window.onhashchange=()=>{archivedList=false;$('#query').value='';resetPage()};
+window.onhashchange=()=>{archivedList=false;$('#query').value='';pageNo=1;selectedRows.clear();void load({navigate:true})};
 $('#filter-drawer')?.addEventListener('click',()=>{
   const options=Array.from($('#state').options,o=>[o.value,o.label]);
   modal('按状态筛选',select('filter_state','状态',options,$('#state').value),f=>{

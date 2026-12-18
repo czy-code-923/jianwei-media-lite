@@ -25,6 +25,14 @@ def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False,
 def rate_limit(account,global_limit):
     return min(global_limit,int(account.get('relay_limit_kib') or global_limit))
 
+
+def requested_span(value,size):
+    start,stop=value.removeprefix('bytes=').split('-',1) if value else ('0','')
+    if not start:
+        return max(0,size-int(stop)),size-1
+    return int(start),min(int(stop),size-1) if stop else size-1
+
+
 class RelayResponse(StreamingResponse):
     def __init__(self,body,finish,**kwargs):
         super().__init__(body,**kwargs)
@@ -55,7 +63,7 @@ def try_transfer(body,ticket,lease,limit):
         return row,False
 
 
-def response(body,admit=None):
+def response(body,admit=None,alternate=False):
     try:ticket=unseal(body.ticket)
     except Exception:raise HTTPException(403,'代理凭证无效')
     if ticket.get('mode')!='proxy' or ticket.get('expires',0)<time.time() or any(ticket.get(k,'')!=getattr(body,k) for k in ('viewer','ua','ip')):raise HTTPException(403,'代理凭证过期或会话不匹配')
@@ -87,11 +95,40 @@ def response(body,admit=None):
                 if client is not None:client.close()
             finally:
                 with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
-    try:
-        # Only the configured OpenList host/path is accepted, never a client URL.
-        target=ticket['url'];endpoint(target,bool(ticket.get('allow_private')),{ticket['host']})
+    def open_origin(reference,headers):
+        nonlocal client,upstream
+        target=reference['url']
+        native=bool(reference.get('native_relay'))
+        endpoint(target,bool(reference.get('allow_private')) and not native,{reference['host']})
         from urllib.parse import urlsplit
-        if not urlsplit(target).path.startswith('/p/'):raise HTTPException(403,'代理路径无效')
+        parsed=urlsplit(target)
+        if (native and parsed.scheme!='https') or (not native and not parsed.path.startswith('/p/')):
+            raise HTTPException(403,'代理路径无效')
+        client=httpx.Client(transport=RelayTransport(),timeout=httpx.Timeout(20,read=45),follow_redirects=False,trust_env=False)
+        request=client.build_request(body.method,target,headers=reference['headers']|headers)
+        # httpcore reads this request's timeout for each socket read. Restore the
+        # streaming read budget once the upstream has returned its headers.
+        timeouts=request.extensions['timeout']
+        if alternate or native:
+            timeouts.update(connect=3,read=3.5 if alternate else 5,pool=1)
+        upstream=client.send(request,stream=True)
+        timeouts['read']=45
+        if upstream.status_code not in (200,206,416):raise HTTPException(503,'网盘代理暂不可用，请稍后重试')
+        if native and upstream.status_code in (200,206):
+            if upstream.status_code==206:
+                span=re.fullmatch(r'bytes (\d{1,19})-(\d{1,19})/(\d{1,19})',upstream.headers.get('content-range',''))
+                beginning,end=requested_span(headers.get('Range',''),row['size'])
+                if not span or tuple(map(int,span.groups()))!=(beginning,end,row['size']) or not 0<=beginning<=end:
+                    raise HTTPException(503,'115 取流返回的原文件范围不匹配')
+            elif upstream.headers.get('content-length')!=str(row['size']):
+                raise HTTPException(503,'115 取流返回的原文件大小不匹配')
+            kind=upstream.headers.get('content-type','').lower()
+            if any(value in kind for value in ('text/html','application/json','mpegurl')) or 'content-encoding' in upstream.headers:
+                raise HTTPException(503,'115 取流没有返回原视频')
+        if body.range and body.range!='bytes=0-' and upstream.status_code==200 and not body.if_range:
+            raise HTTPException(503,'上游未正确响应Range，已停止代理以避免整片误传')
+
+    try:
         cached=playback_ranges.get(key,capacity) if key else None
         if cached:
             if admit:admit()
@@ -100,20 +137,35 @@ def response(body,admit=None):
                 time.sleep(len(payload)/(rate_limit(row['config'],cfg['limit_kib'])*1024))
                 yield payload
             return RelayResponse(cached_chunks(),cleanup,status_code=206,headers=cached_headers|{'X-JW-Range-Cache':'hit'})
-        headers=ticket['headers']|{'User-Agent':body.ua,'Accept-Encoding':'identity'}
+        headers={'User-Agent':body.ua,'Accept-Encoding':'identity'}
         if body.range:headers['Range']=body.range
         elif body.method=='HEAD':headers['Range']='bytes=0-0'
         if body.if_range:headers['If-Range']=body.if_range
-        client=httpx.Client(transport=RelayTransport(),timeout=httpx.Timeout(20,read=45),follow_redirects=False,trust_env=False)
-        upstream=client.send(client.build_request(body.method,target,headers=headers),stream=True)
-        if upstream.status_code not in (200,206,416):raise HTTPException(503,'网盘代理暂不可用，请稍后重试')
-        if body.range and body.range!='bytes=0-' and upstream.status_code==200 and not body.if_range:raise HTTPException(503,'上游未正确响应Range，已停止代理以避免整片误传')
+        origin='openlist'
+        try:
+            open_origin(ticket,headers)
+            if ticket.get('native_relay'):origin='115-id'
+        except (HTTPException,httpx.TransportError) as error:
+            if not ticket.get('native_relay') or alternate or getattr(error,'status_code',503)!=503 or upstream is not None and upstream.status_code==429:
+                raise
+            # The optimized upstream is optional. Preserve the working
+            # OpenList relay on accounts without another ready copy.
+            if upstream is not None:upstream.close()
+            if client is not None:client.close()
+            from .adapters import OpenList
+            from .play_deadline import budget
+            with db.tx() as c:
+                account=c.execute('SELECT * FROM connectors WHERE id=%s AND enabled',(ticket['connector'],)).fetchone()
+                c.execute('DELETE FROM link_cache WHERE cache_key=%s',(ticket.get('cache_key',''),))
+            if not account:raise HTTPException(503,'代理账号已停用')
+            with budget(7):fallback=OpenList(account).proxy_link(row['path'],body.ua,priority=True)
+            open_origin(fallback,headers)
         allowed=('content-type','content-length','content-range','accept-ranges','etag','last-modified')
         response_headers={k:v for k,v in upstream.headers.items() if k.lower() in allowed}
         inferred=('video/x-matroska' if row['path'].casefold().endswith('.mkv') else mimetypes.guess_type(row['path'])[0])
         if inferred and inferred.startswith(('video/','audio/')) and response_headers.get('content-type','application/octet-stream')=='application/octet-stream':
             response_headers['content-type']=inferred
-        response_headers.update({'Cache-Control':'private, no-store','X-JW-Delivery':'cloud-proxy','X-Accel-Buffering':'no'})
+        response_headers.update({'Cache-Control':'private, no-store','X-JW-Delivery':'cloud-proxy','X-Accel-Buffering':'no','X-JW-Relay-Origin':origin})
         status=upstream.status_code
         if body.method=='HEAD' or status==416:
             if 'content-length' in response_headers:response_headers['X-JW-Source-Length']=response_headers.pop('content-length')

@@ -24,6 +24,8 @@ def match(path,host=None):
     domain=db.setting('domain',{}) if host else {}
     pinned=next((item['line'] for item in domain.get('playback_aliases',[]) if item['host']==host),'') if domain.get('enabled') else ''
     if not path.startswith('line/') and not pinned and host and domain.get('enabled') and domain.get('playback')==host:
+        primary=db.setting('playback_primary_line')
+        if primary:return primary,path,'/emby/'
         pinned=db.setting('playback_startup',{}).get('default_line','')
     if not path.startswith('line/') and not pinned:return None,path,'/emby/'
     if not path.startswith('line/'):
@@ -41,7 +43,7 @@ def match(path,host=None):
 def install(app,admin):
     @app.get('/api/playback/lines',dependencies=[Depends(admin)])
     def view():
-        return {'items':db.setting('playback_lines',[])}
+        return {'items':db.setting('playback_lines',[]),'primary':db.setting('playback_primary_line')}
 
     def select_locked(conn):
         conn.execute('SELECT pg_advisory_xact_lock(67922128)')
@@ -52,15 +54,12 @@ def install(app,admin):
         conn.execute("INSERT INTO settings(key,value) VALUES('playback_lines',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(items),))
         db.audit('playback_lines','已保存独立播放入口和线路策略',conn=conn)
 
-    @app.put('/api/playback/lines/{key}',dependencies=[Depends(admin)])
-    def save(key:str,line:Line):
+    def validate(line):
         from .drive_capabilities import mode
         line.name=line.name.strip()
-        if key!=line.key or not line.name:raise HTTPException(400,'请填写有效的线路标识和名称')
+        if not line.name:raise HTTPException(400,'请填写有效的线路名称')
         if line.regional and line.mode!='auto':raise HTTPException(400,'地区策略需选择自动线路')
         if line.regional_direct_only and not line.regional:raise HTTPException(400,'仅地区线路可设置省内严格直链')
-        if not line.enabled and db.setting('playback_startup',{}).get('default_line')==key:
-            raise HTTPException(409,'请先解除默认入口绑定')
         if line.provinces is not None:
             from .playback_regions import PROVINCES
             if not line.regional or set(line.provinces)-set(PROVINCES):raise HTTPException(400,'请选择有效的线路省份')
@@ -72,7 +71,24 @@ def install(app,admin):
             allowed=mode(row['config'])
             if line.enabled and (not row['enabled'] or allowed=='off' or line.mode!='auto' and allowed not in (line.mode,'auto') or line.regional and allowed!='auto'):
                 raise HTTPException(409,'指定网盘没有启用这种传输方式，请先检查网盘播放设置')
-        replacement=line.model_dump(mode='json')
+        return line.model_dump(mode='json')
+
+    @app.put('/api/playback/default-line',dependencies=[Depends(admin)])
+    def save_default(line:Line|None=None):
+        domain=db.setting('domain',{})
+        if not domain.get('enabled') or not domain.get('playback'):
+            raise HTTPException(409,'请先配置主播放域名')
+        value=validate(line.model_copy(update={'key':'primary-domain','enabled':True})) if line else None
+        db.save_setting('playback_primary_line',value)
+        db.audit('playback_lines','已保存主播放域名的独立规则' if value else '主播放域名已恢复继承规则')
+        return {'ok':True,'message':'已保存主播放域名规则' if value else '主播放域名已恢复继承规则'}
+
+    @app.put('/api/playback/lines/{key}',dependencies=[Depends(admin)])
+    def save(key:str,line:Line):
+        if key!=line.key:raise HTTPException(400,'请填写有效的线路标识')
+        if not line.enabled and db.setting('playback_startup',{}).get('default_line')==key:
+            raise HTTPException(409,'请先解除默认入口绑定')
+        replacement=validate(line)
         with db.tx() as conn:
             items=select_locked(conn)
             for index,item in enumerate(items):

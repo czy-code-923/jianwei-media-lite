@@ -638,6 +638,14 @@ def test_default_host_and_explicit_playback_lines_use_independent_policies(house
     assert household.delete('/api/playback/lines/sichuan').status_code==409
     monkeypatch.setattr(playback_regions,'identify',lambda ip:'')
     assert household.get('/emby/route-status').json()['regional_mode']=='proxy'
+    assert household.get('/api/playback/lines').json()['primary'] is None
+    assert household.put('/api/playback/default-line',json={'key':'primary-domain','name':'主播放域名','mode':'direct'}).status_code==200
+    assert household.get('/api/playback/lines').json()['primary']['mode']=='direct'
+    assert household.get('/emby/route-status').json()['regional_mode']=='direct'
+    assert household.get('/emby/route-status?line=sichuan').json()['regional_mode']=='proxy'
+    assert household.get('/emby/route-status?line=relay').json()['regional_mode']=='proxy'
+    assert household.put('/api/playback/default-line',json=None).status_code==200
+    assert household.get('/emby/route-status').json()['regional_mode']=='proxy'
 
 
 def test_emby_member_login_and_request_ownership_follow_user_id(household,monkeypatch):

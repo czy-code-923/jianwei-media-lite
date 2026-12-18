@@ -232,3 +232,22 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
   .field-pair { grid-template-columns: 1fr; }
   .dashboard-banner { min-height: 0; }
 }
+.page-loading {
+  min-height: 84px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+}
+.page-loading::before {
+  content: '';
+  inline-size: 12px;
+  block-size: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .page-loading::before { animation: page-loading-spin .8s linear infinite; }
+}
+@keyframes page-loading-spin { to { transform: rotate(1turn); } }

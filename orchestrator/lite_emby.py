@@ -457,14 +457,16 @@ def install(app, admin):
                     return await local_response(row,base,original_path,local_params,headers,request,viewer,admit)
                 route_mode=await run_in_threadpool(playback_regions.mode_for,line['mode'] if line else 'auto',line,request.client.host)
                 resolve_started=time.monotonic()
+                def open_relay(ticket,alternate=False):
+                    return stream_proxy.response(stream_proxy.Request(ticket=ticket,method=request.method,
+                        range=request.headers.get('range',''),if_range=request.headers.get('if-range',''),
+                        viewer=viewer,ua=request.headers.get('user-agent',''),ip=request.client.host),admit=admit,alternate=alternate)
                 result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
                     viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                     source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
-                    connector_id=uuid.UUID(connector_id) if connector_id else None, route_mode=route_mode)
+                    connector_id=uuid.UUID(connector_id) if connector_id else None,route_mode=route_mode,open_relay=open_relay)
                 if result['mode'] == 'proxy':
-                    relay = await run_in_threadpool(stream_proxy.response,stream_proxy.Request(ticket=result['ticket'], method=request.method,
-                        range=request.headers.get('range', ''), if_range=request.headers.get('if-range', ''),
-                        viewer=viewer, ua=request.headers.get('user-agent', ''), ip=request.client.host),admit=admit)
+                    relay=result['response']
                     if isinstance(relay,stream_proxy.RelayResponse) and await request.is_disconnected():
                         # An abandoned seek may disappear before the relay is
                         # called as an ASGI response, including before headers.

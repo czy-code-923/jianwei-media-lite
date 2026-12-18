@@ -2,6 +2,7 @@
 import hashlib
 import mimetypes
 import hmac
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -120,17 +121,25 @@ def verified_direct_url(target,ua):
                 return target
     raise UpstreamError('网盘直链跳转次数超过限制')
 
-def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False):
+def same_playback_file(a,b):
+    """Only verified exact replicas can shorten timeouts or resume a failed stream."""
+    sha=a.get('provider_hash','')
+    return bool(a.get('verified_at') and b.get('verified_at') and re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}',sha)
+                and sha==b.get('provider_hash') and a['size']==b['size']
+                and a['emby_source_id']==b['emby_source_id'])
+
+
+def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None):
     from .play_deadline import budget,SlowResolution
     try:
-        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming)
+        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay)
     except SlowResolution:raise HTTPException(503,'网盘直链签发暂慢，请稍后重试；没有回退到VPS视频代理',headers={'Retry-After':'2'}) from None
 
 def new_ready_mapping(item_id,media_source_id,known):
     with db.tx() as c:
         return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
-def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False):
+def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None):
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
     redirect_only=bool(db.setting('gateway_policy',{}).get('redirect_only')) or route_mode=='direct'
@@ -166,9 +175,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
             # HTTP request. A slow transfer cannot exhaust the playback budget.
             while time.monotonic()<until:
                 if dynamic_mirrors.ready_capacity(rows,viewer):
-                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode)
+                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay)
                 ready=new_ready_mapping(source_item_id or item_id,media_source_id,known)
-                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode)
+                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay)
                 time.sleep(.2)
     candidates=[]
     with db.tx() as c:sticky=c.execute('SELECT connector_id FROM playback_leases WHERE item_id=%s AND viewer=%s AND expires_at>now()',(item_id,viewer)).fetchone()
@@ -192,10 +201,18 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     # Try all already-ready accounts before waiting for background I/O on one.
     # A slow background lease must not hide an immediately free equivalent copy.
     immediate_count=len(candidates)
+    relay_failed=None
+    short_link_failed=None
     for index,(score,r,mode) in enumerate(candidates):
-        from .play_deadline import remaining,SlowResolution
+        from .play_deadline import budget,remaining,SlowResolution
         try:remaining()
         except SlowResolution:slow=True;break
+        if relay_failed and (r['connector_id']==relay_failed['connector_id'] or not same_playback_file(relay_failed,r)):
+            continue
+        if short_link_failed and (r['connector_id']==short_link_failed['connector_id'] or not same_playback_file(short_link_failed,r)):
+            continue
+        alternate=any(other['connector_id']!=r['connector_id'] and same_playback_file(r,other)
+                      for _,other,_ in candidates[index+1:immediate_count])
         if method=='HEAD' and r['size']>0 and (mode=='redirect' or r['verified_at']):
             return {'mode':'metadata','size':r['size'],'content_type':mimetypes.guess_type(r['path'])[0] or 'application/octet-stream'}
         wait_background=index>=immediate_count or immediate_count==1
@@ -217,22 +234,20 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         def result(value):
             if not delivery:return value['url']
             if mode=='redirect':return {'mode':'redirect','url':value['url'],'ttl':30,'link_source':value.get('source','openlist')}
-            ticket=value|{'mode':'proxy','expires':int(time.time())+180,'viewer':viewer,'ua':ua,'ip':ip,'resource':str(r['id']),'connector':str(r['connector_id']),'mapping_version':r['mapping_version'],'item':item_id,'system_probe':not enforce}
+            ticket=value|{'mode':'proxy','expires':int(time.time())+180,'viewer':viewer,'ua':ua,'ip':ip,'resource':str(r['id']),'connector':str(r['connector_id']),'mapping_version':r['mapping_version'],'item':item_id,'system_probe':not enforce,'cache_key':key}
             return {'mode':'proxy','ticket':seal(ticket),'ttl':30}
         from . import link_flight
         connector={'id':r['connector_id'],'kind':'openlist','config':r['config'],'secret':r['secret']}
         def build():
             try:
                 priority=enforce or warming
-                if mode=='proxy':return OpenList(connector).proxy_link(r['path'],ua,priority=priority)
                 from . import cloud_links
                 target=None
                 if connector['config'].get('native_id_links') and r.get('provider_hash'):
-                    from .play_deadline import budget
                     stale=False
                     try:
                         with budget(4):
-                            target=cloud_links.prepared(r,connector,ua,priority=priority)
+                            target=cloud_links.prepared(r,connector,ua,priority=priority,relay=mode=='proxy')
                     except (UpstreamError,httpx.TransportError) as error:
                         if getattr(error,'status',0) in (401,429):raise
                         # A stale optional hint is not proof that the indexed
@@ -240,6 +255,10 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                         stale=isinstance(error,(CloudObjectMissing,DirectFileDenied))
                     if target is None and enforce and (stale or cloud_links.PENDING not in r['labels']):
                         cloud_links.queue_hint(r,connector,invalidate=stale)
+                if mode=='proxy':
+                    if target:
+                        return {'url':str(target),'headers':{},'host':urlsplit(target).hostname,'native_relay':True}
+                    return OpenList(connector).proxy_link(r['path'],ua,priority=priority)
                 source='115-id' if target is not None else 'openlist'
                 if target is None:target=OpenList(connector).link(r['path'],ua,priority=priority)
                 from .adapters import VerifiedMediaURL
@@ -255,7 +274,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 raise
         try:
             ttl=min(600,max(5,int(r['config'].get('link_ttl',180))))
-            value,hit=link_flight.get(key,r['connector_id'],r['mapping_version'],ttl,build)
+            if alternate:
+                with budget(2.5):value,hit=link_flight.get(key,r['connector_id'],r['mapping_version'],ttl,build)
+            else:value,hit=link_flight.get(key,r['connector_id'],r['mapping_version'],ttl,build)
             if value.get('temporary_wait'):
                 from .play_deadline import SlowResolution
                 raise SlowResolution()
@@ -290,14 +311,23 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                     except Exception:pass
                 prepare_after_link=False
             resolved=result(value)
+            if mode=='proxy' and open_relay:
+                try:resolved['response']=open_relay(resolved['ticket'],alternate)
+                except HTTPException as error:
+                    if error.status_code!=503 or not alternate:raise
+                    relay_failed=r
+                    continue
             return resolved|{'cache_hit':hit} if delivery else resolved
         except Exception as e:
+            if isinstance(e,HTTPException):raise
             from .play_deadline import SlowResolution
             if isinstance(e,httpx.TransportError):e=SlowResolution()
             auto_fallback=mode=='redirect' and delivery and not redirect_only and drive_capabilities.mode(r['config'])=='auto' and r['config'].get('stream_proxy_enabled') and not isinstance(e,Deferred) and getattr(e,'status',0) not in (401,403,429)
             if enforce and not auto_fallback and not getattr(e,'shared_wait',False):release(r['connector_id'],item_id,viewer)
             if isinstance(e,Deferred):
-                if isinstance(e,SlowResolution):slow=True
+                if isinstance(e,SlowResolution):
+                    slow=True
+                    if alternate and short_link_failed is None:short_link_failed=r
                 else:capacity=True
                 continue
             if warming:continue
@@ -312,12 +342,13 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     # A copy can commit between the last 200ms wait observation and this
     # terminal capacity response. Re-read local mappings once in the SAME
     # deadline. Cached, byte-proven replica links need no second cloud call.
-    if (capacity or slow) and enforce and method=='GET' and connector_id is None and not _mapping_refreshed:
+    if (capacity or slow) and enforce and method=='GET' and connector_id is None and not (_mapping_refreshed or relay_failed or short_link_failed):
         from .play_deadline import remaining,SlowResolution
         try:left=remaining()
         except SlowResolution:left=0
         if (left is None or left>.5) and new_ready_mapping(source_item_id or item_id,media_source_id,[r['id'] for r in rows]):
-            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode)
+            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay)
+    if relay_failed:raise HTTPException(503,'原视频取流暂不可用，已尝试同文件的已验证副本',headers={'Retry-After':'2'})
     if slow:raise HTTPException(503,'网盘直链签发暂慢，已保留授权；稍后重试或选择健康等价副本',headers={'Retry-After':'2'})
     if missing:raise HTTPException(409,'所选版本的网盘路径暂未找到，请刷新影片资料或在媒体管家重新定位；其他版本及账号未被停用')
     if denied:raise HTTPException(424,'网盘拒绝此文件的原文件直链权限，请检查会员、授权或切换已验证副本；未使用VPS视频代理')
