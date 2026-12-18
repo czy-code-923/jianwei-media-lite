@@ -378,7 +378,7 @@ function showLogin(message=''){
   $('#dialog').close();
   $('#toast').hidden=true;
   $('#shell').hidden=true;
-  $('#session-check').hidden=true;
+  sessionConnectionPanel.hidden=true;
   $('#login-form').hidden=false;
   $('#login-error').textContent=message;
   $('#login').hidden=false;
@@ -1329,7 +1329,18 @@ if(['domain-disable','certificate-delete','certificate-renew','backup','check-up
 document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','custom_regions','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{b.disabled=false}});
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));e.target.elements.password.value='';await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
-$('#retry-session').onclick=async e=>{const button=e.currentTarget;button.disabled=true;try{await boot()}finally{button.disabled=false}};
+const sessionConnectionPanel=document.createElement('section');
+sessionConnectionPanel.className='login-card';
+sessionConnectionPanel.hidden=true;
+sessionConnectionPanel.setAttribute('aria-labelledby','session-check-title');
+sessionConnectionPanel.innerHTML='<h1 id="session-check-title">暂时无法确认登录状态</h1>'+
+  '<p>请检查网络，或稍等片刻再试。</p><button type="button" class="primary">重新连接</button>';
+$('#login').prepend(sessionConnectionPanel);
+sessionConnectionPanel.querySelector('button').onclick=async e=>{
+  const button=e.currentTarget;
+  button.disabled=true;
+  try{await boot()}finally{button.disabled=false}
+};
 $('#recover').onclick=()=>modal('通过一次性恢复码找回',field('username','账号')+field('recovery_code','恢复码','','password')+field('new_password','新密码（至少12位）','','password')+'<p>管理员也可在服务器使用 lite-manager reset-admin 通过本机恢复。</p>',f=>api('lite/recover','POST',Object.fromEntries(f.entries())));
 $('#logout').onclick=async()=>{await api('lite/logout','POST',{});location.reload()};
 function resetPage(){pageNo=1;selectedRows.clear();return load()}
@@ -1414,7 +1425,7 @@ async function boot(){
     else if(me)toast('暂时无法确认登录状态，请稍后重试。');
     else{
       $('#login-form').hidden=true;
-      $('#session-check').hidden=false;
+      sessionConnectionPanel.hidden=false;
       $('#login').hidden=false;
     }
     return;
