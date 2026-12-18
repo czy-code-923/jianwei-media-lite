@@ -309,7 +309,7 @@ def test_connector(cid:uuid.UUID):
     # A connectivity test must never override the administrator's disabled state.
     try:
         from .connector_health import measure
-        result=measure(row)
+        result=measure(row,adapter)
         if not result['ok']:
             db.audit('connection_error',result['message'],cid)
             raise HTTPException(400,result['message'])

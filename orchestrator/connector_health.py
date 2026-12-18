@@ -20,13 +20,13 @@ def status():
     return {'items':rows,'now':int(time.time()),'stale_seconds':max(300,30*len(rows))}
 
 
-def measure(row):
+def measure(row,make_adapter=adapter):
     started=time.monotonic()
     try:
         if row['kind'] in KINDS:
             from .play_deadline import budget
-            with budget(6):result=adapter(row).test()
-        else:result=adapter(row).test()
+            with budget(6):result=make_adapter(row).test()
+        else:result=make_adapter(row).test()
     except Deferred:
         raise
     except Exception as error:

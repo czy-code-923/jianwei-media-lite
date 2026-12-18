@@ -19,7 +19,7 @@ def normalize(policy):
 def reason(row):
     cfg=row['config']
     if not row.get('enabled') or cfg.get('deleted') or cfg.get('deleting'):return '连接已停用'
-    if row['kind']=='mteam' and cfg.get('search_only'):return '馒头目前仅检索，需在下载来源开启自动获取'
+    if row['kind']=='mteam' and cfg.get('search_only'):return '此馒头连接仅用于检索，请在下载来源开启自动获取'
     if not cfg.get('download_enabled',True):return cfg.get('download_reason') or '管理员已暂停下载，检索可继续'
     if float(cfg.get('download_paused_until',0) or 0)>time.time():return '下载暂停期限尚未结束'
     floor=float(cfg.get('ratio_floor',0) or 0)
