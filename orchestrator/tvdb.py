@@ -22,7 +22,11 @@ class TVDB(Adapter):
         result=self.json('GET','/v4/'+path,headers={'Authorization':'Bearer '+self.token()},params=params)
         with db.tx() as c:c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+interval '15 minutes') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(result)))
         return result
-    def test(self):self.token();return {'ok':True,'language':'zho','episode_order':'default'}
+    def test(self):
+        # A cached bearer token does not measure the upstream connection.
+        response=self.json('GET','/v4/languages',headers={'Authorization':'Bearer '+self.token()})
+        if not response.get('data'):raise UpstreamError('TVDB 未返回资料源语言列表')
+        return {'ok':True,'language':'zho','episode_order':'default'}
     def search(self,q,kind='tv'):
         data=self.get('search',query=q,type='movie' if kind=='movie' else 'series',limit=20).get('data',[])
         return [{'id':int(x['tvdb_id']),'name':(x.get('translations') or {}).get('zho') or x['name'],'overview':(x.get('overviews') or {}).get('zho') or x.get('overview',''),'source':'tvdb','canonical':True,'first_air_date':x.get('first_air_time') or x.get('year',''),'poster_url':x.get('image_url','')} for x in data if str(x.get('tvdb_id','')).isdigit()]
