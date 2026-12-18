@@ -129,6 +129,7 @@ def test_media_scan_revisits_bound_dirs_and_exposes_disc_image(household,monkeyp
     from test_sources_and_retention import source
     cid=source('openlist',root='/drive')
     target='/drive/见微媒体库/欧美剧'
+    db.save_setting('system',{'paused':False})
     db.save_setting('cloud_folders:'+cid,{'western':target})
     with db.tx() as c:
         for folder in ('/drive',target,target+'/Show',target+'/Backoff',target+'-other'):

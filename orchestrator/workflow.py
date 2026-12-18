@@ -1,4 +1,5 @@
 import json
+import os
 import random
 import re
 import shutil
@@ -31,13 +32,24 @@ def series_for_paths(items,native_paths):
 def emby_paths(paths):
     return list(dict.fromkeys(str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in paths))
 
-def refresh_import_root(emby,library,native_paths):
-    """Reconcile a deleted last descendant, whose item no longer exists."""
-    from .background_budget import busy
-    if busy():raise Deferred('资源紧张，稍后核对目标媒体库目录',retry_after=60)
+def refresh_import_root(emby,library,native_paths,*,register_new=False):
+    """Refresh one verified physical folder after an item cannot be found."""
+    from .background_budget import busy,playback_active
+    if busy() or playback_active():raise Deferred('资源紧张，稍后核对目标媒体库目录',retry_after=60)
     roots=[p for p in library['paths'] if all(path.startswith(p.rstrip('/')+'/') for path in native_paths)]
     if len(roots)!=1:raise Deferred('无法核实唯一媒体库根目录，等待 Emby 增量识别',retry_after=120)
     key='emby_import_refresh:'+str(library['id'])
+    recursive=True
+    if register_new:
+        native_root=Path(roots[0])
+        if not native_root.is_relative_to('/media/jianwei'):
+            raise Deferred('当前显式媒体库没有可核对的 Lite 物理目录',retry_after=120)
+        local_root=local_path(config.ROOT/'library'/native_root.relative_to('/media/jianwei'),[config.ROOT/'library'])
+        wanted={Path(path).relative_to(native_root).parts[0] for path in native_paths}
+        # A populated library needs only a direct-child check at its root.
+        # Recurse when that physical folder contains just the incoming title.
+        with os.scandir(local_root) as contents:
+            recursive=all(entry.name in wanted or entry.name.startswith('.') for entry in contents)
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,108))',(key,))
         last=c.execute('SELECT value FROM settings WHERE key=%s',(key,)).fetchone()
@@ -46,7 +58,9 @@ def refresh_import_root(emby,library,native_paths):
         folders=emby.api('GET','/Items',params={'ParentId':library['id'],'Recursive':'true','IncludeItemTypes':'Folder','Fields':'Path','Limit':20}).json().get('Items',[])
         matches=[item for item in folders if item.get('Type')=='Folder' and item.get('Path')==roots[0] and re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(item.get('Id','')))]
         if len(matches)!=1:raise Deferred('Emby 尚未确认独立媒体库目录，暂不刷新其他库',retry_after=120)
-        emby.api('POST','/Items/'+str(matches[0]['Id'])+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'Default','ImageRefreshMode':'Default','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
+        emby.api('POST','/Items/'+str(matches[0]['Id'])+'/Refresh',params={
+            'Recursive':str(recursive).lower(),'MetadataRefreshMode':'Default' if recursive else 'ValidationOnly',
+            'ImageRefreshMode':'ValidationOnly' if register_new else 'Default','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
         c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,Jsonb(int(time.time()))))
 
 def notify_new_files(emby,library,files,new_folders=()):
@@ -617,6 +631,7 @@ def step(job):
             ctx['organized']=media.organize(job,ctx['files'],meta)
             notify_new_files(emby,library,ctx['organized'],ctx.pop('new_episode_folders',[]))
             ctx['paths_notified']=True
+            ctx['paths_notified_at']=int(time.time())
             transition(job,'importing',90,ctx)
             return
         organized=ctx['organized']
@@ -628,12 +643,16 @@ def step(job):
             if not ctx.get('paths_notified'):
                 notify_new_files(emby,library,organized)
                 ctx['paths_notified']=True
+                ctx['paths_notified_at']=int(time.time())
                 transition(job,'importing',job['progress'],ctx)
                 return
             if not ctx.get('waiting_new_item'):
                 ctx['waiting_new_item']=True
+                ctx.setdefault('paths_notified_at',int(time.time()))
                 transition(job,'importing',job['progress'],ctx,8)
                 return
+            if library and time.time()-ctx.get('paths_notified_at',0)>=90:
+                refresh_import_root(emby,library,native_paths,register_new=True)
             raise Deferred('Emby 正在识别本次新增文件',retry_after=30)
         if identity['media_type']=='tv':
             parent=series_for_paths(found,native_paths)

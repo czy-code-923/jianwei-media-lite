@@ -136,12 +136,13 @@ def install(app,admin):
             rule=limits(row,cfg);roots=media_roots(row)
             with db.tx() as c:
                 cursor=c.execute(f"""WITH folders AS (
-                    SELECT path,last_success,last_error,lease_until,manual_until,greatest({MEDIA_DUE},lease_until) AS due
+                    SELECT path,page,last_success,last_error,lease_until,manual_until,greatest({MEDIA_DUE},lease_until) AS due
                     FROM index_cursors WHERE connector_id=%s AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
                 ) SELECT min(due) AS next_at,bool_or(lease_until>now()) AS running,
                     min(due) FILTER (WHERE manual_until>greatest(now(),due)) AS manual_at,
                     max(manual_until) FILTER (WHERE manual_until>greatest(now(),due)) AS manual_until,
-                    (array_agg(path ORDER BY due,path))[1] AS next_path,
+                    (array_agg(path ORDER BY CASE WHEN due<=now() AND manual_until>now() THEN 0
+                        WHEN due<=now() AND page>1 THEN 1 ELSE 2 END,due,path))[1] AS next_path,
                     (array_agg(path ORDER BY due,path) FILTER (WHERE manual_until>greatest(now(),due)))[1] AS manual_path,
                     (array_agg(path ORDER BY lease_until) FILTER (WHERE lease_until>now()))[1] AS running_path,
                     max(last_success) AS last_scan,
@@ -221,7 +222,7 @@ def claim(manual_only=False):
             cursor=c.execute(f"""SELECT *,{MEDIA_DUE} AS due_at FROM index_cursors WHERE connector_id=%s AND ({MEDIA_DUE})<=now()
                 AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR manual_until>now())
                 AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
-                ORDER BY (manual_until>now()) DESC NULLS LAST,due_at,(page>1) DESC,path LIMIT 1 FOR UPDATE SKIP LOCKED""",
+                ORDER BY (manual_until>now()) DESC NULLS LAST,(page>1) DESC,due_at,path LIMIT 1 FOR UPDATE SKIP LOCKED""",
                 (roots[account['id']],rule['media_revisit_seconds'],account['id'],roots[account['id']],rule['media_revisit_seconds'],manual_only)).fetchone()
             if not cursor:continue
             # Admission failures do not discover a page. Avoid spending the

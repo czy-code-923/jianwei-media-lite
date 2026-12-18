@@ -134,6 +134,13 @@ def test_incremental_import_refresh_uses_only_own_physical_root_and_has_cooldown
  assert calls[1][2]['ReplaceAllMetadata']=='false'
  with pytest.raises(Deferred,match='已发出'):refresh_import_root(emby,library,paths)
  assert len(calls)==2
+ physical=config.ROOT/'library/catalog/japanese_tv'
+ (physical/'Series').mkdir(parents=True)
+ refresh_import_root(emby,library|{'id':'new-only'},paths,register_new=True)
+ assert calls[-1][2]['Recursive']=='true'
+ (physical/'Another Series').mkdir()
+ refresh_import_root(emby,library|{'id':'populated'},paths,register_new=True)
+ assert calls[-1][2]['Recursive']=='false' and calls[-1][2]['MetadataRefreshMode']=='ValidationOnly'
 
 
 def test_deleting_the_last_episode_schedules_one_scoped_root_refresh(monkeypatch):
