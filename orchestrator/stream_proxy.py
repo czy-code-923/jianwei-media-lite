@@ -8,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel,Field
 from . import db, play_capacity, playback_ranges
 from .network_pool import RelayTransport
-from .security import unseal,endpoint
+from .security import digest,unseal,endpoint
 
 class Request(BaseModel):
     ticket:str=Field(min_length=30,max_length=20000)
@@ -31,6 +31,28 @@ def requested_span(value,size):
     if not start:
         return max(0,size-int(stop)),size-1
     return int(start),min(int(stop),size-1) if stop else size-1
+
+
+def recovery_scope(viewer,item,source):
+    return 'relay-recovery:'+digest('\0'.join((viewer,item,source)))+':'
+
+
+def interrupted_origins(scope,item,source):
+    with db.tx() as c:
+        return c.execute("""WITH failures AS MATERIALIZED (
+            SELECT split_part(owner,':',1)::uuid AS id,split_part(owner,':',2) AS version
+            FROM operation_leases WHERE key LIKE %s AND expires_at>now() ORDER BY expires_at DESC LIMIT 20
+        ) SELECT r.* FROM failures f JOIN resources r ON r.id=f.id AND r.mapping_version::text=f.version
+        WHERE r.emby_item_id=%s AND r.emby_source_id=%s AND r.verified_at IS NOT NULL""",(scope+'%',item,source)).fetchall()
+
+
+def remember_interruption(ticket):
+    # This is a per-session backoff, so a broken response cannot take the whole
+    # drive offline for other viewers. Debounced retries reuse the same record.
+    with db.tx() as c:
+        c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,%s,now()+interval '30 seconds')
+            ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at""",
+            (ticket['recovery_scope']+ticket['resource'],f'{ticket["resource"]}:{ticket["mapping_version"]}'))
 
 
 class RelayResponse(StreamingResponse):
@@ -186,7 +208,12 @@ def response(body,admit=None,alternate=False):
             next_byte=last
             # Flush the first upstream bytes immediately, even when an origin
             # has sent less than the usual 64 KiB transport read size.
-            for data in upstream.iter_raw():
+            def origin_bytes():
+                try:yield from upstream.iter_raw()
+                except httpx.TransportError:
+                    if ticket.get('recovery_scope'):remember_interruption(ticket)
+                    raise
+            for data in origin_bytes():
                 now=time.monotonic()
                 if now-last>=10:
                     with db.tx() as c:

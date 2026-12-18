@@ -42,23 +42,24 @@ def image_tags(data,secret,connector,session):
         value=signature(secret,connector,item,role,index,tag,expires,session)
         return f'{tag}.jw{expires}.{session}.{value}'
     def rewrite(row):
+        if isinstance(row,list):
+            for item in row:rewrite(item)
+            return
         if not isinstance(row,dict):return
-        item=str(row.get('Id',''))
+        item=str(row.get('Id') or row.get('ItemId') or '')
         tags=row.get('ImageTags')
         if isinstance(tags,dict):
             for role,tag in tags.items():tags[role]=mark(item,role,0,tag)
         for field,owner in (('BackdropImageTags',item),('ParentBackdropImageTags',str(row.get('ParentBackdropItemId','')))):
             tags=row.get(field)
             if isinstance(tags,list):row[field]=[mark(owner,'Backdrop',i,tag) for i,tag in enumerate(tags)]
-        for field,owner,role in (('PrimaryImageTag',item,'Primary'),('SeriesPrimaryImageTag',row.get('SeriesId'),'Primary'),
+        for field,owner,role in (('PrimaryImageTag',row.get('PrimaryImageItemId') or item,'Primary'),('SeriesPrimaryImageTag',row.get('SeriesId'),'Primary'),
                                  ('AlbumPrimaryImageTag',row.get('AlbumId'),'Primary'),('ParentThumbImageTag',row.get('ParentThumbItemId'),'Thumb'),
                                  ('ParentLogoImageTag',row.get('ParentLogoItemId'),'Logo')):
             if row.get(field):row[field]=mark(str(owner or ''),role,0,row[field])
-    if isinstance(data,list):
-        for row in data:rewrite(row)
-    elif isinstance(data,dict):
-        for row in data.get('Items') or []:rewrite(row)
-        rewrite(data)
+        for key in ('Items','SearchHints','Recommendations'):
+            if isinstance(row.get(key),list):rewrite(row[key])
+    rewrite(data)
     return data
 
 

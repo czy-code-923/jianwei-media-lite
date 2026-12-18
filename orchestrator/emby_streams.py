@@ -16,6 +16,7 @@ ITEM_DETAILS=re.compile(r'(?:Users/'+ITEM+r'/)?Items/('+ITEM+r')',re.I)
 NATIVE_ITEM_ID=r'(?:[0-9]{1,20}|[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})'
 USER_ITEM_ALIAS=re.compile(r'Items/(Resume|'+NATIVE_ITEM_ID+r')',re.I)
 USER_RESUME=re.compile(r'Users/('+ITEM+r')/Items/Resume',re.I)
+RELATED_ITEMS=re.compile(r'Items/'+ITEM+r'/Similar|Movies/Recommendations',re.I)
 APPENDED_URL=re.compile(r'(?:emby)?(https?):/{1,2}([^/]+)(/.*)',re.I)
 STREAM_FIELDS=frozenset(('Type','Index','Codec','Profile','Level','Language','DisplayTitle','Title',
     'Width','Height','BitRate','BitDepth','PixelFormat','ColorSpace','ColorTransfer','ColorPrimaries',
@@ -116,6 +117,10 @@ def query_source(request):
 
 def personal_read(path,params,user_id):
     """Route short Emby item URLs to the authenticated user's native data."""
+    if RELATED_ITEMS.fullmatch(path):
+        if any(k.casefold()=='userid' and v and v!=user_id for k,v in params):
+            raise HTTPException(403,'推荐列表的账号与当前登录不一致')
+        return path,[(k,v) for k,v in params if k.casefold()!='userid']+[('UserId',user_id)]
     alias=USER_ITEM_ALIAS.fullmatch(path)
     resume=USER_RESUME.fullmatch(path)
     if not alias and not resume:

@@ -149,6 +149,14 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     if connector_id is not None:rows=[r for r in rows if r['connector_id']==connector_id]
     if not media_source_id and any(r['labels'].get('primary_source') for r in rows):
         rows=[r for r in rows if r['labels'].get('primary_source')]
+    recovery_scope=''
+    if open_relay and enforce and method=='GET' and connector_id is None and viewer and media_source_id and route_mode!='direct':
+        recovery_scope=stream_proxy.recovery_scope(viewer,item_id,media_source_id)
+        interrupted=stream_proxy.interrupted_origins(recovery_scope,source_item_id or item_id,media_source_id)
+        if interrupted:
+            excluded={r['connector_id'] for r in interrupted}
+            rows=[r for r in rows if r['connector_id'] not in excluded and same_playback_file(interrupted[0],r)]
+            if not rows:raise HTTPException(503,'原流中断，已验证的同文件副本暂不可用',headers={'Retry-After':'2'})
     if method!='HEAD' and enforce:
         from . import primary_lifecycle
         primary_lifecycle.touch(rows)
@@ -234,7 +242,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         def result(value):
             if not delivery:return value['url']
             if mode=='redirect':return {'mode':'redirect','url':value['url'],'ttl':30,'link_source':value.get('source','openlist')}
-            ticket=value|{'mode':'proxy','expires':int(time.time())+180,'viewer':viewer,'ua':ua,'ip':ip,'resource':str(r['id']),'connector':str(r['connector_id']),'mapping_version':r['mapping_version'],'item':item_id,'system_probe':not enforce,'cache_key':key}
+            ticket=value|{'mode':'proxy','expires':int(time.time())+180,'viewer':viewer,'ua':ua,'ip':ip,'resource':str(r['id']),'connector':str(r['connector_id']),'mapping_version':r['mapping_version'],'item':item_id,'system_probe':not enforce,'cache_key':key,'recovery_scope':recovery_scope if alternate else ''}
             return {'mode':'proxy','ticket':seal(ticket),'ttl':30}
         from . import link_flight
         connector={'id':r['connector_id'],'kind':'openlist','config':r['config'],'secret':r['secret']}

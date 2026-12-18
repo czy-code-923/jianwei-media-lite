@@ -391,6 +391,10 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
             return httpx.Response(200, json={'Id': 'u1', 'Policy': {}})
         if req.url.path=='/Users/u1/Items':
             return httpx.Response(200,json={'Items':[{'Id':'item','ImageTags':{'Primary':'native-tag'}}]})
+        if req.url.path in ('/Items/subject/Similar','/Movies/Recommendations'):
+            assert req.url.params.get_list('UserId')==['u1']
+            items={'Items':[{'Id':'item','Type':'Movie','ImageTags':{'Primary':'native-tag'}}]}
+            return httpx.Response(200,json=[items] if req.url.path.startswith('/Movies') else items)
         if req.url.path == '/Sessions/Logout':
             revoked = True
             return httpx.Response(204)
@@ -425,6 +429,13 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
     assert household.get(app_path+'/Items/other/Images/Primary',params=grant).status_code==401
     assert household.get(app_path+'/Items/item/Images/Backdrop',params=grant).status_code==401
     assert household.get(app_path+'/Items/item/Images/Primary').status_code==401
+    similar=household.get(app_path+'/Items/subject/Similar',headers={'X-Emby-Token':'good'}).json()['Items']
+    recommended=household.get(app_path+'/Movies/Recommendations',headers={'X-Emby-Token':'good'}).json()[0]['Items']
+    for item in [*similar,*recommended]:
+        poster={'tag':item['ImageTags']['Primary']}
+        assert household.get(app_path+'/Items/item/Images/Primary',params=poster).content==b'image-fixture'
+        assert household.get(app_path+'/Items/subject/Images/Primary',params=poster).status_code==401
+    assert household.get(app_path+'/Items/subject/Similar?userId=other',headers={'X-Emby-Token':'good'}).status_code==403
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=other').status_code == 403
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=version1').status_code == 409
     assert household.post('/emby/Sessions/Logout', headers={'X-Emby-Token': 'good'}).status_code == 204

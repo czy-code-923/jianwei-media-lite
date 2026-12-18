@@ -501,7 +501,8 @@ def install(app, admin):
                     await run_in_threadpool(remember_session, row['id'], body)
                     return Response(bytes(body), media_type='application/json', headers={'Cache-Control': 'no-store'})
                 if (user and request.method=='GET' and upstream.status_code==200 and 'application/json' in kind
-                        and emby_images.ITEM_READ.fullmatch(path) and (not expose_people or len(body)<4*1024*1024)):
+                        and (emby_images.ITEM_READ.fullmatch(path) or emby_streams.RELATED_ITEMS.fullmatch(path))
+                        and (not expose_people or len(body)<4*1024*1024)):
                     if len(body)>=4*1024*1024:raise HTTPException(413,'媒体列表超出响应预算，请分页读取')
                     data=json.loads(body)
                     if not expose_people:
