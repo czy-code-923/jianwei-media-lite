@@ -17,6 +17,9 @@ class Startup(BaseModel):
     warm_seconds: int = Field(default=8, ge=2, le=12)
     default_line: str = Field(default='',pattern=r'^(?:[a-z][a-z0-9-]{1,29})?$')
 
+class SimilarItems(BaseModel):
+    enabled: bool
+
 class Server(BaseModel):
     video: bool = False
     audio: bool = False
@@ -36,7 +39,15 @@ def install(app, admin):
         return {'ok': True}
 
     @app.get('/api/playback/startup', dependencies=[Depends(admin)])
-    def startup(): return Startup().model_dump()|db.setting('playback_startup',{})
+    def startup():
+        return Startup().model_dump()|db.setting('playback_startup',{})|{'similar_items_enabled':db.setting('playback_similar_items',True)}
+
+    @app.put('/api/playback/similar-items',dependencies=[Depends(admin)])
+    def similar_items(body: SimilarItems):
+        db.save_setting('playback_similar_items',body.enabled)
+        message='已开启详情页类似作品' if body.enabled else '已关闭详情页类似作品'
+        db.audit('playback_similar_items',message)
+        return {'ok':True,'message':message}
 
     @app.put('/api/playback/startup', dependencies=[Depends(admin)])
     def save_startup(body: Startup):

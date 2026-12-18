@@ -355,6 +355,7 @@ def install(app, admin):
         base = row['config']['url'].rstrip('/')
         path_lower = path.lower()
         read_only = request.method in ('GET', 'HEAD')
+        similar=read_only and emby_streams.SIMILAR_ITEMS.fullmatch(path)
         from .people import enabled as people_enabled
         expose_people=await run_in_threadpool(people_enabled)
         if not expose_people and (path_lower.split('/',1)[0]=='persons' or path_lower.endswith('/people')):
@@ -488,6 +489,8 @@ def install(app, admin):
             upstream_path=path
             if user and read_only:
                 upstream_path,params=emby_streams.personal_read(path,params,user['Id'])
+                if similar and not await run_in_threadpool(db.setting,'playback_similar_items',True):
+                    return Response(b'{"Items":[],"TotalRecordCount":0,"StartIndex":0}',media_type='application/json',headers={'Cache-Control':'private, no-store'})
             async with client.stream(request.method, base + '/' + upstream_path, params=params, headers=headers, content=request_body) as upstream:
                 kind = upstream.headers.get('content-type', '')
                 if kind.startswith(('video/', 'audio/')) or 'application/octet-stream' in kind:
@@ -501,7 +504,7 @@ def install(app, admin):
                     await run_in_threadpool(remember_session, row['id'], body)
                     return Response(bytes(body), media_type='application/json', headers={'Cache-Control': 'no-store'})
                 if (user and request.method=='GET' and upstream.status_code==200 and 'application/json' in kind
-                        and (emby_images.ITEM_READ.fullmatch(path) or emby_streams.RELATED_ITEMS.fullmatch(path))
+                        and (similar or emby_images.ITEM_READ.fullmatch(path) or emby_streams.MOVIE_RECOMMENDATIONS.fullmatch(path))
                         and (not expose_people or len(body)<4*1024*1024)):
                     if len(body)>=4*1024*1024:raise HTTPException(413,'媒体列表超出响应预算，请分页读取')
                     data=json.loads(body)

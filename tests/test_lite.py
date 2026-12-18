@@ -441,6 +441,19 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
         assert household.get(app_path+'/Items/item/Images/Primary',params=poster).content==b'image-fixture'
         assert household.get(app_path+'/Items/item/Images/Primary/0',params=poster).content==b'image-fixture'
         assert household.get(app_path+'/Items/subject/Images/Primary',params=poster).status_code==401
+    assert household.get('/api/playback/startup').json()['similar_items_enabled'] is True
+    assert household.put('/api/playback/similar-items',json={'enabled':False}).status_code==200
+    assert household.get('/api/playback/startup').json()['similar_items_enabled'] is False
+    for path in [*similar_paths,'/Users/u1/Items/subject/Similar/']:
+        assert household.get(app_path+path).status_code==401
+        empty=household.get(app_path+path,headers={'X-Emby-Token':'good'})
+        assert empty.status_code==200 and empty.json()=={'Items':[],'TotalRecordCount':0,'StartIndex':0}
+        assert empty.headers['cache-control']=='private, no-store'
+    assert household.get(app_path+'/Users/other/Items/subject/Similar',headers={'X-Emby-Token':'good'}).status_code==403
+    assert household.get(app_path+'/Movies/Recommendations',headers={'X-Emby-Token':'good'}).json()[0]['Items']==recommended
+    assert household.get(app_path+'/Items/item/Images/Primary',params=grant).content==b'image-fixture'
+    assert household.put('/api/playback/similar-items',json={'enabled':True}).status_code==200
+    assert household.get(app_path+'/Users/u1/Items/subject/Similar',headers={'X-Emby-Token':'good'}).json()['Items']==similar[:1]
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=other').status_code == 403
     assert household.get('/emby/Videos/item/stream?api_key=good&MediaSourceId=version1').status_code == 409
     assert household.post('/emby/Sessions/Logout', headers={'X-Emby-Token': 'good'}).status_code == 204

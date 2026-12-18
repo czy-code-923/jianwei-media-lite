@@ -558,8 +558,8 @@ else if(view==='gateway'){
   const mainLine=lines.primary||inheritedLine;
   const lineRule=x=>x?.regional?((x.provinces?.join('、')||'全局地区规则')+(x.regional_direct_only?' · 省内仅 302':'')):lineModes[x?.mode]||
     (region.settings.enabled&&region.settings.apply_to_default?'依全局地区规则':'自动选择 · 302 优先');
-  html=card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)]]),
-    btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+(host?btn('检测当前网络线路','playback-route-check',host):''))+
+  html=card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)],['详情页类似作品',toggleLabel(startup.similar_items_enabled)]]),
+    btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+(host?btn('检测当前网络线路','playback-route-check',host):'')+btn('设置类似作品','playback-similar-items'))+
     card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],['Cloudflare CDN','播放接口、鉴权和视频请求绕过边缘缓存'],['网盘链接缓存','已验证的取源引用在 Lite 内复用'],['代理首尾片段缓存',r.range_cache_mib?r.range_cache_mib+' MiB / '+r.range_cache_seconds+' 秒':'已关闭']]),
       btn('起播与默认线路','playback-startup')+btn('Cloudflare 播放缓存','playback-cloudflare'))+
     card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],[
@@ -1048,6 +1048,11 @@ if(a==='playback-startup'){
     field('warm_on_details','打开单集或影片详情时预热线路',p.warm_on_details,'checkbox','提前解析直链或代理地址；网盘正在播放时跳过。')+
     field('warm_seconds','预热最长等待（2–12 秒）',p.warm_seconds,'number'),
     f=>api('playback/startup','PUT',{default_line:f.get('default_line'),warm_links:f.has('warm_links'),warm_on_details:f.has('warm_on_details'),warm_seconds:Number(f.get('warm_seconds'))}));
+}
+if(a==='playback-similar-items'){
+  const settings=await api('playback/startup');
+  return modal('详情页类似作品',field('enabled','显示类似作品',settings.similar_items_enabled,'checkbox','应用到所有播放线路。'),
+    f=>api('playback/similar-items','PUT',{enabled:f.has('enabled')}));
 }
 if(a==='playback-route-check'&&validHost(id)){window.open('https://'+id+'/emby/route-status','_blank','noopener,noreferrer');return;}
 if(a==='playback-cloudflare'){
