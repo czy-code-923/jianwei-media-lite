@@ -49,6 +49,7 @@ def test_household_discovery_review_and_private_overview(household,monkeypatch):
     assert member.post('/api/lite/discovery/request',json=body(storage_mode='local')).status_code==403
     result=member.post('/api/lite/discovery/request',json=body())
     assert result.status_code==200,result.text
+    assert 'storage' not in result.json()
     record=member.get('/api/lite/requests').json()['items'][0]
     assert record['awaiting_dispatch'] and 'storage_mode' not in record and 'source_selection' not in record['payload']
     home=member.get('/api/lite/household').json()

@@ -235,20 +235,19 @@ def install(app, admin):
             c.execute('DELETE FROM lite_sessions WHERE username=%s', (body.username,))
         return {'ok': True, 'recovery_code': new_code}
 
-    def requester(request):
-        info = me(request)
-        return info.get('owner_key',info['username'])
+    def submit_for_viewer(body,request, *, discovery=False):
+        info=me(request);administrator=info['role']=='admin'
+        mode=('auto' if discovery else None) if administrator else 'manual'
+        result=create_request(body,info.get('owner_key',info['username']),allow_source_override=administrator,dispatch_mode=mode)
+        if not administrator:result.pop('storage',None)
+        return result
 
     @app.post('/api/lite/requests')
     def require(body: Require, request: Request):
-        info=me(request)
-        administrator=info['role']=='admin'
-        return create_request(body,info.get('owner_key',info['username']),allow_source_override=administrator,
-                              dispatch_mode=None if administrator else 'manual')
+        return submit_for_viewer(body,request)
 
-    @app.get('/api/lite/storage-policy')
-    def effective_storage(request: Request):
-        requester(request)
+    @app.get('/api/lite/storage-policy',dependencies=[Depends(admin)])
+    def effective_storage():
         from .operations import storage_summary
         return storage_summary()
 
@@ -298,9 +297,7 @@ def install(app, admin):
 
     @app.post('/api/lite/discovery/request')
     def discover_request(body:Require,request:Request):
-        info=me(request);administrator=info['role']=='admin'
-        return create_request(body,info.get('owner_key',info['username']),allow_source_override=administrator,
-                              dispatch_mode='auto' if administrator else 'manual')
+        return submit_for_viewer(body,request,discovery=True)
 
     @app.post('/api/lite/requests/{key}/cancel')
     def cancel(key: uuid.UUID, request: Request):

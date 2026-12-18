@@ -135,7 +135,9 @@ async def perform(q):
             try:await page.locator('li.hd-share-card').first.wait_for(timeout=10000)
             except Exception:
                 text=await page.locator('main').inner_text()
-                if re.search(r'暂无.{0,8}分享|暂无.{0,8}资源|0\s*条',text):return {'items':[],'title':await page.get_by_role('heading',level=1).inner_text()}
+                if re.search(r'暂无.{0,8}分享|暂无.{0,8}资源|0\s*条',text):
+                    if q.action in ('probe','acquire'):raise CandidateChanged('页面已没有该分享，未获取或扣分') from None
+                    return {'items':[],'title':await page.get_by_role('heading',level=1).inner_text()}
                 raise ValueError('资源卡片未加载，请检查站点状态') from None
             flat=page.get_by_role('button',name='逐条查看',exact=True)
             if await flat.count():await flat.click()

@@ -140,7 +140,15 @@ class Dianying(Adapter):
                         raise Deferred('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(daily_points)+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=600)
                     c.execute("INSERT INTO dian_unlocks(connector_id,candidate,day,cost,state) VALUES(%s,%s,%s,%s,'intent') ON CONFLICT(connector_id,candidate) DO UPDATE SET day=excluded.day,cost=excluded.cost,state='intent'",(self.row['id'],key,day,cost));allowed=True
         # Uncertain prior attempts may only read, never blindly pay again.
-        value=self.browser('acquire',identity,candidate=key,allow_unlock=allowed,max_points=min(int(self.cfg.get('max_unlock_points',0)),int(candidate.get('dian_cost',0))) if allowed else 0)
+        try:
+            value=self.browser('acquire',identity,candidate=key,allow_unlock=allowed,
+                               max_points=min(int(self.cfg.get('max_unlock_points',0)),int(candidate.get('dian_cost',0))) if allowed else 0)
+        except CandidateChanged:
+            if allowed:
+                with db.tx() as c:
+                    c.execute("UPDATE dian_unlocks SET state='not_charged' WHERE connector_id=%s AND candidate=%s AND day=%s AND state='intent'",
+                              (self.row['id'],key,day))
+            raise
         from .share_intake import normalize_link
         url,provider=normalize_link(value['url'])
         if provider['provider']!='115':raise UpstreamError('此网页来源暂只接已验证的115分享转存',permanent=True)
