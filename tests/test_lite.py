@@ -501,19 +501,21 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
     calls=[]
     def choose(*args,**kw):
-        calls.append(kw)
+        calls.append(kw|{'ua':args[1]})
+        if kw.get('method','GET')=='GET' and kw['enforce']:
+            return {'mode':'redirect','url':'https://media.example/original.mkv'}
         return {'mode':'metadata','size':128,'content_type':'video/x-matroska'}
     monkeypatch.setattr(gateway,'choose',choose)
     prefix='/emby/line/phone/emby'
     login=household.post(prefix+'/Users/AuthenticateByName',json={'Username':'sample','Pw':'sample'})
     assert login.status_code==200
-    headers={'X-Emby-Token':login.json()['AccessToken']}
+    headers={'X-Emby-Token':login.json()['AccessToken'],'User-Agent':'Fixture-Metadata/1'}
     result=household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers)
     assert result.status_code==200 and 'fake-emby-token' not in result.text and 'private-secret' not in result.text
     media=result.json()['MediaSources'][0]
     assert media['SupportsDirectPlay'] and not media['SupportsTranscoding']
     assert media['MediaStreams']==[{'Type':'Video','Codec':'hevc','Index':0,'Width':3840}]
-    assert calls[-1]['enforce'] is False and calls[-1]['media_source_id']=='media1'
+    assert not calls
     url=urlsplit(media['Path'])
     assert url.path=='/emby/line/phone/Videos/77/stream'
     assert media['DirectStreamUrl']=='/Videos/77/stream?'+url.query
@@ -522,11 +524,19 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert household.head(prefix+media['Path'].replace('testserver','invalid.example')).status_code==403
     assert household.head(prefix+media['Path'].replace('/line/phone/','/line/other/')).status_code==403
     count=len(calls)
+    assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers).status_code==200
+    assert len(calls)==count
+    playback=household.get(media['Path'],headers={'User-Agent':'Fixture-Video/2'},follow_redirects=False)
+    assert playback.status_code==302 and calls[-1]['ua']=='Fixture-Video/2' and calls[-1]['enforce']
+    assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers).status_code==200
+    assert calls[-1]['ua']=='Fixture-Video/2' and not calls[-1]['enforce'] and calls[-1]['media_source_id']=='media1'
+    count=len(calls)
     item=household.get(prefix+'/Users/tester/Items/77',headers=headers).json()
     assert len(calls)==count+1 and calls[-1]['route_mode']=='direct' and not calls[-1]['enforce']
     household.get(prefix+'/Users/tester/Items/77',headers=headers)
     assert len(calls)==count+1
     alias=household.get('/emby/Items/77',headers=headers)
+    assert len(calls)==count+1
     assert alias.json()['UserData']==item['UserData'] and 'no-store' in alias.headers['Cache-Control']
     assert household.get('/emby/Items/77?UserId=someone-else',headers=headers).status_code==403
     for read in ('/Items/Resume','/Users/tester/Items/Resume'):

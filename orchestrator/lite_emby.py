@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 import threading
+from collections import OrderedDict
 import httpx
 from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel, Field
@@ -17,6 +18,29 @@ from .adapters import Deferred,Emby
 
 _playback_warming=threading.Lock()
 _last_detail_warm=0.0
+_playback_agents=OrderedDict()
+_playback_agent_lock=threading.Lock()
+
+
+def remember_media_agent(session_entry,ua):
+    # Metadata and the media engine can use different User-Agents. Learn only
+    # from authorized video delivery, with bounded, session-scoped memory.
+    if not ua or len(ua)>512:return
+    with _playback_agent_lock:
+        _playback_agents[session_entry]=(ua,time.monotonic()+1800)
+        _playback_agents.move_to_end(session_entry)
+        if len(_playback_agents)>128:_playback_agents.popitem(last=False)
+
+
+def known_media_agent(session_entry):
+    with _playback_agent_lock:
+        entry=_playback_agents.get(session_entry)
+        if entry is None:return None
+        ua,expiry=entry
+        if expiry<=time.monotonic():
+            del _playback_agents[session_entry]
+            return None
+        return ua
 
 
 class EmbyTransport(httpx.AsyncBaseTransport):
@@ -86,7 +110,7 @@ def mapped_source(item_id,source_id,native_owner=''):
 def playback_session(connector_id, token):
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     with db.tx() as c:
-        return c.execute('SELECT user_id,device_key,device_name FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s AND expires_at>now()',
+        return c.execute('SELECT user_id,device_key,device_name,token_hash FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s AND expires_at>now()',
                          (connector_id, token_hash)).fetchone()
 
 
@@ -429,6 +453,7 @@ def install(app, admin):
                 from .standalone import rate
                 rate('emby-login:' + request.client.host)
             viewer = ('emby:' + user['Id'] + ':' + session['device_key'][:24]) if user else ''
+            session_entry=(session['token_hash'],request.url.netloc.casefold(),stream_prefix) if user else None
             media = emby_streams.ORIGINAL.fullmatch(path)
             if media:
                 if not read_only:raise HTTPException(405,'原文件入口仅支持读取')
@@ -458,11 +483,12 @@ def install(app, admin):
                     return await local_response(row,base,original_path,local_params,headers,request,viewer,admit)
                 route_mode=await run_in_threadpool(playback_regions.mode_for,line['mode'] if line else 'auto',line,request.client.host)
                 resolve_started=time.monotonic()
+                media_ua=request.headers.get('user-agent','')
                 def open_relay(ticket,alternate=False):
                     return stream_proxy.response(stream_proxy.Request(ticket=ticket,method=request.method,
                         range=request.headers.get('range',''),if_range=request.headers.get('if-range',''),
-                        viewer=viewer,ua=request.headers.get('user-agent',''),ip=request.client.host),admit=admit,alternate=alternate)
-                result = await run_in_threadpool(gateway.choose, item_id, request.headers.get('user-agent', ''), request.client.host,
+                        viewer=viewer,ua=media_ua,ip=request.client.host),admit=admit,alternate=alternate)
+                result = await run_in_threadpool(gateway.choose, item_id, media_ua, request.client.host,
                     viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                     source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
                     connector_id=uuid.UUID(connector_id) if connector_id else None,route_mode=route_mode,open_relay=open_relay)
@@ -473,11 +499,14 @@ def install(app, admin):
                         # called as an ASGI response, including before headers.
                         await run_in_threadpool(relay.finish)
                         return Response(status_code=499)
+                    if admit and relay.status_code in (200,206):remember_media_agent(session_entry,media_ua)
                     relay.headers['Server-Timing']=f'relay;dur={(time.monotonic()-resolve_started)*1000:.1f};desc="{relay.headers.get("X-JW-Range-Cache","miss")}"'
                     return relay
                 if result['mode']=='metadata':
                     return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})
-                if admit:await run_in_threadpool(admit)
+                if admit:
+                    await run_in_threadpool(admit)
+                    remember_media_agent(session_entry,media_ua)
                 elapsed=(time.monotonic()-resolve_started)*1000
                 cached='hit' if result.get('cache_hit') else 'miss'
                 source=result.get('link_source','openlist')
@@ -522,11 +551,12 @@ def install(app, admin):
                     detail=emby_streams.ITEM_DETAILS.fullmatch(path)
                     if detail and str(item)==detail[1] and data.get('Type') in ('Movie','Episode','Video','Audio'):
                         versions=[s for s in (data.get('MediaSources') or []) if s.get('Id')]
-                        if len(versions)==1 and (emby_streams.private_path(data.get('Path')) or emby_streams.private_path(versions[0].get('Path'))):
+                        media_ua=known_media_agent(session_entry)
+                        if media_ua and len(versions)==1 and (emby_streams.private_path(data.get('Path')) or emby_streams.private_path(versions[0].get('Path'))):
                             startup=await run_in_threadpool(db.setting,'playback_startup',{})
                             if startup.get('warm_links',True) and startup.get('warm_on_details',True):
                                 background=BackgroundTask(warm_playback,str(item),versions[0]['Id'],viewer,
-                                    request.headers.get('user-agent',''),request.client.host,line,startup.get('warm_seconds',8),detail=True)
+                                    media_ua,request.client.host,line,startup.get('warm_seconds',8),detail=True)
                     data=emby_streams.project(data,request,stream_prefix,token,tracks=tracks)
                     return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)
@@ -543,7 +573,8 @@ def install(app, admin):
                     missing={s['Id'] for s in sources if s.get('Id') and not s.get('MediaStreams')}
                     tracks=await run_in_threadpool(emby_streams.stored_tracks,item,missing) if missing else {}
                     background=None
-                    if request.method in ('GET','POST') and len(request_body)<=65536 and user:
+                    media_ua=known_media_agent(session_entry) if user else None
+                    if request.method in ('GET','POST') and len(request_body)<=65536 and media_ua:
                         try:play_options=json.loads(request_body) if request_body else {}
                         except (UnicodeError,ValueError):play_options={}
                         requested_playback=any(k.lower()=='isplayback' and v.lower()=='true' for k,v in params)
@@ -554,7 +585,7 @@ def install(app, admin):
                                 startup=await run_in_threadpool(db.setting,'playback_startup',{})
                                 if startup.get('warm_links',True):
                                     background=BackgroundTask(warm_playback,item,available[0],viewer,
-                                        request.headers.get('user-agent',''),request.client.host,line,startup.get('warm_seconds',8))
+                                        media_ua,request.client.host,line,startup.get('warm_seconds',8))
                     data=emby_streams.project(data,request,stream_prefix,token,requested=item,playback=True,tracks=tracks)
                     return Response(json.dumps(data).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)
