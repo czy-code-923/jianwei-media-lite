@@ -10,7 +10,7 @@ from test_workflow import IDENT, isolated
 
 
 def test_verified_share_returns_to_existing_search_job(monkeypatch):
-    drive=uuid.UUID(source('openlist'))
+    drive=uuid.UUID(source('openlist',root='/drive'))
     feed=uuid.uuid4()
     entry_id=uuid.uuid4()
     job=workflow.create_job('影片',IDENT,context={'dian_feed_id':str(feed),'expected':[],'manual_run':True})

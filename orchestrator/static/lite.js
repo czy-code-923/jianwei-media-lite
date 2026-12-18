@@ -987,7 +987,7 @@ if(a==='playback-startup'){
   const [p,lines]=await Promise.all([api('playback/startup'),api('playback/lines')]);
   return modal('起播与默认线路',select('default_line','只填主播放域名时走这条线路',[['','自动选择（应用已开启的全局地区规则）'],...lines.items.filter(x=>x.enabled).map(x=>[x.key,x.name])],p.default_line)+
     field('warm_links','播放时提前解析网盘链接',p.warm_links,'checkbox','在确认播放意图后尝试预热，播放权限和并发仍在正式取流时检查。')+
-    field('warm_on_details','打开单集或影片详情时预热直链',p.warm_on_details,'checkbox','仅预热原文件直链；网盘正在播放时跳过。')+
+    field('warm_on_details','打开单集或影片详情时预热线路',p.warm_on_details,'checkbox','提前解析直链或代理地址；网盘正在播放时跳过。')+
     field('warm_seconds','预热最长等待（2–12 秒）',p.warm_seconds,'number'),
     f=>api('playback/startup','PUT',{default_line:f.get('default_line'),warm_links:f.has('warm_links'),warm_on_details:f.has('warm_on_details'),warm_seconds:Number(f.get('warm_seconds'))}));
 }

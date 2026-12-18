@@ -39,12 +39,12 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
         connector=(line or {}).get('connector_id')
         mode=playback_regions.mode_for((line or {}).get('mode','auto'),line,ip)
         if detail:
-            if mode=='proxy' or time.monotonic()-_last_detail_warm<15:return
+            if time.monotonic()-_last_detail_warm<15:return
             with db.tx() as c:
                 if c.execute("SELECT 1 FROM playback_leases WHERE connector_id=%s AND expires_at>now() LIMIT 1",(mapped['connector_id'],)).fetchone():
                     return
             _last_detail_warm=time.monotonic()
-            mode='direct'
+            if mode=='auto':mode='direct'
         with play_deadline.budget(seconds):
             gateway.choose(item,ua,ip,viewer,enforce=False,media_source_id=source,delivery=True,
                            connector_id=uuid.UUID(connector) if connector else None,route_mode=mode,
