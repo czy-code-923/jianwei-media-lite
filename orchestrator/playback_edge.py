@@ -90,20 +90,34 @@ def update(body, apply=False):
     return {'host':body.host,'configured':bool(current),'last':bool(existing and ruleset['rules'][-1]['id']==existing['id'])}
 
 
-def install(app,admin):
+def install(app,admin,control=None):
+    def register_host_config():
+        # An externally proxied installation can be set up from the host CLI,
+        # before the web application's domain settings have been initialized.
+        if control is None or db.setting('domain',None) is not None:return
+        try:domain=control('status').get('domain') or {}
+        except HTTPException:return
+        if domain.get('enabled') and domain.get('mode') in ('external','managed'):
+            from psycopg.types.json import Jsonb
+            with db.tx() as c:
+                c.execute("INSERT INTO settings(key,value) VALUES('domain',%s) ON CONFLICT(key) DO NOTHING",(Jsonb(domain),))
+
     @app.get('/api/playback/cloudflare',dependencies=[Depends(admin)])
     def settings():
+        register_host_config()
         hosts=configured_hosts()
         return {'hosts':hosts,'origin_protected':True,'checks':{host:db.setting('playback_edge:'+host,{}) for host in hosts}}
 
     @app.post('/api/playback/cloudflare/check',dependencies=[Depends(admin)])
     def check(body:Rule):
+        register_host_config()
         result=update(body)|{'checked_at':int(time.time())}
         db.save_setting('playback_edge:'+body.host,result)
         return result
 
     @app.post('/api/playback/cloudflare/apply',dependencies=[Depends(admin)])
     def apply(body:Rule):
+        register_host_config()
         result=update(body,True)|{'checked_at':int(time.time())}
         db.save_setting('playback_edge:'+body.host,result)
         db.audit('playback_edge','已更新指定播放域名的 Cloudflare 缓存旁路',body.host)

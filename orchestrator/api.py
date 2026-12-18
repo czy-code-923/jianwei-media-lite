@@ -708,7 +708,7 @@ scan_schedule.install(app,admin)
 from . import cloud_login,playback_settings,playback_lines,playback_regions
 cloud_login.install(app,admin)
 playback_settings.install(app,admin)
-playback_edge.install(app,admin)
+playback_edge.install(app,admin,control)
 playback_lines.install(app,admin)
 playback_regions.install(app,admin)
 from . import drive_capabilities
