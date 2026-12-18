@@ -352,8 +352,10 @@ def step(job):
         if ctx.get('source_retry_at') and time.time()>=ctx['source_retry_at']:
             ctx.pop('rejected_candidates',None);ctx.pop('source_retry_at',None)
         search_options={'force_api':True} if ctx.pop('refresh_stale_source',False) else {}
-        candidates=sources.collect(identity,job['title'],titles,job['policy'],ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
+        source_policy=job['policy']|{'_dian_existing_only':True} if ctx.get('dian_existing_only') else job['policy']
+        candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
         if not candidates:
+            if ctx.get('dian_existing_only'):raise Deferred('暂未找到唯一且已解锁的替代分享，原求片保留，稍后继续复查',retry_after=900)
             if job['policy'].get('_subscription_id'):
                 ctx['_waiting_sources']=True
                 transition(job,'searching',0,ctx,min(21600,int(job['policy'].get('rss_interval_seconds',900))))

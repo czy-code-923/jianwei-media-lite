@@ -78,6 +78,7 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
     for x in candidates:
         row=rows.get(str(x.get('source')));key=fingerprint(x)
         if key in seen or key in rejected or not (searchable(row,policy) if browse_only else eligible(row,policy,rows)):continue
+        if policy.get('_dian_existing_only') and (x.get('kind')!='cloud_share' or not x.get('dian_unlocked')):continue
         if not browse_only and policy.get('mode') and not delivery_mode(row,x,policy):continue
         from . import pt_accounting
         billing=pt_accounting.billing_source(row,rows)
