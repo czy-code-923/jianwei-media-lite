@@ -121,6 +121,8 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
         generation=old['generation']+1 if old else 1
         p=config.DEFAULT_POLICY | db.setting('policy',{}) | (policy or {})
         p['_storage_inherited']=(policy or {}).get('_storage_inherited',not (policy or {}).get('mode'))
+        if (policy or {}).get('mode')=='upload_then_delete' and 'delete_after_upload' not in policy:
+            p['delete_after_upload']=True
         if (policy or {}).get('site_ids') and 'source_mode' not in policy:p['source_mode']='only'
         from .sources import normalize
         p=normalize(p)

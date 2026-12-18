@@ -92,11 +92,21 @@ class Require(BaseModel):
     year: int | None = Field(default=None, ge=1888, le=2200)
     idempotency_key: uuid.UUID
     storage_mode: str | None = Field(default=None,pattern=r'^(local|cloud_direct|upload_then_delete)$')
+    source_mode: str | None = Field(default=None,pattern=r'^(auto|prefer|only)$')
+    site_ids: list[uuid.UUID] = Field(default_factory=list,max_length=100)
 
 
-def create_request(body, username):
-    ident = body.model_dump(exclude={'title','idempotency_key','storage_mode'}, exclude_none=True)
+def create_request(body, username, allow_source_override=False):
+    ident = body.model_dump(exclude={'title','idempotency_key','storage_mode','source_mode','site_ids'}, exclude_none=True)
     storage={'mode':body.storage_mode} if body.storage_mode else {}
+    selection={}
+    if body.source_mode or body.site_ids:
+        if not allow_source_override:raise HTTPException(403,'求片下载来源由管理员设置')
+        from . import sources
+        selection=sources.normalize({'source_mode':body.source_mode,'site_ids':body.site_ids})
+        catalog=sources.catalog()
+        if any(key not in catalog or catalog[key]['config'].get('deleting') or catalog[key]['config'].get('deleted') for key in selection['site_ids']):
+            raise HTTPException(400,'所选下载来源已移除，请重新选择')
     if body.media_type == 'tv' and not body.season:
         raise HTTPException(400, '剧集需确认季数')
     if body.episode and (body.episode_start or body.episode_end):
@@ -109,7 +119,8 @@ def create_request(body, username):
         old = c.execute('SELECT * FROM requests WHERE require_key=%s', (key,)).fetchone()
         if old:
             previous = old['payload'].get('identity')
-            if previous != ident or old['payload'].get('title') != body.title or old['payload'].get('storage_mode')!=body.storage_mode:
+            if (previous!=ident or old['payload'].get('title')!=body.title or old['payload'].get('storage_mode')!=body.storage_mode
+                    or old['payload'].get('source_selection',{})!=selection):
                 raise HTTPException(409, '同一提交编号已用于其他内容，请刷新后重新提交')
             return {'ok': True, 'key': key, 'job_id': old['job_id'], 'duplicate': True}
         active = c.execute("SELECT count(*) AS n FROM requests WHERE requester=%s AND status IN ('accepted','downloading')", (username,)).fetchone()['n']
@@ -118,13 +129,13 @@ def create_request(body, username):
         dispatch = tracking.dispatch_policy()
         try:
             job = workflow.create_job(body.title, ident, {'_request_origin': True, 'execution_mode': 'auto',
-                **{k: dispatch[k] for k in ('source_mode', 'site_ids')},**storage}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual',
+                **{k: dispatch[k] for k in ('source_mode', 'site_ids')},**selection,**storage}, conn=c, hold_for_dispatch=dispatch['mode'] == 'manual',
                 recheck_completed=True,context={'manual_run':True} if dispatch['mode']=='auto' else None)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         state = 'completed' if job['state'] == 'completed' else 'accepted'
         c.execute('INSERT INTO requests(require_key,job_id,requester,status,payload) VALUES(%s,%s,%s,%s,%s)',
-                  (key, job['id'], username, state, Jsonb({'title':body.title,'identity':ident,'storage_mode':body.storage_mode})))
+                  (key, job['id'], username, state, Jsonb({'title':body.title,'identity':ident,'storage_mode':body.storage_mode,'source_selection':selection})))
         workflow.emit(c, job, job['state'] if job['state'] != 'blocked' else 'searching', job['progress'], '求片已接收，先查现库，等待管理员确认执行' if dispatch['mode'] == 'manual' else '求片已接收，先查现库')
         db.audit('request', '已提交独立求片', key, {'username': username}, conn=c)
     from .operations import storage_summary
@@ -219,7 +230,8 @@ def install(app, admin):
 
     @app.post('/api/lite/requests')
     def require(body: Require, request: Request):
-        return create_request(body, requester(request))
+        info=me(request)
+        return create_request(body,info.get('owner_key',info['username']),allow_source_override=info['role']=='admin')
 
     @app.get('/api/lite/storage-policy')
     def effective_storage(request: Request):

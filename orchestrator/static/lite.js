@@ -592,10 +592,11 @@ if(a==='request'){
   lookupTarget='request';
   const key=uuid(), x=id?metadataItems[Number(id)]:{};
   lookupQuery=x?.title||'';
-  const storage=await api('lite/storage-policy');
-  return modal('提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+storageChoice(storage)+
+  const canChoose=me.role==='admin';
+  const [storage,rows,rule]=await Promise.all([api('lite/storage-policy'),canChoose?downloadSources():[],canChoose?api('tracking/dispatch'):{}]);
+  return modal('提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+storageChoice(storage)+(canChoose?box('下载来源',sourceSelection(rule,rows)):'')+
     '<p class="muted">相同作品和集数会合并处理，不会重复下载。</p>',
-    f=>api('lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,storage_mode:f.get('storage_mode')||null}),
+    f=>api('lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,storage_mode:f.get('storage_mode')||null,...(canChoose?readSources(f):{})}),
     {label:'提交求片',pending:'正在提交求片，确认后可在列表查看进度。'});
 }
 if(a==='search-by-name'){lookupTarget='resource-search-picked';lookupQuery='';return action('metadata-lookup')}
