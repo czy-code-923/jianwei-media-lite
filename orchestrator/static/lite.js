@@ -100,8 +100,13 @@ function refreshFields(){
   if(collection)collection.hidden=form.elements.subscription_mode.value!=='collection';
   const episodes=form.querySelector('[data-episode-fields]');
   if(episodes)episodes.hidden=form.elements.media_type.value!=='tv';
-  const provinces=form.querySelector('[data-line-provinces]');
-  if(provinces)provinces.hidden=!(form.elements.mode.value==='auto'&&form.elements.regional.checked&&form.elements.custom_regions.checked);
+  const regional=form.querySelector('[data-line-regional]');
+  if(regional){
+    const disabled=form.elements.mode.value!=='auto'||Boolean(form.elements.inherit_primary?.checked);
+    form.elements.regional.disabled=disabled;
+    regional.hidden=disabled||!form.elements.regional.checked;
+    form.querySelector('[data-line-provinces]').hidden=form.elements.regional_source.value!=='line';
+  }
   if(form.elements.show_household_password)form.elements.password.type=form.elements.show_household_password.checked?'text':'password';
 }
 function resourceCard(b){
@@ -115,7 +120,7 @@ function domainLinks(d){
   const setting=d.domain||{};
   if(!setting.enabled)return '<p class="muted">尚未配置域名。</p>';
   const link=(host,suffix='')=>host&&/^[a-z0-9.-]+$/.test(host)?`<a href="https://${host}${suffix}" target="_blank" rel="noopener">${esc('https://'+host+suffix)} ↗</a>`:'<span>未设置</span>';
-  const aliases=(setting.playback_aliases||[]).map(x=>'<div><small>'+esc(x.line?'绑定线路 '+x.line:'默认播放策略')+'</small>'+link(x.host,'/emby')+'</div>').join('');
+  const aliases=(setting.playback_aliases||[]).map(x=>'<div><small>'+esc(x.line?'绑定线路 '+x.line:'默认播放策略与独立线路')+'</small>'+link(x.host)+'</div>').join('');
   return '<div class="domain-links"><div><small>管理后台</small>'+link(setting.domain)+'</div><div><small>主播放域名</small>'+link(setting.playback,'/emby')+'</div>'+aliases+'</div>';
 }
 const expiry=x=>x.expires_epoch?date(x.expires_epoch*1000):date(x.expires);
@@ -140,7 +145,7 @@ const pagedViews=new Set(['jobs','requests','resources','audit','subscriptions']
 const selectedRows=new Map();
 const selectionLimit=100;
 let pageCount=1, archivedList=false;
-let torrentRows=[], lookupQuery='', searchOptions={};
+let torrentRows=[], lookupQuery='', searchOptions={}, resourceQuery=null;
 let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
@@ -319,7 +324,7 @@ const progress=value=>`<progress max="100" value="${Math.min(100,Math.max(0,Numb
 const terminalJob=new Set(['completed','failed','cancelled']);
 function mediaScope(identity={}){
   identity=identity||{};
-  const season=identity.season?'第 '+identity.season+' 季':'全部季';
+  const season=identity.season?'第 '+identity.season+' 季':identity.season_start?'第 '+identity.season_start+'–'+identity.season_end+' 季':'全部季';
   if(!['tv','series'].includes(identity.media_type))return identity.media_type==='music'?'音乐':'电影';
   if(identity.episode)return season+' · 第 '+identity.episode+' 集';
   if(identity.episode_start)return season+' · 第 '+identity.episode_start+(identity.episode_end&&identity.episode_end!==identity.episode_start?'–'+identity.episode_end:'')+' 集';
@@ -438,8 +443,16 @@ $('#editor').onsubmit=async e=>{
   }catch(err){$('#form-error').textContent=err.message}
   finally{if(save.textContent==='处理中…')save.textContent=label;save.disabled=$('#cancel').disabled=false;status.hidden=true;$('#fields').inert=false;$('#editor').removeAttribute('aria-busy')}
 };
-const identityFields=(x={})=>field('title','作品名',x.title||'')+select('source','资料源',[['tmdb','TMDB'],['tvdb','TVDB']],x.source||'tmdb')+field('media_id','资料编号',x.media_id||'','number','请先在资料源确认，未知作品不按片名盲猜。')+field('year','年份（电影建议填写）',x.year||'','number')+select('media_type','类型',[['movie','电影'],['tv','剧集']],x.media_type||'movie')+'<div data-episode-fields>'+field('season','季数（电影留空）',x.season||'','number')+field('episode','单集（整季留空）',x.episode||'','number')+field('episode_start','合集起始集（可选）',x.episode_start||'','number')+field('episode_end','合集结束集（可选）',x.episode_end||'','number')+'</div>';
-function identity(f){const x={source:f.get('source'),media_id:Number(f.get('media_id')),media_type:f.get('media_type')};for(const k of x.media_type==='tv'?['season','episode','episode_start','episode_end','year']:['year'])if(f.get(k))x[k]=Number(f.get(k));return x}
+const identityFields=(x={},seasonRange=false)=>field('title','作品名',x.title||'')+select('source','资料源',[['tmdb','TMDB'],['tvdb','TVDB']],x.source||'tmdb')+field('media_id','资料编号',x.media_id||'','number','请先在资料源确认，未知作品不按片名盲猜。')+field('year','年份（电影建议填写）',x.year||'','number')+select('media_type','类型',[['movie','电影'],['tv','剧集']],x.media_type||'movie')+'<div data-episode-fields>'+
+  (seasonRange?field('season','季数（可选）',x.season||'','text','留空查全部季，填 1 查第 1 季，填 1-3 查第 1 至 3 季。填写集数时请先选一个具体的季。'):field('season','季数（电影留空）',x.season||'','number'))+
+  field('episode','单集（整季留空）',x.episode||'','number')+field('episode_start','合集起始集（可选）',x.episode_start||'','number')+field('episode_end','合集结束集（可选）',x.episode_end||'','number')+'</div>';
+function identity(f,seasonRange=false){
+  const x={source:f.get('source'),media_id:Number(f.get('media_id')),media_type:f.get('media_type')};
+  for(const k of x.media_type==='tv'?['season','episode','episode_start','episode_end','year']:['year']){
+    const value=f.get(k)?.trim();if(value)x[k]=seasonRange&&k==='season'?value:Number(value);
+  }
+  return x;
+}
 function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&state='+encodeURIComponent(state):page==='requests'?'&status='+encodeURIComponent(state):page==='resources'?'&status='+encodeURIComponent(state||'all'):'';return path+(path.includes('?')?'&':'?')+'page='+pageNo+'&q='+encodeURIComponent($('#query').value)+extra+(['jobs','subscriptions'].includes(page)&&archivedList?'&archived=true':'')}
 const pageSnapshots=new Map();
 let loadController=null;
@@ -659,7 +672,7 @@ else if(view==='gateway'){
   const aliases=h.domain?.enabled?h.domain.playback_aliases||[]:[];
   const inheritedLine=lines.items.find(x=>x.key===startup.default_line);
   const mainLine=lines.primary||inheritedLine;
-  const lineRule=x=>x?.regional?((x.provinces?.join('、')||'全局地区规则')+(x.regional_direct_only?' · 省内仅 302':'')):lineModes[x?.mode]||
+  const lineRule=x=>x?.regional?((Array.isArray(x.provinces)?x.provinces.join('、')||'全部地区代理':'继承全局省份')+(x.regional_direct_only&&x.provinces?.length!==0?' · 选中省份仅 302':'')):lineModes[x?.mode]||
     (region.settings.enabled&&region.settings.apply_to_default?'依全局地区规则':'自动选择 · 302 优先');
   html=card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)],['详情页类似作品',toggleLabel(startup.similar_items_enabled)]]),
     btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+(host?btn('检测当前网络线路','playback-route-check',host):'')+btn('设置类似作品','playback-similar-items'))+
@@ -668,10 +681,18 @@ else if(view==='gateway'){
     card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],[
       ...(host?[[`主播放域名${lines.primary?'':'<br><small>继承规则</small>'}`,esc(lineRule(mainLine)),esc(mainLine?.connector_id?names.get(mainLine.connector_id)||'网盘已移除':'自动选择网盘'),
         '<code class="playback-url">'+esc('https://'+host)+'</code>'+btn('复制','copy-playback-line','https://'+host),btn('编辑规则','playback-line','@main')]]:[]),
+      ...aliases.filter(x=>validHost(x.host)).map(x=>{
+        const bound=lines.items.find(y=>y.key===x.line);
+        const url='https://'+x.host;
+        return ['独立播放域名'+(bound?'<br><small>'+esc(bound.name)+'</small>':''),
+          esc(lineRule(bound)),esc(bound?.connector_id?names.get(bound.connector_id)||'网盘已移除':'自动选择网盘'),
+          '<code class="playback-url">'+esc(url)+'</code>'+btn('复制','copy-playback-line',url),
+          (bound?btn('编辑规则','playback-line',bound.key):'')+btn('配置域名','domain')+btn('检测线路','playback-route-check',x.host)];
+      }),
       ...lines.items.map(x=>{
       const path='/emby/line/'+x.key;
       const link=host?'https://'+host+path:path;
-      const links=[link,...aliases.filter(a=>validHost(a.host)&&(!a.line||a.line===x.key)).map(a=>'https://'+a.host+(a.line?'/emby':path))];
+      const links=[link,...aliases.filter(a=>validHost(a.host)&&!a.line).map(a=>'https://'+a.host+path)];
       return [esc(x.name)+(x.enabled?'':' · 已停用'),esc(lineRule(x)),esc(x.connector_id?names.get(x.connector_id)||'网盘已移除':'自动选择网盘'),links.map(value=>'<div><code class="playback-url">'+esc(value)+'</code>'+btn('复制','copy-playback-line',value)+'</div>').join(''),btn('编辑','playback-line',x.key)+(host&&x.enabled?btn('检测线路','playback-route-check',host+'/'+x.key):'')+btn('移除','remove-line',x.key)];
     })]),btn('新建线路','playback-line'))+
     card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入'],['IPv4 / IPv6 数据日期',Object.values(region.dataset?.source_dates||{}).map(x=>date(x)).join(' / ')||'安装包内置快照'],['更新状态',region.requested_at>(region.update?.checked_at||0)?'已排队':({current:'已确认最新',failed:'上次检查失败，继续使用当前数据'}[region.update?.status]||'待检查')],['自动更新',region.settings.auto_update?'每 30 天检查':'已关闭']]),btn('编辑地区规则','playback-regions')+btn('检查数据更新','playback-region-update'))+
@@ -743,6 +764,18 @@ function renderConnectorCredentials(){
 function driverFields(driver){return (driveSchemas[driver]?.additional||[]).filter(x=>/^[A-Za-z0-9_]{1,80}$/.test(x.name)).map(x=>{const value=x.default??'',label=driverLabels[x.name]||x.name;let type=/cookie|token|password|secret|key|bduss|stoken/i.test(x.name)?'password':x.type==='bool'?'checkbox':x.type==='number'?'number':'text';if(x.options){const values=(Array.isArray(x.options)?x.options:String(x.options).split(',')).map(v=>[typeof v==='object'?v.value:v,typeof v==='object'?v.label||v.value:v]);return select('drive_'+x.name,label,values,value)}return field('drive_'+x.name,label,type==='password'?'':value,type,x.help||'')}).join('')}
 function authFields(method){const selected=authSchema.methods.find(m=>m.id===method);return `<p class="muted">${esc(selected?.note||'')}</p>`+authSchema.fields.filter(x=>selected?.fields.includes(x.name)).map(x=>field('auth_'+x.name,x.label,'','password',x.configured?'已保存；留空保留原值':'')).join('')}
 
+function showSearchResults(d){
+  searchItems=d.items;
+  const note=d.message||(d.inventory?`现库已覆盖 ${d.inventory.covered}/${d.inventory.expected} 个文件。`:'');
+  const p=d.season_page;
+  const pages=p?'<div class="selection-bar"><span>'+esc('第 '+p.seasons.join('、')+' 季 · '+p.number+' / '+p.count+' 页')+'</span><div class="actions">'+
+    (p.number>1?btn('上一组季','search-season-page',p.number-1):'')+(p.number<p.count?btn('检索下一组季','search-season-page',p.number+1):'')+'</div></div>':'';
+  return modal('检索结果',(note?`<p class="notice">${esc(note)}</p>`:'')+pages+
+    table(['内容','来源','大小 / 做种','操作'],d.items.map(x=>[
+      esc(x.title)+(x.season||x.collection?'<br><small>'+esc([x.season?'第 '+x.season+' 季':'',x.collection?'合集':''].filter(Boolean).join(' · '))+'</small>':''),
+      esc(x.site),esc(bytes(x.size)+' · '+(x.seeders||0)+' 做种'),x.download_blocked?esc(x.download_blocked):btn('确认获取','search-execute',x.id)
+    ])));
+}
 async function action(a,id){
 if(a==='detail'){
   const x=windowItems.find(x=>x.require_key===id);
@@ -760,10 +793,10 @@ if(a==='request'||a==='title-request'){
   lookupQuery=x?.title||'';
   const canChoose=me.role==='admin';
   const [rows,rule]=await Promise.all([canChoose?downloadSources():[],canChoose?api('tracking/dispatch'):{}]);
-  return modal(canChoose&&fromDiscovery?'确认获取作品':'提交求片',btn('按片名查找','metadata-lookup')+identityFields(x)+
+  return modal(canChoose&&fromDiscovery?'确认获取作品':'提交求片',btn('按片名查找','metadata-lookup')+identityFields(x,true)+
     (canChoose?box('下载来源',sourceSelection(rule,rows)):'<p class="muted">'+(fromDiscovery?'提交后等待管理员确认。':'提交后按管理员设定的求片规则处理。')+'可在「求片」查看进度。</p>')+
     '<p class="muted">相同作品和集数会合并处理。</p>',
-    f=>api(fromDiscovery?'lite/discovery/request':'lite/requests','POST',{title:f.get('title'),...identity(f),idempotency_key:key,...(canChoose?readSources(f):{})}),
+    f=>api(fromDiscovery?'lite/discovery/request':'lite/requests','POST',{title:f.get('title'),...identity(f,true),idempotency_key:key,...(canChoose?readSources(f):{})}),
     {label:canChoose&&fromDiscovery?'提交入库任务':'提交求片',pending:'正在提交，可在求片列表查看进度。'});
 }
 if(a==='search-by-name'){lookupTarget='resource-search-picked';lookupQuery='';return action('metadata-lookup')}
@@ -803,20 +836,22 @@ if(a==='request-execute'){
 }
 if(a==='execute')return api('jobs/'+id+'/execute','POST',{});
 if(a==='pause'){const d=await api('settings');return api('settings','PUT',{system:{paused:!d.system.paused}})}
+if(a==='search-season-page'&&resourceQuery){
+  const d=await api('search/resources','POST',{...resourceQuery,season_page:Number(id)});
+  return showSearchResults(d);
+}
 if(a==='resource-search'||a==='resource-search-picked'||a==='title-download-sources'){
   if(me.role!=='admin')return;
   const x=a==='resource-search-picked'?metadataItems[Number(id)]:a==='title-download-sources'?titleResults[Number(id)]:{},rows=await downloadSources();
   lookupTarget='resource-search-picked';lookupQuery=x.title||'';
-  return modal('检索资源',btn('按片名查找','metadata-lookup')+identityFields(x)+
+  return modal('检索资源',btn('按片名查找','metadata-lookup')+identityFields(x,true)+
     pair(select('quality','画质',qualityOptions.slice(1),'any'),select('scope','检索范围',[['any','合集与单集'],['collection','仅合集'],['episode','仅单集']],'any'))+
     sourceSelection({},rows)+field('upgrade','已有媒体时也检索替代版本',false,'checkbox'),async f=>{
       const quality=f.get('quality'),scope=f.get('scope'),policy={...readSources(f),upgrade:f.has('upgrade')};
-      const d=await api('search/resources','POST',{title:f.get('title'),identity:identity(f),quality,scope,policy});
-      searchItems=d.items;searchOptions=policy;
-      const note=d.message|| (d.inventory?`现库已覆盖 ${d.inventory.covered}/${d.inventory.expected} 个文件。`:'');
-      setTimeout(()=>modal('检索结果',(note?`<p class="notice">${esc(note)}</p>`:'')+table(['内容','来源','大小 / 做种','操作'],d.items.map(x=>[
-        esc(x.title)+(x.collection?'<br><small>合集</small>':''),esc(x.site),esc(bytes(x.size)+' · '+(x.seeders||0)+' 做种'),x.download_blocked?esc(x.download_blocked):btn('确认获取','search-execute',x.id)
-      ]))),0);
+      const query={title:f.get('title'),identity:identity(f,true),quality,scope,policy};
+      const d=await api('search/resources','POST',query);
+      resourceQuery=query;searchOptions=policy;
+      setTimeout(()=>showSearchResults(d),0);
       return {silent:true};
     },{label:'开始检索',pending:'正在查询现库和所选来源。癫影网页检索可能需要几十秒。'});
 }
@@ -1270,16 +1305,17 @@ if(a==='playback-line'){
     (main?field('inherit_primary','沿用默认入口设置',!lines.primary,'checkbox','取消勾选后，可以为不带后缀的地址设置独立规则。'):field('name','显示名称',row.name||'','text','例如 家庭直连、服务器代理'))+
     (id?'':field('key','线路标识','','text','使用小写英文字母开头，可包含数字和连字符，例如 home-direct'))+
     select('mode','取源方式',Object.entries(lineModes),row.mode||'auto')+
-    field('regional','自动线路使用地区规则',row.regional,'checkbox','只在自动选择时可用；其他地区与无法识别的 IP 走代理')+
+    field('regional','自动线路使用地区规则',row.regional,'checkbox','仅自动选择可启用。其他地区与无法识别的 IP 走代理。')+
+    '<div data-line-regional>'+
     field('regional_direct_only','选定省份仅使用 302',row.regional_direct_only,'checkbox','开启后，选定省份遇到直链不可用会提示切换线路。')+
-    field('custom_regions','单独为这条线路选择省份',!!row.provinces,'checkbox','留空沿用全局地区规则')+
-    '<div data-line-provinces>'+box('此线路允许直连的省份','<div class="province-choices">'+regions.provinces.map(x=>field('provinces',x,row.provinces?.includes(x),'checkbox')).join('')+'</div>')+'</div>'+
+    select('regional_source','省份名单来源',[['global','继承全局地区规则'],['line','此线路独立多选']],Array.isArray(row.provinces)?'line':'global')+
+    '<div data-line-provinces>'+box('此线路允许直连的省份','<p class="muted">可随时勾选或取消。全部取消时，此线路只走代理。</p><div class="province-choices">'+regions.provinces.map(x=>field('provinces',x,(row.provinces??regions.settings.provinces).includes(x),'checkbox')).join('')+'</div>')+'</div></div>'+
     select('connector_id','限定网盘',[['','使用所有符合条件的网盘'],...drives.map(x=>[x.id,x.name])],row.connector_id||'')+
     (main?'':field('enabled','启用线路',row.enabled??true,'checkbox')),f=>{
       const key=id||f.get('key').trim().toLowerCase();
       const regional=f.has('regional')&&f.get('mode')==='auto';
       const value={key:main?'primary-domain':key,name:main?'主播放域名':f.get('name'),mode:f.get('mode'),regional,
-        regional_direct_only:regional&&f.has('regional_direct_only'),provinces:regional&&f.has('custom_regions')?f.getAll('provinces'):null,
+        regional_direct_only:regional&&f.has('regional_direct_only'),provinces:regional&&f.get('regional_source')==='line'?f.getAll('provinces'):null,
         connector_id:f.get('connector_id')||null,enabled:main||f.has('enabled')};
       return main?api('playback/default-line','PUT',f.has('inherit_primary')?null:value):api('playback/lines/'+encodeURIComponent(key),'PUT',value);
     });
@@ -1294,7 +1330,7 @@ if(a==='playback-regions'){
   return modal('播放地区规则',field('enabled','开启地区分流',p.enabled,'checkbox')+
     field('auto_update','自动检查离线 IP 数据',p.auto_update,'checkbox','每 30 天向上游检查一次；下载或校验失败时沿用当前数据。')+
     field('apply_to_default','同时用于默认播放入口',p.apply_to_default,'checkbox','开启后默认入口也只允许选中的省份走 302')+
-    '<p class="muted">选中的省份优先用 302，不可用时可走已开启的代理。其余地区只允许代理。以客户端当前公网 IP 的归属地为准。</p>'+
+    '<p class="muted">全局名单适用于选择「继承全局」的地区线路。勾选的省份可用 302，其他地区走代理。全不选时，采用该名单的入口只走代理。</p>'+
     box('允许直连的省份','<div class="province-choices">'+d.provinces.map(x=>field('provinces',x,p.provinces.includes(x),'checkbox')).join('')+'</div>'),
     f=>api('playback/regions','PUT',{enabled:f.has('enabled'),apply_to_default:f.has('apply_to_default'),auto_update:f.has('auto_update'),provinces:f.getAll('provinces')}));
 }
@@ -1339,11 +1375,11 @@ if(a==='domain'){
   const live=certRows(h);
   const summary=live.length?'<div class="certificate-summary">'+live.map(x=>'<small>'+esc(x.domain)+' · 到期 '+esc(expiry(x))+'</small>').join('')+'</div>':'';
   return modal('后台与播放域名',field('domain','管理后台域名',d.domain)+field('playback','主播放域名',d.playback)+
-    box('备用播放域名','<div id="domain-aliases">'+(d.playback_aliases||[]).map(aliasFields).join('')+'</div>'+btn('添加播放域名','domain-alias-add'))+
+    box('独立播放域名','<p class="muted">各域名可独立绑定线路。橙云和仅 DNS 需分别在 Cloudflare 的 DNS 记录中设置，并可通过「验证 HTTPS」确认实际连接方式。</p><div id="domain-aliases">'+(d.playback_aliases||[]).map(aliasFields).join('')+'</div>'+btn('添加播放域名','domain-alias-add'))+
     select('cert_method','证书申请与验证方式',[['managed_http','Lite 托管 · HTTP 验证（需要空闲 80/443）'],['cloudflare_dns','Cloudflare DNS 验证 · Certbot 与现有反代'],['external','现有反向代理 · 自行管理证书']],d.cert_method||(h.dns_certificate?.configured?'cloudflare_dns':d.mode==='external'?'external':'managed_http'))+
     field('email','证书通知邮箱',d.email||'','email')+summary+
     (h.dns_certificate?.available?btn('Cloudflare DNS 签发 / 续期','cloudflare-certificate'):'')+
-    '<p class="muted">绑定独立线路后，客户端填写该备用域名的 /emby 即可。现有反代模式需在反代中添加该域名并加载对应证书。</p>',f=>{
+    '<p class="muted">绑定独立线路后，客户端可直接填该域名。现有反代模式需在反代中添加该域名并加载对应证书。</p>',f=>{
       const names=f.getAll('alias_host'),keys=f.getAll('alias_line'),cert_method=f.get('cert_method');
       const playback_aliases=names.map((host,i)=>({host:host.trim().toLowerCase(),line:keys[i]})).filter(x=>x.host);
       return api('system/action','POST',{action:'domain_apply',body:{domain:f.get('domain'),playback:f.get('playback'),playback_aliases,mode:cert_method==='managed_http'?'managed':'external',cert_method,email:f.get('email')}});
@@ -1356,7 +1392,9 @@ if(a==='domain-alias-add'){
 }
 if(a==='domain-test'){
   const d=await api('system/domain-check');
-  return modal('公网 HTTPS 验证',table(['入口','域名','公网证书到期','结果'],d.items.map(x=>[x.role==='admin'?'管理后台':'播放',esc(x.domain),x.expires_epoch?esc(expiry(x)):'—',esc(x.message)])));
+  return modal('公网 HTTPS 验证',table(['入口','域名','连接方式','公网证书到期','结果'],d.items.map(x=>[x.role==='admin'?'管理后台':'播放',esc(x.domain),
+    x.connection==='cloudflare'?'Cloudflare 橙云'+(x.edge_location?' · '+esc(x.edge_location):'')+(x.http3_advertised?' · 提供 HTTP/3':''):x.connection==='origin'?'直达反代':'未验证',
+    x.expires_epoch?esc(expiry(x)):'—',esc(x.message)])));
 }
 if(a==='cloudflare-certificate'){
   const d=await api('system/status');
@@ -1376,7 +1414,7 @@ if(a==='browser-on'||a==='browser-off'){
 }
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }
-document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','custom_regions','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
+document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','media_type','mode','regional','regional_source','inherit_primary','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{b.disabled=false}});
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));e.target.elements.password.value='';await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
 const sessionConnectionPanel=document.createElement('section');

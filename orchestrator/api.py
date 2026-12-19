@@ -678,12 +678,25 @@ def domain_check():
                         tls.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\nAccept: application/json\r\n\r\n').encode('ascii'))
                         with http.client.HTTPResponse(tls) as reply:
                             reply.begin()
-                            return reply.status,reply.read(512) if peek else b'',tls.getpeercert()
-            status,first,cert=fetch('/health',True)
+                            return (reply.status,reply.read(4096) if peek else b'',tls.getpeercert(),
+                                    reply.getheader('CF-Ray'),reply.getheader('Alt-Svc',''))
+            status,first,cert,edge,alt_svc=fetch('/health',True)
             healthy=status==200 and json.loads(first)=={'ok':True,'version':config.VERSION}
-            root_status,_,_=fetch('/')
-            healthy=healthy and root_status==(200 if role=='admin' else 404)
-            return {'role':role,'domain':host,'ok':healthy,'expires_epoch':int(ssl.cert_time_to_seconds(cert['notAfter'])),'message':'证书受信任，入口响应通过' if healthy else '证书可用，入口路由响应不符'}
+            root_status,root,_,_,_=fetch('/',role=='playback')
+            if role=='playback':
+                # Some reverse proxies expose Emby public info at / and some
+                # return 404. The actual client API must respond on both.
+                probe_status,body,_,_,_=fetch('/emby/System/Info/Public',True)
+                public_info=json.loads(body) if probe_status==200 else {}
+                root_info=json.loads(root) if root_status==200 else {}
+                healthy=healthy and bool(public_info.get('Id')) and (root_status==404 or root_info.get('Id')==public_info['Id'])
+            else:
+                healthy=healthy and root_status==200
+            return {'role':role,'domain':host,'ok':healthy,'connection':'cloudflare' if edge else 'origin',
+                    'edge_location':edge.rpartition('-')[-1] if edge else '',
+                    'http3_advertised':'h3=' in alt_svc,
+                    'expires_epoch':int(ssl.cert_time_to_seconds(cert['notAfter'])),
+                    'message':'证书受信任，入口响应通过' if healthy else '证书可用，入口路由响应不符'}
         except Exception:
             return {'role':role,'domain':host,'ok':False,'message':'未验证通过，请检查 DNS、证书和反代路由'}
     hosts=[('admin',settings.get('domain')),('playback',settings.get('playback'))]+[('playback',r['host']) for r in settings.get('playback_aliases',[])]

@@ -167,7 +167,7 @@ def query(row,identity,title,policy,force=False):
         c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(items),interval))
         return items
 
-def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=False, *, browse_only=False):
+def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=False, *, browse_only=False, season_numbers=()):
     from . import rss_rules
     # A cloud collection's advertised total is not the size of the one episode
     # we transfer. The per-file limit is still enforced by the share worker.
@@ -177,7 +177,9 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         # Explicit candidate pins a release; account bans and pause rules still apply.
         scoped=dict(policy,source_mode='only',site_ids=[selected['source']])
         return rank([selected] if media.matches(selected,identity,titles) else [],scoped,rows,rejected)
-    cached=[x for x in [*acquired_collections(identity),*rss_rules.candidates(identity)] if media.matches(x,identity,titles)]
+    scoped_identities=[media.season_identity(identity,n) for n in season_numbers] or [identity]
+    cached=[x for x in [*(x for scoped in scoped_identities for x in acquired_collections(scoped)),*rss_rules.candidates(identity)]
+            if media.matches(x,identity,titles)]
     single_auto=bool(identity.get('episode') and not force_api)
     candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
     # A suitable already-fetched release avoids extra PT search requests. If it
@@ -188,7 +190,12 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         if policy.get('source_mode')!='prefer' or candidates[0]['source'] in preferred or winner['config'].get('download_site_id') in preferred:return candidates
     for row in rows.values():
         if not (searchable(row,policy) if browse_only else eligible(row,policy,rows)) or row['config'].get('subscription_only'):continue
-        try:candidates.extend(x for x in query(row,identity,title,policy,force_api) if media.matches(x,identity,titles))
-        except Deferred:continue
-        except UpstreamError as e:db.audit('source_error',redacted_error(e),row['id'])
+        # Only Dianying needs one upstream query per season. PT/RSS searches
+        # are title-based, and their results are constrained locally.
+        for scoped in scoped_identities if row['kind']=='dianying' else (identity,):
+            try:
+                candidates.extend(x for x in query(row,scoped,title,policy,force_api and len(scoped_identities)==1)
+                                  if media.matches(x,scoped,titles))
+            except Deferred:continue
+            except UpstreamError as e:db.audit('source_error',redacted_error(e),row['id'])
     return rank([x for x in candidates if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)

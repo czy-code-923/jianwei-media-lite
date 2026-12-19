@@ -6,7 +6,7 @@ import uuid
 from fastapi import Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from psycopg.types.json import Jsonb
-from . import db, config, workflow, tracking
+from . import db, config, media, workflow, tracking
 from .security import digest, password_hash, password_check, seal, unseal
 
 SCHEMA = """
@@ -103,7 +103,7 @@ class Require(BaseModel):
     source: str = Field(default='tmdb', pattern=r'^(tmdb|tvdb)$')
     media_id: int = Field(gt=0, le=2147483647)
     media_type: str = Field(default='movie', pattern=r'^(movie|tv)$')
-    season: int | None = Field(default=None, ge=1, le=999)
+    season: int | str | None = None
     episode: int | None = Field(default=None, ge=1, le=10000)
     episode_start: int | None = Field(default=None, ge=1, le=10000)
     episode_end: int | None = Field(default=None, ge=1, le=10000)
@@ -116,6 +116,10 @@ class Require(BaseModel):
 
 def create_request(body, username, allow_source_override=False, dispatch_mode=None):
     ident = body.model_dump(exclude={'title','idempotency_key','storage_mode','source_mode','site_ids'}, exclude_none=True)
+    try:
+        ident=media.season_scope(ident)
+    except ValueError as error:
+        raise HTTPException(400,str(error)) from None
     storage={'mode':body.storage_mode} if body.storage_mode else {}
     if not allow_source_override and storage:raise HTTPException(403,'求片存储方式由管理员设置')
     selection={}
@@ -126,12 +130,8 @@ def create_request(body, username, allow_source_override=False, dispatch_mode=No
         catalog=sources.catalog()
         if any(key not in catalog or catalog[key]['config'].get('deleting') or catalog[key]['config'].get('deleted') for key in selection['site_ids']):
             raise HTTPException(400,'所选下载来源已移除，请重新选择')
-    if body.media_type == 'tv' and not body.season:
-        raise HTTPException(400, '剧集需确认季数')
     if body.episode and (body.episode_start or body.episode_end):
         raise HTTPException(400, '单集和合集范围只能选择一种')
-    if body.media_type == 'movie' and any((body.season, body.episode, body.episode_start, body.episode_end)):
-        raise HTTPException(400, '电影不能填写季集')
     key = str(uuid.uuid5(uuid.NAMESPACE_URL, username + ':' + str(body.idempotency_key)))
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', ('lite-request:' + username,))

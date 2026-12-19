@@ -129,9 +129,8 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
     ident=dict(identity)
     ident['media_type']=ident['media_type'] if ident['media_type'] in ('movie','music') else 'tv'
     if ident['media_type']=='tv':
-        ident['season']=int(ident.get('season') or 0)
-        if not 0<=ident['season']<=1000:
-            raise ValueError('季数超出范围')
+        ident=media.season_scope(ident)
+        ident.setdefault('season',0)
         if ident.get('episode') is not None:
             if not ident['season']:raise ValueError('绑定集数时必须指定季数')
             ident['episode']=int(ident['episode'])
@@ -325,8 +324,10 @@ def step(job):
                 transition(job,'completed',100,ctx)
                 return
         meta=media.metadata(identity,job['title'])
+        if identity['media_type']=='tv' and not identity.get('season') and meta.get('_seasons_complete') is False:
+            raise UpstreamError('此剧季数超过单次核验范围，请分段填写季数后提交',permanent=True)
         ctx['expected']=sorted(media.expected_episodes(meta,identity))
-        if identity['media_type']=='tv' and not identity.get('episode') and not job['policy'].get('collection_only') and meta.get('status') in ('Returning Series','In Production','Planned'):
+        if identity['media_type']=='tv' and not identity.get('episode') and not identity.get('season_start') and not job['policy'].get('collection_only') and meta.get('status') in ('Returning Series','In Production','Planned'):
             sid=uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-auto-follow:'+media.asset_key(identity))
             follow_policy=job['policy']|{'start_episode':1}
             if follow_policy.get('_request_origin'):follow_policy.pop('quality',None)
@@ -336,12 +337,12 @@ def step(job):
             raise UpstreamError('缺少完整季集资料，需指定单集或补全资料',permanent=True)
         with db.tx() as c:
             existing=c.execute("SELECT * FROM resources WHERE available AND identity->>'source'=%s AND identity->>'media_id'=%s AND identity->>'media_type'=%s ORDER BY verified_at DESC NULLS LAST",(identity['source'],str(identity['media_id']),identity['media_type'])).fetchall()
+        chosen=[]
         if existing and not upgrade_pending:
-            chosen=[]
             for resource in existing:
                 bound=resource['identity']
                 ep=(int(bound['season']),int(bound['episode'])) if bound.get('season') and bound.get('episode') else media.episode_number(Path(resource['path']).name)
-                if identity['media_type']=='tv' and (not ep or (identity.get('season') and ep[0]!=identity['season'])):
+                if identity['media_type']=='tv' and (not ep or not media.season_in_scope(identity,ep[0])):
                     continue
                 if identity.get('episode') and ep!=(identity['season'],identity['episode']):
                     continue
@@ -364,15 +365,18 @@ def step(job):
             ctx['files']=ctx['manual_files']
             transition(job,'uploading' if job['policy']['mode']=='upload_then_delete' else 'verifying',60,ctx)
             return
-        if identity['media_type']=='tv' and not identity.get('episode') and len(ctx['expected'])>1 and not ctx.get('selected_candidate') and not job['policy'].get('collection_only'):
-            for number in ctx['expected'][:2000]:
+        if (identity['media_type']=='tv' and not identity.get('episode') and (not identity.get('season') or len(ctx['expected'])>1)
+                and not ctx.get('selected_candidate') and not job['policy'].get('collection_only')):
+            covered={ep[1] if identity.get('season') else ep[0]*100000+ep[1]
+                     for entry in chosen if (ep:=media.episode_number(entry['name']))}
+            for number in sorted(set(ctx['expected'])-covered)[:2000]:
                 season=int(identity.get('season') or number//100000);episode=number if identity.get('season') else number%100000
-                child_identity={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
+                child_identity=media.season_identity({k:v for k,v in identity.items() if k not in ('episode_start','episode_end')},season)
                 first_pass=ctx.get('recheck_children') and 'range_children' not in ctx
-                create_job(job['title'],child_identity|{'season':season,'episode':episode},job['policy'],
+                create_job(job['title'],child_identity|{'episode':episode},job['policy'],
                            recheck_completed=bool(first_pass),context={'recheck_parent_id':str(job['id'])} if first_pass else None)
             ctx['range_children']=len(ctx['expected'])
-            transition(job,'searching',min(75,10+len(chosen if existing else [])*60//max(1,len(ctx['expected']))),ctx,300)
+            transition(job,'searching',min(75,10+len(covered)*60//len(ctx['expected'])),ctx,300)
             return
         titles=[job['title'],meta.get('original_title',''),meta.get('original_name',''),meta.get('_title',''),*meta.get('_aliases',[])]
         if ctx.get('dian_feed_id'):

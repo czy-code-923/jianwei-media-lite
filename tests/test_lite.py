@@ -450,11 +450,54 @@ def test_request_owner_and_shared_job_cancellation(household):
         assert c.execute('SELECT cancel_requested FROM jobs WHERE id=%s', (ra['job_id'],)).fetchone()['cancel_requested']
 
 
-@pytest.mark.parametrize('changes', [{'media_type': 'tv'}, {'media_type': 'movie', 'season': 1},
+@pytest.mark.parametrize('changes', [{'media_type': 'tv','episode':1}, {'media_type': 'movie', 'season': 1},
+    {'media_type': 'tv', 'season': '3-1'}, {'media_type': 'tv', 'season': '1-3', 'episode': 2},
     {'media_type': 'tv', 'season': 1, 'episode': 2, 'episode_start': 1, 'episode_end': 3},
     {'media_type': 'tv', 'season': 1, 'episode_start': 10, 'episode_end': 3}, {'media_id': -1}])
 def test_ambiguous_or_invalid_identity_is_rejected(household, changes):
     assert household.post('/api/lite/requests', json=body(**changes)).status_code in (400, 422)
+
+def test_household_requests_deduplicate_season_scopes_and_expand_only_missing_seasons(household,monkeypatch):
+    from orchestrator import media
+    member,_=member_client(household,'season-viewer')
+    common={'media_type':'tv','title':'Season fixture'}
+    everything=member.post('/api/lite/requests',json=body(**common))
+    one=member.post('/api/lite/requests',json=body(**common,season='1-1'))
+    same=household.post('/api/lite/requests',json=body(**common,season=1))
+    specific=household.post('/api/lite/discovery/request',json=body(**common,season='2–3'))
+    assert all(r.status_code==200 for r in (everything,one,same,specific))
+    assert one.json()['job_id']==same.json()['job_id']
+    assert len({r.json()['job_id'] for r in (everything,one,specific)})==3
+    monkeypatch.setattr(workflow.db,'connectors',lambda kind:[{}] if kind=='emby' else [])
+    monkeypatch.setattr(workflow,'adapter',lambda row:type('Emby',(),{'find':lambda self,identity:[]})())
+    monkeypatch.setattr(media,'metadata',lambda identity,title:{'status':'Ended','_seasons':[
+        {'season_number':i,'episodes':[{'episode_number':1,'air_date':'2020-01-01'}]} for i in range(1,5)]})
+    job=workflow.claim('test-season')
+    assert str(job['id'])==specific.json()['job_id']
+    workflow.step(job)
+    with db.tx() as c:
+        children=c.execute("SELECT identity FROM jobs WHERE identity ? 'episode' ORDER BY identity->>'season'").fetchall()
+    assert [(row['identity']['season'],row['identity']['episode']) for row in children]==[(2,1),(3,1)]
+    assert not any('season_start' in row['identity'] for row in children)
+
+def test_search_range_keeps_exact_candidate_season_in_execution_receipt(household,monkeypatch):
+    from orchestrator import media,sources
+    from orchestrator.security import unseal
+    connector=str(uuid.uuid4())
+    monkeypatch.setattr(media,'metadata',lambda identity,title:{'seasons':[{'season_number':i} for i in range(1,6)]})
+    monkeypatch.setattr(sources,'catalog',lambda:{connector:{'id':connector,'name':'Test','kind':'mteam','config':{},'enabled':True}})
+    def collect(identity,title,titles,policy,*,force_api,browse_only,season_numbers):
+        assert season_numbers==[2,3,4]
+        return [{'id':str(i),'source':connector,'title':f'Season Fixture S{i:02}E01','size':100,'seeders':3}
+                for i in range(1,6)]
+    monkeypatch.setattr(sources,'collect',collect)
+    r=household.post('/api/search/resources',json={'title':'Season Fixture','identity':{
+        'source':'tmdb','media_type':'tv','media_id':123,'season':'2-4'}})
+    assert r.status_code==200,r.text
+    assert [item['season'] for item in r.json()['items']]==[2,3,4]
+    with db.tx() as c:
+        data=unseal(c.execute('SELECT secret FROM search_results WHERE id=%s',(r.json()['items'][1]['id'],)).fetchone()['secret'])
+    assert data['identity']=={'media_type':'tv','source':'tmdb','media_id':123,'season':3,'episode':1}
 
 
 def test_quota_is_transactional_under_parallel_submit(household):
@@ -906,6 +949,14 @@ def test_playback_regions_routes_unknown_and_unselected_ip_through_relay(househo
     strict={'regional':True,'regional_direct_only':True,'provinces':['四川']}
     assert regions.mode_for('auto',strict,'14.196.0.0')=='direct'
     assert regions.mode_for('auto',strict,'2001:250:2000::')=='direct'
+    assert household.put(path,json={'enabled':True,'provinces':['四川','广东']}).status_code==200
+    assert regions.mode_for('auto',{'regional':True},'1.0.8.0')=='auto'
+    assert regions.mode_for('auto',strict,'1.0.8.0')=='proxy'
+    assert household.put('/api/playback/lines/empty',json={'key':'empty','name':'全部代理','mode':'auto',
+        'regional':True,'provinces':[]}).status_code==200
+    assert regions.mode_for('auto',strict|{'provinces':[]},'14.196.0.0')=='proxy'
+    assert household.put(path,json={'enabled':True,'provinces':[]}).status_code==200
+    assert regions.mode_for('auto',{'regional':True},'14.196.0.0')=='proxy'
 
 
 def test_named_host_pins_policy_and_allows_10_gigabit_cap(household):

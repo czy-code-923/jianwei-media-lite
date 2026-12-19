@@ -36,8 +36,41 @@ def normalize_identity(identity):
         result.pop('episode_start',None);result.pop('episode_end',None)
     return result
 
+def season_scope(identity):
+    """Normalize the public form and keep exact-season identities backward compatible."""
+    result=dict(identity)
+    raw=result.pop('season',None)
+    bounds=(result.pop('season_start',None),result.pop('season_end',None))
+    if raw not in (None,'',0) or any(x is not None for x in bounds):
+        if result.get('media_type') not in ('tv','series'):
+            raise ValueError('电影不能填写季集')
+        match=re.fullmatch(r'([0-9]{1,3})(?:\s*[-–—]\s*([0-9]{1,3}))?',str(raw).strip()) if raw not in (None,'',0) else None
+        if match and not any(x is not None for x in bounds):
+            first=int(match[1]);last=int(match[2] or first)
+        elif raw in (None,'',0) and all(type(x) is int for x in bounds):
+            first,last=bounds
+        else:
+            raise ValueError('季数请填写一个数字或范围，例如 1 或 1-3')
+        if not 1<=first<=last<=999:
+            raise ValueError('季数须在 1 到 999 之间，起始季不能大于结束季')
+        if first==last:result['season']=first
+        else:result.update(season_start=first,season_end=last)
+    if any(result.get(k) is not None for k in ('episode','episode_start','episode_end')):
+        if result.get('media_type') not in ('tv','series'):raise ValueError('电影不能填写季集')
+        if not result.get('season'):raise ValueError('填写单集或合集集数时，请选定一个具体的季')
+    return result
+
+def season_in_scope(identity, number):
+    if exact:=identity.get('season'):return number==int(exact)
+    return int(identity.get('season_start',1))<=number<=int(identity.get('season_end',999))
+
+def season_identity(identity, number):
+    """Narrow a validated TV scope to a single provider season."""
+    return {k:v for k,v in identity.items() if k not in ('season_start','season_end')}|{'season':number}
+
 def asset_key(identity):
     base=':'.join(str(identity.get(k,'')) for k in ('source','media_id','media_type','season','episode'))
+    if identity.get('season_start'):base+=f":seasons-{identity['season_start']}-{identity['season_end']}"
     if identity.get('episode_start') or identity.get('episode_end'):base+=':'+str(identity.get('episode_start',''))+'-'+str(identity.get('episode_end',''))
     return base
 
@@ -83,6 +116,8 @@ def matches(candidate, identity, titles):
         m=re.search(r'(?i)S(\d{1,3})(?:\D|$)|第\s*(\d{1,3})\s*季',name)
         candidate_season=scope.get('season') if scope else int(m[1] or m[2]) if m else None
         if season and candidate_season!=season:
+            return False
+        if identity.get('season_start') and (not candidate_season or not season_in_scope(identity,candidate_season)):
             return False
         if identity.get('episode'):
             return int(identity['episode']) in scope['episodes'] if scope.get('episodes') else scope.get('start',0)<=int(identity['episode'])<=scope.get('end',0) if scope.get('start') else bool(scope.get('pack') and scope.get('season')==season)
@@ -172,7 +207,8 @@ class TMDB(Adapter):
             else:
                 from datetime import date
                 today=date.today().isoformat()
-                aired=[s['season_number'] for s in data.get('seasons',[]) if int(s.get('season_number',0))>0 and (s.get('air_date') or '9999')<=today]
+                aired=sorted({int(s['season_number']) for s in data.get('seasons',[])
+                    if season_in_scope(identity,int(s.get('season_number',0))) and (s.get('air_date') or '9999')<=today})
                 data['_seasons_complete']=len(aired)<=100
                 data['_seasons']=[self.get('tv/'+str(identity['media_id'])+'/season/'+str(number)) for number in aired[:100]]
         return data
@@ -215,6 +251,9 @@ def _metadata(identity, title, force=False):
     cast_enabled=people.enabled()
     if current.exists() and not force:
         cached=json.loads(current.read_text(encoding='utf-8'))
+        if (identity.get('media_type')=='tv' and not identity.get('episode') and cached.get('status') not in ('Ended','Canceled')
+                and time.time()-current.stat().st_mtime>21600):
+            return _metadata(identity,title,True)
         dirty=False
         if not cast_enabled:
             dirty=people.strip_credits(cached) or cached.pop('_people_complete',False)
@@ -286,7 +325,9 @@ def expected_episodes(meta, identity):
     episodes=[x for s in seasons for x in s.get('episodes',[]) if x.get('air_date') and x['air_date']<=today]
     low=int(identity.get('episode_start') or 1);high=int(identity.get('episode_end') or identity.get('episode_start') or 10000)
     if not identity.get('season'):
-        return {int(s.get('season_number',0))*100000+int(x['episode_number']) for s in seasons for x in s.get('episodes',[]) if x.get('air_date') and x['air_date']<=today and low<=int(x['episode_number'])<=high}
+        return {int(s['season_number'])*100000+int(x['episode_number']) for s in seasons
+                if season_in_scope(identity,int(s.get('season_number',0))) for x in s.get('episodes',[])
+                if x.get('air_date') and x['air_date']<=today and low<=int(x['episode_number'])<=high}
     return {int(x['episode_number']) for x in episodes if low<=int(x['episode_number'])<=high}
 
 

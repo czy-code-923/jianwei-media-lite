@@ -43,6 +43,7 @@ class Search(BaseModel):
     quality:str=Field(default='2160p',pattern='^(2160p|1080p|720p|any)$')
     policy:dict=Field(default_factory=dict)
     scope:str=Field(default='any',pattern='^(any|collection|episode)$')
+    season_page:int=Field(default=1,ge=1,le=334)
 
 class Execute(BaseModel):
     result_id:uuid.UUID
@@ -86,16 +87,34 @@ def content_search(body):
     from . import request_inventory
     if not media.valid_identity(body.identity) or body.identity.get('media_type') not in ('movie','tv'):
         raise HTTPException(400,'请先确认电影或剧集的资料身份')
+    try:
+        identity=media.season_scope(body.identity)
+    except ValueError as error:
+        raise HTTPException(400,str(error)) from None
+    if identity['media_type']=='tv':identity.setdefault('season',0)
     with db.tx() as c:
-        inventory=request_inventory.match(c,{'id':uuid.uuid4(),'identity':body.identity,'policy':body.policy})
+        inventory=request_inventory.match(c,{'id':uuid.uuid4(),'identity':identity,'policy':body.policy})
     if inventory and inventory['complete'] and not body.policy.get('upgrade'):
         return {'items':[],'inventory':inventory,'message':'所选范围已入库，未发起下载来源检索'}
-    meta=media.metadata(body.identity,body.title)
+    meta=media.metadata(identity,body.title)
     titles=[body.title,meta.get('_title',''),meta.get('original_name',''),meta.get('original_title',''),*meta.get('_aliases',[])]
     results=[]
     from . import sources,pt_accounting
     policy=sources.normalize(body.policy|{'quality':body.quality})
-    candidates=sources.collect(body.identity,body.title,titles,policy,force_api=True,browse_only=True)
+    broad=identity.get('media_type')=='tv' and not identity.get('season')
+    season_numbers=[]
+    page=None
+    if broad:
+        seasons=sorted({int(s['season_number']) for s in (*meta.get('seasons',[]),*meta.get('_seasons',[]))
+                        if s.get('season_number') is not None and media.season_in_scope(identity,int(s['season_number']))})
+        if not seasons:
+            return {'items':[],'inventory':inventory,'message':'资料源在所选范围内尚无明确季数'}
+        page_size=3
+        pages=(len(seasons)+page_size-1)//page_size
+        n=min(body.season_page,pages)
+        season_numbers=seasons[(n-1)*page_size:n*page_size]
+        page={'number':n,'count':pages,'seasons':season_numbers}
+    candidates=sources.collect(identity,body.title,titles,policy,force_api=True,browse_only=True,season_numbers=season_numbers)
     catalog=sources.catalog()
     receipts=[]
     for candidate in candidates:
@@ -103,23 +122,30 @@ def content_search(body):
         if not source:continue
         scope=media.candidate_scope(candidate)
         if body.scope=='collection' and not scope.get('pack') or body.scope=='episode' and scope.get('pack'):continue
-        if not media.matches(candidate,body.identity,titles):continue
+        if not media.matches(candidate,identity,titles):continue
+        use_identity=identity
+        season=scope.get('season')
+        if broad:
+            if season not in season_numbers:continue
+            use_identity=media.season_identity(identity,season)
+            if not scope.get('pack') and scope.get('start')==scope.get('end') and scope.get('start'):
+                use_identity['episode']=scope['start']
         billed=pt_accounting.billing_source(source,catalog)
         rid=uuid.uuid4()
-        payload={'candidate':candidate,'identity':body.identity,'title':body.title,'quality':body.quality,'source_policy':policy}
+        payload={'candidate':candidate,'identity':use_identity,'title':body.title,'quality':body.quality,'source_policy':policy}
         blocked=pt_accounting.blocked_reason(billed,candidate) or sources.reason(source) or sources.reason(billed)
         if not blocked and source['config'].get('download_site_id') and billed is source:blocked='RSS 关联的下载来源不可用'
         results.append({'id':str(rid),'title':candidate['title'],'size':candidate['size'],'seeders':candidate['seeders'],
                         'quality':media.quality(candidate['title']),'site':source['name'],'accounting':pt_accounting.estimate(billed,candidate),
                         'download_blocked':blocked,'delivery_kind':candidate.get('kind','torrent'),
                         'storage_fallback':source['config'].get('torrent_storage_fallback') if source['kind']=='mteam' else None,
-                        'collection':scope if scope.get('pack') else None})
+                        'collection':scope if scope.get('pack') else None,'season':season})
         receipts.append((rid,seal(payload)))
         if len(receipts)>=100:break
     if receipts:
         with db.tx() as c,c.cursor() as cursor:
             cursor.executemany("INSERT INTO search_results(id,secret,expires_at) VALUES(%s,%s,now()+interval '30 minutes')",receipts)
-    return {'items':results,'inventory':inventory}
+    return {'items':results,'inventory':inventory,'season_page':page}
 
 def attach(jid,body):
     row=next((x for x in db.connectors('openlist') if x['id']==body.connector_id),None)

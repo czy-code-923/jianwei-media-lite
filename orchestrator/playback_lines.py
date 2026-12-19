@@ -17,7 +17,7 @@ class Line(BaseModel):
     enabled:bool=True
     regional:bool=False
     regional_direct_only:bool=False
-    provinces:list[str]|None=Field(default=None,min_length=1,max_length=31)
+    provinces:list[str]|None=Field(default=None,max_length=31)
 
 
 def match(path,host=None):
@@ -86,8 +86,9 @@ def install(app,admin):
     @app.put('/api/playback/lines/{key}',dependencies=[Depends(admin)])
     def save(key:str,line:Line):
         if key!=line.key:raise HTTPException(400,'请填写有效的线路标识')
-        if not line.enabled and db.setting('playback_startup',{}).get('default_line')==key:
-            raise HTTPException(409,'请先解除默认入口绑定')
+        if not line.enabled and (db.setting('playback_startup',{}).get('default_line')==key
+                or any(x['line']==key for x in db.setting('domain',{}).get('playback_aliases',[]))):
+            raise HTTPException(409,'请先解除默认入口或播放域名的线路绑定')
         replacement=validate(line)
         with db.tx() as conn:
             items=select_locked(conn)

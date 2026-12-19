@@ -830,8 +830,8 @@ WantedBy=multi-user.target
         write(record,json.dumps(saved))
         if operation == 'renew':
             if before == chain.resolve():return {'ok':True,'message':'已检查续期窗口，证书当前无需更新'}
-            hook = Path('/etc/letsencrypt/renewal-hooks/deploy/50-jianwei-lite-rn-nginx')
-            if lineage=='jianwei-lite-rn' and hook.is_file():
+            hook = Path('/etc/letsencrypt/renewal-hooks/deploy') / f'50-{lineage}-nginx'
+            if hook.is_file():
                 try:run([hook],env=os.environ|{'RENEWED_LINEAGE':str(live)},timeout=10,capture_output=True)
                 except (OSError,subprocess.SubprocessError):return {'ok':True,'message':'证书已续签，反向代理未能重新载入，请检查 Nginx'}
                 return {'ok':True,'message':'证书已续签，已重新加载 Lite 站点使用的 Nginx'}

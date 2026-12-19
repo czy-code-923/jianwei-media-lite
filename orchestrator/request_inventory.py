@@ -21,6 +21,9 @@ def cached_metadata(identity,imports):
             origin=data.get('_identity',{})
             if not isinstance(origin,dict):continue
             if any(str(origin.get(k,''))!=str(identity.get(k,'')) for k in ('source','media_id','media_type')):continue
+            if not identity.get('season') and (origin.get('season') or not data.get('_seasons')
+                    or origin.get('season_start') and (not identity.get('season_start')
+                    or origin['season_start']>identity['season_start'] or origin['season_end']<identity['season_end'])):continue
             # Unknown/open-ended requests must not be completed using a stale
             # schedule. Ended series may reuse their committed SSD snapshot.
             if data.get('status') not in ('Ended','Canceled') and time.time()-path.stat().st_mtime>21600:continue
@@ -37,6 +40,7 @@ def expected(identity,imports):
     meta=cached_metadata(identity,imports)
     if not meta:return set()
     if not season and not meta.get('_seasons'):return set()
+    if not season and meta.get('_seasons_complete') is False:return set()
     if not season:meta={k:v for k,v in meta.items() if k!='_season'}
     if season:
         selected=meta.get('_season')

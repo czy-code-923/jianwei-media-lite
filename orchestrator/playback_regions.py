@@ -108,8 +108,8 @@ def install(app, admin):
     @app.put('/api/playback/regions',dependencies=[Depends(admin)])
     def save(body:RegionPolicy):
         if set(body.provinces)-set(PROVINCES):raise HTTPException(400,'省份超出可选范围')
-        if body.enabled and (not body.provinces or not _data(paths()[0],4) or not _data(paths()[1],16)):
-            raise HTTPException(409,'开启前请至少选择一个省份，确认 IPv4 和 IPv6 离线数据库就绪')
+        if body.enabled and body.provinces and (not _data(paths()[0],4) or not _data(paths()[1],16)):
+            raise HTTPException(409,'请选择已就绪的 IPv4 和 IPv6 离线数据库后再启用地区直链')
         values=body.model_dump(); values['provinces']=[p for p in PROVINCES if p in body.provinces]
         db.save_setting('playback_regions',values)
         db.audit('playback_regions','已更新播放地区策略')
@@ -126,6 +126,11 @@ def install(app, admin):
         route,_,_=await run_in_threadpool(match,'line/'+line+'/route-status' if line else 'route-status',request.url.hostname)
         decision=await run_in_threadpool(mode_for,route['mode'] if route else 'auto',route,ip,province=province)
         address=public_address(ip)
+        source=('line' if route.get('provinces') is not None else 'global') if route and route.get('regional') else None
+        if not route:
+            global_policy=await run_in_threadpool(policy)
+            if global_policy['enabled'] and global_policy['apply_to_default']:source='global'
         return {'province':province,'regional_mode':decision,'line':route['key'] if route else '',
+                'region_policy':source,
                 'address_family':f'IPv{address.version}' if address else '',
                 'dataset':VERSION,'description':{'direct':'仅302直链','proxy':'仅服务器代理','auto':'302优先，允许已启用的代理兜底'}[decision]}
