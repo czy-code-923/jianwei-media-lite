@@ -142,7 +142,8 @@ def new_ready_mapping(item_id,media_source_id,known):
 def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None):
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
-    redirect_only=bool(db.setting('gateway_policy',{}).get('redirect_only')) or route_mode=='direct'
+    policy_settings=db.setting('gateway_policy',{})
+    redirect_only=bool(policy_settings.get('redirect_only')) or route_mode=='direct'
     viewer=viewer or digest(ip+'\0'+ua)
     with db.tx() as c:
         rows=c.execute("SELECT r.*,c.config,c.secret,c.health,c.failures,c.enabled,c.circuit_until FROM resources r JOIN connectors c ON c.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND c.enabled AND (c.circuit_until IS NULL OR c.circuit_until<now()) ORDER BY c.failures,r.mapping_version DESC LIMIT 20",(source_item_id or item_id,media_source_id,media_source_id)).fetchall()
@@ -162,21 +163,24 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         primary_lifecycle.touch(rows)
     prepare_after_link=False
     if enforce and method!='HEAD' and connector_id is None and route_mode!='proxy':
-        from . import dynamic_mirrors
+        from . import dynamic_mirrors,replicas
         eligible=[r for r in rows if r['config'].get('redirect_compatible') and drive_capabilities.mode(r['config']) in ('direct','auto')]
         # A background reader can yield through reserve()'s existing foreground
         # demand protocol. Do not spend the whole copy wait before asking that
         # reader to close, leaving no budget to sign the available origin URL.
-        ready=dynamic_mirrors.ready_capacity(rows,viewer,allow_background=True)
+        mirror_policy=replicas.policy() if eligible else None
+        dynamic=bool(mirror_policy and mirror_policy['dynamic_enabled'])
+        ready=dynamic and dynamic_mirrors.ready_capacity(rows,viewer,allow_background=True)
         # With a usable origin slot, first resolve its link. Publishing a copy
         # demand here races this very request for the single account API slot.
         # Full-pool demands still start immediately and wait for a ready copy.
-        preparing=dynamic_mirrors.request(eligible,viewer,client={'ua':ua,'ip':ip,'item_id':item_id},plan_only=ready)
+        preparing=dynamic and dynamic_mirrors.request(eligible,viewer,client={'ua':ua,'ip':ip,'item_id':item_id},
+                                                     plan_only=ready,policy=mirror_policy)
         prepare_after_link=bool(ready and preparing)
         if preparing and not _spillover_waited and not ready:
             from .play_deadline import remaining
             dynamic_mirrors.request([r for r in rows if r['config'].get('redirect_compatible') and drive_capabilities.mode(r['config']) in ('direct','auto')],viewer,urgent=True,client={'ua':ua,'ip':ip,'item_id':item_id})
-            seconds=min(18,int(db.setting('gateway_policy',{}).get('spillover_wait_seconds',0)))
+            seconds=min(18,int(policy_settings.get('spillover_wait_seconds',0)))
             until=time.monotonic()+min(seconds,max(0,(remaining() or 19)-1))
             known=[r['id'] for r in rows]
             # Wait only on a local verified mapping; never call copy APIs in the
@@ -187,22 +191,34 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 ready=new_ready_mapping(source_item_id or item_id,media_source_id,known)
                 if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay)
                 time.sleep(.2)
-    candidates=[]
-    with db.tx() as c:sticky=c.execute('SELECT connector_id FROM playback_leases WHERE item_id=%s AND viewer=%s AND expires_at>now()',(item_id,viewer)).fetchone()
+    available=[]
     for row in rows:
         if row['config'].get('playback_helper_for') or row['config'].get('playback_enabled') is False:continue
         policy=drive_capabilities.mode(row['config'])
         direct=route_mode!='proxy' and policy in ('direct','auto') and row['config'].get('redirect_compatible',False) and not only_proxy(row['config']) and row['health'].get('direct_backoff_until',0)<=time.time()
         proxy=delivery and not redirect_only and policy in ('proxy','auto') and row['config'].get('stream_proxy_enabled',False)
         if not direct and not proxy:continue
+        available.append((row,direct,proxy))
+    loads={}
+    if available:
+        ids=list({row['connector_id'] for row,_,_ in available})
         with db.tx() as c:
-            count=c.execute("SELECT (SELECT count(*) FROM playback_leases WHERE connector_id=%s AND expires_at>now())+(SELECT count(*) FROM account_leases WHERE connector_id=%s AND (scope='download' OR scope LIKE 'probe:%%') AND expires_at>now()) AS n",(row['connector_id'],row['connector_id'])).fetchone()['n']
+            loads={load['connector_id']:load for load in c.execute("""SELECT a.connector_id,p.n+b.n AS n,p.sticky
+                FROM unnest(%s::uuid[]) AS a(connector_id)
+                CROSS JOIN LATERAL (SELECT count(*) AS n,bool_or(item_id=%s AND viewer=%s) AS sticky
+                    FROM playback_leases WHERE connector_id=a.connector_id AND expires_at>now()) AS p
+                CROSS JOIN LATERAL (SELECT count(*) AS n FROM account_leases WHERE connector_id=a.connector_id
+                    AND (scope='download' OR scope LIKE 'probe:%%') AND expires_at>now()) AS b""",(ids,item_id,viewer))}
+    candidates=[]
+    for row,direct,proxy in available:
+        load=loads[row['connector_id']]
+        count=load['n']
         capacity=max(1,int(row['config'].get('play_max_concurrent',2))-int(row['config'].get('play_reserved_slots',0)))
         weight=float(row['config'].get('weight',1))/(1+4*count/capacity+row['failures']*3+row['health'].get('latency_ms',0)/1000)
         for mode in (['redirect'] if direct else [])+(['proxy'] if proxy else []):
             # Delivery class precedes affinity: a sticky proxy must never win
             # over a healthy direct replica on another account.
-            candidates.append(((mode=='redirect',bool(sticky and sticky['connector_id']==row['connector_id']),weight),row,mode))
+            candidates.append(((mode=='redirect',bool(load['sticky']),weight),row,mode))
     candidates.sort(key=lambda x:x[0],reverse=True)
     capacity=False;denied=False;slow=False;missing=False
     viewer=viewer or digest(ip+'\0'+ua)

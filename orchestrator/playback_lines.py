@@ -20,22 +20,34 @@ class Line(BaseModel):
     provinces:list[str]|None=Field(default=None,max_length=31)
 
 
+def routing_settings():
+    keys=['domain','playback_lines','playback_primary_line','playback_domain_defaults','playback_startup']
+    with db.tx() as conn:
+        return {row['key']:row['value'] for row in conn.execute('SELECT key,value FROM settings WHERE key=ANY(%s)',(keys,))}
+
+
 def match(path,host=None):
-    domain=db.setting('domain',{}) if host else {}
-    pinned=next((item['line'] for item in domain.get('playback_aliases',[]) if item['host']==host),'') if domain.get('enabled') else ''
-    if not path.startswith('line/') and not pinned and host and domain.get('enabled') and domain.get('playback')==host:
-        primary=db.setting('playback_primary_line')
-        if primary:return primary,path,'/emby/'
-        pinned=db.setting('playback_startup',{}).get('default_line','')
-    if not path.startswith('line/') and not pinned:return None,path,'/emby/'
-    if not path.startswith('line/'):
-        label=pinned;prefix='/emby/'
-    else:
+    named=path.startswith('line/')
+    if not named and not host:return None,path,'/emby/'
+    values=routing_settings()
+    domain=values.get('domain',{})
+    alias=next((item for item in domain.get('playback_aliases',[]) if item['host']==host),None) if domain.get('enabled') else None
+    pinned=alias['line'] if alias else ''
+    if named:
         parts=path.split('/',2)
         if len(parts)!=3 or not parts[2]:raise HTTPException(404,'播放线路或地址不存在')
         label,path=parts[1:];prefix='/emby/line/'+label+'/'
         if pinned and pinned!=label:raise HTTPException(404,'此播放域名已经绑定独立线路')
-    line=next((x for x in db.setting('playback_lines',[]) if x['key']==label and x['enabled']),None)
+    else:
+        selected=None
+        if domain.get('enabled') and domain.get('playback')==host:
+            selected=values.get('playback_primary_line')
+            pinned=values.get('playback_startup',{}).get('default_line','')
+        elif alias:
+            selected=values.get('playback_domain_defaults',{}).get(host)
+        if selected or not pinned:return selected,path,'/emby/'
+        label=pinned;prefix='/emby/'
+    line=next((x for x in values.get('playback_lines',[]) if x['key']==label and x['enabled']),None)
     if line is None:raise HTTPException(404,'播放线路未开启或已移除')
     return line,path,prefix
 
@@ -43,7 +55,12 @@ def match(path,host=None):
 def install(app,admin):
     @app.get('/api/playback/lines',dependencies=[Depends(admin)])
     def view():
-        return {'items':db.setting('playback_lines',[]),'primary':db.setting('playback_primary_line')}
+        values=routing_settings()
+        domain=values.get('domain',{})
+        aliases=domain.get('playback_aliases',[]) if domain.get('enabled') else []
+        overrides=values.get('playback_domain_defaults',{})
+        return {'items':values.get('playback_lines',[]),'primary':values.get('playback_primary_line'),
+                'domain_defaults':{alias['host']:overrides.get(alias['host']) for alias in aliases}}
 
     def select_locked(conn):
         conn.execute('SELECT pg_advisory_xact_lock(67922128)')
@@ -82,6 +99,22 @@ def install(app,admin):
         db.save_setting('playback_primary_line',value)
         db.audit('playback_lines','已保存主播放域名的独立规则' if value else '主播放域名已恢复继承规则')
         return {'ok':True,'message':'已保存主播放域名规则' if value else '主播放域名已恢复继承规则'}
+
+    @app.put('/api/playback/default-line/{host}',dependencies=[Depends(admin)])
+    def save_domain_default(host:str,line:Line|None=None):
+        value=validate(line.model_copy(update={'key':'domain-default','name':host,'enabled':True})) if line else None
+        with db.tx() as conn:
+            conn.execute('SELECT pg_advisory_xact_lock(67922128)')
+            settings={r['key']:r['value'] for r in conn.execute("SELECT key,value FROM settings WHERE key IN ('domain','playback_domain_defaults')")}
+            domain=settings.get('domain',{})
+            aliases={item['host'] for item in domain.get('playback_aliases',[])} if domain.get('enabled') else set()
+            if host not in aliases:raise HTTPException(404,'请选择已配置的独立播放域名')
+            rules={key:rule for key,rule in settings.get('playback_domain_defaults',{}).items() if key in aliases and key!=host}
+            if value:rules[host]=value
+            conn.execute("""INSERT INTO settings(key,value) VALUES('playback_domain_defaults',%s)
+                            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()""",(Jsonb(rules),))
+            db.audit('playback_lines','已保存域名入口规则' if value else '已恢复域名入口继承规则',host,conn=conn)
+        return {'ok':True,'message':'已保存此域名的无后缀规则' if value else '此域名已恢复继承规则'}
 
     @app.put('/api/playback/lines/{key}',dependencies=[Depends(admin)])
     def save(key:str,line:Line):

@@ -935,6 +935,7 @@ def test_playback_regions_routes_unknown_and_unselected_ip_through_relay(househo
     v4.write_bytes(regions.MAGIC+record('1.0.8.0','广东')+record('14.196.0.0','四川'))
     v6.write_bytes(regions.MAGIC+record('2001:250:2000::','四川'))
     path='/api/playback/regions'
+    assert household.put(path,json={'enabled':True,'provinces':['on']}).status_code==400
     assert household.put(path,json={'enabled':True,'provinces':['四川'],'apply_to_default':False}).status_code==200
     assert regions.mode_for('auto',{'regional':True},'14.196.0.0')=='auto'
     assert regions.mode_for('auto',{'regional':True},'::ffff:14.196.0.0')=='auto'
@@ -1003,6 +1004,34 @@ def test_default_host_and_explicit_playback_lines_use_independent_policies(house
     assert household.get('/emby/route-status?line=relay').json()['regional_mode']=='proxy'
     assert household.put('/api/playback/default-line',json=None).status_code==200
     assert household.get('/emby/route-status').json()['regional_mode']=='proxy'
+
+
+def test_unpinned_alias_has_its_own_bare_rule_and_keeps_explicit_routes(household,monkeypatch):
+    from orchestrator import playback_regions
+    alias='origin.example.net'
+    headers={'Host':alias}
+    db.save_setting('domain',{'enabled':True,'playback':'testserver','playback_aliases':[{'host':alias,'line':''}]})
+    db.save_setting('playback_lines',[
+        {'key':'direct','enabled':True,'mode':'direct'},
+        {'key':'relay','enabled':True,'mode':'proxy'},
+        {'key':'sichuan','enabled':True,'mode':'auto','regional':True,'regional_direct_only':True,'provinces':['四川']},
+    ])
+    rule={'key':'domain-default','name':alias,'mode':'auto','regional':True,
+          'regional_direct_only':True,'provinces':['广东','江苏']}
+    path='/api/playback/default-line/'+alias
+    assert household.put('/api/playback/default-line/bad.example.org',json=rule).status_code==404
+    assert household.put(path,json=rule).status_code==200
+    assert household.get('/api/playback/lines').json()['domain_defaults'][alias]['provinces']==['江苏','广东']
+    monkeypatch.setattr(playback_regions,'identify',lambda ip:'广东')
+    assert household.get('/emby/route-status',headers=headers).json()['regional_mode']=='direct'
+    assert household.get('/emby/route-status').json()['regional_mode']=='auto'
+    for key,expected in [('direct','direct'),('relay','proxy'),('sichuan','proxy')]:
+        assert household.get('/emby/line/'+key+'/route-status',headers=headers).json()['regional_mode']==expected
+    monkeypatch.setattr(playback_regions,'identify',lambda ip:'四川')
+    assert household.get('/emby/route-status',headers=headers).json()['regional_mode']=='proxy'
+    assert household.get('/emby/line/sichuan/route-status',headers=headers).json()['regional_mode']=='direct'
+    assert household.put(path,json=None).status_code==200
+    assert household.get('/emby/route-status',headers=headers).json()['regional_mode']=='auto'
 
 
 def test_emby_member_login_and_request_ownership_follow_user_id(household,monkeypatch):

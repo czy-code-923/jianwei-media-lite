@@ -403,10 +403,11 @@ def install(app, admin):
     async def front(path: str, request: Request):
         if '..' in path.split('/') or '\\' in path or not path or path.startswith('/'):
             raise HTTPException(400, '无效 Emby 路径')
-        row = connection()
         from . import playback_lines,playback_regions
         from starlette.concurrency import run_in_threadpool
-        line,path,stream_prefix=await run_in_threadpool(playback_lines.match,path,request.url.hostname)
+        entry_started=time.monotonic()
+        row,(line,path,stream_prefix)=await asyncio.gather(
+            run_in_threadpool(connection),run_in_threadpool(playback_lines.match,path,request.url.hostname))
         path=emby_streams.recover_appended_url(path,stream_prefix,request)
         # Some clients append the native /emby API prefix even when their
         # configured base already includes the named playback entry point.
@@ -575,7 +576,8 @@ def install(app, admin):
                         await run_in_threadpool(relay.finish)
                         return Response(status_code=499)
                     if admit and relay.status_code in (200,206):remember_media_agent(session_entry,media_ua)
-                    relay.headers['Server-Timing']=f'relay;dur={(time.monotonic()-resolve_started)*1000:.1f};desc="{relay.headers.get("X-JW-Range-Cache","miss")}"'
+                    relay.headers['Server-Timing']=(f'checks;dur={(resolve_started-entry_started)*1000:.1f}, '
+                        f'relay;dur={(time.monotonic()-resolve_started)*1000:.1f};desc="{relay.headers.get("X-JW-Range-Cache","miss")}"')
                     return relay
                 if result['mode']=='metadata':
                     return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})
@@ -586,7 +588,7 @@ def install(app, admin):
                 cached='hit' if result.get('cache_hit') else 'miss'
                 source=result.get('link_source','openlist')
                 return RedirectResponse(result['url'],302,headers={'Cache-Control':'no-store',
-                    'Server-Timing':f'link;dur={elapsed:.1f};desc="{cached} {source}"','X-JW-Delivery':'302'})
+                    'Server-Timing':f'checks;dur={(resolve_started-entry_started)*1000:.1f}, link;dur={elapsed:.1f};desc="{cached} {source}"','X-JW-Delivery':'302'})
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
                 raise HTTPException(409, 'Lite 入口仅提供原文件播放，请使用支持302的客户端')
             request_body=await request.body()

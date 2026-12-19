@@ -21,8 +21,8 @@ def ready_capacity(rows,viewer,allow_background=False):
     return False
 
 
-def request(rows,viewer,urgent=False,client=None,plan_only=False,after_admission=False):
-    cfg=replicas.policy()
+def request(rows,viewer,urgent=False,client=None,plan_only=False,after_admission=False, *, policy=None):
+    cfg=replicas.policy() if policy is None else policy
     if not cfg.get('dynamic_enabled') or not rows:return False
     ids=list({r['connector_id'] for r in rows});chosen=None
     with db.tx() as c:
