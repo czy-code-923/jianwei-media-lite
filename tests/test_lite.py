@@ -764,7 +764,7 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
     calls=[]
     def choose(*args,**kw):
-        calls.append(kw|{'ua':args[1]})
+        calls.append(kw|{'ua':args[1],'viewer':args[3] if len(args)>3 else kw['viewer']})
         if kw.get('method','GET')=='GET' and kw['enforce']:
             return {'mode':'redirect','url':'https://media.example/original.mkv'}
         return {'mode':'metadata','size':128,'content_type':'video/x-matroska'}
