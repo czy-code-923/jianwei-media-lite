@@ -9,6 +9,27 @@ from test_workflow import isolated
 from test_sources_and_retention import source
 from test_automation import resource
 
+def test_relay_batches_small_reads_after_first_and_keeps_partial_tail(monkeypatch):
+    monkeypatch.setattr(stream_proxy.time,'monotonic',lambda:0)
+    piece=b'm'*4096
+    consumed=[]
+    def origin():
+        for index in range(20):
+            consumed.append(index)
+            yield piece
+    stream=stream_proxy.relay_chunks(origin())
+    assert next(stream)==piece and consumed==[0]
+    assert list(stream)==[piece*16,piece*3]
+
+    def interrupted():
+        yield b'first'
+        yield b'tail'
+        raise httpx.ReadError('connection interrupted')
+    stream=stream_proxy.relay_chunks(interrupted())
+    assert next(stream)==b'first'
+    assert next(stream)==b'tail'
+    with pytest.raises(httpx.ReadError):next(stream)
+
 def setup_proxy(monkeypatch):
     cid=source('openlist');db.save_setting('gateway_secret',seal({'token':'s'*40}))
     with db.tx() as c:c.execute('UPDATE connectors SET config=%s WHERE id=%s',(Jsonb({'root':'/drive','stream_proxy_enabled':True,'play_max_concurrent':2,'play_max_starts':20,'provider_capabilities':{'only_proxy':True}}),cid))

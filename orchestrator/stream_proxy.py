@@ -35,6 +35,31 @@ def pace(next_byte,length,rate):
     return max(next_byte,now)+length/(rate*1024)
 
 
+def relay_chunks(source):
+    """Send the first read immediately and coalesce subsequent small TCP reads."""
+    source=iter(source)
+    first=next(source,None)
+    if first is None:return
+    yield first
+    pending=bytearray()
+    sent_at=time.monotonic()
+    try:
+        for chunk in source:
+            if not pending and len(chunk)>=64*1024:
+                yield chunk
+                sent_at=time.monotonic()
+                continue
+            pending.extend(chunk)
+            if len(pending)>=64*1024 or time.monotonic()-sent_at>=.008:
+                yield bytes(pending)
+                pending.clear()
+                sent_at=time.monotonic()
+    except Exception:
+        if pending:yield bytes(pending)
+        raise
+    if pending:yield bytes(pending)
+
+
 def requested_span(value,size):
     start,stop=value.removeprefix('bytes=').split('-',1) if value else ('0','')
     if not start:
@@ -226,7 +251,7 @@ def response(body,admit=None,alternate=False):
                 except httpx.TransportError:
                     if ticket.get('recovery_scope'):remember_interruption(ticket)
                     raise
-            for data in origin_bytes():
+            for data in relay_chunks(origin_bytes()):
                 now=time.monotonic()
                 if now-last>=10:
                     with db.tx() as c:
