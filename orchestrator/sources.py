@@ -184,7 +184,7 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
     candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
     # A suitable already-fetched release avoids extra PT search requests. If it
     # fails or misses requested quality, search all allowed APIs with rate limits.
-    if not force_api and not policy.get('_prefer_large_release') and candidates and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p'):
+    if not force_api and not season_numbers and not policy.get('_prefer_large_release') and candidates and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p'):
         preferred=policy.get('site_ids',[])
         winner=rows[candidates[0]['source']]
         if policy.get('source_mode')!='prefer' or candidates[0]['source'] in preferred or winner['config'].get('download_site_id') in preferred:return candidates
@@ -194,7 +194,7 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         # are title-based, and their results are constrained locally.
         for scoped in scoped_identities if row['kind']=='dianying' else (identity,):
             try:
-                candidates.extend(x for x in query(row,scoped,title,policy,force_api and len(scoped_identities)==1)
+                candidates.extend(x for x in query(row,scoped,title,policy,force_api)
                                   if media.matches(x,scoped,titles))
             except Deferred:continue
             except UpstreamError as e:db.audit('source_error',redacted_error(e),row['id'])

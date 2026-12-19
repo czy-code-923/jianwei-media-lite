@@ -43,7 +43,7 @@ class Search(BaseModel):
     quality:str=Field(default='2160p',pattern='^(2160p|1080p|720p|any)$')
     policy:dict=Field(default_factory=dict)
     scope:str=Field(default='any',pattern='^(any|collection|episode)$')
-    season_page:int=Field(default=1,ge=1,le=334)
+    season_page:int=Field(default=1,ge=1,le=999)
 
 class Execute(BaseModel):
     result_id:uuid.UUID
@@ -96,11 +96,12 @@ def content_search(body):
         inventory=request_inventory.match(c,{'id':uuid.uuid4(),'identity':identity,'policy':body.policy})
     if inventory and inventory['complete'] and not body.policy.get('upgrade'):
         return {'items':[],'inventory':inventory,'message':'所选范围已入库，未发起下载来源检索'}
-    meta=media.metadata(identity,body.title)
+    meta=media.search_metadata(identity,body.title)
     titles=[body.title,meta.get('_title',''),meta.get('original_name',''),meta.get('original_title',''),*meta.get('_aliases',[])]
     results=[]
     from . import sources,pt_accounting
     policy=sources.normalize(body.policy|{'quality':body.quality})
+    catalog=sources.catalog()
     broad=identity.get('media_type')=='tv' and not identity.get('season')
     season_numbers=[]
     page=None
@@ -109,13 +110,14 @@ def content_search(body):
                         if s.get('season_number') is not None and media.season_in_scope(identity,int(s['season_number']))})
         if not seasons:
             return {'items':[],'inventory':inventory,'message':'资料源在所选范围内尚无明确季数'}
-        page_size=3
+        from .resource_budget import browser_enabled
+        use_dian=any(row['kind']=='dianying' and sources.searchable(row,policy) for row in catalog.values())
+        page_size=1 if use_dian and browser_enabled() else 3
         pages=(len(seasons)+page_size-1)//page_size
         n=min(body.season_page,pages)
         season_numbers=seasons[(n-1)*page_size:n*page_size]
         page={'number':n,'count':pages,'seasons':season_numbers}
-    candidates=sources.collect(identity,body.title,titles,policy,force_api=True,browse_only=True,season_numbers=season_numbers)
-    catalog=sources.catalog()
+    candidates=sources.collect(identity,body.title,titles,policy,force_api=body.season_page==1,browse_only=True,season_numbers=season_numbers)
     receipts=[]
     for candidate in candidates:
         source=catalog.get(str(candidate['source']))

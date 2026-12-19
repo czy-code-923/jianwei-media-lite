@@ -459,6 +459,7 @@ def test_ambiguous_or_invalid_identity_is_rejected(household, changes):
 
 def test_household_requests_deduplicate_season_scopes_and_expand_only_missing_seasons(household,monkeypatch):
     from orchestrator import media
+    db.save_setting('request_dispatch',{'mode':'manual'})
     member,_=member_client(household,'season-viewer')
     common={'media_type':'tv','title':'Season fixture'}
     everything=member.post('/api/lite/requests',json=body(**common))
@@ -484,7 +485,7 @@ def test_search_range_keeps_exact_candidate_season_in_execution_receipt(househol
     from orchestrator import media,sources
     from orchestrator.security import unseal
     connector=str(uuid.uuid4())
-    monkeypatch.setattr(media,'metadata',lambda identity,title:{'seasons':[{'season_number':i} for i in range(1,6)]})
+    monkeypatch.setattr(media,'search_metadata',lambda identity,title:{'seasons':[{'season_number':i} for i in range(1,6)]})
     monkeypatch.setattr(sources,'catalog',lambda:{connector:{'id':connector,'name':'Test','kind':'mteam','config':{},'enabled':True}})
     def collect(identity,title,titles,policy,*,force_api,browse_only,season_numbers):
         assert season_numbers==[2,3,4]

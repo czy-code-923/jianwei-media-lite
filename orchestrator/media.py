@@ -193,15 +193,15 @@ class TMDB(Adapter):
         kind='movie' if identity['media_type']=='movie' else 'tv'
         return self.get(kind+'/'+str(identity['media_id'])+'/credits')
 
-    def metadata(self, identity):
+    def metadata(self, identity, *, season_details=True):
         kind='movie' if identity['media_type']=='movie' else 'tv'
         from .automation import settings
         policy=settings()
-        includes='external_ids,credits' if policy['people_images'] else 'external_ids'
+        includes='external_ids,credits' if season_details and policy['people_images'] else 'external_ids'
         data=self.get(kind+'/'+str(identity['media_id']),append_to_response=includes)
         english=self.get(kind+'/'+str(identity['media_id']),language='en-US')
         data['_aliases']=list(dict.fromkeys(x for x in (english.get('title'),english.get('name'),english.get('original_title'),english.get('original_name')) if x))
-        if kind=='tv':
+        if kind=='tv' and season_details:
             if identity.get('season'):
                 data['_season']=self.get('tv/'+str(identity['media_id'])+'/season/'+str(identity['season']))
             else:
@@ -214,6 +214,18 @@ class TMDB(Adapter):
         return data
 
 from .tvdb import TVDB
+
+
+def search_metadata(identity,title):
+    if identity['source']=='tmdb' and identity['media_type']=='tv' and not identity.get('season'):
+        rows=db.connectors('tmdb')
+        if not rows:raise UpstreamError('尚未配置 TMDB 元数据账号',permanent=True)
+        data=TMDB(rows[0]).metadata(identity,season_details=False)
+        if str(data.get('id'))!=str(identity['media_id']):
+            raise UpstreamError('资料源未核实媒体身份',permanent=True)
+        return data|{'_title':data.get('name') or title}
+    return metadata(identity,title)
+
 
 @contextmanager
 def metadata_guard(identity):
