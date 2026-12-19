@@ -59,12 +59,13 @@ def _reserve(connector,item_id,viewer,media_source_id='',resource_id=None):
         # unconfirmed URL occupying the only account slot for ninety seconds.
         # Leases backed by actual playback events remain authoritative.
         c.execute("DELETE FROM playback_leases WHERE connector_id=%s AND viewer=%s AND item_id<>%s AND state='reserved'",(connector,viewer,item_id))
-        active=c.execute("SELECT (SELECT count(*) FROM playback_leases WHERE connector_id=%s AND expires_at>now())+(SELECT count(*) FROM account_leases WHERE connector_id=%s AND (scope='download' OR scope LIKE 'probe:%%') AND expires_at>now()) AS n",(connector,connector)).fetchone()['n']
         starts=c.execute("SELECT count(*) AS n FROM playback_starts WHERE connector_id=%s AND created_at>now()-%s*interval '1 second'",(connector,int(cfg.get('play_window_seconds',60)))).fetchone()['n']
         capacity,play_limit,_=play_capacity.limits(cfg)
         used=play_capacity.usage(c,connector)
         if starts>=int(cfg.get('play_max_starts',30)) or used['playing']>=play_limit:return False
-        if active>=capacity:
+        # The background lease can end between SQL statements. Use the same
+        # observation for capacity and for deciding whether playback must wait.
+        if used['playing']+used['background']>=capacity:
             if used['background'] and used['playing']<capacity:
                 play_capacity.demand(c,connector,viewer,item_id)
                 return None

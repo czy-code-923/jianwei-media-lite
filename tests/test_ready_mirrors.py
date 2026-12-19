@@ -30,6 +30,23 @@ def test_background_slot_can_yield_after_two_seconds_without_overbooking():
     with db.tx() as c:assert c.execute('SELECT count(*) AS n FROM playback_leases').fetchone()['n']==1
 
 
+def test_playback_admits_slot_released_before_reading_usage(monkeypatch):
+    from orchestrator import play_capacity
+    a=account(slots=1);rid=mapped(a);lease=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO account_leases(id,connector_id,scope,expires_at) VALUES(%s,%s,'download',now()+interval '1 minute')",(lease,a['id']))
+
+    real_usage=play_capacity.usage
+
+    def usage(c,connector):
+        with db.tx() as background:
+            background.execute('DELETE FROM account_leases WHERE id=%s',(lease,))
+        return real_usage(c,connector)
+
+    monkeypatch.setattr(play_capacity,'usage',usage)
+    assert gateway.reserve(a['id'],'native','foreground','version',rid,wait_background=False)
+
+
 def test_slow_inflight_api_does_not_exhaust_short_link_retry_counter():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
