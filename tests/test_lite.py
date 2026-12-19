@@ -799,9 +799,22 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers).status_code==200
     assert calls[-1]['ua']=='Fixture-Video/2' and not calls[-1]['enforce'] and calls[-1]['media_source_id']=='media1'
     count=len(calls)
-    assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},
-        headers=headers|{'Host':'another-playback-entry.example'}).status_code==200
-    assert len(calls)==count+1 and calls[-1]['ua']=='Fixture-Video/2' and not calls[-1]['enforce']
+    secondary_headers=headers|{'Host':'another-playback-entry.example'}
+    secondary=household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=secondary_headers)
+    assert secondary.status_code==200 and len(calls)==count
+    alias_path=secondary.json()['MediaSources'][0]['Path']
+    assert household.get(alias_path,headers={'User-Agent':'Fixture-Proxy-Video/3'},follow_redirects=False).status_code==302
+    assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=secondary_headers).status_code==200
+    assert calls[-1]['ua']=='Fixture-Proxy-Video/3' and not calls[-1]['enforce']
+    assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers).status_code==200
+    assert calls[-1]['ua']=='Fixture-Video/2' and not calls[-1]['enforce']
+    with db.tx() as c:
+        c.execute("""INSERT INTO playback_leases(viewer,item_id,connector_id,expires_at)
+                     VALUES(%s,'76',%s,now()+interval '2 minutes')""",(calls[-1]['viewer'],cloud_id))
+    count=len(calls)
+    assert household.get(prefix+'/Users/tester/Items/77',headers=headers).status_code==200
+    assert len(calls)==count
+    with db.tx() as c:c.execute("DELETE FROM playback_leases WHERE item_id='76'")
     count=len(calls)
     item=household.get(prefix+'/Users/tester/Items/77',headers=headers).json()
     assert len(calls)==count+1 and calls[-1]['route_mode']=='direct' and not calls[-1]['enforce']
