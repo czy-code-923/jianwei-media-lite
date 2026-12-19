@@ -57,6 +57,26 @@ def test_slow_direct_uses_same_file_within_the_original_request(monkeypatch):
         assert conn.execute('SELECT circuit_until FROM connectors WHERE id=%s',(first,)).fetchone()['circuit_until'] is None
 
 
+def test_only_native_direct_keeps_time_for_range_after_account_queue(monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator import play_deadline
+    first,second=copies(native=True)
+    with db.tx() as conn:conn.execute('UPDATE connectors SET enabled=false WHERE id=%s',(second,))
+    elapsed=[0.]
+    monkeypatch.setattr(play_deadline,'time',SimpleNamespace(monotonic=lambda:elapsed[0]))
+
+    def prepared(resource,account,ua,*,priority,relay):
+        assert account['id']==first and priority and not relay
+        elapsed[0]+=4.25
+        assert 1<remaining()<=1.75
+        return VerifiedMediaURL('https://fixture.example/original',100,ua)
+
+    monkeypatch.setattr(cloud_links,'prepared',prepared)
+    monkeypatch.setattr(gateway,'OpenList',lambda account:pytest.fail('already signed source must not be fetched twice'))
+    result=gateway.choose('77','Player','client',VIEWER,media_source_id='version',delivery=True,route_mode='direct')
+    assert result['mode']=='redirect' and result['link_source']=='115-id'
+
+
 def test_proxy_header_failure_fails_over_before_sending_any_bytes(monkeypatch):
     first,second=copies()
     calls=[]

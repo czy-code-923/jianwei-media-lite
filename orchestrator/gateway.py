@@ -270,7 +270,10 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 if connector['config'].get('native_id_links') and r.get('provider_hash'):
                     stale=False
                     try:
-                        with budget(4):
+                        # Let the only usable direct source finish its anonymous
+                        # Range check after a brief account queue wait. The
+                        # equivalent-copy and outer request deadlines still win.
+                        with budget(6 if mode=='redirect' and not alternate else 4):
                             target=cloud_links.prepared(r,connector,ua,priority=priority,relay=mode=='proxy')
                     except (UpstreamError,httpx.TransportError) as error:
                         if getattr(error,'status',0) in (401,429):raise
