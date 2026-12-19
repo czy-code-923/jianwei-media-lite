@@ -22,23 +22,23 @@ _playback_agents=OrderedDict()
 _playback_agent_lock=threading.Lock()
 
 
-def remember_media_agent(session_entry,ua):
+def remember_media_agent(device,ua):
     # Metadata and the media engine can use different User-Agents. Learn only
-    # from authorized video delivery, with bounded, session-scoped memory.
+    # from authorized video delivery, with bounded per-account/device memory.
     if not ua or len(ua)>512:return
     with _playback_agent_lock:
-        _playback_agents[session_entry]=(ua,time.monotonic()+1800)
-        _playback_agents.move_to_end(session_entry)
+        _playback_agents[device]=(ua,time.monotonic()+1800)
+        _playback_agents.move_to_end(device)
         if len(_playback_agents)>128:_playback_agents.popitem(last=False)
 
 
-def known_media_agent(session_entry):
+def known_media_agent(device):
     with _playback_agent_lock:
-        entry=_playback_agents.get(session_entry)
+        entry=_playback_agents.get(device)
         if entry is None:return None
         ua,expiry=entry
         if expiry<=time.monotonic():
-            del _playback_agents[session_entry]
+            del _playback_agents[device]
             return None
         return ua
 
@@ -65,7 +65,9 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
         if detail:
             if time.monotonic()-_last_detail_warm<15:return
             with db.tx() as c:
-                if c.execute("SELECT 1 FROM playback_leases WHERE connector_id=%s AND expires_at>now() LIMIT 1",(mapped['connector_id'],)).fetchone():
+                if c.execute("""SELECT EXISTS(SELECT 1 FROM playback_leases WHERE connector_id=%s AND viewer<>%s AND expires_at>now())
+                    OR EXISTS(SELECT 1 FROM account_waiters WHERE connector_id=%s AND expires_at>now()) AS occupied""",
+                    (mapped['connector_id'],viewer,mapped['connector_id'])).fetchone()['occupied']:
                     return
             _last_detail_warm=time.monotonic()
             if mode=='auto':mode='direct'
@@ -505,7 +507,7 @@ def install(app, admin):
                 from .standalone import rate
                 rate('emby-login:' + request.client.host)
             viewer = ('emby:' + user['Id'] + ':' + session['device_key'][:24]) if user else ''
-            session_entry=(session['token_hash'],request.url.netloc.casefold()) if user else None
+            device=(row['id'],user['Id'],session['device_key']) if user else None
             if subtitle:
                 if not read_only:raise HTTPException(405,'字幕入口仅支持读取')
                 item,source,index,fmt=subtitle.groups()
@@ -564,10 +566,13 @@ def install(app, admin):
                     return stream_proxy.response(stream_proxy.Request(ticket=ticket,method=request.method,
                         range=request.headers.get('range',''),if_range=request.headers.get('if-range',''),
                         viewer=viewer,ua=media_ua,ip=request.client.host),admit=admit,alternate=alternate)
-                result = await run_in_threadpool(gateway.choose, item_id, media_ua, request.client.host,
-                    viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
-                    source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
-                    connector_id=uuid.UUID(connector_id) if connector_id else None,route_mode=route_mode,open_relay=open_relay)
+                from .play_deadline import timings
+                with timings() as phases:
+                    result = await run_in_threadpool(gateway.choose, item_id, media_ua, request.client.host,
+                        viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
+                        source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
+                        connector_id=uuid.UUID(connector_id) if connector_id else None,route_mode=route_mode,open_relay=open_relay)
+                phase_header=''.join(f', {key};dur={value:.1f}' for key,value in phases.items())
                 if result['mode'] == 'proxy':
                     relay=result['response']
                     if isinstance(relay,stream_proxy.RelayResponse) and await request.is_disconnected():
@@ -575,20 +580,21 @@ def install(app, admin):
                         # called as an ASGI response, including before headers.
                         await run_in_threadpool(relay.finish)
                         return Response(status_code=499)
-                    if admit and relay.status_code in (200,206):remember_media_agent(session_entry,media_ua)
+                    if admit and relay.status_code in (200,206):remember_media_agent(device,media_ua)
                     relay.headers['Server-Timing']=(f'checks;dur={(resolve_started-entry_started)*1000:.1f}, '
-                        f'relay;dur={(time.monotonic()-resolve_started)*1000:.1f};desc="{relay.headers.get("X-JW-Range-Cache","miss")}"')
+                        f'relay;dur={(time.monotonic()-resolve_started)*1000:.1f};desc="{relay.headers.get("X-JW-Range-Cache","miss")}"'+phase_header)
                     return relay
                 if result['mode']=='metadata':
                     return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})
                 if admit:
                     await run_in_threadpool(admit)
-                    remember_media_agent(session_entry,media_ua)
+                    remember_media_agent(device,media_ua)
                 elapsed=(time.monotonic()-resolve_started)*1000
                 cached='hit' if result.get('cache_hit') else 'miss'
                 source=result.get('link_source','openlist')
                 return RedirectResponse(result['url'],302,headers={'Cache-Control':'no-store',
-                    'Server-Timing':f'checks;dur={(resolve_started-entry_started)*1000:.1f}, link;dur={elapsed:.1f};desc="{cached} {source}"','X-JW-Delivery':'302'})
+                    'Server-Timing':f'checks;dur={(resolve_started-entry_started)*1000:.1f}, link;dur={elapsed:.1f};desc="{cached} {source}"'+phase_header,
+                    'X-JW-Delivery':'302'})
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
                 raise HTTPException(409, 'Lite 入口仅提供原文件播放，请使用支持302的客户端')
             request_body=await request.body()
@@ -629,7 +635,7 @@ def install(app, admin):
                     detail=emby_streams.ITEM_DETAILS.fullmatch(path)
                     if detail and str(item)==detail[1] and data.get('Type') in ('Movie','Episode','Video','Audio'):
                         versions=[s for s in (data.get('MediaSources') or []) if s.get('Id')]
-                        media_ua=known_media_agent(session_entry)
+                        media_ua=known_media_agent(device)
                         if media_ua and len(versions)==1 and (emby_streams.private_path(data.get('Path')) or emby_streams.private_path(versions[0].get('Path'))):
                             startup=await run_in_threadpool(db.setting,'playback_startup',{})
                             if startup.get('warm_links',True) and startup.get('warm_on_details',True):
@@ -651,7 +657,7 @@ def install(app, admin):
                     missing={s['Id'] for s in sources if s.get('Id') and not s.get('MediaStreams')}
                     tracks=await run_in_threadpool(emby_streams.stored_tracks,item,missing) if missing else {}
                     background=None
-                    media_ua=known_media_agent(session_entry) if user else None
+                    media_ua=known_media_agent(device) if user else None
                     if request.method in ('GET','POST') and len(request_body)<=65536 and media_ua:
                         try:play_options=json.loads(request_body) if request_body else {}
                         except (UnicodeError,ValueError):play_options={}

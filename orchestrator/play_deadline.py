@@ -6,6 +6,7 @@ import httpx
 from .adapters import Deferred
 
 _end=ContextVar('play_resolution_deadline',default=None)
+_phases=ContextVar('play_resolution_phases',default=None)
 
 class SlowResolution(Deferred):
     def __init__(self):super().__init__('网盘签发暂慢，已停止本轮等待；稍后重试或切换健康等价副本',retry_after=2)
@@ -20,6 +21,18 @@ def remaining():
 def timeout():
     left=remaining()
     return httpx.Timeout(min(12,left),connect=min(4,left),write=min(4,left),pool=min(1,left)) if left is not None else None
+
+@contextmanager
+def timings():
+    samples={}
+    token=_phases.set(samples)
+    try:yield samples
+    finally:_phases.reset(token)
+
+def record(name,start):
+    samples=_phases.get()
+    if samples is not None:
+        samples[name]=samples.get(name,0)+(time.monotonic()-start)*1000
 
 @contextmanager
 def budget(seconds=19):

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from orchestrator import cloud_links,cloud_mirrors,feeds,db,adapters
 from test_workflow import isolated
 from test_dec07_features import account
+from psycopg.types.json import Jsonb
 
 def test_cold_native_lookup_is_foreground_but_background_lookup_stays_background(monkeypatch):
     from orchestrator.security import seal
@@ -53,3 +54,28 @@ def test_prepared_direct_proof_is_bound_to_current_mapping_and_credential(monkey
     cloud_links.queue_hint(resource,row,invalidate=True)
     assert cloud_links.prepared(resource,row,'player') is None
     assert called==[('123','abcdefghijklm123')]
+
+def test_due_native_receipt_refresh_only_for_recently_played_media(monkeypatch):
+    import time
+    row=account()
+    examined=[]
+    def info(resource,*a,**k):
+        examined.append(resource['emby_item_id'])
+        return None,resource['provider_file_id'],{'pc':'abcdefghijklm123'}
+    monkeypatch.setattr(cloud_mirrors,'file_info',info)
+    from orchestrator import background_budget
+    monkeypatch.setattr(background_budget,'busy',lambda:False)
+    with db.tx() as c:
+        c.execute("UPDATE connectors SET config=config||%s WHERE id=%s",(Jsonb({'native_id_links':True}),row['id']))
+        for item in ('played','unplayed'):
+            c.execute("""INSERT INTO resources(id,asset_key,connector_id,path,size,provider_hash,provider_file_id,
+                emby_item_id,verified_at,labels) VALUES(%s,%s,%s,%s,100,%s,'123',%s,now(),%s)""",
+                (uuid.uuid4(),item,row['id'],'/A/'+item+'.mkv','a'*40,item,
+                 Jsonb({cloud_links.REFRESH_DUE:int(time.time())-10})))
+        c.execute("INSERT INTO playback_starts(connector_id,item_id) VALUES(%s,'played')",(row['id'],))
+    cloud_links.prepare_one()
+    cloud_links.prepare_one()
+    assert examined==['played']
+    with db.tx() as c:
+        saved=c.execute("SELECT labels FROM resources WHERE emby_item_id='played'").fetchone()['labels']
+    assert saved[cloud_links.REFRESH_DUE]>int(time.time())+4*3600

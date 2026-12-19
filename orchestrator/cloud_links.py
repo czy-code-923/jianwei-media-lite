@@ -12,7 +12,9 @@ from .adapters import UpstreamError,CloudObjectMissing,DirectFileDenied,account_
 from .security import digest,seal,unseal
 
 PROOF_HOURS=6
+REFRESH_AHEAD_SECONDS=45*60
 PENDING='native_playback_pending'
+REFRESH_DUE='native_playback_hint_refresh'
 
 
 def cache_key(resource,account):
@@ -30,16 +32,21 @@ def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=Fals
     from .feeds import Share115
     from .network_pool import provider_client
     from .security import endpoint
-    from .play_deadline import timeout
+    from .play_deadline import record,timeout
     from .mirror_runtime import urgent
     if not str(file_id).isdigit() or not re.fullmatch(r'[a-zA-Z0-9]{10,30}',str(pickcode)):
         raise UpstreamError('115文件编号或取源凭证无效',permanent=True)
     key=os.urandom(16);payload=rsa_encrypt(json.dumps({'pickcode':pickcode}).encode(),key).decode()
     endpoint('https://proapi.115.com/app/chrome/downurl')
+    started=time.monotonic()
     with account_slot(account,'link' if priority else 'api'),provider_client() as client:
+        record('115-wait',started)
         bounded=timeout()
         kwargs={'timeout':bounded} if bounded is not None else {'timeout':httpx.Timeout(6,connect=3,write=6,pool=2)} if urgent.get() else {}
-        r=client.post('https://proapi.115.com/app/chrome/downurl',params={'t':int(time.time())},data={'data':payload},headers={'Cookie':Share115(account).cookie,'User-Agent':ua},**kwargs)
+        started=time.monotonic()
+        try:
+            r=client.post('https://proapi.115.com/app/chrome/downurl',params={'t':int(time.time())},data={'data':payload},headers={'Cookie':Share115(account).cookie,'User-Agent':ua},**kwargs)
+        finally:record('115-sign',started)
         if r.status_code!=200:raise UpstreamError('115稳定编号取源暂未完成',r.status_code,120)
         if len(r.content)>131072:raise UpstreamError('115取源响应超过安全预算',permanent=True)
         try:
@@ -64,7 +71,9 @@ def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=Fals
         from urllib.parse import urlsplit
         if urlsplit(url['url']).scheme!='https':raise DirectFileDenied()
         return endpoint(url['url'])
-    link=anonymous_media_link(url['url'],ua)
+    started=time.monotonic()
+    try:link=anonymous_media_link(url['url'],ua)
+    finally:record('115-verify',started)
     if link.verified_total_size!=size:raise UpstreamError('115原文件大小校验不符，未下发直链',permanent=True)
     return link
 
@@ -121,10 +130,11 @@ def prepare_hint(resource,account):
         return False
     hint=seal({'file':file_id,'pickcode':pickcode})
     with db.tx() as c:
-        matched=c.execute("""UPDATE resources SET labels=labels-%s
+        due=int(time.time())+PROOF_HOURS*3600-REFRESH_AHEAD_SECONDS
+        matched=c.execute("""UPDATE resources SET labels=(labels-%s)||%s
             WHERE id=%s AND mapping_version=%s AND available AND retired_at IS NULL AND path=%s
                 AND size=%s AND provider_hash=%s AND provider_file_id=%s RETURNING id""",
-            (PENDING,resource['id'],resource['mapping_version'],resource['path'],
+            (PENDING,Jsonb({REFRESH_DUE:due}),resource['id'],resource['mapping_version'],resource['path'],
              resource['size'],resource['provider_hash'],file_id)).fetchone()
         if not matched:return False
         c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 hour')
@@ -137,22 +147,45 @@ def prepare_one():
     from .background_budget import busy
     if busy():return
     with db.tx() as c:
-        resource=c.execute("""SELECT r.*,a.secret,a.config,a.enabled,a.kind FROM resources r
+        resource=c.execute("""WITH recent AS MATERIALIZED (
+                SELECT connector_id,item_id FROM playback_starts
+                    WHERE created_at>now()-interval '1 day' ORDER BY created_at DESC LIMIT 100
+            ) SELECT r.*,a.secret,a.config,a.enabled,a.kind FROM resources r
             JOIN connectors a ON a.id=r.connector_id
-            WHERE r.labels ? %s AND (r.labels->>%s)::bigint<extract(epoch FROM now()-interval '45 seconds')
-                AND r.available AND r.verified_at IS NOT NULL AND r.retired_at IS NULL
+            WHERE r.available AND r.verified_at IS NOT NULL AND r.retired_at IS NULL
                 AND (r.expires_at IS NULL OR r.expires_at>now()) AND r.provider_hash<>''
                 AND a.enabled AND a.config->>'driver'='115 Cloud' AND a.config->>'native_id_links'='true'
+                AND a.config->>'deleting' IS DISTINCT FROM 'true' AND a.config->>'playback_enabled' IS DISTINCT FROM 'false'
                 AND (a.circuit_until IS NULL OR a.circuit_until<now()) AND a.next_allowed<=now()
                 AND NOT EXISTS (SELECT 1 FROM playback_leases p WHERE p.connector_id=a.id AND p.expires_at>now())
-            ORDER BY (r.labels->>%s)::bigint DESC LIMIT 1""",(PENDING,PENDING,PENDING)).fetchone()
+                AND (CASE WHEN r.labels ? %(pending)s
+                    THEN (r.labels->>%(pending)s)::bigint<extract(epoch FROM now()-interval '45 seconds')
+                    ELSE coalesce((r.labels->>%(due)s)::bigint,0)<=extract(epoch FROM now())
+                        AND (a.id,r.emby_item_id) IN (SELECT connector_id,item_id FROM recent) END)
+            ORDER BY (r.labels ? %(pending)s) DESC,coalesce((r.labels->>%(pending)s)::bigint,(r.labels->>%(due)s)::bigint,0)
+            LIMIT 1""",{'pending':PENDING,'due':REFRESH_DUE}).fetchone()
     if not resource:return
     account={**resource,'id':resource['connector_id']}
+    # Existing valid receipts can be scheduled without another provider call.
+    # The normal worker interval and account slot still bound real refreshes.
+    if PENDING not in resource['labels'] and REFRESH_DUE not in resource['labels']:
+        with db.tx() as c:
+            proof=c.execute('SELECT expires_at FROM source_search_cache WHERE key=%s AND expires_at>now()',
+                            ('native-proof:'+hint_scope(resource,account),)).fetchone()
+            if proof and (due:=int(proof['expires_at'].timestamp())-REFRESH_AHEAD_SECONDS)>time.time():
+                c.execute("""UPDATE resources SET labels=labels||%s WHERE id=%s AND mapping_version=%s
+                    AND NOT (labels ? %s) AND NOT (labels ? %s)""",
+                    (Jsonb({REFRESH_DUE:due}),resource['id'],resource['mapping_version'],PENDING,REFRESH_DUE))
+                return
     try:
         if prepare_hint(resource,account):return
     except (UpstreamError,httpx.TransportError):
         pass
     # A failed optional lookup can retry later and never changes availability.
     with db.tx() as c:
-        c.execute("UPDATE resources SET labels=labels||%s WHERE id=%s AND labels->>%s=%s",
-            (Jsonb({PENDING:int(time.time())+1800}),resource['id'],PENDING,str(resource['labels'][PENDING])))
+        original=resource['labels'].get(PENDING)
+        due=resource['labels'].get(REFRESH_DUE)
+        c.execute("""UPDATE resources SET labels=labels||%s WHERE id=%s AND mapping_version=%s
+            AND (labels->>%s) IS NOT DISTINCT FROM %s AND (labels->>%s) IS NOT DISTINCT FROM %s""",
+            (Jsonb({PENDING:int(time.time())+1800}),resource['id'],resource['mapping_version'],
+             PENDING,str(original) if original is not None else None,REFRESH_DUE,str(due) if due is not None else None))
