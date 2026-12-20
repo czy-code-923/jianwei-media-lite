@@ -177,8 +177,9 @@ def subscriptions(manual_only=False):
         with db.tx() as c:
             c.execute("""UPDATE subscriptions SET lease_until=NULL,
               next_run=CASE WHEN revision=%s AND NOT manual_requested THEN now()+interval '30 minutes' ELSE next_run END,
+              manual_requested=CASE WHEN revision=%s AND %s THEN true ELSE manual_requested END,
               last_error=CASE WHEN revision=%s THEN %s ELSE last_error END WHERE id=%s""",
-              (row['revision'],row['revision'],redacted_error(e),row['id']))
+              (row['revision'],row['revision'],row['manual_requested'],row['revision'],redacted_error(e),row['id']))
         db.audit('subscription_error',redacted_error(e),row['id'])
     return True
 

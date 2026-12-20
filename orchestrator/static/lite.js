@@ -338,7 +338,7 @@ function mediaScope(identity={}){
 function jobStatus(job){
   if(job.archived_at)return '已归档';
   if(job.cancel_requested&&!terminalJob.has(job.state))return '正在取消';
-  if(job.subscription_scope_excluded)return '已超出当前追新范围';
+  if(job.subscription_scope_excluded&&job.state==='blocked')return '已超出当前追新范围';
   if(job.awaiting_dispatch)return '等待选择来源并执行';
   if(job.waiting_sources&&job.state==='searching')return '等待可用来源';
   return stateNames[job.state]||'等待处理';

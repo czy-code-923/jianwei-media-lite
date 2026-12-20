@@ -56,7 +56,7 @@ def snapshot(cfg):
     # The API is a different cgroup. Never present its memory decision as the
     # worker's live admission setting when the worker heartbeat is missing.
     with db.tx() as c:
-        waiting=c.execute("SELECT count(*) FILTER(WHERE state='searching' AND next_run<=now() AND coalesce(context->>'dispatch_hold','false')<>'true') AS ready,count(*) FILTER(WHERE state NOT IN ('completed','failed','cancelled') AND next_run>now()) AS deferred,count(*) FILTER(WHERE state='blocked' AND context->>'dispatch_hold'='true') AS held FROM jobs WHERE archived_at IS NULL AND NOT cancel_requested").fetchone()
+        waiting=c.execute("SELECT count(*) FILTER(WHERE state='searching' AND next_run<=now() AND coalesce(context->>'dispatch_hold','false')<>'true') AS ready,count(*) FILTER(WHERE state NOT IN ('completed','failed','cancelled') AND next_run>now()) AS deferred,count(*) FILTER(WHERE state='blocked' AND context->>'dispatch_hold'='true') AS held FROM jobs WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true'").fetchone()
         waiting['recognition_queued']=c.execute("SELECT count(*) AS n FROM resource_automation WHERE state='queued'").fetchone()['n']
     return {'host':info,'recommended':recommendation,'presets':PRESETS,'configured':configured(cfg),'waiting':waiting,
             'effective':activity.get('effective',{}),'activity':activity,'heartbeat_age_seconds':age,'stale':age>=30,

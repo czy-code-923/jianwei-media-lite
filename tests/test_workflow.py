@@ -209,7 +209,7 @@ def test_subscription_failure_does_not_lose_manual_request(monkeypatch):
     assert indexer.subscriptions(manual_only=True)
     with db.tx() as c:
         row=c.execute('SELECT * FROM subscriptions').fetchone()
-        assert row['last_error'] and row['lease_until'] is None
+        assert row['last_error'] and row['lease_until'] is None and row['manual_requested']
 
 def test_seeding_switch_only_stops_owned_completed_torrents(monkeypatch):
     db.save_setting('policy',{'seed_enabled':False})

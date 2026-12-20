@@ -25,7 +25,8 @@ def in_scope(subscription,identity):
     first=int(identity.get('episode') or identity.get('episode_start') or 0)
     last=int(identity.get('episode') or identity.get('episode_end') or 0)
     if rules.get('subscription_mode')=='collection':
-        return int(parent['episode_start'])<=first<=last<=int(parent['episode_end'])
+        low=int(parent.get('episode_start') or 0);high=int(parent.get('episode_end') or 0)
+        return 0<low<=first<=last<=high
     return bool(identity.get('episode') and first>=int(rules.get('start_episode',1)))
 
 
