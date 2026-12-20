@@ -318,8 +318,9 @@ finally:
         chromium="""import asyncio
 from playwright.async_api import async_playwright
 from orchestrator.resource_budget import BROWSER_ARGS
+from orchestrator.dian_browser import display_for_browser
 async def main():
- async with async_playwright() as p:
+ async with display_for_browser(), async_playwright() as p:
   b=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=BROWSER_ARGS)
   page=await b.new_page();await page.set_content('<h1>Lite isolated browser</h1>');assert await page.title()==''
   await asyncio.sleep(4);await b.close()
@@ -330,7 +331,7 @@ asyncio.run(main())
         REPORT['checks']['sandbox_browser_local_document']=True
         ui=(SOURCE/'scripts/ui_check.py').read_text()
         try:
-            result=manager.compose('exec','-T','collector','python','-c',ui,input=json.dumps({'password':password}),capture_output=True,text=True)
+            result=manager.compose('exec','-T','collector','xvfb-run','-a','--server-args=-screen 0 1440x1000x24 -nolisten tcp','python','-c',ui,input=json.dumps({'password':password}),capture_output=True,text=True)
         except subprocess.CalledProcessError as error:
             print('UI_CHECK_FAILED',error.stderr[-8000:])
             raise RuntimeError('UI workflow failed; see UI_CHECK_FAILED diagnostics') from None

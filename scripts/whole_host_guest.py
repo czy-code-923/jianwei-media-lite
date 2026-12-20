@@ -89,10 +89,11 @@ def main():
         chromium="""import asyncio,json
 from playwright.async_api import async_playwright
 from orchestrator.resource_budget import BROWSER_ARGS,heavy_lane,snapshot,ResourceBusy
+from orchestrator.dian_browser import display_for_browser
 async def main():
  try:
   with heavy_lane(416):
-   async with async_playwright() as p:
+   async with display_for_browser(), async_playwright() as p:
     b=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=BROWSER_ARGS)
     page=await b.new_page();await page.goto('http://lite:8080');assert await page.title()
     await asyncio.sleep(8);await b.close()
