@@ -51,6 +51,23 @@ def test_shared_pressure_blocks_before_starting_work(resource_state):
         with budget.heavy_lane(160):pytest.fail('low memory work started')
 
 
+def test_frame_reclaims_clean_cache_without_lowering_its_memory_floor(resource_state,monkeypatch):
+    from orchestrator import artwork
+    from orchestrator.adapters import Deferred
+    observed=[]
+    available=[230]
+    def snapshot(reclaim_clean_cache=False):
+        observed.append(reclaim_clean_cache)
+        return {'shared_ready':True,'available_bytes':(available[0] if reclaim_clean_cache else 196)*1024**2}
+    monkeypatch.setattr(budget,'snapshot',snapshot)
+    monkeypatch.setattr(artwork,'_decode_frame',lambda *a:True)
+    assert artwork._first_frame({},None)
+    assert observed==[True,True]
+    available[0]=223
+    with pytest.raises(Deferred):
+        artwork._first_frame({},None)
+
+
 def test_stale_host_telemetry_fails_closed(resource_state):
     resource_state(age=30)
     with pytest.raises(budget.ResourceBusy,match='监测未就绪'):

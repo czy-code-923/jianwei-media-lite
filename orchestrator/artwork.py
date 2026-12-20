@@ -118,7 +118,10 @@ def _first_frame(entry,target):
     from .resource_budget import heavy_lane,ResourceBusy
     from .adapters import Deferred
     try:
-        with heavy_lane(224):return _decode_frame(entry,target)
+        # FFmpeg and its libraries can leave active, clean file-backed pages
+        # in this container. Count reclaimable pages without lowering the RAM
+        # threshold or bypassing the shared host budget.
+        with heavy_lane(224,reclaim_clean_cache=True):return _decode_frame(entry,target)
     except ResourceBusy as error:raise Deferred(str(error),retry_after=60) from None
 
 

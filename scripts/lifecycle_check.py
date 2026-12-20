@@ -250,13 +250,25 @@ def main():
         assert REPORT.get('emby',{}).get('Version')
         REPORT['checks']['emby_native_boot']=True
         PHASE='bounded_frame'
-        frame="""import subprocess
+        frame="""import subprocess,time
 from pathlib import Path
 from orchestrator.artwork import _first_frame
+from orchestrator.adapters import Deferred
+from orchestrator.resource_budget import snapshot
 p=Path('/data/staging/isolated-frame.mp4');out=p.with_suffix('.jpg')
 try:
  subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=320x240:r=1','-frames:v','2','-threads','1','-c:v','mpeg4',str(p)],check=True,timeout=20)
- assert _first_frame({'path':str(p)},out) and out.stat().st_size>100
+ for attempt in range(10):
+  try:
+   assert _first_frame({'path':str(p)},out) and out.stat().st_size>100
+   break
+  except Deferred:
+   # Startup and the synthetic encoder might still hold temporary memory.
+   # Require the real production admission guard to succeed before decoding.
+   if attempt==9:
+    print('FRAME_AVAILABLE_MIB',round((snapshot(True).get('available_bytes') or 0)/2**20,1),flush=True)
+    raise
+   time.sleep(3)
  print('BOUNDED_FRAME_FIXTURE_OK')
 finally:
  p.unlink(missing_ok=True);out.unlink(missing_ok=True)

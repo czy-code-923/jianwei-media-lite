@@ -268,7 +268,7 @@ WHERE j.state IN ('blocked','failed') AND j.archived_at IS NULL AND NOT j.cancel
  AND j.last_error IN ('确认所选合集中没有目标集数，请重新选择来源','所选分享已取消或过期，请重新选择来源')
  AND EXISTS (SELECT 1 FROM feeds f WHERE f.id::text=j.context->>'dian_feed_id'
   AND f.config->>'intake_scan_complete'='true' AND f.config->>'intake_scan_failure' IS DISTINCT FROM 'review'
-  AND NOT EXISTS (SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id))
+  AND NOT EXISTS (SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id AND e.state<>'filtered'))
 RETURNING j.id),
 retired_failure AS (
  UPDATE outbox SET sent_at=now() WHERE job_id IN (SELECT id FROM recovered)

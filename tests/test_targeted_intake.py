@@ -33,6 +33,8 @@ def test_empty_selected_pack_falls_back_to_exact_episode(monkeypatch,origin):
         c.execute("UPDATE feeds SET config=config||%s,manual_requested=false WHERE id=%s",
                   (Jsonb({'intake_job_id':str(job['id']),'intake_scan_complete':True}),fid))
         c.execute('UPDATE jobs SET context=context||%s WHERE id=%s',(Jsonb({'dian_feed_id':fid}),job['id']))
+        if origin=='search':
+            c.execute("INSERT INTO feed_entries(id,feed_id,fingerprint,title,state) VALUES(%s,%s,'filtered','Wrong episode','filtered')",(uuid.uuid4(),fid))
     monkeypatch.setattr(media,'metadata',lambda *a:{'_title':'牧神记'})
     acquired=[]
     def acquire(candidate,identity):

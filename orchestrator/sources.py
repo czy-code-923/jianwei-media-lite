@@ -109,7 +109,7 @@ def known_empty_candidates(identity):
           AND f.config->'identity'->>'media_type'='tv'
           AND f.config->'identity'->>'season'=%s
           AND f.config->'identity'->>'episode_start'=%s AND f.config->'identity'->>'episode_end'=%s
-          AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id)
+          AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id AND e.state<>'filtered')
           LIMIT 100""",(int(time.time())-SHARE_RETRY_SECONDS,identity.get('source'),str(identity['media_id']),
                          str(identity['season']),str(identity['episode']),str(identity['episode']))).fetchall()
     return [fingerprint(row['candidate']) for row in rows if row['candidate']]

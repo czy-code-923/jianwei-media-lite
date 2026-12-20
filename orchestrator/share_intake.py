@@ -101,10 +101,11 @@ def submit(body,*,retry_empty=False):
                     and prior.get('intake_scan_failure')!='review'
                     and int(prior.get('intake_superseded_at',0))<=time.time()-SHARE_RETRY_SECONDS
                     and not (old['lease_until'] and old['lease_until'].timestamp()>time.time())
-                    and not c.execute('SELECT 1 FROM feed_entries WHERE feed_id=%s LIMIT 1',(old['id'],)).fetchone()):
+                    and not c.execute("SELECT 1 FROM feed_entries WHERE feed_id=%s AND state<>'filtered' LIMIT 1",(old['id'],)).fetchone()):
                 clean={k:v for k,v in (prior|cfg).items() if k not in ('intake_superseded','intake_superseded_at','intake_scan_complete','intake_scan_failure','scan_queue')}
                 c.execute("UPDATE feeds SET config=%s,manual_requested=true,next_run=now(),failures=0,last_error='' WHERE id=%s",
                           (Jsonb(clean),old['id']))
+                c.execute("UPDATE feed_entries SET state='pending',error='',next_run=now() WHERE feed_id=%s AND state='filtered'",(old['id'],))
                 return {'ok':True,'id':str(old['id']),'message':'已安排重新核对该分享的目标集数'}
             return {'ok':True,'id':str(old['id']),'skipped':True,'message':'此链接已提交到同一账号和目录；未重复转存，可在记录中查看或修正资料'}
         if old:fid=uuid.uuid4()
