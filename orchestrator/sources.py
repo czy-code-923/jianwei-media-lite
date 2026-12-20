@@ -84,15 +84,35 @@ def next_search_delay(identity,title,policy,selected=None):
 def acquired_collections(identity):
     """Reuse a successfully acquired pack across episodes, without a site visit."""
     with db.tx() as c:
-        rows=c.execute("""SELECT j.context->'candidate' AS candidate FROM jobs j
-          JOIN feeds f ON f.id::text=j.context->>'dian_feed_id'
+        rows=c.execute("""SELECT coalesce(f.config->'dian_candidate',j.context->'candidate') AS candidate
+          FROM feeds f JOIN jobs j ON j.id::text=f.config->>'intake_job_id'
+            OR (NOT (f.config ? 'intake_job_id') AND j.context->>'dian_feed_id'=f.id::text)
           WHERE j.identity->>'source'=%s AND j.identity->>'media_id'=%s
           AND j.identity->>'media_type'=%s AND j.identity->>'season'=%s
           AND f.config->>'deleted' IS DISTINCT FROM 'true'
-          AND NOT (f.config ? 'intake_scan_failure') AND f.config->>'intake_superseded' IS DISTINCT FROM 'true'
-          AND j.context->'candidate'->>'kind'='cloud_share'
+          AND NOT (f.config ? 'intake_scan_failure')
+          AND coalesce(f.config->'dian_candidate',j.context->'candidate')->>'kind'='cloud_share'
           ORDER BY j.updated_at DESC LIMIT 100""",(identity.get('source'),str(identity.get('media_id')),identity.get('media_type'),str(identity.get('season',0)))).fetchall()
     return [r['candidate']|{'dian_unlocked':True} for r in rows if media.candidate_scope(r['candidate']).get('pack')]
+
+
+def known_empty_candidates(identity):
+    if not identity.get('episode'):return []
+    from .workflow import SHARE_RETRY_SECONDS
+    with db.tx() as c:
+        rows=c.execute("""SELECT f.config->'dian_candidate' AS candidate FROM feeds f
+          WHERE f.config->>'intake_superseded'='true'
+          AND f.config->>'intake_scan_complete'='true'
+          AND f.config->>'deleted' IS DISTINCT FROM 'true'
+          AND coalesce((f.config->>'intake_superseded_at')::bigint,0)>%s
+          AND f.config->'identity'->>'source'=%s AND f.config->'identity'->>'media_id'=%s
+          AND f.config->'identity'->>'media_type'='tv'
+          AND f.config->'identity'->>'season'=%s
+          AND f.config->'identity'->>'episode_start'=%s AND f.config->'identity'->>'episode_end'=%s
+          AND NOT EXISTS(SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id)
+          LIMIT 100""",(int(time.time())-SHARE_RETRY_SECONDS,identity.get('source'),str(identity['media_id']),
+                         str(identity['season']),str(identity['episode']),str(identity['episode']))).fetchall()
+    return [fingerprint(row['candidate']) for row in rows if row['candidate']]
 
 
 def comparable_size(candidate):
@@ -126,10 +146,11 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
         quality=media.quality(x['title'])['resolution']
         unlocked_pack=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked') and media.candidate_scope(x).get('pack'))
         unlocked=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked'))
+        single=int(bool(policy.get('_prefer_single_episode') and not media.candidate_scope(x).get('pack')))
         if policy.get('_prefer_large_release'):
-            return ((prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,media.resolution_rank(quality),
+            return (single,(prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,media.resolution_rank(quality),
                     comparable_size(x),unlocked_pack,unlocked,int(cfg.get('download_priority',50)),int(x['seeders']),fingerprint(x))
-        return ((prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,unlocked_pack,unlocked,media.resolution_rank(quality),int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
+        return (single,(prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,unlocked_pack,unlocked,media.resolution_rank(quality),int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
     return sorted(selected,key=key,reverse=True)
 
 def query(row,identity,title,policy,force=False):
@@ -177,6 +198,7 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         # Explicit candidate pins a release; account bans and pause rules still apply.
         scoped=dict(policy,source_mode='only',site_ids=[selected['source']])
         return rank([selected] if media.matches(selected,identity,titles) else [],scoped,rows,rejected)
+    rejected=set(rejected)|set(known_empty_candidates(identity))
     scoped_identities=[media.season_identity(identity,n) for n in season_numbers] or [identity]
     cached=[x for x in [*(x for scoped in scoped_identities for x in acquired_collections(scoped)),*rss_rules.candidates(identity)]
             if media.matches(x,identity,titles)]
@@ -184,7 +206,9 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
     candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
     # A suitable already-fetched release avoids extra PT search requests. If it
     # fails or misses requested quality, search all allowed APIs with rate limits.
-    if not force_api and not season_numbers and not policy.get('_prefer_large_release') and candidates and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p'):
+    if (not force_api and not season_numbers and not policy.get('_prefer_large_release') and candidates
+            and (not policy.get('_prefer_single_episode') or not media.candidate_scope(candidates[0]).get('pack'))
+            and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p')):
         preferred=policy.get('site_ids',[])
         winner=rows[candidates[0]['source']]
         if policy.get('source_mode')!='prefer' or candidates[0]['source'] in preferred or winner['config'].get('download_site_id') in preferred:return candidates

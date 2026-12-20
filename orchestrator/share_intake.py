@@ -2,6 +2,7 @@
 import re
 import json
 import uuid
+import time
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit,parse_qs,urlencode,urlunsplit
 from fastapi import Depends,HTTPException
@@ -58,7 +59,7 @@ class Intake(BaseModel):
     allow_server_copy:bool=False
 
 
-def submit(body):
+def submit(body,*,retry_empty=False):
     url,info=normalize_link(body.url)
     choice=next((a for a in account_options() if a['id']==str(body.account_id)),None)
     if not choice:raise HTTPException(409,'目标账号未启用或仅支持读取，请在网盘账号中处理')
@@ -94,6 +95,17 @@ def submit(body):
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,72))',(key,))
         old=c.execute("SELECT * FROM feeds WHERE id=%s OR config->>'intake_key'=%s ORDER BY (config->>'deleted' IS DISTINCT FROM 'true') DESC,created_at DESC LIMIT 1 FOR UPDATE",(fid,key)).fetchone()
         if old and old['config'].get('deleted') is not True:
+            from .workflow import SHARE_RETRY_SECONDS
+            prior=old['config']
+            if (retry_empty and prior.get('intake_superseded') and prior.get('intake_scan_complete')
+                    and prior.get('intake_scan_failure')!='review'
+                    and int(prior.get('intake_superseded_at',0))<=time.time()-SHARE_RETRY_SECONDS
+                    and not (old['lease_until'] and old['lease_until'].timestamp()>time.time())
+                    and not c.execute('SELECT 1 FROM feed_entries WHERE feed_id=%s LIMIT 1',(old['id'],)).fetchone()):
+                clean={k:v for k,v in (prior|cfg).items() if k not in ('intake_superseded','intake_superseded_at','intake_scan_complete','intake_scan_failure','scan_queue')}
+                c.execute("UPDATE feeds SET config=%s,manual_requested=true,next_run=now(),failures=0,last_error='' WHERE id=%s",
+                          (Jsonb(clean),old['id']))
+                return {'ok':True,'id':str(old['id']),'message':'已安排重新核对该分享的目标集数'}
             return {'ok':True,'id':str(old['id']),'skipped':True,'message':'此链接已提交到同一账号和目录；未重复转存，可在记录中查看或修正资料'}
         if old:fid=uuid.uuid4()
         c.execute("INSERT INTO feeds(id,name,kind,provider,secret,config,enabled,manual_requested) VALUES(%s,%s,'share',%s,%s,%s,%s,true)",

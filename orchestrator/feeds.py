@@ -282,7 +282,9 @@ def scan(feed):
                 # queuing other episodes for recognition or transfer.
                 if cfg.get('collection_only') and not ident.get('episode'):continue
                 record_entry(feed,{'title':title,'size':size},{'fid':str(entry['fid']),'source_name':display,'source_hash':entry.get('sha1') or entry.get('sha') or '',**link},ident)
-        elif str(entry.get('cid','')).isdigit() and len(queue)<200:
+        elif str(entry.get('cid','')).isdigit():
+            if len(queue)>=200:
+                raise UpstreamError('分享目录队列超过核验上限，未完成全部查找，请选择更精确的分享',permanent=True)
             queue.append({'cid':str(entry['cid']),'offset':0,'path':posixpath.join(cursor.get('path',''),entry.get('n',''))})
     if cursor['offset']+len(entries)<int(data.get('count',0)) and entries:queue.insert(0,{'cid':cursor['cid'],'offset':cursor['offset']+len(entries),'path':cursor.get('path','')})
     with db.tx() as c:c.execute('UPDATE feeds SET config=config||%s WHERE id=%s',(Jsonb({'scan_queue':queue}),feed['id']))

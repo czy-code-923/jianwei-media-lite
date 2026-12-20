@@ -258,3 +258,20 @@ CREATE TABLE IF NOT EXISTS lite_emby_member_sessions(
 CREATE TABLE IF NOT EXISTS lite_emby_saved_passwords(
  connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE, user_id text NOT NULL,
  encrypted text NOT NULL, PRIMARY KEY(connector_id,user_id));
+
+-- Recover legacy jobs blocked after a conclusively empty selected share.
+-- The worker reuses the original job and safely chooses a replacement.
+WITH recovered AS (
+UPDATE jobs j SET state='searching',next_run=now(),attempt=0,updated_at=now()
+WHERE j.state IN ('blocked','failed') AND j.archived_at IS NULL AND NOT j.cancel_requested
+ AND (j.lease_until IS NULL OR j.lease_until<now())
+ AND j.last_error IN ('确认所选合集中没有目标集数，请重新选择来源','所选分享已取消或过期，请重新选择来源')
+ AND EXISTS (SELECT 1 FROM feeds f WHERE f.id::text=j.context->>'dian_feed_id'
+  AND f.config->>'intake_scan_complete'='true' AND f.config->>'intake_scan_failure' IS DISTINCT FROM 'review'
+  AND NOT EXISTS (SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id))
+RETURNING j.id),
+retired_failure AS (
+ UPDATE outbox SET sent_at=now() WHERE job_id IN (SELECT id FROM recovered)
+  AND sent_at IS NULL AND payload->>'stage'='failed')
+UPDATE requests SET status='accepted',updated_at=now()
+WHERE job_id IN (SELECT id FROM recovered) AND status='failed' AND archived_at IS NULL;

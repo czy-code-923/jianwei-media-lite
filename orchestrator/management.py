@@ -222,6 +222,7 @@ def install(app,admin):
                               (str(jid),row['created_at'])).fetchall()
         files=context.get('files') or []
         row.update(awaiting_dispatch=bool(context.get('dispatch_hold')),waiting_sources=bool(context.get('_waiting_sources')),
+                   share_fallback=context.get('share_fallback',''),
                    emby_id=context.get('emby_id'),download_added=bool(context.get('downloader_seen')),
                    expected_count=len(context.get('expected') or []),file_count=len(files),history=history,
                    target_account=names.get(str(policy.get('primary_account') or next(iter(policy.get('account_ids') or []),''))),

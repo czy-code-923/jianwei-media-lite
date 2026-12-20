@@ -365,6 +365,7 @@ function jobDetails(job){
   if(job.attempt)info.push(['当前重试次数',job.attempt]);
   const plan=[['任务来源',jobOrigin(p)||(source?'资源获取':'媒体处理')],['存储方式',storageModes[p.mode]],['下载来源策略',showSource[p.source_mode]||'自动选择']];
   if(p.quality&&p.quality!=='any')plan.push(['目标画质',p.quality]);
+  if(job.share_fallback)plan.push(['来源调整',job.share_fallback+'；已优先检索缺失单集']);
   if(job.target_account)plan.push(['目标网盘',job.target_account]);
   if(job.download_added)plan.push(['下载器', '已提交种子']);
   if(job.preferred_sources?.length)plan.push(['指定来源',job.preferred_sources.join('、')]);

@@ -19,6 +19,7 @@ STAGE={'searching':'searching','downloading':'downloading','uploading':'importin
 LABEL={'searching':'正在检索本地库与多源资源','downloading':'下载中，保留保种源','uploading':'待上传 / 上传中','verifying':'校验中，尚未删除本地','importing':'整理并识别本次新增文件','completed':'已核实 Emby 入库','failed':'任务失败，请查看媒体管家'}
 WAITING_VERIFIED_SHARE='暂未找到唯一且已解锁的替代分享，原求片保留，稍后继续复查'
 WAITING_SOURCE='暂未找到符合身份、季集和容量规则的资源，等待下载来源更新'
+SHARE_RETRY_SECONDS=21600
 FOREGROUND="""(coalesce(policy->>'_request_origin','false')='true' OR policy ? '_subscription_id'
     OR context ? 'search_result_id' OR coalesce(context->>'manual_run','false')='true'
     OR coalesce(context->>'dedup_dependency','false')='true'
@@ -119,6 +120,37 @@ def transferred_share_files(job):
             file['name']=media.entry_name(file['name'],resource_identity,job['title'])
             files.append(file)
     return files
+
+def retry_share_source(job,reason,*,unavailable=False,partial=False):
+    """Continue the original episode after a conclusively unusable share."""
+    from . import sources
+    ctx=job['context']
+    candidate=ctx.pop('candidate',None) or ctx.get('selected_candidate')
+    ctx.pop('selected_candidate',None)
+    if candidate:
+        ctx['rejected_candidates']=list(dict.fromkeys([*ctx.get('rejected_candidates',[]),sources.fingerprint(candidate)]))[-100:]
+    ctx['source_retry_at']=int(time.time())+SHARE_RETRY_SECONDS
+    ctx['share_fallback']=reason
+    for key in ('candidate_confirmation','dispatch_hold','execution_confirmed'):
+        ctx.pop(key,None)
+    if job['policy'].get('execution_mode')!='manual':
+        ctx['execution_confirmed']=True
+    feed_id=ctx.pop('dian_feed_id',None)
+    if feed_id:
+        with db.tx() as c:
+            receipt={'intake_superseded':True,'intake_superseded_at':int(time.time())}
+            if candidate:receipt['dian_candidate']=candidate
+            c.execute('UPDATE feeds SET enabled=false,manual_requested=false,config=config||%s WHERE id=%s',
+                      (Jsonb(receipt),uuid.UUID(feed_id)))
+            if unavailable and candidate:
+                c.execute('DELETE FROM settings WHERE key=%s',('dian-acquire:'+str(candidate['source'])+':'+str(candidate['id']),))
+    if partial or (job['identity'].get('media_type')=='tv' and not job['identity'].get('episode') and len(ctx.get('expected',[]))>1):
+        ctx['fallback_episode_children']=True
+    transition(job,'searching',0,ctx,1)
+    with db.tx() as c:
+        emit(c,job,'searching',0,reason+'，已排队重新检索缺失季集')
+        db.audit('source_fallback',reason+'，已排队重新检索缺失季集',job['id'],conn=c)
+
 
 def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False, *, recheck_completed=False, context=None):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
@@ -280,7 +312,8 @@ def step(job):
                             existing.extend(resource_entry(r) for r in mapped_versions(c,identity|{'season':season,'episode':episode}))
                     files=select_files(files+existing,identity,ctx['expected'],job['policy'].get('quality','1080p'))
                 if not coverage(files,identity,ctx['expected']):
-                    raise UpstreamError('转存文件未覆盖已确认的季集范围，保留文件供核对',permanent=True)
+                    retry_share_source(job,'合集只覆盖部分目标集数，已核实转存的文件将继续复用',partial=True)
+                    return
                 ctx['files']=files
                 with db.tx() as c:
                     c.execute("UPDATE jobs SET policy=policy||'{\"organize_cloud\":true}'::jsonb WHERE id=%s AND lease_owner=%s",(job['id'],job['lease_owner']))
@@ -351,11 +384,15 @@ def step(job):
                     if row:
                         info=OpenList(row).stat(resource['path'])
                         if int(info.get('size',-1))==resource['size']:
-                            chosen.append(resource_entry(resource))
+                            entry=resource_entry(resource)
+                            entry['name']=media.entry_name(entry['name'],bound,job['title'])
+                            chosen.append(entry)
                 else:
                     p=local_path(resource['path'],[config.ROOT/'downloads',config.ROOT/'library'])
                     if p.stat().st_size==resource['size']:
-                        chosen.append(resource_entry(resource))
+                        entry=resource_entry(resource)
+                        entry['name']=media.entry_name(entry['name'],bound,job['title'])
+                        chosen.append(entry)
             chosen=select_files(chosen,identity,ctx['expected'],job['policy'].get('quality','1080p'))
             if chosen and coverage(chosen,identity,ctx['expected']):
                 ctx['files']=chosen
@@ -366,15 +403,19 @@ def step(job):
             transition(job,'uploading' if job['policy']['mode']=='upload_then_delete' else 'verifying',60,ctx)
             return
         if (identity['media_type']=='tv' and not identity.get('episode') and (not identity.get('season') or len(ctx['expected'])>1)
-                and not ctx.get('selected_candidate') and not job['policy'].get('collection_only')):
+                and not ctx.get('selected_candidate') and not ctx.get('dian_feed_id')
+                and (not job['policy'].get('collection_only') or ctx.get('fallback_episode_children'))):
             covered={ep[1] if identity.get('season') else ep[0]*100000+ep[1]
                      for entry in chosen if (ep:=media.episode_number(entry['name']))}
             for number in sorted(set(ctx['expected'])-covered)[:2000]:
                 season=int(identity.get('season') or number//100000);episode=number if identity.get('season') else number%100000
                 child_identity=media.season_identity({k:v for k,v in identity.items() if k not in ('episode_start','episode_end')},season)
                 first_pass=ctx.get('recheck_children') and 'range_children' not in ctx
-                create_job(job['title'],child_identity|{'episode':episode},job['policy'],
-                           recheck_completed=bool(first_pass),context={'recheck_parent_id':str(job['id'])} if first_pass else None)
+                child_policy=job['policy']|{'collection_only':False} if ctx.get('fallback_episode_children') else job['policy']
+                child_context={'prefer_single_episode':True} if ctx.get('fallback_episode_children') else {}
+                if first_pass:child_context['recheck_parent_id']=str(job['id'])
+                create_job(job['title'],child_identity|{'episode':episode},child_policy,
+                           recheck_completed=bool(first_pass),context=child_context or None)
             ctx['range_children']=len(ctx['expected'])
             transition(job,'searching',min(75,10+len(covered)*60//len(ctx['expected'])),ctx,300)
             return
@@ -391,21 +432,16 @@ def step(job):
                 # A fully read collection can truthfully lack this episode.
                 # Exclude only this candidate for this job and try other already
                 # authorized sources. Do not retry an uncertain transfer here.
-                if ctx.get('selected_candidate'):
-                    message='所选分享已取消或过期' if failure=='unavailable' else '确认所选合集中没有目标集数'
-                    raise UpstreamError(message+'，请重新选择来源',permanent=True)
-                ctx.setdefault('rejected_candidates',[]).append(__import__('orchestrator.sources',fromlist=['fingerprint']).fingerprint(ctx['candidate']))
-                ctx['rejected_candidates']=ctx['rejected_candidates'][-100:]
-                ctx['source_retry_at']=int(time.time())+21600
-                with db.tx() as c:c.execute("UPDATE feeds SET enabled=false,manual_requested=false,config=config||'{\"intake_superseded\":true}'::jsonb WHERE id=%s",(uuid.UUID(ctx['dian_feed_id']),))
-                ctx.pop('dian_feed_id');ctx.pop('candidate',None)
-                transition(job,'searching',0,ctx,1);return
+                reason='所选分享已取消或过期' if failure=='unavailable' else '该分享未确认包含目标集数'
+                retry_share_source(job,reason,unavailable=failure=='unavailable');return
             transition(job,'searching',10,ctx,30);return
         from . import sources
         if ctx.get('source_retry_at') and time.time()>=ctx['source_retry_at']:
             ctx.pop('rejected_candidates',None);ctx.pop('source_retry_at',None)
         search_options={'force_api':True} if ctx.pop('refresh_stale_source',False) else {}
         source_policy=job['policy']|{'_dian_existing_only':True} if ctx.get('dian_existing_only') else job['policy']
+        if identity.get('episode') and (ctx.get('share_fallback') or ctx.get('prefer_single_episode')):
+            source_policy=source_policy|{'_prefer_single_episode':True}
         candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
         if not candidates:
             ctx['_waiting_sources']=True
@@ -447,21 +483,20 @@ def step(job):
             from .dianying import CandidateChanged
             try:url=adapter(site).acquire(ctx['candidate'],identity)
             except CandidateChanged:
-                if ctx.get('selected_candidate'):raise
-                ctx['rejected_candidates']=[*ctx.get('rejected_candidates',[]),sources.fingerprint(ctx.pop('candidate'))][-100:]
-                ctx.update(source_retry_at=int(time.time())+21600,refresh_stale_source=True)
-                transition(job,'searching',0,ctx,30)
-                with db.tx() as c:emit(c,job,'searching',0,'所选分享无法唯一复核，已跳过并预约重新检索')
+                ctx['refresh_stale_source']=True
+                retry_share_source(job,'所选分享无法唯一复核')
                 return
             bound=dict(identity)
             if identity.get('episode'):bound.update(episode_start=identity['episode'],episode_end=identity['episode'])
-            result=share_intake.submit(share_intake.Intake(url=url,account_id=uuid.UUID(target),title_hint=job['title'],identity=bound))
+            result=share_intake.submit(share_intake.Intake(url=url,account_id=uuid.UUID(target),title_hint=job['title'],identity=bound),
+                                       retry_empty=True)
             feed_id=result.get('id') or result.get('feed_id')
             if not feed_id:raise UpstreamError('分享队列没有返回任务凭证；未重复解锁',permanent=True)
             with db.tx() as c:
                 options={k:v for k,v in job['policy'].items() if k in ('primary_account','secondary_accounts','quality','max_size_gb')}
                 options['automatic_intake']=not bool(ctx.get('manual_run'))
                 options['intake_job_id']=str(job['id']);options['primary_account']=target
+                options['dian_candidate']=ctx['candidate']
                 c.execute('UPDATE feeds SET manual_requested=%s,config=config||%s WHERE id=%s',(bool(ctx.get('manual_run')),Jsonb(options),uuid.UUID(feed_id)))
             ctx.update(dian_feed_id=str(feed_id),intake_storage_account=target);transition(job,'searching',10,ctx,30);return
         if job['policy']['mode']=='cloud_direct':

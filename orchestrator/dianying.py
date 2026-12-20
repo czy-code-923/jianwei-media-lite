@@ -100,9 +100,13 @@ class Dianying(Adapter):
         # A previous successful acquisition already saved the encrypted link.
         # Reuse it for another episode; the share reader validates availability.
         with db.tx() as c:
-            old=c.execute("""SELECT f.secret FROM jobs j JOIN feeds f ON f.id::text=j.context->>'dian_feed_id'
-              WHERE j.context->'candidate'->>'source'=%s AND j.context->'candidate'->>'id'=%s
-              AND f.config->>'deleted' IS DISTINCT FROM 'true' ORDER BY f.created_at DESC LIMIT 1""",(str(self.row['id']),str(candidate['id']))).fetchone()
+            old=c.execute("""SELECT f.secret FROM feeds f LEFT JOIN jobs j ON j.id::text=f.config->>'intake_job_id'
+              OR (NOT (f.config ? 'intake_job_id') AND j.context->>'dian_feed_id'=f.id::text)
+              WHERE coalesce(f.config->'dian_candidate',j.context->'candidate')->>'source'=%s
+              AND coalesce(f.config->'dian_candidate',j.context->'candidate')->>'id'=%s
+              AND f.config->>'deleted' IS DISTINCT FROM 'true'
+              AND f.config->>'intake_scan_failure' IS DISTINCT FROM 'unavailable'
+              ORDER BY f.created_at DESC LIMIT 1""",(str(self.row['id']),str(candidate['id']))).fetchone()
         if old:
             saved=unseal(old['secret'])
             if saved.get('url'):return saved['url']
