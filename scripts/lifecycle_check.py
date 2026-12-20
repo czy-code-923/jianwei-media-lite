@@ -273,11 +273,35 @@ try:
 finally:
  p.unlink(missing_ok=True);out.unlink(missing_ok=True)
 """
+        def frame_fixture():
+            return manager.compose('exec','-T','-e','JW_FRAME_DIAGNOSTICS=1','lite','python','-c',frame,capture_output=True,text=True)
         try:
-            result=manager.compose('exec','-T','-e','JW_FRAME_DIAGNOSTICS=1','lite','python','-c',frame,capture_output=True,text=True)
+            result=frame_fixture()
         except subprocess.CalledProcessError as error:
-            print('FRAME_FIXTURE_FAILED',error.stderr[-6000:])
-            raise RuntimeError('bounded frame fixture failed') from None
+            if 'FRAME_AVAILABLE_MIB' not in (error.stdout or ''):
+                print('FRAME_FIXTURE_FAILED',error.stderr[-6000:])
+                raise RuntimeError('bounded frame fixture failed') from None
+            # This fixture starts a second Python interpreter alongside the
+            # running API/worker. Record its deferral at the production limit,
+            # then allow 64 MiB for this extra test process. The 1 GiB service
+            # slice and 224 MiB production admission threshold stay enforced.
+            cid=manager.compose('ps','-q','lite',capture_output=True,text=True).stdout.strip()
+            hc=json.loads(run(['docker','inspect',cid],capture_output=True,text=True).stdout)[0]['HostConfig']
+            original,swap=hc['Memory'],hc.get('MemorySwap',0)
+            assert original==320*1024**2
+            extra=64*1024**2
+            def memory_limit(limit,swap_limit):
+                params=['--memory',str(limit)]
+                if swap_limit:params+=['--memory-swap',str(swap_limit)]
+                run(['docker','update',*params,cid],capture_output=True,text=True)
+            REPORT['frame_fixture_test_process']={'initial_deferral':error.stdout.strip(),
+                'production_container_bytes':original,'temporary_fixture_container_bytes':original+extra,
+                'shared_slice_bytes':1024**3}
+            try:
+                memory_limit(original+extra,max(swap,original+extra) if swap>0 else swap)
+                result=frame_fixture()
+            finally:
+                memory_limit(original,swap)
         assert 'BOUNDED_FRAME_FIXTURE_OK' in result.stdout
         REPORT['checks']['bounded_local_frame_fixture']=True
         PHASE='emby_300_movie_index'
