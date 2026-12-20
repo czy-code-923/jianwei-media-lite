@@ -327,7 +327,8 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
     page=max(1,min(page,100000));where="(%s='' OR state=%s) AND (archived_at IS NOT NULL)=%s AND (title ILIKE %s OR asset_key ILIKE %s)";args=(state,state,archived,'%'+q[:200]+'%','%'+q[:200]+'%')
     with db.tx() as c:
         rows=c.execute("""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
-            context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,next_run,
+            context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,
+            context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,next_run,
             coalesce(lease_until>now(),false) AS worker_active,
             context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
             source.name AS source_name,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs
@@ -517,6 +518,8 @@ def subscriptions(page:int=1,q:str='',state:str='',archived:bool=False):
     with db.tx() as c:
         rows=c.execute('SELECT * FROM subscriptions WHERE '+where+' ORDER BY created_at DESC,id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM subscriptions WHERE '+where,args).fetchone()['n']
+        default=subscription_dispatch.policy(c)['mode']
+        for row in rows:row['effective_execution_mode']=row['policy'].get('execution_mode') or default
     return {'items':rows,'total':total,'page':page,'page_size':30}
 
 @app.put('/api/subscriptions/{sid}',dependencies=[Depends(admin)])
@@ -555,6 +558,7 @@ def subscription(sid:uuid.UUID,body:Subscription):
         from .subscription_plan import save
         try:sid,state=save(c,sid,body.title,body.identity,body.policy,body.enabled,body.interval_seconds)
         except ValueError as error:raise HTTPException(409,str(error)) from None
+        subscription_dispatch.reconcile(c,sid)
         saved=c.execute('SELECT policy,enabled FROM subscriptions WHERE id=%s',(sid,)).fetchone()
     message={'existing':'已有同范围追新，使用已有订阅','restored':'已恢复同范围追新','updated':'已更新追新','created':'已添加追新'}[state]
     if saved['enabled'] and state!='existing':message+='，已排队检查缺集'
@@ -575,6 +579,7 @@ def subscription_action(sid:uuid.UUID,operation:str):
             c.execute('UPDATE subscriptions SET archived_at='+('now()' if operation=='archive' else 'NULL')+',enabled=false,manual_requested=false,revision=revision+1 WHERE id=%s',(sid,))
         else:
             raise HTTPException(400,'未知订阅操作')
+        if operation in ('check','resume'):subscription_dispatch.reconcile(c,sid,include_disabled=operation=='check')
         db.audit('subscription','已提交订阅操作：'+operation,sid,conn=c)
     return {'ok':True,'message':{'check':'已排队立即检查。自动下载仍遵守全局调度','pause':'已关闭定时追新，可手动检查',
                                  'resume':'已开启定时追新','archive':'订阅已归档','restore':'订阅已恢复，定时检查保持关闭'}[operation]}

@@ -124,10 +124,42 @@ def test_subscription_manual_and_daily_dedup(monkeypatch):
     with db.tx() as c:
         job=c.execute('SELECT identity,policy,context FROM jobs').fetchone()
         assert job['identity']['episode']==2
-        assert job['policy']['execution_mode']=='manual' and job['context']['manual_run']
+        assert job['policy']['execution_mode']=='auto' and job['context']['manual_run'] and job['context']['subscription_check_only']
         c.execute('UPDATE subscriptions SET manual_requested=true,next_run=now()')
     assert indexer.subscriptions(manual_only=True)
     with db.tx() as c:assert c.execute('SELECT count(*) AS n FROM jobs').fetchone()['n']==1
+
+
+def test_subscription_dispatch_switch_applies_only_unstarted_current_scope():
+    from orchestrator import subscription_dispatch as dispatch
+    sid=uuid.uuid4();override=uuid.uuid4();identity={'source':'tmdb','media_id':55,'media_type':'tv','season':1}
+    db.save_setting('subscription_dispatch',{'mode':'auto'})
+    with db.tx() as c:
+        c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true)',(sid,'fixture',Jsonb(identity),Jsonb({'start_episode':114})))
+        c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true)',(override,'explicit',Jsonb(identity|{'media_id':56}),Jsonb({'execution_mode':'manual'})))
+    hold={'dispatch_hold':True,'candidate_confirmation':True,'manual_run':True,'selected_candidate':{'id':'old'},'rejected_candidates':['pack']}
+    def create(n, *, parent=sid, media_id=55, context=hold, blocked=True):
+        return workflow.create_job('fixture',identity|{'media_id':media_id,'episode':n},{'_subscription_id':str(parent),'execution_mode':'manual'},hold_for_dispatch=blocked,context=context)
+    old=create(113);target=create(114);explicit=create(115,parent=override,media_id=56)
+    started=create(116,context=hold|{'dian_feed_id':str(uuid.uuid4())})
+    approved=create(117,context={'execution_confirmed':True},blocked=False)
+    with db.tx() as c:
+        assert dispatch.reconcile(c)=={'updated':1,'released':1,'excluded':1}
+        rows={r['id']:r for r in c.execute('SELECT * FROM jobs').fetchall()}
+        assert rows[old['id']]['context']['subscription_scope_excluded'] and rows[old['id']]['state']=='blocked'
+        replaced=rows[target['id']]
+        assert replaced['state']=='searching' and replaced['policy']['execution_mode']=='auto'
+        assert 'selected_candidate' not in replaced['context'] and 'manual_run' not in replaced['context']
+        assert replaced['context']['rejected_candidates']==['pack']
+        assert all(rows[x['id']]['policy']['execution_mode']=='manual' for x in (explicit,started,approved))
+        assert dispatch.reconcile(c)=={'updated':0,'released':0,'excluded':0}
+    db.save_setting('subscription_dispatch',{'mode':'manual'})
+    with db.tx() as c:
+        assert dispatch.reconcile(c)['updated']==1
+        assert c.execute('SELECT policy FROM jobs WHERE id=%s',(target['id'],)).fetchone()['policy']['execution_mode']=='manual'
+        c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb({'execution_mode':'auto','start_episode':113}),sid))
+        assert dispatch.reconcile(c,sid)['released']==1
+        assert c.execute('SELECT state FROM jobs WHERE id=%s',(old['id'],)).fetchone()['state']=='searching'
 
 def test_empty_openlist_directory_advances_cursor(monkeypatch):
     from orchestrator import indexer

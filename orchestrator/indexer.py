@@ -116,8 +116,10 @@ def subscriptions(manual_only=False):
     from datetime import datetime
     from zoneinfo import ZoneInfo
     from .security import redacted_error
+    from . import subscription_dispatch
     with db.tx() as c:
         if playback_active(c):return False
+        subscription_dispatch.reconcile(c)
         row=c.execute('SELECT * FROM subscriptions WHERE archived_at IS NULL AND (lease_until IS NULL OR lease_until<now()) AND (manual_requested OR (enabled AND NOT %s)) AND next_run<=now() ORDER BY next_run FOR UPDATE SKIP LOCKED LIMIT 1',(manual_only,)).fetchone()
         if not row:
             return False
@@ -144,8 +146,7 @@ def subscriptions(manual_only=False):
                 # subscription. Do not inherit them into every episode job.
                 parent={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}
                 identities=[parent | {'season':int(ep['season_number']),'episode':int(ep['episode_number'])} for ep in episodes[:2000]]
-            from . import subscription_dispatch
-            defaults=subscription_dispatch.policy()
+            defaults=subscription_dispatch.policy(c)
             execution=row['policy'].get('execution_mode') or defaults['mode']
             for ident in identities:
                 from . import subscription_plan
@@ -154,7 +155,7 @@ def subscriptions(manual_only=False):
                 policy=dict(row['policy'])|{'_subscription_id':str(row['id'])}
                 policy['quality']=policy.get('quality') or defaults['quality']
                 policy['_prefer_large_release']=True
-                policy['execution_mode']='manual' if manual_only and row['manual_requested'] else execution
+                policy['execution_mode']=execution
                 versions=subscription_plan.mapped_versions(c,ident)
                 if subscription_plan.sufficient(versions,policy):continue
                 if policy.get('upgrade_quality'):
@@ -168,7 +169,7 @@ def subscriptions(manual_only=False):
                     recheck=True
                 created=workflow.create_job(row['title'],ident,policy,conn=c,recheck_completed=recheck)
                 if row['manual_requested']:
-                    c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now())",(created['id'],str(row['id'])))
+                    c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true,\"subscription_check_only\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now()) AND NOT(context ? 'execution_confirmed')",(created['id'],str(row['id'])))
             if refresh:c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb({'_metadata_checked':int(time.time())}),row['id']))
             c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE now()+interval_seconds*interval '1 second' END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(len(episodes),row['id']))
             db.audit('subscription','已核实播出集数，重复剧集自动去重',row['id'],{'episodes':len(episodes)},conn=c)

@@ -222,6 +222,7 @@ def install(app,admin):
                               (str(jid),row['created_at'])).fetchall()
         files=context.get('files') or []
         row.update(awaiting_dispatch=bool(context.get('dispatch_hold')),waiting_sources=bool(context.get('_waiting_sources')),
+                   subscription_scope_excluded=bool(context.get('subscription_scope_excluded')),
                    share_fallback=context.get('share_fallback',''),
                    emby_id=context.get('emby_id'),download_added=bool(context.get('downloader_seen')),
                    expected_count=len(context.get('expected') or []),file_count=len(files),history=history,
@@ -405,7 +406,7 @@ def install(app,admin):
                     if any(sid not in sources.catalog() for sid in changes['site_ids']):raise HTTPException(409,'所选下载来源已移除，请刷新后重新选择')
                     c.execute('UPDATE jobs SET policy=policy||%s WHERE id=%s',(Jsonb(changes),jid))
                     db.audit('request_source','求片下载来源已明确选择；仍执行分享率、暂停、季集和容量保护',jid,changes,conn=c)
-            c.execute('UPDATE jobs SET state=%s,next_run=now(),attempt=0,last_error=%s,context=context||%s WHERE id=%s',(state,'',Jsonb({'manual_run':True,'dispatch_hold':False,'execution_confirmed':True}),jid))
+            c.execute("UPDATE jobs SET state=%s,next_run=now(),attempt=0,last_error=%s,context=(context-'subscription_scope_excluded'-'subscription_check_only')||%s WHERE id=%s",(state,'',Jsonb({'manual_run':True,'dispatch_hold':False,'execution_confirmed':True}),jid))
             if job['context'].get('dian_feed_id'):
                 fid=uuid.UUID(job['context']['dian_feed_id'])
                 c.execute("UPDATE feeds SET manual_requested=(config->>'intake_scan_complete' IS DISTINCT FROM 'true'),next_run=now() WHERE id=%s AND config->>'deleted' IS DISTINCT FROM 'true'",(fid,))

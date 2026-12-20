@@ -338,6 +338,7 @@ function mediaScope(identity={}){
 function jobStatus(job){
   if(job.archived_at)return '已归档';
   if(job.cancel_requested&&!terminalJob.has(job.state))return '正在取消';
+  if(job.subscription_scope_excluded)return '已超出当前追新范围';
   if(job.awaiting_dispatch)return '等待选择来源并执行';
   if(job.waiting_sources&&job.state==='searching')return '等待可用来源';
   return stateNames[job.state]||'等待处理';
@@ -619,7 +620,7 @@ else if(view==='subscriptions'){
   const [d,storage]=await Promise.all([read(payload('subscriptions')),read('lite/storage-policy')]);items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','起始集','下载方式','状态','操作'],items.map(x=>[
     rowChoice(x.id,x.title),esc(x.title),x.enabled?'自动追新':'仅手动检查',esc(x.policy.start_episode||1),
-    esc(x.policy.execution_mode==='manual'?'找到后待确认':x.policy.execution_mode==='auto'?'自动下载':'沿用默认')+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
+    esc((x.policy.execution_mode?'':'沿用全局 · ')+(x.effective_execution_mode==='manual'?'找到后待确认':'自动下载'))+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
     esc(x.last_error?x.last_error:x.manual_requested?'等待检查':x.enabled?'下次 '+date(x.next_run):x.last_checked?'上次 '+date(x.last_checked):'由你触发'),
     archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
   ]))+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'));
@@ -1056,7 +1057,7 @@ if(a==='subscription-rules'){
   const d=await api('subscriptions/dispatch-policy');
   return modal('追新默认执行规则',select('mode','匹配到资源后',[['auto','按规则自动下载入库'],['manual','找到后等我确认']],d.mode)+
     select('quality','默认首选画质',automaticQualityOptions,d.quality==='any'?'highest':d.quality||'highest')+
-    automaticQualityHelp,
+    automaticQualityHelp+'<p class="field-help">执行方式同时应用于当前追新范围内尚未开始下载的任务；立即检查不会改变执行方式。</p>',
     f=>api('subscriptions/dispatch-policy','PUT',{mode:f.get('mode'),quality:f.get('quality')}));
 }
 if(a==='check-subscription'||a==='toggle-subscription'){const x=windowItems.find(x=>x.id===id);return api('subscriptions/'+id+'/'+(a==='check-subscription'?'check':x.enabled?'pause':'resume'),'POST',{})}

@@ -84,6 +84,43 @@ def test_empty_share_can_be_read_again_after_cooldown_without_duplicate_transfer
         assert c.execute('SELECT count(*) AS n FROM feed_entries').fetchone()['n']==0
 
 
+def test_immediate_subscription_check_respects_current_mode_and_global_pause(monkeypatch):
+    from orchestrator import media,subscription_dispatch
+    site=source('dianying');drive=source('openlist',root='/drive',driver='115 Cloud');source('emby')
+    sid=uuid.uuid4();ident=IDENT|{'media_type':'tv','season':1,'episode':114}
+    parent={k:v for k,v in ident.items() if k!='episode'}
+    db.save_setting('subscription_dispatch',{'mode':'auto'})
+    db.save_setting('system',{'paused':True})
+    with db.tx() as c:
+        c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true)',(sid,'牧神记',Jsonb(parent),Jsonb({'start_episode':114})))
+    candidate={'source':site,'id':'single','title':'牧神记 S01E114 2160p','dian_scope':'第1季 · 第114集','size':100,'seeders':1,'kind':'cloud_share','dian_unlocked':True}
+    job=workflow.create_job('牧神记',ident,{'mode':'cloud_direct','account_ids':[drive],'source_mode':'only','site_ids':[site],
+                                          '_subscription_id':str(sid),'execution_mode':'manual'},
+                            context={'manual_run':True,'subscription_check_only':True})
+    monkeypatch.setattr(media,'metadata',lambda *a:{'_title':'牧神记'})
+    called=[]
+    def acquire(candidate,identity):
+        called.append(candidate['id']);return 'https://115cdn.com/s/single?password=abcd'
+    monkeypatch.setattr(workflow,'adapter',lambda row:SimpleNamespace(find=lambda *a:[],acquire=acquire))
+    monkeypatch.setattr(sources,'query',lambda *a,**kw:[candidate])
+    assert workflow.work_once('worker',manual_only=True)
+    with db.tx() as c:
+        row=c.execute('SELECT * FROM jobs WHERE id=%s',(job['id'],)).fetchone()
+        assert row['state']=='searching' and row['policy']['execution_mode']=='auto' and not called
+        assert not row['context'].get('manual_run') and not row['context'].get('dispatch_hold')
+        c.execute('UPDATE jobs SET next_run=now() WHERE id=%s',(job['id'],))
+    assert not workflow.work_once('worker',manual_only=True)
+    db.save_setting('system',{'paused':False})
+    db.save_setting('subscription_dispatch',{'mode':'manual'})
+    assert workflow.work_once('worker')
+    with db.tx() as c:
+        row=c.execute('SELECT * FROM jobs WHERE id=%s',(job['id'],)).fetchone()
+        assert row['state']=='blocked' and row['context']['candidate_confirmation'] and not called
+    db.save_setting('subscription_dispatch',{'mode':'auto'})
+    with db.tx() as c:assert subscription_dispatch.reconcile(c)['released']==1
+    assert workflow.work_once('worker') and called==['single']
+
+
 def test_legacy_empty_share_block_is_rescheduled_without_unblocking_manual_jobs():
     ident=IDENT|{'media_type':'tv','season':1,'episode':114}
     fid=uuid.uuid4()

@@ -133,8 +133,6 @@ def retry_share_source(job,reason,*,unavailable=False,partial=False):
     ctx['share_fallback']=reason
     for key in ('candidate_confirmation','dispatch_hold','execution_confirmed'):
         ctx.pop(key,None)
-    if job['policy'].get('execution_mode')!='manual':
-        ctx['execution_confirmed']=True
     feed_id=ctx.pop('dian_feed_id',None)
     if feed_id:
         with db.tx() as c:
@@ -464,6 +462,21 @@ def step(job):
             job['policy'].update(patch)
         if ctx['candidate'].get('url'):
             ctx['candidate']['url_secret']=seal({'url':ctx['candidate'].pop('url')})
+        if job['policy'].get('_subscription_id') and not ctx.get('execution_confirmed'):
+            from . import subscription_dispatch,automation
+            with db.tx() as c:
+                current=subscription_dispatch.current_for_job(c,job)
+                if current and current!='excluded' and current!=job['policy'].get('execution_mode'):
+                    job['policy']['execution_mode']=current
+                    c.execute('UPDATE jobs SET policy=policy||%s WHERE id=%s AND lease_owner=%s',(Jsonb({'execution_mode':current}),job['id'],job['lease_owner']))
+            if current=='excluded':
+                ctx.update(subscription_scope_excluded=True,dispatch_hold=True,_resume_state='searching')
+                ctx.pop('manual_run',None)
+                transition(job,'blocked',0,ctx);return
+            if current and ctx.get('manual_run') and current=='auto':
+                ctx.pop('manual_run',None);ctx.pop('subscription_check_only',None)
+                if db.system()['paused'] or not automation.in_window():
+                    transition(job,'searching',0,ctx,1);return
         if job['policy'].get('execution_mode')=='manual' and not ctx.get('execution_confirmed'):
             ctx.update(dispatch_hold=True,_resume_state='searching',candidate_confirmation=True,selected_candidate=dict(ctx['candidate']))
             transition(job,'blocked',0,ctx)
