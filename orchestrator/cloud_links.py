@@ -145,11 +145,12 @@ def prepare_hint(resource,account):
 
 def prepare_one():
     from .background_budget import busy
-    if busy():return
+    if not db.setting('playback_startup',{}).get('warm_links',True) or busy():return
     with db.tx() as c:
         resource=c.execute("""WITH recent AS MATERIALIZED (
                 SELECT connector_id,item_id FROM playback_starts
-                    WHERE created_at>now()-interval '1 day' ORDER BY created_at DESC LIMIT 100
+                    WHERE created_at>now()-interval '3 days'
+                    GROUP BY connector_id,item_id ORDER BY max(created_at) DESC LIMIT 12
             ) SELECT r.*,a.secret,a.config,a.enabled,a.kind FROM resources r
             JOIN connectors a ON a.id=r.connector_id
             WHERE r.available AND r.verified_at IS NOT NULL AND r.retired_at IS NULL

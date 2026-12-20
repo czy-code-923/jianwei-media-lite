@@ -72,7 +72,11 @@ def test_due_native_receipt_refresh_only_for_recently_played_media(monkeypatch):
                 emby_item_id,verified_at,labels) VALUES(%s,%s,%s,%s,100,%s,'123',%s,now(),%s)""",
                 (uuid.uuid4(),item,row['id'],'/A/'+item+'.mkv','a'*40,item,
                  Jsonb({cloud_links.REFRESH_DUE:int(time.time())-10})))
-        c.execute("INSERT INTO playback_starts(connector_id,item_id) VALUES(%s,'played')",(row['id'],))
+        c.execute("INSERT INTO playback_starts(connector_id,item_id,created_at) VALUES(%s,'played',now()-interval '2 days')",(row['id'],))
+    db.save_setting('playback_startup',{'warm_links':False})
+    cloud_links.prepare_one()
+    assert not examined
+    db.save_setting('playback_startup',{'warm_links':True})
     cloud_links.prepare_one()
     cloud_links.prepare_one()
     assert examined==['played']
