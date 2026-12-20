@@ -21,9 +21,11 @@ with sync_playwright() as p:
         page.get_by_role('button',name='提交求片',exact=True).wait_for()
         assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth'),f'horizontal overflow {width}'
         if width<=900:
-            page.get_by_role('button',name='菜单',exact=True).click()
+            menu=page.locator('#menu-toggle')
+            assert menu.get_attribute('aria-label')=='打开导航'
+            menu.click()
             page.get_by_role('navigation',name='主导航').get_by_role('link',name='求片',exact=True).click()
-            assert page.get_by_role('button',name='菜单',exact=True).get_attribute('aria-expanded')=='false'
+            assert menu.get_attribute('aria-expanded')=='false'
         if width==360:
             assert page.locator('tbody .cell-label').first.is_visible()
             assert page.get_by_role('button',name='选择来源并执行',exact=True).first.evaluate(
@@ -43,6 +45,10 @@ with sync_playwright() as p:
         assert '暂未完成' not in page.locator('#content').inner_text(),name
         if name=='overview':
             page.screenshot(path='/tmp/lite-overview-1440.png',full_page=True)
+        if name=='subscriptions':
+            page.get_by_role('button',name='默认下载方式',exact=True).click()
+            page.get_by_text('执行方式同时应用于当前追新范围内尚未开始下载的任务；立即检查不会改变执行方式。',exact=True).wait_for()
+            page.locator('#cancel').click()
     page.get_by_role('heading',name='癫影浏览器',exact=True).wait_for()
     page.get_by_role('button',name='关闭浏览器',exact=True).wait_for()
     page.screenshot(path='/tmp/lite-browser-settings-1440.png',full_page=True)
