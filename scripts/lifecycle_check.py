@@ -219,10 +219,15 @@ def main():
         assert api('system/action',{'action':'browser_set','body':{'enabled':True}},cookie)[0]['browser']['state']=='running'
         assert service_ids()==other_ids and 'dian' in manager.env()['COMPOSE_PROFILES'].split(',')
         REPORT['checks']['admin_browser_switch_stops_service_and_preserves_other_services']=True
+        # The current default permits automatic requests. Explicitly exercise
+        # the manual mode so the responsive confirmation-action fixture is
+        # deterministic and stays independent of background source polling.
+        api('tracking/dispatch',{'mode':'manual','reconcile_enabled':False},cookie,method='PUT')
         request={'title':'隔离求片夹具','source':'tmdb','media_type':'movie','media_id':123,'idempotency_key':str(uuid.uuid4())}
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             jobs=list(pool.map(lambda _:api('lite/requests',request,member)[0]['job_id'],range(8)))
         assert len(set(jobs))==1
+        assert api('lite/requests',cookie=member)[0]['items'][0]['awaiting_dispatch']
         REPORT['checks']['concurrent_idempotency']=True
         # Controllers are tested against actual optional binaries. No drive/PT
         # account is configured, and no real download is implied by this boot.
