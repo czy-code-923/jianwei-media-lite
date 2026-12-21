@@ -173,6 +173,32 @@ def test_relay_reuses_verified_small_range_and_checks_mapping_first(monkeypatch)
         with db.tx() as c:c.execute('UPDATE resources SET mapping_version=mapping_version+1 WHERE id=%s',(rid,))
         assert client.post('/internal/proxy',json=payload,headers=auth).status_code==409
 
+
+def test_relay_reuses_prefix_of_open_ended_seek_without_another_provider_request(monkeypatch):
+    cid,rid=setup_proxy(monkeypatch)
+    real=httpx.Client
+    calls=[]
+    file_size=1024*1024
+    start=128
+    content=b'x'*(file_size-start)
+    with db.tx() as c:
+        c.execute("UPDATE resources SET provider_hash='media-fingerprint',size=%s WHERE id=%s",(file_size,rid))
+    def upstream(request):
+        calls.append(request)
+        return httpx.Response(206,headers={'Content-Range':f'bytes {start}-{file_size-1}/{file_size}',
+            'Content-Length':str(len(content))},stream=httpx.ByteStream(content))
+    monkeypatch.setattr(stream_proxy.httpx,'Client',lambda **k:real(transport=httpx.MockTransport(upstream)))
+    viewer='a'*64
+    ticket=gateway.choose('native','Player','ip',viewer,media_source_id='version',delivery=True)['ticket']
+    auth={'X-JW-Resolver':'s'*40}
+    payload={'ticket':ticket,'viewer':viewer,'ua':'Player','ip':'ip','range':f'bytes={start}-'}
+    with TestClient(gateway.app) as client:
+        assert client.post('/internal/proxy',json=payload,headers=auth).content==content
+        cached=client.post('/internal/proxy',json=payload|{'range':f'bytes={start+1}-{start+2}'},headers=auth)
+        assert cached.status_code==206 and cached.content==b'xx' and cached.headers['x-jw-range-cache']=='hit'
+        assert cached.headers['content-range']==f'bytes {start+1}-{start+2}/{file_size}'
+        assert len(calls)==1
+
 def test_cookie_guide_never_reads_existing_credentials_and_preserves_driver(monkeypatch):
     cid=source('openlist');saved=[]
     with db.tx() as c:c.execute('UPDATE connectors SET config=%s WHERE id=%s',(Jsonb({'root':'/quark','managed_cloud':True,'driver':'Quark','read_only':False}),cid))

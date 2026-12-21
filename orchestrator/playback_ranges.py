@@ -7,6 +7,7 @@ import time
 _entries=OrderedDict()
 _lock=threading.Lock()
 _used=0
+_pending=0
 MAX_RANGE=512*1024
 
 
@@ -23,6 +24,20 @@ def scope(row,ticket,body):
     # Repeat seeks also reuse short exact spans. The same global byte cap
     # covers startup, seeks and container-tail reads.
     return (ticket['resource'],ticket['mapping_version'],row['provider_hash'],size,start,end)
+
+
+def capture_scope(row,ticket,body,headers):
+    """Keep the verified first part of real large or open-ended Range reads."""
+    if body.if_range or body.method!='GET' or ticket.get('system_probe') or not row['verified_at'] or not row['provider_hash']:
+        return None
+    span=re.fullmatch(r'bytes=(\d{1,18})-(\d{0,18})',body.range)
+    actual=re.fullmatch(r'bytes (\d{1,18})-(\d{1,18})/(\d{1,18})',headers.get('content-range',''))
+    if not span or not actual:return None
+    size=row['size']
+    start=int(span[1])
+    end=min(int(span[2]),size-1) if span[2] else size-1
+    if tuple(map(int,actual.groups()))!=(start,end,size) or not 0<=start<=end:return None
+    return (ticket['resource'],ticket['mapping_version'],row['provider_hash'],size,start,min(end,start+MAX_RANGE-1))
 
 
 def _trim(capacity,now):
@@ -59,3 +74,47 @@ def store(key,payload,headers,capacity,seconds):
         _used+=len(payload)-(len(prior[1]) if prior else 0)
         _entries[key]=(now+seconds,payload,headers)
         _trim(capacity,now)
+
+
+class PrefixCapture:
+    def __init__(self,key,headers,capacity,seconds):
+        self.key=key
+        self.length=key[-1]-key[-2]+1
+        self.headers=headers|{'content-range':f'bytes {key[-2]}-{key[-1]}/{key[-3]}',
+                              'content-length':str(self.length)}
+        self.capacity=capacity
+        self.seconds=seconds
+        self.payload=bytearray()
+        self.closed=False
+        self.lock=threading.Lock()
+
+    def append(self,data,capacity=None,seconds=None):
+        with self.lock:
+            if self.closed:return
+            if capacity is not None:self.capacity=capacity
+            if seconds is not None:self.seconds=seconds
+            self.payload.extend(data[:self.length-len(self.payload)])
+            if len(self.payload)==self.length:
+                try:store(self.key,bytes(self.payload),self.headers,self.capacity,self.seconds)
+                finally:self.finish()
+
+    def finish(self):
+        global _pending
+        with _lock:
+            if self.closed:return
+            self.closed=True
+            _pending-=self.length
+        self.payload.clear()
+
+    def close(self):
+        with self.lock:self.finish()
+
+
+def start_capture(key,headers,capacity,seconds):
+    global _pending
+    if not key:return None
+    length=key[-1]-key[-2]+1
+    with _lock:
+        if length+_pending>capacity:return None
+        _pending+=length
+    return PrefixCapture(key,headers,capacity,seconds)

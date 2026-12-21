@@ -727,7 +727,7 @@ else if(view==='gateway'){
     (region.settings.enabled&&region.settings.apply_to_default?'依全局地区规则':'自动选择 · 302 优先');
   html=card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)],['详情页类似作品',toggleLabel(startup.similar_items_enabled)]]),
     btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+(host?btn('检测当前网络线路','playback-route-check',host):'')+btn('设置类似作品','playback-similar-items'))+
-    card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],['Cloudflare CDN','播放接口、鉴权和视频请求绕过边缘缓存'],['网盘链接缓存','已验证的取源引用在 Lite 内复用'],['代理首尾片段缓存',r.range_cache_mib?r.range_cache_mib+' MiB / '+r.range_cache_seconds+' 秒':'已关闭']]),
+    card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],['Cloudflare CDN','播放接口、鉴权和视频请求绕过边缘缓存'],['网盘链接缓存','已验证的取源引用在 Lite 内复用'],['代理起播和拖动片段缓存',r.range_cache_mib?r.range_cache_mib+' MiB / '+r.range_cache_seconds+' 秒':'已关闭']]),
       btn('起播与默认线路','playback-startup')+btn('Cloudflare 播放缓存','playback-cloudflare'))+
     card('独立播放线路',table(['线路','策略','限定网盘','客户端地址','操作'],[
       ...(host?[[`主播放域名<br><small>无后缀 · ${lines.primary?'独立规则':'继承规则'}</small>`,esc(lineRule(mainLine)),esc(mainLine?.connector_id?names.get(mainLine.connector_id)||'网盘已移除':'自动选择网盘'),
@@ -752,6 +752,11 @@ else if(view==='gateway'){
     })]),btn('新建线路','playback-line'))+
     card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入'],['IPv4 / IPv6 数据日期',Object.values(region.dataset?.source_dates||{}).map(x=>date(x)).join(' / ')||'安装包内置快照'],['更新状态',region.requested_at>(region.update?.checked_at||0)?'已排队':({current:'已确认最新',failed:'上次检查失败，继续使用当前数据'}[region.update?.status]||'待检查')],['自动更新',region.settings.auto_update?'每 30 天检查':'已关闭']]),btn('编辑地区规则','playback-regions')+btn('检查数据更新','playback-region-update'))+
     card('传输方式',list([['网盘代理流量','视频原文件经过服务器'],['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',(d.active_transfers||0)+' / '+r.max_transfers+' 路'],['每路传输限速',rateMbps(r.limit_kib)+' Mbps'],['同设备拖动等待',r.seek_wait_seconds+' 秒']]),btn('代理与本地传输','relay-settings'))+
+    card('115 CDN 择优',list([['服务器侧自动择优',toggleLabel(r.native_cdn_auto)],['302 播放器直连','客户端 DNS 选择 115 公布的节点'],['样本来源','RN 实际签发校验与代理读取，保留近期 5 分钟']])+
+      ((r.native_cdn_peers||[]).length?table(['115 节点','服务端响应','RN 上游读取','状态'],r.native_cdn_peers.slice(0,12).map(x=>[
+        esc(x.host)+'<br><small>'+esc(x.address)+'</small>',x.header_ms==null?'—':esc(x.header_ms+' ms'),
+        x.upstream_MB_s==null?'—':esc(x.upstream_MB_s+' MB/s'),x.retry_in?'短暂退避 '+esc(x.retry_in)+' 秒':'可用'])):
+        '<p class="muted">等待下一次真实播放，不额外请求网盘。</p>'),btn('配置择优','relay-settings'))+
     card('网盘分配',table(['网盘','取源策略','代理传输','近期启动','后台任务','探测','操作'],d.account_load.map(x=>{
       const row=connections.items.find(cx=>cx.id===x.id);
       return [esc(names.get(x.id)||'已移除网盘'),esc(titles[row?.config.delivery_mode||'off']),esc(x.transfers+' / '+(row?.config.relay_max_transfers||row?.config.playback_limit||2)),esc(x.starts),esc(x.downloads),esc(x.probes),btn('调整','gateway',x.id)];
@@ -1288,13 +1293,14 @@ if(a==='automation'){
 if(a==='relay-settings'){
   const d=await api('playback/relay');
   return modal('服务器媒体传输',field('local_enabled','允许本地文件通过公网播放',d.local_enabled,'checkbox')+
+    field('native_cdn_auto','服务器侧自动择优 115 CDN',d.native_cdn_auto,'checkbox','按本机真实请求记录优先选择当前 DNS 公告的健康节点，适用于签发校验和代理。302 后的视频由客户端网络直连。')+
     pair(field('max_transfers','全局传输并发（1–64）',d.max_transfers,'number','降低时已有传输继续，新的连接按新上限排队。'),
       field('seek_wait_seconds','同设备拖动等待（0–10 秒）',d.seek_wait_seconds,'number'))+
     field('limit_mbps','每路代理限速（Mbps）',rateMbps(d.limit_kib),'number','1 Gbps 填 1000，10 Gbps 填 10000；网盘有单独速率时取较低值。')+
-    pair(field('range_cache_mib','首尾片段内存（0–16 MiB）',d.range_cache_mib,'number','用于已核实资源的小字节范围。0 关闭。'),
+    pair(field('range_cache_mib','起播与拖动片段内存（0–16 MiB）',d.range_cache_mib,'number','保留已核实资源真实取流的首段及短小范围，重复请求直接命中。0 关闭。'),
       field('range_cache_seconds','片段时效（15–900 秒）',d.range_cache_seconds,'number')),
     f=>api('playback/relay','PUT',{local_enabled:f.has('local_enabled'),max_transfers:Number(f.get('max_transfers')),seek_wait_seconds:Number(f.get('seek_wait_seconds')),limit_kib:Math.round(Number(f.get('limit_mbps'))*1000000/8192),
-      range_cache_mib:Number(f.get('range_cache_mib')),range_cache_seconds:Number(f.get('range_cache_seconds'))}));
+      range_cache_mib:Number(f.get('range_cache_mib')),range_cache_seconds:Number(f.get('range_cache_seconds')),native_cdn_auto:f.has('native_cdn_auto')}));
 }
 if(a==='playback-startup'){
   const [p,lines]=await Promise.all([api('playback/startup'),api('playback/lines')]);

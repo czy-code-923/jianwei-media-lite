@@ -20,7 +20,7 @@ class Request(BaseModel):
     ip:str=Field(default='',max_length=100)
 
 def settings():return {'max_transfers':1,'limit_kib':4096,'local_enabled':False,'seek_wait_seconds':4,
-                       'range_cache_mib':4,'range_cache_seconds':180}|db.setting('stream_proxy',{})
+                       'range_cache_mib':4,'range_cache_seconds':180,'native_cdn_auto':True}|db.setting('stream_proxy',{})
 
 def rate_limit(account,global_limit):
     return min(global_limit,int(account.get('relay_limit_kib') or global_limit))
@@ -135,7 +135,7 @@ def response(body,admit=None,alternate=False):
             raise HTTPException(429,'服务器流式代理并发已满',headers={'Retry-After':'2' if seeking else '10'})
         time.sleep(.08)
         cfg=settings()
-    client=None;upstream=None
+    client=None;upstream=None;capture=None
     closed=False;lock=threading.Lock();sent=0
     key=playback_ranges.scope(row,ticket,body)
     capacity=cfg['range_cache_mib']*1024**2
@@ -148,6 +148,7 @@ def response(body,admit=None,alternate=False):
             if upstream is not None:upstream.close()
         finally:
             try:
+                if capture is not None:capture.close()
                 if client is not None:client.close()
             finally:
                 with db.tx() as c:c.execute('DELETE FROM proxy_transfers WHERE id=%s',(lease,))
@@ -160,7 +161,8 @@ def response(body,admit=None,alternate=False):
         parsed=urlsplit(target)
         if (native and parsed.scheme!='https') or (not native and not parsed.path.startswith('/p/')):
             raise HTTPException(403,'代理路径无效')
-        client=httpx.Client(transport=RelayTransport(),timeout=httpx.Timeout(20,read=45),follow_redirects=False,trust_env=False)
+        explore=body.method=='GET' and (not body.range or body.range.startswith('bytes=0-'))
+        client=httpx.Client(transport=RelayTransport(native and cfg['native_cdn_auto'],explore),timeout=httpx.Timeout(20,read=45),follow_redirects=False,trust_env=False)
         request=client.build_request(body.method,target,headers=reference['headers']|headers)
         # httpcore reads this request's timeout for each socket read. Restore the
         # streaming read budget once the upstream has returned its headers.
@@ -236,9 +238,9 @@ def response(body,admit=None,alternate=False):
                 response_headers.pop('content-range',None);status=200
             cleanup();return Response(status_code=status,headers=response_headers)
         if admit:admit()
-        cache_bytes=None
-        if key and capacity and status==206 and response_headers.get('content-range')==f'bytes {key[-2]}-{key[-1]}/{key[-3]}' and 'content-encoding' not in upstream.headers:
-            cache_bytes=bytearray()
+        if capacity and status==206 and 'content-encoding' not in upstream.headers:
+            captured=playback_ranges.capture_scope(row,ticket,body,response_headers)
+            capture=playback_ranges.start_capture(captured,response_headers,capacity,cfg['range_cache_seconds'])
         def chunks():
             nonlocal sent
             last=time.monotonic()
@@ -265,14 +267,14 @@ def response(body,admit=None,alternate=False):
                     rate=rate_limit(active['config'],settings()['limit_kib'])
                     last=now
                 sent+=len(data)
-                if cache_bytes is not None and len(cache_bytes)+len(data)<=playback_ranges.MAX_RANGE:
-                    cache_bytes.extend(data)
+                if capture is not None and not capture.closed:
+                    if len(capture.payload)+len(data)>=capture.length:
+                        current=settings()
+                        capture.append(data,current['range_cache_mib']*1024**2,current['range_cache_seconds'])
+                    else:
+                        capture.append(data)
                 next_byte=pace(next_byte,len(data),rate)
                 yield data
-            if cache_bytes is not None and len(cache_bytes)==sent==key[-1]-key[-2]+1:
-                current=settings()
-                playback_ranges.store(key,bytes(cache_bytes),response_headers,
-                    current['range_cache_mib']*1024**2,current['range_cache_seconds'])
         def finish():
             cleanup()
             db.audit('stream_proxy_finished','流式代理连接结束',ticket['resource'],{'account':ticket['connector'],'bytes':sent})

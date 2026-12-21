@@ -30,7 +30,7 @@ def range_client():
         return
     client=getattr(_local,'client',None)
     if client is None:
-        client=_factory(timeout=12,follow_redirects=False,trust_env=False,transport=transport('range'))
+        client=_factory(timeout=12,follow_redirects=False,trust_env=False,transport=RangeTransport())
         _local.client=client
         with _lock:_clients.append(client)
     client.cookies.clear()
@@ -56,8 +56,27 @@ def provider_client():
 def close():
     for client in _clients:client.close()
     for value in _transports.values():value.close()
+    from .native_cdn import router
+    router.close()
+
+
+class RangeTransport(httpx.BaseTransport):
+    def handle_request(self,request):
+        from . import db, native_cdn
+        fallback=transport('range')
+        if native_cdn.supported(request.url) and db.setting('stream_proxy',{}).get('native_cdn_auto',True):
+            return native_cdn.router.handle(request,'range',fallback)
+        return fallback.handle_request(request)
 
 
 class RelayTransport(httpx.BaseTransport):
+    def __init__(self, native=False, explore=False):
+        self.native=native
+        self.explore=explore
+
     def handle_request(self,request):
-        return transport('relay').handle_request(request)
+        fallback=transport('relay')
+        if self.native:
+            from .native_cdn import router
+            return router.handle(request,'relay',fallback,self.explore)
+        return fallback.handle_request(request)

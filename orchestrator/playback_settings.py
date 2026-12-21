@@ -10,6 +10,7 @@ class Relay(BaseModel):
     seek_wait_seconds: int = Field(default=4, ge=0, le=10)
     range_cache_mib: int = Field(default=4, ge=0, le=16)
     range_cache_seconds: int = Field(default=180, ge=15, le=900)
+    native_cdn_auto: bool = True
 
 class Startup(BaseModel):
     warm_links: bool = True
@@ -29,7 +30,9 @@ class Server(BaseModel):
 
 def install(app, admin):
     @app.get('/api/playback/relay', dependencies=[Depends(admin)])
-    def relay(): return stream_proxy.settings()
+    def relay():
+        from .native_cdn import router
+        return stream_proxy.settings()|{'native_cdn_peers':router.snapshot()}
 
     @app.put('/api/playback/relay', dependencies=[Depends(admin)])
     def save_relay(body: Relay):
