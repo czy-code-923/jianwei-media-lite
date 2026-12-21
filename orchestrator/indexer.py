@@ -147,7 +147,7 @@ def subscriptions(manual_only=False):
                 # Older forms allowed collection bounds on a periodic episode
                 # subscription. Do not inherit them into every episode job.
                 parent={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}
-                identities=[parent | {'season':season,'episode':episode} for season,episode in episodes]
+                identities=[media.season_identity(parent,season)|{'episode':episode} for season,episode in episodes]
             defaults=subscription_dispatch.policy(c)
             execution=row['policy'].get('execution_mode') or defaults['mode']
             for ident in identities:
