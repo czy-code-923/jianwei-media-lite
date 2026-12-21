@@ -277,8 +277,12 @@ def test_subscription_api_saves_a_future_local_query_window(household):
     result=household.put('/api/subscriptions/'+sid,json=body)
     assert result.status_code==200,result.text
     row=household.get('/api/subscriptions').json()['items'][0]
-    assert not row['manual_requested'] and row['policy']['window']==window|{'timezone':'Asia/Shanghai'}
+    assert not row['manual_requested'] and row['policy']['window']==window|{'timezone':'Asia/Shanghai','episode_count':1}
     assert row['next_run'].startswith('2099-12-20T03:00:00')
+    body['policy']['window'].update(duration_hours=None,episode_count=3)
+    assert household.put('/api/subscriptions/'+sid,json=body).status_code==200
+    saved=household.get('/api/subscriptions').json()['items'][0]['policy']['window']
+    assert saved['duration_hours'] is None and saved['episode_count']==3
     body['policy']['window']['duration_hours']=30
     body['policy']['window']['repeat_days']=1
     assert household.put('/api/subscriptions/'+sid,json=body).status_code==400

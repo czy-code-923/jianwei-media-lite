@@ -103,6 +103,8 @@ function refreshFields(){
     const enabled=form.elements.follow_schedule.value==='window';
     followWindow.hidden=!enabled;
     form.querySelector('[data-follow-interval]').hidden=enabled;
+    form.querySelector('[data-window-hours]').hidden=form.elements.window_end_mode.value==='until_imported';
+    form.querySelector('[data-window-count]').hidden=form.elements.subscription_mode.value==='collection';
   }
   const episodes=form.querySelector('[data-episode-fields]');
   if(episodes)episodes.hidden=form.elements.media_type.value!=='tv';
@@ -283,9 +285,14 @@ setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
 const followEpisode=x=>x.follow_collection?`${mediaScope({media_type:'tv',season:x.follow_collection.season,episode_start:x.follow_collection.start,episode_end:x.follow_collection.end})} · ${x.follow_collection.remaining?'待入库 '+x.follow_collection.remaining+' 集':'已完成'}`:
   x.follow_target?mediaScope({media_type:'tv',...x.follow_target}):'待检查';
-const followStatus=x=>x.last_error|| (x.manual_requested?'等待检查':x.enabled?
-  (x.policy.window&&x.window_state?.finished==='imported'?'本轮已入库 · 下轮 ':'下次 ')+date(x.next_run):
-  x.last_checked?'上次 '+date(x.last_checked):'由你触发');
+function followStatus(x){
+  if(x.last_error||x.manual_requested)return x.last_error||'等待检查';
+  if(!x.enabled)return x.last_checked?'上次 '+date(x.last_checked):'由你触发';
+  const round=x.window_state,targets=round?.targets||[];
+  if(x.policy.window&&round?.finished)return (round.finished==='imported'?'本轮已入库':'本轮含已取消集')+' · 下轮 '+date(x.next_run);
+  const count=targets.filter(x=>x.status==='imported').length;
+  return (targets.length?'本轮已入库 '+count+'/'+targets.length+' · ':'')+'下次 '+date(x.next_run);
+}
 const overviewFollow=rows=>rows.map(x=>({...x,
   detail:['追新 '+followEpisode(x),x.latest_episode!=null?`已入库 S${String(x.latest_season).padStart(2,'0')}E${String(x.latest_episode).padStart(2,'0')}`:'暂无已入库集数'].join(' · '),
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
@@ -1080,9 +1087,11 @@ if(a==='subscription'||a==='subscription-new'){
     box('自动查询时间',select('follow_schedule','查询模式',[['interval','固定间隔'],['window','按日期和时段循环']],d.window?'window':'interval')+
     '<div data-follow-interval>'+field('check_hours','每隔几小时检查',Math.round((x.interval_seconds||21600)/3600*100)/100,'number')+'</div>'+
     '<div data-follow-window>'+field('window_start','首次开始日期和时间',windowRule.start_local||'','datetime-local',windowRule.timezone||'按后台时区')+
-    pair(field('window_minutes','每隔几分钟检查',windowRule.check_minutes??10,'number'),field('window_hours','单轮持续几小时',windowRule.duration_hours??24,'number'))+
-    field('window_days','每隔几天开始下一轮',windowRule.repeat_days??7,'number')+
-    '<p class="muted">确认入库后本轮自动停止。达到窗口时限后暂停检索，已开始的转存可继续。查询仍遵守来源间隔、网盘限流和播放优先。</p></div>')+
+    pair(field('window_minutes','每隔几分钟检查',windowRule.check_minutes??10,'number'),field('window_days','每隔几天排下一轮',windowRule.repeat_days??7,'number'))+
+    '<div data-window-count>'+field('window_count','每轮追几集',windowRule.episode_count??1,'number','可填 1–12。进行中的轮次保留已安排的集数。')+'</div>'+
+    select('window_end_mode','本轮时限',[['limited','最多持续指定小时'],['until_imported','不限时，入库后结束']],d.window&&windowRule.duration_hours===null?'until_imported':'limited')+
+    '<div data-window-hours>'+field('window_hours','最长持续小时',windowRule.duration_hours??24,'number','例如 25 或 48，可设至 8760 小时，且须在下一轮前结束。')+'</div>'+
+    '<p class="muted">目标集全部入库后结束本轮。到时限后暂停新检索，已开始的转存可继续。不限时模式不会在未完成时重开一轮。查询仍遵守来源间隔、网盘限流和播放优先。</p></div>')+
     box('下载来源',pair(select('quality','首选画质',[['','沿用追新默认画质'],...automaticQualityOptions],d.quality==='any'?'highest':d.quality||''),field('api_hours','资料刷新（小时）',d.api_interval_seconds?d.api_interval_seconds/3600:'','number','留空使用自动化页面的默认间隔'))+sourceSelection(d,rows))+storageChoice(storage,d.mode),
     f=>{
       const info={source:f.get('source'),media_type:'tv',media_id:Number(f.get('media_id'))};
@@ -1094,9 +1103,11 @@ if(a==='subscription'||a==='subscription-new'){
       if(mode==='collection'){info.episode_start=Number(f.get('episode_start'));info.episode_end=Number(f.get('episode_end'));}
       const p={...d,...readSources(f),start_episode:first,subscription_mode:mode,execution_mode:f.get('execution_mode')||null};
       if(f.get('follow_schedule')==='window'){
-        const start_local=f.get('window_start'),check_minutes=Number(f.get('window_minutes')),duration_hours=Number(f.get('window_hours')),repeat_days=Number(f.get('window_days'));
-        if(!start_local||![check_minutes,duration_hours,repeat_days].every(Number.isInteger)||check_minutes<10||duration_hours<1||repeat_days<1)throw Error('请选择首次运行时间，并输入有效的窗口间隔');
-        p.window={start_local,check_minutes,duration_hours,repeat_days};
+        const start_local=f.get('window_start'),check_minutes=Number(f.get('window_minutes')),repeat_days=Number(f.get('window_days'));
+        const duration_hours=f.get('window_end_mode')==='until_imported'?null:Number(f.get('window_hours'));
+        const episode_count=mode==='collection'?1:Number(f.get('window_count'));
+        if(!start_local||![check_minutes,repeat_days,episode_count].every(Number.isInteger)||check_minutes<10||repeat_days<1||episode_count<1||episode_count>12||duration_hours!==null&&(!Number.isInteger(duration_hours)||duration_hours<1))throw Error('请选择首次运行时间，并输入有效的间隔、时限和集数');
+        p.window={start_local,check_minutes,duration_hours,repeat_days,episode_count};
       }else delete p.window;
       if(f.get('storage_mode'))p.mode=f.get('storage_mode');else delete p.mode;
       if(f.get('quality'))p.quality=f.get('quality');else delete p.quality;
@@ -1480,7 +1491,7 @@ if(a==='browser-on'||a==='browser-off'){
 }
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }
-document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','follow_schedule','media_type','mode','regional','regional_source','inherit_primary','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
+document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','follow_schedule','window_end_mode','media_type','mode','regional','regional_source','inherit_primary','show_household_password'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{b.disabled=false}});
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));e.target.elements.password.value='';await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
 const sessionConnectionPanel=document.createElement('section');

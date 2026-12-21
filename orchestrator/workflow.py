@@ -253,8 +253,8 @@ def claim(owner,manual_only=False,foreground_only=False):
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
           AND (NOT %s OR cancel_requested) AND (NOT %s OR cancel_requested OR {FOREGROUND})
           AND (state<>'searching' OR cancel_requested OR context ? 'dian_feed_id' OR context->>'execution_confirmed'='true'
-            OR context->>'run_now'='true' OR CASE WHEN jsonb_typeof(policy->'_follow_window_until')='number'
-              THEN (policy->>'_follow_window_until')::double precision>extract(epoch FROM now()) AND EXISTS(
+            OR context->>'run_now'='true' OR CASE WHEN policy ? '_follow_window_until'
+              THEN (policy->>'_follow_window_until' IS NULL OR (policy->>'_follow_window_until')::double precision>extract(epoch FROM now())) AND EXISTS(
                 SELECT 1 FROM subscriptions s WHERE s.id::text=jobs.policy->>'_subscription_id' AND s.enabled AND s.archived_at IS NULL)
               ELSE true END)
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=jobs.asset_key AND earlier.generation<jobs.generation

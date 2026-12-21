@@ -156,12 +156,8 @@ def subscriptions(manual_only=False):
             execution=row['policy'].get('execution_mode') or defaults['mode']
             if window:
                 display=dict(row,policy=row['policy']|{'_follow_plan':plan})
-                subscription_plan.annotate_progress(c,[display],defaults['quality'])
-                target=display['follow_target']
-                if not target:identities=[]
-                elif row['policy'].get('subscription_mode')!='collection':
-                    identities=[media.season_identity(parent,target['season'])|{'episode':target['episode']}]
-                window_end=subscription_windows.round_at(window,datetime.now(timezone.utc))['ends_at']
+                identities=subscription_windows.targets_for(c,display,defaults['quality'])
+                window_end=subscription_windows.round_at(window,datetime.now(timezone.utc),row['window_state'])['ends_at']
             for ident in identities:
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
                 if last and last['state']=='cancelled' and subscription_plan.cancelled_is_current(last,row):continue
