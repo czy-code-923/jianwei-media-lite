@@ -35,7 +35,7 @@ def pace(next_byte,length,rate):
     return max(next_byte,now)+length/(rate*1024)
 
 
-def relay_chunks(source):
+def relay_chunks(source,batch_bytes=64*1024):
     """Send the first read immediately and coalesce subsequent small TCP reads."""
     source=iter(source)
     first=next(source,None)
@@ -45,12 +45,12 @@ def relay_chunks(source):
     sent_at=time.monotonic()
     try:
         for chunk in source:
-            if not pending and len(chunk)>=64*1024:
+            if not pending and len(chunk)>=batch_bytes:
                 yield chunk
                 sent_at=time.monotonic()
                 continue
             pending.extend(chunk)
-            if len(pending)>=64*1024 or time.monotonic()-sent_at>=.008:
+            if len(pending)>=batch_bytes or time.monotonic()-sent_at>=.008:
                 yield bytes(pending)
                 pending.clear()
                 sent_at=time.monotonic()
@@ -251,7 +251,10 @@ def response(body,admit=None,alternate=False):
                 except httpx.TransportError:
                     if ticket.get('recovery_scope'):remember_interruption(ticket)
                     raise
-            for data in relay_chunks(origin_bytes()):
+            # At higher limits, fewer ASGI handoffs improve throughput. Slow
+            # origins still flush on the 8 ms boundary and the first read is immediate.
+            batch_bytes=max(64*1024,min(256*1024,rate*4))
+            for data in relay_chunks(origin_bytes(),batch_bytes):
                 now=time.monotonic()
                 if now-last>=10:
                     with db.tx() as c:

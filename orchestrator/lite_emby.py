@@ -18,6 +18,7 @@ from .adapters import Deferred,Emby
 
 _playback_warming=threading.Lock()
 _last_detail_warm=0.0
+_playback_info_warm_task=None
 _playback_agents=OrderedDict()
 _playback_agent_lock=threading.Lock()
 
@@ -80,6 +81,44 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
         pass  # The real GET still follows the normal authorization and error path.
     finally:
         _playback_warming.release()
+
+
+def playback_intent(request,params,body):
+    if request.method not in ('GET','POST') or len(body)>65536:return None
+    try:options=json.loads(body) if body else {}
+    except (UnicodeError,ValueError):return None
+    if not isinstance(options,dict) or not (options.get('IsPlayback') is True or
+            any(k.lower()=='isplayback' and v.lower()=='true' for k,v in params)):
+        return None
+    source=options.get('MediaSourceId') or emby_streams.query_source(request)
+    return source if isinstance(source,str) else None
+
+
+def warm_mapped_version(item,requested,viewer,ua,ip,line,seconds):
+    # Keep version speculation out of providers when the client has not chosen
+    # among several mapped originals. Never warm an alternate item's ID early.
+    with db.tx() as c:
+        rows=c.execute("""SELECT emby_source_id,bool_or(connector_id IS NOT NULL) AS cloud FROM resources WHERE emby_item_id=%s
+            AND (%s='' OR emby_source_id=%s) AND emby_source_id<>''
+            AND available AND verified_at IS NOT NULL AND retired_at IS NULL
+            AND (expires_at IS NULL OR expires_at>now()) GROUP BY emby_source_id ORDER BY emby_source_id LIMIT 2""",
+            (item,requested,requested)).fetchall()
+    if len(rows)!=1 or not rows[0]['cloud']:return ''
+    source=rows[0]['emby_source_id']
+    warm_playback(item,source,viewer,ua,ip,line,seconds)
+    return source
+
+
+def begin_playback_info_warm(pool,*args):
+    global _playback_info_warm_task
+    if _playback_info_warm_task is not None and not _playback_info_warm_task.done():return None
+    _playback_info_warm_task=asyncio.create_task(pool(warm_mapped_version,*args))
+    return _playback_info_warm_task
+
+
+async def finish_playback_info_warm(task,pool,item,source,*args):
+    warmed=await task if task else ''
+    if source and source!=warmed:await pool(warm_playback,item,source,*args)
 
 
 def connection():
@@ -599,6 +638,17 @@ def install(app, admin):
             if re.search(r'(?i)(?:\.m3u8|\.ts|/hls|/transcode|/universal)', path):
                 raise HTTPException(409, 'Lite 入口仅提供原文件播放，请使用支持302的客户端')
             request_body=await request.body()
+            warm_task=None
+            requested=None
+            playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
+            if playback_info and user and (media_ua:=known_media_agent(media_entry)):
+                requested=playback_intent(request,params,request_body)
+                if requested is not None:
+                    startup=await run_in_threadpool(db.setting,'playback_startup',{})
+                    if startup.get('warm_links',True):
+                        warm_args=(viewer,media_ua,request.client.host,line,startup.get('warm_seconds',8))
+                        warm_task=begin_playback_info_warm(run_in_threadpool,playback_info[1],requested,*warm_args)
+                    else:requested=None
             upstream_path=path
             if user and read_only:
                 upstream_path,params=emby_streams.personal_read(path,params,user['Id'])
@@ -650,7 +700,6 @@ def install(app, admin):
                     with db.tx() as c:
                         c.execute('DELETE FROM emby_playback_sessions WHERE connector_id=%s AND token_hash=%s',
                                   (row['id'], hashlib.sha256(token.encode()).hexdigest()))
-                playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
                 if playback_info and upstream.status_code == 200:
                     data = json.loads(body)
                     item=playback_info[1]
@@ -658,19 +707,11 @@ def install(app, admin):
                     missing={s['Id'] for s in sources if s.get('Id') and not s.get('MediaStreams')}
                     tracks=await run_in_threadpool(emby_streams.stored_tracks,item,missing) if missing else {}
                     background=None
-                    media_ua=known_media_agent(media_entry) if user else None
-                    if request.method in ('GET','POST') and len(request_body)<=65536 and media_ua:
-                        try:play_options=json.loads(request_body) if request_body else {}
-                        except (UnicodeError,ValueError):play_options={}
-                        requested_playback=any(k.lower()=='isplayback' and v.lower()=='true' for k,v in params)
-                        if isinstance(play_options,dict) and (requested_playback or play_options.get('IsPlayback') is True):
-                            requested=play_options.get('MediaSourceId') or emby_streams.query_source(request)
-                            available=[s['Id'] for s in sources if s.get('Id') and (not requested or s['Id']==requested)]
-                            if len(available)==1:
-                                startup=await run_in_threadpool(db.setting,'playback_startup',{})
-                                if startup.get('warm_links',True):
-                                    background=BackgroundTask(warm_playback,item,available[0],viewer,
-                                        media_ua,request.client.host,line,startup.get('warm_seconds',8))
+                    if requested is not None:
+                        available=[s['Id'] for s in sources if s.get('Id') and (not requested or s['Id']==requested)]
+                        if warm_task or len(available)==1:
+                            background=BackgroundTask(finish_playback_info_warm,warm_task,run_in_threadpool,item,
+                                                      available[0] if len(available)==1 else '',*warm_args)
                     data=emby_streams.project(data,request,stream_prefix,token,requested=item,playback=True,tracks=tracks)
                     return Response(json.dumps(data).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)

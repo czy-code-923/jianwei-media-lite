@@ -731,6 +731,7 @@ def test_released_source_preserves_unavailable_authorization_error():
     assert '授权' in CloudAuthorizationExpired().safe_message or '登录' in CloudAuthorizationExpired().safe_message
 
 def test_named_playback_advertises_authorized_original_and_never_the_private_strm(household,monkeypatch):
+    import asyncio,threading
     from urllib.parse import urlsplit
     from orchestrator import lite_emby, gateway
     monkeypatch.setattr(lite_emby,'_last_detail_warm',-100.)
@@ -747,12 +748,15 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
         c.execute("INSERT INTO resources(id,path,connector_id,size,asset_key,emby_item_id,emby_source_id,verified_at,provider_hash,labels) VALUES(%s,'/drive/play.mkv',%s,128,'episode','77','media1',now(),'hash',%s)",
                   (rid,cloud_id,Jsonb({'playback_tracks':recorded})))
     real_client=httpx.AsyncClient
-    def native(req):
+    warm_started=threading.Event();wait_for_warm=False
+    async def native(req):
         path=req.url.path
         if path=='/Users/AuthenticateByName':return httpx.Response(200,json={'AccessToken':'fake-emby-token','User':{'Id':'tester'}})
         assert req.headers['X-Emby-Token']=='fake-emby-token'
         if path=='/Users/tester':return httpx.Response(200,json={'Id':'tester','Policy':{}})
-        if path=='/Items/77/PlaybackInfo':return httpx.Response(200,json={'MediaSources':[original]})
+        if path=='/Items/77/PlaybackInfo':
+            if wait_for_warm:assert await asyncio.to_thread(warm_started.wait,2)
+            return httpx.Response(200,json={'MediaSources':[original]})
         if path=='/Users/tester/Items/77':return httpx.Response(200,json={'Id':'77','Type':'Episode','Path':original['Path'],'MediaSources':[original],
                                                                      'UserData':{'PlaybackPositionTicks':2400000000}})
         if path=='/Users/tester/Items/Resume':
@@ -765,6 +769,7 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     calls=[]
     def choose(*args,**kw):
         calls.append(kw|{'ua':args[1],'viewer':args[3] if len(args)>3 else kw['viewer']})
+        if kw.get('warming'):warm_started.set()
         if kw.get('method','GET')=='GET' and kw['enforce']:
             return {'mode':'redirect','url':'https://media.example/original.mkv'}
         return {'mode':'metadata','size':128,'content_type':'video/x-matroska'}
@@ -796,7 +801,14 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert len(calls)==count
     playback=household.get(media['Path'],headers={'User-Agent':'Fixture-Video/2'},follow_redirects=False)
     assert playback.status_code==302 and calls[-1]['ua']=='Fixture-Video/2' and calls[-1]['enforce']
+    count=len(calls)
+    assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':False},headers=headers).status_code==200
+    assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True,'MediaSourceId':'wrong-version'},headers=headers).status_code==200
+    assert len(calls)==count
+    wait_for_warm=True
     assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers).status_code==200
+    wait_for_warm=False
+    assert len(calls)==count+1
     assert calls[-1]['ua']=='Fixture-Video/2' and not calls[-1]['enforce'] and calls[-1]['media_source_id']=='media1'
     count=len(calls)
     secondary_headers=headers|{'Host':'another-playback-entry.example'}

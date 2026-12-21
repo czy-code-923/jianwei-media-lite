@@ -20,6 +20,10 @@ def test_relay_batches_small_reads_after_first_and_keeps_partial_tail(monkeypatc
     stream=stream_proxy.relay_chunks(origin())
     assert next(stream)==piece and consumed==[0]
     assert list(stream)==[piece*16,piece*3]
+    consumed.clear()
+    stream=stream_proxy.relay_chunks(origin(),128*1024)
+    assert next(stream)==piece and consumed==[0]
+    assert list(stream)==[piece*19]
 
     def interrupted():
         yield b'first'
