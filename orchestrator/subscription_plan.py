@@ -1,4 +1,6 @@
 """Explicit subscription edits may refill old gaps; polling never cancels intent."""
+from datetime import datetime, timezone
+
 from psycopg.types.json import Jsonb
 from . import media
 
@@ -49,11 +51,26 @@ def save(c,sid,title,identity,policy,enabled,interval=None):
     state='restored' if old and old['archived_at'] else 'updated' if old else 'created'
     policy=edit_policy(old,identity,policy)
     when=interval or (old or {}).get('interval_seconds') or 21600
-    c.execute("""INSERT INTO subscriptions(id,title,identity,policy,enabled,interval_seconds,manual_requested) VALUES(%s,%s,%s,%s,%s,%s,%s)
+    cfg=policy.get('window');prior=(old or {}).get('policy',{}).get('window')
+    reset=cfg!=prior or bool(cfg and old and (old['archived_at'] or policy['_selection_revision']!=old['policy'].get('_selection_revision')))
+    now=datetime.now(timezone.utc);at=now.timestamp()
+    if cfg:
+        from .subscription_windows import round_at,next_check
+        current=round_at(cfg,now)
+        if not current['open'] or ((old or {}).get('window_state',{}).get('finished') and not reset):
+            at=next_check(cfg,{} if reset else old['window_state'],now)
+    c.execute("""INSERT INTO subscriptions(id,title,identity,policy,enabled,interval_seconds,manual_requested,next_run)
+       VALUES(%s,%s,%s,%s,%s,%s,%s,to_timestamp(%s))
        ON CONFLICT(id) DO UPDATE SET title=excluded.title,identity=excluded.identity,policy=excluded.policy,enabled=excluded.enabled,
-       interval_seconds=excluded.interval_seconds,manual_requested=excluded.manual_requested,next_run=now(),archived_at=NULL,last_error='',
+       interval_seconds=excluded.interval_seconds,manual_requested=excluded.manual_requested,next_run=excluded.next_run,archived_at=NULL,last_error='',
+       window_state=CASE WHEN %s THEN '{}'::jsonb ELSE subscriptions.window_state END,
        last_checked=CASE WHEN subscriptions.archived_at IS NULL THEN subscriptions.last_checked ELSE NULL END,
-       revision=subscriptions.revision+1""",(sid,title,Jsonb(identity),Jsonb(policy),enabled,when,enabled))
+       revision=subscriptions.revision+1""",(sid,title,Jsonb(identity),Jsonb(policy),enabled,when,enabled and not cfg,at,reset))
+    if old and reset:
+        patch={'_follow_window_until':int(now.timestamp())} if cfg else {}
+        c.execute("""UPDATE jobs SET policy=(policy-'_follow_window_until'-'_follow_poll_seconds')||%s
+            WHERE policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested""",
+            (Jsonb(patch),str(sid)))
     return sid,state
 
 def cancelled_is_current(last,subscription):

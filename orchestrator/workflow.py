@@ -237,13 +237,26 @@ def transition(job, state, progress, context=None, wait=1):
             notifications.enqueue(c,job)
             c.execute("UPDATE feed_entries SET state='completed',error='' WHERE job_id=%s",(job['id'],))
         db.audit('task',LABEL.get(state,state),job['id'],{'state':state,'progress':progress},conn=c)
+    if state=='completed' and job['policy'].get('_subscription_id'):
+        from . import subscription_windows
+        from psycopg import Error
+        try:
+            with db.tx() as c:subscription_windows.completed(c,job)
+        except Error:
+            # The next window check can observe the committed completed job.
+            pass
 
 def claim(owner,manual_only=False,foreground_only=False):
     from .background_budget import playback_active
     with db.tx() as c:
-        row=c.execute(f"""SELECT id FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
+        row=c.execute(f"""SELECT id,context->>'run_now'='true' AS run_now FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
           AND (NOT %s OR cancel_requested) AND (NOT %s OR cancel_requested OR {FOREGROUND})
+          AND (state<>'searching' OR cancel_requested OR context ? 'dian_feed_id' OR context->>'execution_confirmed'='true'
+            OR context->>'run_now'='true' OR CASE WHEN jsonb_typeof(policy->'_follow_window_until')='number'
+              THEN (policy->>'_follow_window_until')::double precision>extract(epoch FROM now()) AND EXISTS(
+                SELECT 1 FROM subscriptions s WHERE s.id::text=jobs.policy->>'_subscription_id' AND s.enabled AND s.archived_at IS NULL)
+              ELSE true END)
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=jobs.asset_key AND earlier.generation<jobs.generation
             AND earlier.cancel_requested AND earlier.state NOT IN ('completed','failed','cancelled'))
           ORDER BY cancel_requested DESC,{FOREGROUND} DESC,(coalesce(context->>'run_now','false')='true') DESC,
@@ -252,7 +265,7 @@ def claim(owner,manual_only=False,foreground_only=False):
         if not row:
             return None
         return c.execute(f"UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds',context=context-'run_now' WHERE id=%s RETURNING *,{FOREGROUND} AS foreground",
-                         (owner,row['id'])).fetchone()
+                         (owner,row['id'])).fetchone()|{'manual_window_check':row['run_now']}
 
 def heartbeat(job, stop):
     while not stop.wait(25):
@@ -436,7 +449,7 @@ def step(job):
         from . import sources
         if ctx.get('source_retry_at') and time.time()>=ctx['source_retry_at']:
             ctx.pop('rejected_candidates',None);ctx.pop('source_retry_at',None)
-        search_options={'force_api':True} if ctx.pop('refresh_stale_source',False) else {}
+        search_options={'force_api':True} if ctx.pop('refresh_stale_source',False) and not job['policy'].get('_follow_poll_seconds') else {}
         source_policy=job['policy']|{'_dian_existing_only':True} if ctx.get('dian_existing_only') else job['policy']
         if identity.get('episode') and (ctx.get('share_fallback') or ctx.get('prefer_single_episode')):
             source_policy=source_policy|{'_prefer_single_episode':True}
@@ -444,7 +457,8 @@ def step(job):
         if not candidates:
             ctx['_waiting_sources']=True
             note=WAITING_VERIFIED_SHARE if ctx.get('dian_existing_only') else WAITING_SOURCE
-            raise Deferred(note,retry_after=sources.next_search_delay(identity,job['title'],source_policy,ctx.get('selected_candidate')))
+            delay=sources.next_search_delay(identity,job['title'],source_policy,ctx.get('selected_candidate'))
+            raise Deferred(note,retry_after=max(delay,int(job['policy'].get('_follow_poll_seconds') or 0)))
         ctx.pop('_waiting_sources',None)
         desired=job['policy'].get('quality','2160p')
         if job['policy'].get('upgrade') and job['policy'].get('upgrade_quality'):
@@ -463,8 +477,9 @@ def step(job):
         if ctx['candidate'].get('url'):
             ctx['candidate']['url_secret']=seal({'url':ctx['candidate'].pop('url')})
         if job['policy'].get('_subscription_id') and not ctx.get('execution_confirmed'):
-            from . import subscription_dispatch,automation
+            from . import subscription_dispatch,automation,subscription_windows
             with db.tx() as c:
+                if not job.get('manual_window_check'):subscription_windows.check_dispatch(c,job)
                 current=subscription_dispatch.current_for_job(c,job)
                 if current and current!='excluded' and current!=job['policy'].get('execution_mode'):
                     job['policy']['execution_mode']=current

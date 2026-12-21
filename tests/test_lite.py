@@ -268,6 +268,21 @@ def test_archived_cancelled_follow_can_resume_once_with_current_rules(household)
         assert job['policy']['execution_mode']=='manual' and job['state']=='searching'
     assert household.get('/api/jobs?archived=true').json()['items'][0]['can_resume_cancelled'] is False
 
+
+def test_subscription_api_saves_a_future_local_query_window(household):
+    sid=str(uuid.uuid4());identity={'source':'tmdb','media_type':'tv','media_id':236534,'season':1}
+    window={'start_local':'2099-12-20T11:00','check_minutes':10,'duration_hours':24,'repeat_days':7}
+    body={'title':'牧神记','identity':identity,'enabled':True,'interval_seconds':21600,
+          'policy':{'start_episode':114,'window':window}}
+    result=household.put('/api/subscriptions/'+sid,json=body)
+    assert result.status_code==200,result.text
+    row=household.get('/api/subscriptions').json()['items'][0]
+    assert not row['manual_requested'] and row['policy']['window']==window|{'timezone':'Asia/Shanghai'}
+    assert row['next_run'].startswith('2099-12-20T03:00:00')
+    body['policy']['window']['duration_hours']=30
+    body['policy']['window']['repeat_days']=1
+    assert household.put('/api/subscriptions/'+sid,json=body).status_code==400
+
 def test_subscription_and_search_execution_save_real_source_uuids(household):
     from test_sources_and_retention import source
     dian=source('dianying')

@@ -74,6 +74,7 @@ ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_checked timestamptz;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_count integer NOT NULL DEFAULT 0;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS archived_at timestamptz;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS window_state jsonb NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS resource_automation(
  id uuid PRIMARY KEY,fingerprint text NOT NULL,ids jsonb NOT NULL,organize boolean NOT NULL DEFAULT true,
  state text NOT NULL DEFAULT 'queued',cursor integer NOT NULL DEFAULT 0,results jsonb NOT NULL DEFAULT '[]',

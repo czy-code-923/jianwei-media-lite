@@ -364,7 +364,7 @@ def resume_cancelled_follow(jid:uuid.UUID):
         if not sub or not subscription_dispatch.in_scope(sub,old['identity']):
             raise HTTPException(409,'此集已不在当前追新范围，请先调整追新设置')
         default=subscription_dispatch.policy(c)
-        policy={k:v for k,v in sub['policy'].items() if k!='_follow_plan'}
+        policy={k:v for k,v in sub['policy'].items() if k not in ('_follow_plan','window')}
         policy.update(_subscription_id=str(sub['id']),execution_mode=policy.get('execution_mode') or default['mode'],
                       quality=policy.get('quality') or default['quality'],_prefer_large_release=True)
         context={k:old['context'][k] for k in ('selected_candidate','rejected_candidates','source_retry_at','dian_existing_only') if k in old['context']}
@@ -579,6 +579,10 @@ def subscription(sid:uuid.UUID,body:Subscription):
     body.policy['start_episode']=first
     if body.policy.get('subscription_mode','episodes') not in ('episodes','collection'):
         raise HTTPException(400,'请选择逐集追新或指定合集')
+    from . import subscription_windows
+    try:window=subscription_windows.normalize(body.policy.pop('window',None),db.system().get('timezone','Asia/Shanghai'))
+    except ValueError as error:raise HTTPException(400,str(error)) from None
+    if window:body.policy['window']=window
     api_interval=body.policy.get('api_interval_seconds')
     if api_interval is not None and (type(api_interval) is not int or not 3600<=api_interval<=604800):
         raise HTTPException(400,'资料源刷新间隔支持1小时至7天')
@@ -600,7 +604,7 @@ def subscription(sid:uuid.UUID,body:Subscription):
         subscription_dispatch.reconcile(c,sid)
         saved=c.execute('SELECT policy,enabled FROM subscriptions WHERE id=%s',(sid,)).fetchone()
     message={'existing':'已有同范围追新，使用已有订阅','restored':'已恢复同范围追新','updated':'已更新追新','created':'已添加追新'}[state]
-    if saved['enabled'] and state!='existing':message+='，已排队检查缺集'
+    if saved['enabled'] and state!='existing':message+='，已按时间窗口调度' if saved['policy'].get('window') else '，已排队检查缺集'
     return {'ok':True,'id':sid,'state':state,'storage':storage_summary(saved['policy']),'message':message}
 
 @app.post('/api/subscriptions/{sid}/{operation}',dependencies=[Depends(admin)])

@@ -30,7 +30,7 @@ def prepare(cfg):
 def match(feed,title):
     configured=rules(feed['config'])
     if not configured:
-        with db.tx() as c:configured=[{'title':s['title'],'identity':s['identity']} for s in c.execute('SELECT title,identity FROM subscriptions WHERE enabled LIMIT 200').fetchall()]
+        with db.tx() as c:configured=c.execute("SELECT title,identity FROM subscriptions WHERE enabled AND NOT (policy ? 'window') LIMIT 200").fetchall()
     matched=[];ep=media.episode_number(title)
     for rule in configured:
         identity=dict(rule['identity']);aliases=rule.get('aliases',[])+[rule.get('title','')]

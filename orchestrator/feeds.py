@@ -225,7 +225,7 @@ def entry_identity(feed,title):
         parsed=parse('/'+safe_name(feed.get('name') or '已绑定剧集')+'/Season %02d/'%int(identity['season'])+leaf)
         if parsed.get('episode'):ep=(int(identity['season']),int(parsed['episode']))
     if not identity and ep and feed['kind']=='rss':
-        with db.tx() as c:subscriptions=c.execute('SELECT title,identity FROM subscriptions WHERE enabled LIMIT 200').fetchall()
+        with db.tx() as c:subscriptions=c.execute("SELECT title,identity FROM subscriptions WHERE enabled AND NOT (policy ? 'window') LIMIT 200").fetchall()
         matched=[]
         for sub in subscriptions:
             ident=sub['identity'];cached=config.ROOT/'metadata'/digest(media.asset_key(ident))/'metadata.json'

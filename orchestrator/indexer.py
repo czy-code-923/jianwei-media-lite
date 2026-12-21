@@ -113,10 +113,10 @@ def one(manual_only=False):
 def subscriptions(manual_only=False):
     from .background_budget import playback_active
     import time
-    from datetime import datetime
+    from datetime import datetime,timezone
     from zoneinfo import ZoneInfo
     from .security import redacted_error
-    from . import subscription_dispatch
+    from . import subscription_dispatch,subscription_plan,subscription_windows
     with db.tx() as c:
         if playback_active(c):return False
         subscription_dispatch.reconcile(c)
@@ -125,6 +125,10 @@ def subscriptions(manual_only=False):
             return False
         c.execute("UPDATE subscriptions SET lease_until=now()+interval '5 minutes',manual_requested=false WHERE id=%s",(row['id'],))
     try:
+        window=row['policy'].get('window')
+        if window and not row['manual_requested']:
+            subscription_windows.tick(row)
+            return True
         identity=row['identity']
         from .automation import settings
         api_interval=int(row['policy'].get('api_interval_seconds') or settings()['api_seconds'])
@@ -150,14 +154,24 @@ def subscriptions(manual_only=False):
                 identities=[media.season_identity(parent,season)|{'episode':episode} for season,episode in episodes]
             defaults=subscription_dispatch.policy(c)
             execution=row['policy'].get('execution_mode') or defaults['mode']
+            if window:
+                display=dict(row,policy=row['policy']|{'_follow_plan':plan})
+                subscription_plan.annotate_progress(c,[display],defaults['quality'])
+                target=display['follow_target']
+                if not target:identities=[]
+                elif row['policy'].get('subscription_mode')!='collection':
+                    identities=[media.season_identity(parent,target['season'])|{'episode':target['episode']}]
+                window_end=subscription_windows.round_at(window,datetime.now(timezone.utc))['ends_at']
             for ident in identities:
-                from . import subscription_plan
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
                 if last and last['state']=='cancelled' and subscription_plan.cancelled_is_current(last,row):continue
-                policy={k:v for k,v in row['policy'].items() if k!='_follow_plan'}|{'_subscription_id':str(row['id'])}
+                policy={k:v for k,v in row['policy'].items() if k not in ('_follow_plan','window')}|{'_subscription_id':str(row['id'])}
                 policy['quality']=policy.get('quality') or defaults['quality']
                 policy['_prefer_large_release']=True
                 policy['execution_mode']=execution
+                if window:
+                    policy['_follow_window_until']=window_end
+                    policy['_follow_poll_seconds']=window['check_minutes']*60
                 versions=subscription_plan.mapped_versions(c,ident)
                 if subscription_plan.sufficient(versions,policy):continue
                 if policy.get('upgrade_quality'):
@@ -171,12 +185,15 @@ def subscriptions(manual_only=False):
                     recheck=True
                 created=workflow.create_job(row['title'],ident,policy,conn=c,recheck_completed=recheck)
                 if row['manual_requested']:
-                    c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true,\"subscription_check_only\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now()) AND NOT(context ? 'execution_confirmed')",(created['id'],str(row['id'])))
+                    patch={key:policy[key] for key in ('_follow_window_until','_follow_poll_seconds')} if window else {}
+                    c.execute("UPDATE jobs SET context=context||%s,policy=policy||%s,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now()) AND NOT(context ? 'execution_confirmed')",
+                              (Jsonb({'manual_run':True,'subscription_check_only':True}|({'run_now':True} if window else {})),Jsonb(patch),created['id'],str(row['id'])))
             if plan or refresh:
                 checkpoint={'_follow_plan':plan} if plan else {}
                 if refresh:checkpoint['_metadata_checked']=int(time.time())
                 c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb(checkpoint),row['id']))
-            c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE now()+interval_seconds*interval '1 second' END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(len(episodes),row['id']))
+            window_next=subscription_windows.next_check(window,row['window_state'],datetime.now(timezone.utc)) if window else None
+            c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE coalesce(to_timestamp(%s),now()+interval_seconds*interval '1 second') END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(window_next,len(episodes),row['id']))
             db.audit('subscription','已核实播出集数，重复剧集自动去重',row['id'],{'episodes':len(episodes)},conn=c)
     except Exception as e:
         with db.tx() as c:
