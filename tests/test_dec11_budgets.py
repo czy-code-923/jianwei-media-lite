@@ -49,6 +49,21 @@ def test_point_budget_is_distinct_and_already_unlocked_does_not_spend(monkeypatc
     assert p.acquire({'id':'new'},{'source':'tmdb','media_id':1,'media_type':'tv'}).startswith('https://115cdn.com/')
     assert dianying.budget(p.row)['points']==48
 
+
+def test_confirmed_free_unlock_keeps_point_balance_under_exhausted_budget(monkeypatch):
+    p=provider();day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    with db.tx() as c:c.execute("INSERT INTO dian_unlocks VALUES(%s,'old',%s,50,'complete','')",(p.row['id'],day))
+    calls=[]
+    def browser(action,*args,**kwargs):
+        if action=='probe':return {'unlocked':False,'cost':0}
+        calls.append(kwargs)
+        return {'url':'https://115cdn.com/s/fixture123?password=abcd','paid_points':0}
+    monkeypatch.setattr(p,'browser',browser)
+    p.acquire({'id':'free'},{'source':'tmdb','media_id':1,'media_type':'tv'})
+    counts=dianying.budget(p.row)
+    assert calls[0]['max_points']==0 and counts['completed']==2
+    assert counts['points_confirmed']==50 and counts['points_reserved']==0
+
 @pytest.mark.parametrize('used,cost,block',[
     ([1]*20,1,'份数预算已满'),([10,10,10,10,9],2,'积分预算不足'),
     ([],11,'单次积分预算'),([10,10,10,10],10,None)])

@@ -38,17 +38,32 @@ def selected_card(values,candidate):
     return matches[0]
 
 def card_value(value):
-    text=value['text'];titles=[s for s in value['titles'] if s and s not in ('已解锁次数','解锁积分','115 网盘分享')]
+    text=value['text'];titles=[s for s in value['titles'] if s and s not in ('已解锁次数','解锁积分','VIP 免费，原解锁积分','115 网盘分享')]
     title=titles[0] if titles else ''
     scope=next((s for s in text.splitlines() if re.search(r'第\s*\d+\s*季',s)),'')
     size=re.search(r'([\d.]+)\s*(TB|GB|MB|KB)\b',text,re.I)
     amount=int(float(size[1])*1024**({'KB':1,'MB':2,'GB':3,'TB':4}[size[2].upper()])) if size else 0
     author=text.splitlines()[0] if text else ''
-    return {'id':signature(title,scope,amount,author),'raw_title':title,'scope':scope,'size':amount,'author':author,'unlocked':value['unlocked'],'cost':int(value['cost'] or 0),'quality':'2160p' if re.search(r'\b4K\b|2160',text,re.I) else '1080p' if '1080' in text else ''}
+    quoted=re.fullmatch(r'\s*(\d+)\s*(?:积分)?\s*',value.get('cost') or '')
+    cost=0 if value.get('free') else int(quoted[1]) if quoted else None
+    return {'id':signature(title,scope,amount,author),'raw_title':title,'scope':scope,'size':amount,'author':author,'unlocked':value['unlocked'],'cost':cost,'quality':'2160p' if re.search(r'\b4K\b|2160',text,re.I) else '1080p' if '1080' in text else ''}
 
 async def cards(page):
-    raw=await page.locator('li.hd-share-card').evaluate_all("els=>els.slice(0,100).map(e=>({text:e.innerText,titles:Array.from(e.querySelectorAll('[title]')).map(n=>n.getAttribute('title')),cost:e.querySelector('[title=\"解锁积分\"]')?.textContent||'0',unlocked:Array.from(e.querySelectorAll('button')).some(b=>b.textContent.trim()==='查看')}))")
+    raw=await page.locator('li.hd-share-card').evaluate_all(r"""els=>els.slice(0,100).map(e=>{
+      const vip=e.querySelector('[title="VIP 免费，原解锁积分"]')
+      const cost=e.querySelector('[title="解锁积分"]')
+      return {text:e.innerText,titles:Array.from(e.querySelectorAll('[title]')).map(n=>n.getAttribute('title')),
+        cost:cost?.textContent,free:!!vip||e.innerText.split('\n').some(s=>s.trim()==='免费解锁'),
+        unlocked:Array.from(e.querySelectorAll('button')).some(b=>b.textContent.trim()==='查看')}
+    })""")
     return [card_value(v) for v in raw]
+
+
+def confirmation_cost(label):
+    label=' '.join(label.split())
+    if label=='免费解锁并查看':return 0
+    price=re.fullmatch(r'解锁并查看\s*(?:[·・]\s*)?(\d+)\s*积分',label)
+    return int(price[1]) if price else None
 
 def normalize_cookies(values):
     out=[]
@@ -147,20 +162,22 @@ async def perform(q):
             if q.action not in ('acquire','probe'):raise ValueError('不支持的操作')
             index,v=selected_card(values,q.candidate);card=page.locator('li.hd-share-card').nth(index)
             if q.action=='probe':return {'candidate':v['id'],'unlocked':v['unlocked'],'cost':v['cost'],'title':title}
-            if not v['unlocked'] and (not q.allow_unlock or v['cost']>q.max_points):raise ValueError('分享未解锁或超过积分预算，请先在站点解锁或调整授权预算')
+            if not v['unlocked'] and (not q.allow_unlock or v['cost'] is None or v['cost']>q.max_points):raise ValueError('分享未解锁或超过积分预算，请先在站点解锁或调整授权预算')
             await card.get_by_role('button',name='查看' if v['unlocked'] else '获取',exact=True).click()
             await page.get_by_role('heading',name='核对目标资源',exact=True).wait_for()
             existing=page.get_by_role('button',name='解锁详情',exact=True)
+            paid=0
             if await existing.count():await existing.click()
             else:
-                button=page.get_by_role('button',name=re.compile(r'^解锁并查看'))
-                await button.wait_for();label=await button.inner_text();price=re.search(r'(\d+)\s*积分',label)
-                if not q.allow_unlock or not price or int(price[1])>q.max_points:raise ValueError('解锁价格已变化，未扣分')
+                button=page.get_by_role('button',name=re.compile(r'^(?:免费)?解锁并查看'))
+                await button.wait_for()
+                paid=confirmation_cost(await button.inner_text())
+                if not q.allow_unlock or paid is None or paid>q.max_points:raise CandidateChanged('解锁价格已变化，未执行扣分')
                 await button.click()
             dialog=page.get_by_role('dialog');await dialog.wait_for()
             text=await dialog.inner_text()
             hrefs=await dialog.locator('a[href]').evaluate_all('elements => elements.map(element => element.href)')
-            return {'url':share_url(text,hrefs),'candidate':v['id'],'title':title,'paid_points':0 if v['unlocked'] else v['cost']}
+            return {'url':share_url(text,hrefs),'candidate':v['id'],'title':title,'paid_points':paid}
         finally:await context.close();await browser.close()
 
 @app.post('/collect')

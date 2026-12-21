@@ -62,6 +62,18 @@ def test_automatic_policy_prefers_resolution_then_comparable_size():
     assert sources.rank([pack,lower],follow,rows)==[pack,lower]
 
 
+def test_same_quality_reuses_existing_share_before_free_and_paid():
+    sid=source('dianying');rows=sources.catalog()
+    base={'source':sid,'kind':'cloud_share','seeders':1}
+    paid=base|{'id':'paid','title':'Fixture.S01E01.2160p','size':900,'dian_cost':8}
+    free=base|{'id':'free','title':'Fixture.S01E01.2160p','size':500,'dian_cost':0}
+    unlocked=base|{'id':'existing','title':'Fixture.S01E01-E10.2160p','size':110,'dian_cost':8,'dian_unlocked':True}
+    lower=unlocked|{'id':'lower','title':'Fixture.S01E01-E10.1080p','size':190}
+    assert sources.rank([free,paid,lower,unlocked],{'quality':'2160p','_prefer_large_release':True},rows)==[unlocked,free,paid,lower]
+    fallback={'quality':'2160p','_prefer_large_release':True,'_prefer_single_episode':True}
+    assert sources.rank([paid,unlocked,free],fallback,rows)==[unlocked,free,paid]
+
+
 def test_empty_search_waits_for_the_first_actual_source_refresh():
     a=source('dianying');b=source('dianying')
     rows=sources.catalog()

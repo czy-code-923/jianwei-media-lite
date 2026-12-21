@@ -76,7 +76,8 @@ class Dianying(Adapter):
         values=self.browser('search',identity);out=[]
         for value in values.get('items',[])[:100]:
             if not value.get('size'):continue
-            if not value.get('unlocked') and (not self.cfg.get('allow_unlock') or value['cost']>int(self.cfg.get('max_unlock_points',0))):continue
+            if not value.get('unlocked') and (not self.cfg.get('allow_unlock') or type(value.get('cost')) is not int
+                    or not 0<=value['cost']<=int(self.cfg.get('max_unlock_points',0))):continue
             out.append({'id':value['id'],'title':values['title']+' '+value['raw_title']+' '+value['scope']+' '+value['quality'],
                         'alt_title':values['title']+' '+value['scope'],'dian_scope':value['scope'],'size':value['size'],'seeders':1,'kind':'cloud_share',
                         'source':str(self.row['id']),'dian_unlocked':value['unlocked'],'dian_cost':value['cost'],
@@ -116,9 +117,10 @@ class Dianying(Adapter):
         # This probe never clicks a purchase button. A definite still-locked
         # result also proves an earlier interrupted attempt did not charge.
         probe=self.browser('probe',identity,candidate=key)
-        if type(probe.get('unlocked')) is not bool or type(probe.get('cost')) is not int:
+        if type(probe.get('unlocked')) is not bool or (not probe['unlocked'] and
+                (type(probe.get('cost')) is not int or probe['cost']<0)):
             raise Deferred('站点未返回明确的解锁状态，保留原预算凭证',retry_after=600)
-        candidate=dict(candidate,dian_unlocked=probe['unlocked'],dian_cost=probe['cost'])
+        candidate=dict(candidate,dian_unlocked=probe['unlocked'],dian_cost=probe.get('cost'))
         if candidate.get('dian_existing_only') and not probe['unlocked']:
             raise CandidateChanged('分享并未解锁，本次恢复不会扣分；继续核对其他来源',status=409,permanent=True)
         if not probe['unlocked']:
@@ -140,7 +142,7 @@ class Dianying(Adapter):
                     daily_unlocks=int(budget_cfg.get('daily_unlocks',5));daily_points=int(budget_cfg.get('daily_points',20))
                     if used['n']>=daily_unlocks:
                         raise Deferred('癫影每日份数预算已满：'+str(used['n'])+'/'+str(daily_unlocks)+'，含待确认 '+str(used['pending'])+' 份；已解锁合集可继续复用',retry_after=600)
-                    if used['points']+cost>daily_points:
+                    if cost and used['points']+cost>daily_points:
                         raise Deferred('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(daily_points)+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=600)
                     c.execute("INSERT INTO dian_unlocks(connector_id,candidate,day,cost,state) VALUES(%s,%s,%s,%s,'intent') ON CONFLICT(connector_id,candidate) DO UPDATE SET day=excluded.day,cost=excluded.cost,state='intent'",(self.row['id'],key,day,cost));allowed=True
         # Uncertain prior attempts may only read, never blindly pay again.
@@ -156,7 +158,12 @@ class Dianying(Adapter):
         from .share_intake import normalize_link
         url,provider=normalize_link(value['url'])
         if provider['provider']!='115':raise UpstreamError('此网页来源暂只接已验证的115分享转存',permanent=True)
-        with db.tx() as c:c.execute("UPDATE dian_unlocks SET state='complete',secret=%s WHERE connector_id=%s AND candidate=%s",(seal({'url':url}),self.row['id'],key))
+        paid=value.get('paid_points')
+        # Settle only this operation's reservation from its final confirmation.
+        # Older collectors and reconciled receipts keep the original quote.
+        settled=paid if allowed and type(paid) is int and 0<=paid<=candidate['dian_cost'] else None
+        with db.tx() as c:c.execute("UPDATE dian_unlocks SET state='complete',cost=coalesce(%s,cost),secret=%s WHERE connector_id=%s AND candidate=%s",
+                                    (settled,seal({'url':url}),self.row['id'],key))
         db.save_setting(cache_key,seal({'url':url,'until':int(time.time())+1800}))
         return url
 
@@ -206,7 +213,11 @@ def reconcile_one():
 def budget(row):
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
     with db.tx() as c:
-        counts=c.execute("SELECT count(*) FILTER(WHERE state='complete') completed,count(*) FILTER(WHERE state='intent') pending,coalesce(sum(cost) FILTER(WHERE state IN ('intent','complete')),0) points FROM dian_unlocks WHERE connector_id=%s AND day=%s",(row['id'],day)).fetchone()
+        counts=c.execute("""SELECT count(*) FILTER(WHERE state='complete') AS completed,count(*) FILTER(WHERE state='intent') AS pending,
+            coalesce(sum(cost) FILTER(WHERE state IN ('intent','complete')),0) AS points,
+            coalesce(sum(cost) FILTER(WHERE state='complete'),0) AS points_confirmed,
+            coalesce(sum(cost) FILTER(WHERE state='intent'),0) AS points_reserved
+            FROM dian_unlocks WHERE connector_id=%s AND day=%s""",(row['id'],day)).fetchone()
     return counts|{'day':day,'max_daily_unlocks':1000000,**{k:row['config'].get(k,f.default) for k,f in Budget.model_fields.items()}}
 
 def signin_one():

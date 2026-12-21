@@ -1001,12 +1001,12 @@ if(a==='source-ratio'){
 }
 if(a==='dian-budget'){
   const q=await api('connectors/'+id+'/dian-budget');
-  return modal('癫影解锁预算',list([['今日已解锁',q.completed+' 份'],['待确认',q.pending+' 份'],['已用及预留积分',q.points]])+
+  return modal('癫影解锁预算',list([['Lite 今日已解锁',q.completed+' 份'],['待确认',q.pending+' 份'],['已确认消耗',q.points_confirmed+' 积分'],['待确认预留',q.points_reserved+' 积分']])+
     field('allow_unlock','允许自动解锁',q.allow_unlock,'checkbox')+
     pair(field('daily_unlocks','每日最多新增（份）',q.daily_unlocks,'number','可填 0–1000000。0 禁止新增。'),
       field('daily_points','每日最多消耗积分',q.daily_points,'number','可填 0–1000000000。'))+
-    field('max_unlock_points','每份最多消耗积分',q.max_unlock_points,'number','可填 0–1000。')+
-    '<p class="muted">按北京时间零点换日。已解锁资源可继续复用，实际解锁仍受站点限额约束。</p>',
+    field('max_unlock_points','每份最多消耗积分',q.max_unlock_points,'number','填 0 时只接受站点确认免费的新解锁，已解锁资源仍可复用。')+
+    '<p class="muted">按北京时间零点换日。站点每日新增份数同时计入免费和付费解锁。Lite 按每份的实际积分价格执行单份和每日预算。</p>',
     f=>api('connectors/'+id+'/dian-budget','PUT',{allow_unlock:f.has('allow_unlock'),...Object.fromEntries(['daily_unlocks','daily_points','max_unlock_points'].map(k=>[k,Number(f.get(k))]))}));
 }
 if(['torrent-start','torrent-stop'].includes(a))return api('downloads/'+id+'/'+(a==='torrent-start'?'start':'stop'),'POST',{});

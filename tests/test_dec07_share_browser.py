@@ -64,6 +64,15 @@ def test_card_identity_preserves_chinese_episode_range():
     assert v['scope']=='第1季 · 第 1-170 集' and v['size']>177*1024**3 and v['cost']==8
     assert v['quality']=='2160p'
 
+@pytest.mark.parametrize(('label','cost'),[
+    ('免费解锁并查看',0),('解锁并查看 · 8 积分',8),('解锁并查看 0 积分',0),('解锁并查看',None)])
+def test_unlock_confirmation_distinguishes_free_paid_and_unknown(label,cost):
+    assert dian_browser.confirmation_cost(label)==cost
+    card={'text':'作者\n仙逆','titles':['仙逆'],'unlocked':False}
+    assert dian_browser.card_value(card)['cost'] is None
+    assert dian_browser.card_value(card|{'free':True,'cost':'8'})['cost']==0
+
+
 def test_uncertain_unlock_does_not_pay_again(monkeypatch):
     a=account();a=a|{'kind':'dianying','secret':seal({'cookie':'session=test'}),'config':{'url':'https://m.dian115.com','allow_unlock':True,'max_unlock_points':10,'daily_points':20,'daily_unlocks':5}}
     from psycopg.types.json import Jsonb
