@@ -190,7 +190,7 @@ def overview_subscriptions(c):
       FROM recent LEFT JOIN LATERAL (
         SELECT (r.identity->>'season')::int AS season,(r.identity->>'episode')::int AS episode
         FROM resources r
-        WHERE r.retired_at IS NULL AND r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<>''
+        WHERE r.retired_at IS NULL AND r.available AND r.emby_item_id<>''
           AND (r.expires_at IS NULL OR r.expires_at>now())
           AND r.identity->>'source'=recent.provider AND r.identity->>'media_id'=recent.media_id
           AND r.identity->>'media_type' IN ('tv','series')
