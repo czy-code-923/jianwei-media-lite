@@ -73,6 +73,17 @@ def test_unlock_confirmation_distinguishes_free_paid_and_unknown(label,cost):
     assert dian_browser.card_value(card|{'free':True,'cost':'8'})['cost']==0
 
 
+def test_duplicate_share_allows_only_a_unique_already_unlocked_read():
+    locked={'id':'same','unlocked':False}
+    unlocked=locked|{'unlocked':True}
+    assert dian_browser.selected_card([locked,unlocked],'same',read_unlocked=True)==(1,unlocked)
+    for cards in ([locked,locked],[unlocked,unlocked]):
+        with pytest.raises(dian_browser.CandidateChanged):
+            dian_browser.selected_card(cards,'same',read_unlocked=True)
+    with pytest.raises(dian_browser.CandidateChanged):
+        dian_browser.selected_card([locked,unlocked],'same')
+
+
 def test_uncertain_unlock_does_not_pay_again(monkeypatch):
     a=account();a=a|{'kind':'dianying','secret':seal({'cookie':'session=test'}),'config':{'url':'https://m.dian115.com','allow_unlock':True,'max_unlock_points':10,'daily_points':20,'daily_unlocks':5}}
     from psycopg.types.json import Jsonb

@@ -32,8 +32,12 @@ def signature(title,scope,size,author):return hashlib.sha256('\0'.join((title,sc
 class CandidateChanged(ValueError):pass
 
 
-def selected_card(values,candidate):
+def selected_card(values,candidate,*,read_unlocked=False):
     matches=[(i,value) for i,value in enumerate(values) if value['id']==candidate]
+    if len(matches)>1 and read_unlocked:
+        # Duplicate visible cards can share the same release details. Resolve
+        # only a sole already-unlocked copy; never pay on that ambiguity.
+        matches=[pair for pair in matches if pair[1].get('unlocked')]
     if len(matches)!=1:raise CandidateChanged('分享已变化或无法唯一核实，未获取或扣分')
     return matches[0]
 
@@ -160,24 +164,33 @@ async def perform(q):
             title=await page.get_by_role('heading',level=1).inner_text()
             if q.action=='search':return {'items':values,'title':title}
             if q.action not in ('acquire','probe'):raise ValueError('不支持的操作')
-            index,v=selected_card(values,q.candidate);card=page.locator('li.hd-share-card').nth(index)
-            if q.action=='probe':return {'candidate':v['id'],'unlocked':v['unlocked'],'cost':v['cost'],'title':title}
-            if not v['unlocked'] and (not q.allow_unlock or v['cost'] is None or v['cost']>q.max_points):raise ValueError('分享未解锁或超过积分预算，请先在站点解锁或调整授权预算')
+            index,v=selected_card(values,q.candidate,read_unlocked=q.action=='probe' or not q.allow_unlock)
+            card=page.locator('li.hd-share-card').nth(index)
+            if q.action=='probe' and v['unlocked']:
+                return {'candidate':v['id'],'unlocked':True,'cost':0,'title':title}
+            if q.action=='acquire' and not v['unlocked'] and not q.allow_unlock:
+                raise CandidateChanged('分享仍需解锁，未获准新增解锁')
             await card.get_by_role('button',name='查看' if v['unlocked'] else '获取',exact=True).click()
             await page.get_by_role('heading',name='核对目标资源',exact=True).wait_for()
             existing=page.get_by_role('button',name='解锁详情',exact=True)
             paid=0
-            if await existing.count():await existing.click()
+            new_unlock=False
+            if await existing.count():
+                if q.action=='probe':return {'candidate':v['id'],'unlocked':True,'cost':0,'title':title}
+                await existing.click()
             else:
                 button=page.get_by_role('button',name=re.compile(r'^(?:免费)?解锁并查看'))
                 await button.wait_for()
                 paid=confirmation_cost(await button.inner_text())
-                if not q.allow_unlock or paid is None or paid>q.max_points:raise CandidateChanged('解锁价格已变化，未执行扣分')
+                if paid is None:raise CandidateChanged('站点确认页的费用无法识别，未执行解锁')
+                if q.action=='probe':return {'candidate':v['id'],'unlocked':False,'cost':paid,'title':title}
+                if not q.allow_unlock or paid>q.max_points:raise CandidateChanged('解锁价格已变化，未执行扣分')
                 await button.click()
+                new_unlock=True
             dialog=page.get_by_role('dialog');await dialog.wait_for()
             text=await dialog.inner_text()
             hrefs=await dialog.locator('a[href]').evaluate_all('elements => elements.map(element => element.href)')
-            return {'url':share_url(text,hrefs),'candidate':v['id'],'title':title,'paid_points':paid}
+            return {'url':share_url(text,hrefs),'candidate':v['id'],'title':title,'paid_points':paid,'new_unlock':new_unlock}
         finally:await context.close();await browser.close()
 
 @app.post('/collect')

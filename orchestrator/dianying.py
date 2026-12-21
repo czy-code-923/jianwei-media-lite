@@ -10,6 +10,7 @@ from .security import unseal,seal
 from .dian_codec import route
 
 class CandidateChanged(UpstreamError):pass
+class UnlockBudgetExceeded(Deferred):pass
 
 class Budget(BaseModel):
     allow_unlock:bool=False
@@ -76,8 +77,7 @@ class Dianying(Adapter):
         values=self.browser('search',identity);out=[]
         for value in values.get('items',[])[:100]:
             if not value.get('size'):continue
-            if not value.get('unlocked') and (not self.cfg.get('allow_unlock') or type(value.get('cost')) is not int
-                    or not 0<=value['cost']<=int(self.cfg.get('max_unlock_points',0))):continue
+            if not value.get('unlocked') and not self.cfg.get('allow_unlock'):continue
             out.append({'id':value['id'],'title':values['title']+' '+value['raw_title']+' '+value['scope']+' '+value['quality'],
                         'alt_title':values['title']+' '+value['scope'],'dian_scope':value['scope'],'size':value['size'],'seeders':1,'kind':'cloud_share',
                         'source':str(self.row['id']),'dian_unlocked':value['unlocked'],'dian_cost':value['cost'],
@@ -128,22 +128,22 @@ class Dianying(Adapter):
                 c.execute("UPDATE dian_unlocks SET state='not_charged' WHERE connector_id=%s AND candidate=%s AND state='intent'",(self.row['id'],key))
         if not candidate.get('dian_unlocked'):
             cost=int(candidate.get('dian_cost',0));limit=int(self.cfg.get('max_unlock_points',0))
-            if not self.cfg.get('allow_unlock') or cost>limit:raise UpstreamError('自动解锁未授权或超出单次积分预算',permanent=True)
+            if not self.cfg.get('allow_unlock') or cost>limit:raise UnlockBudgetExceeded('自动解锁未授权或超出单次积分预算',retry_after=600)
             with db.tx() as c:
                 c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,128))',(str(self.row['id']),))
                 live=c.execute('SELECT config,enabled FROM connectors WHERE id=%s',(self.row['id'],)).fetchone()
                 budget_cfg=live['config'] if live and live['enabled'] else {}
                 if not budget_cfg.get('allow_unlock') or cost>int(budget_cfg.get('max_unlock_points',0)):
-                    raise UpstreamError('自动解锁已关闭或超出当前单份预算',permanent=True)
+                    raise UnlockBudgetExceeded('自动解锁已关闭或超出当前单份预算',retry_after=600)
                 old=c.execute('SELECT * FROM dian_unlocks WHERE connector_id=%s AND candidate=%s',(self.row['id'],key)).fetchone()
                 if old and old['state']=='complete':return unseal(old['secret'])['url']
                 if not old or old['state']=='not_charged':
                     used=c.execute("SELECT count(*) AS n,coalesce(sum(cost),0) AS points,count(*) FILTER(WHERE state='intent') AS pending FROM dian_unlocks WHERE connector_id=%s AND day=%s AND state IN ('intent','complete')",(self.row['id'],day)).fetchone()
                     daily_unlocks=int(budget_cfg.get('daily_unlocks',5));daily_points=int(budget_cfg.get('daily_points',20))
                     if used['n']>=daily_unlocks:
-                        raise Deferred('癫影每日份数预算已满：'+str(used['n'])+'/'+str(daily_unlocks)+'，含待确认 '+str(used['pending'])+' 份；已解锁合集可继续复用',retry_after=600)
+                        raise UnlockBudgetExceeded('癫影每日份数预算已满：'+str(used['n'])+'/'+str(daily_unlocks)+'，含待确认 '+str(used['pending'])+' 份；已解锁合集可继续复用',retry_after=600)
                     if cost and used['points']+cost>daily_points:
-                        raise Deferred('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(daily_points)+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=600)
+                        raise UnlockBudgetExceeded('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(daily_points)+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=600)
                     c.execute("INSERT INTO dian_unlocks(connector_id,candidate,day,cost,state) VALUES(%s,%s,%s,%s,'intent') ON CONFLICT(connector_id,candidate) DO UPDATE SET day=excluded.day,cost=excluded.cost,state='intent'",(self.row['id'],key,day,cost));allowed=True
         # Uncertain prior attempts may only read, never blindly pay again.
         try:
@@ -162,8 +162,15 @@ class Dianying(Adapter):
         # Settle only this operation's reservation from its final confirmation.
         # Older collectors and reconciled receipts keep the original quote.
         settled=paid if allowed and type(paid) is int and 0<=paid<=candidate['dian_cost'] else None
-        with db.tx() as c:c.execute("UPDATE dian_unlocks SET state='complete',cost=coalesce(%s,cost),secret=%s WHERE connector_id=%s AND candidate=%s",
-                                    (settled,seal({'url':url}),self.row['id'],key))
+        with db.tx() as c:
+            if allowed and value.get('new_unlock') is False:
+                # A different channel unlocked this share between the probe
+                # and the detail read. Release only this local reservation.
+                c.execute("UPDATE dian_unlocks SET state='not_charged',secret='' WHERE connector_id=%s AND candidate=%s AND state='intent'",
+                          (self.row['id'],key))
+            else:
+                c.execute("UPDATE dian_unlocks SET state='complete',cost=coalesce(%s,cost),secret=%s WHERE connector_id=%s AND candidate=%s",
+                          (settled,seal({'url':url}),self.row['id'],key))
         db.save_setting(cache_key,seal({'url':url,'until':int(time.time())+1800}))
         return url
 
@@ -214,6 +221,8 @@ def budget(row):
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
     with db.tx() as c:
         counts=c.execute("""SELECT count(*) FILTER(WHERE state='complete') AS completed,count(*) FILTER(WHERE state='intent') AS pending,
+            count(*) FILTER(WHERE state='complete' AND cost=0) AS free_completed,
+            count(*) FILTER(WHERE state='complete' AND cost>0) AS paid_completed,
             coalesce(sum(cost) FILTER(WHERE state IN ('intent','complete')),0) AS points,
             coalesce(sum(cost) FILTER(WHERE state='complete'),0) AS points_confirmed,
             coalesce(sum(cost) FILTER(WHERE state='intent'),0) AS points_reserved

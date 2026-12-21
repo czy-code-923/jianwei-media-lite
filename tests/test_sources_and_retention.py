@@ -72,6 +72,8 @@ def test_same_quality_reuses_existing_share_before_free_and_paid():
     assert sources.rank([free,paid,lower,unlocked],{'quality':'2160p','_prefer_large_release':True},rows)==[unlocked,free,paid,lower]
     fallback={'quality':'2160p','_prefer_large_release':True,'_prefer_single_episode':True}
     assert sources.rank([paid,unlocked,free],fallback,rows)==[unlocked,free,paid]
+    duplicate=unlocked|{'dian_unlocked':False}
+    assert sources.rank([duplicate,unlocked,paid],fallback,rows)==[unlocked,paid]
 
 
 def test_empty_search_waits_for_the_first_actual_source_refresh():

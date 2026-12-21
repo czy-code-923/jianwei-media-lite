@@ -567,8 +567,18 @@ def step(job):
             choice=select_storage([a for a in choices if a['id'] in targets and a['native_share']],job)
             if not choice:raise UpstreamError('请为癫影任务指定已授权的115主盘，未消耗解锁额度',permanent=True)
             target=choice['id']
-            from .dianying import CandidateChanged
+            from .dianying import CandidateChanged,UnlockBudgetExceeded
             try:url=adapter(site).acquire(ctx['candidate'],identity)
+            except UnlockBudgetExceeded as error:
+                if ctx.get('selected_candidate') or len(candidates)==1:
+                    raise
+                # Another candidate might already be unlocked or free. The
+                # site confirmation and budgets still govern its acquisition.
+                ctx['rejected_candidates']=list(dict.fromkeys([*ctx.get('rejected_candidates',[]),
+                    sources.fingerprint(ctx.pop('candidate'))]))[-100:]
+                ctx['source_retry_at']=int(time.time())+error.retry_after
+                transition(job,'searching',0,ctx,1)
+                return
             except CandidateChanged:
                 ctx['refresh_stale_source']=True
                 retry_share_source(job,'所选分享无法唯一复核')

@@ -126,10 +126,10 @@ def comparable_size(candidate):
 
 
 def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
-    selected=[];seen=set();preferred=policy.get('site_ids',[]);desired=policy.get('quality','2160p')
+    selected={};preferred=policy.get('site_ids',[]);desired=policy.get('quality','2160p')
     for x in candidates:
         row=rows.get(str(x.get('source')));key=fingerprint(x)
-        if key in seen or key in rejected or not (searchable(row,policy) if browse_only else eligible(row,policy,rows)):continue
+        if key in rejected or not (searchable(row,policy) if browse_only else eligible(row,policy,rows)):continue
         if policy.get('_dian_existing_only') and (x.get('kind')!='cloud_share' or not x.get('dian_unlocked')):continue
         if not browse_only and policy.get('mode') and not delivery_mode(row,x,policy):continue
         from . import pt_accounting
@@ -139,7 +139,9 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
         cloud_slice=bool(policy.get('_cloud_episode') and x.get('kind')=='cloud_share' and media.candidate_scope(x).get('pack'))
         if size<0 or not size and not x.get('rss') or (size>float(policy.get('max_size_gb',1000))*1024**3 and not cloud_slice) or seeders<=0:continue
         if policy.get('upgrade') and policy.get('upgrade_quality') and media.resolution_rank(media.quality(x['title'])['resolution'])<media.resolution_rank(desired):continue
-        seen.add(key);selected.append(dict(x))
+        previous=selected.get(key)
+        if previous is None or x.get('dian_unlocked') and not previous.get('dian_unlocked'):
+            selected[key]=dict(x)
     def key(x):
         row=rows[x['source']];cfg=row['config'];source=cfg.get('download_site_id') or x['source']
         prefer=int(source in preferred or x['source'] in preferred)
@@ -156,7 +158,7 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
                     exact,comparable_size(x),int(cfg.get('download_priority',50)),int(x['seeders']),fingerprint(x))
         return (preferred_source,quality==desired,unlocked,free,single,unlocked_pack,media.resolution_rank(quality),
                 int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
-    return sorted(selected,key=key,reverse=True)
+    return sorted(selected.values(),key=key,reverse=True)
 
 def query(row,identity,title,policy,force=False):
     from .security import seal,unseal

@@ -57,12 +57,38 @@ def test_confirmed_free_unlock_keeps_point_balance_under_exhausted_budget(monkey
     def browser(action,*args,**kwargs):
         if action=='probe':return {'unlocked':False,'cost':0}
         calls.append(kwargs)
-        return {'url':'https://115cdn.com/s/fixture123?password=abcd','paid_points':0}
+        return {'url':'https://115cdn.com/s/fixture123?password=abcd','paid_points':0,'new_unlock':True}
     monkeypatch.setattr(p,'browser',browser)
     p.acquire({'id':'free'},{'source':'tmdb','media_id':1,'media_type':'tv'})
     counts=dianying.budget(p.row)
     assert calls[0]['max_points']==0 and counts['completed']==2
+    assert counts['free_completed']==1 and counts['paid_completed']==1
     assert counts['points_confirmed']==50 and counts['points_reserved']==0
+
+
+def test_external_unlock_between_probe_and_confirm_releases_local_reservation(monkeypatch):
+    p=provider()
+    def browser(action,*args,**kwargs):
+        if action=='probe':return {'unlocked':False,'cost':5}
+        return {'url':'https://115cdn.com/s/fixture123?password=abcd','paid_points':0,'new_unlock':False}
+    monkeypatch.setattr(p,'browser',browser)
+    p.acquire({'id':'external'},{'source':'tmdb','media_id':1,'media_type':'tv'})
+    counts=dianying.budget(p.row)
+    assert counts['completed']==counts['pending']==counts['points']==0
+
+
+def test_site_confirmation_free_price_overrides_original_card_quote(monkeypatch):
+    p=provider()
+    day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    with db.tx() as c:c.execute("INSERT INTO dian_unlocks VALUES(%s,'old',%s,50,'complete','')",(p.row['id'],day))
+    def browser(action,*args,**kwargs):
+        if action=='probe':return {'unlocked':False,'cost':0}
+        assert kwargs['max_points']==0
+        return {'url':'https://115cdn.com/s/fixture123?password=abcd','paid_points':0,'new_unlock':True}
+    monkeypatch.setattr(p,'browser',browser)
+    p.acquire({'id':'discount','dian_cost':5},{'source':'tmdb','media_id':1,'media_type':'tv'})
+    counts=dianying.budget(p.row)
+    assert counts['completed']==2 and counts['free_completed']==1 and counts['points_confirmed']==50
 
 @pytest.mark.parametrize('used,cost,block',[
     ([1]*20,1,'份数预算已满'),([10,10,10,10,9],2,'积分预算不足'),
