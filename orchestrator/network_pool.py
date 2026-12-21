@@ -15,9 +15,12 @@ def transport(kind):
     # without sharing any account or viewer session state.
     with _lock:
         if kind not in _transports:
+            # 115's signing endpoint can keep its TLS socket alive longer
+            # than a viewer's verified URL. The CDN uses a separate pool.
+            idle_seconds={'provider':300,'range':75,'relay':30}[kind]
             _transports[kind]=httpx.HTTPTransport(trust_env=False,limits=httpx.Limits(
                 max_connections=64 if kind=='relay' else 16,max_keepalive_connections=8,
-                keepalive_expiry=30 if kind=='relay' else 75))
+                keepalive_expiry=idle_seconds))
         return _transports[kind]
 
 @contextmanager

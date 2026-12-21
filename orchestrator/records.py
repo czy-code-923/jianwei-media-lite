@@ -2,7 +2,7 @@
 import uuid
 from functools import wraps
 from psycopg.types.json import Jsonb
-from . import db
+from . import config, db
 from .security import redacted_error
 
 def tracked(kind):
@@ -46,4 +46,4 @@ def maintain():
         c.execute('DELETE FROM search_results WHERE expires_at<now()')
         c.execute("DELETE FROM account_leases WHERE expires_at<now()-interval '1 day'")
         c.execute("DELETE FROM playback_leases WHERE expires_at<now()-interval '1 day'")
-        c.execute("DELETE FROM playback_starts WHERE created_at<now()-interval '1 day'")
+        c.execute("DELETE FROM playback_starts WHERE created_at<now()-%s*interval '1 day'",(config.PLAYBACK_HINT_LOOKBACK_DAYS,))

@@ -63,7 +63,7 @@ def test_due_native_receipt_refresh_only_for_recently_played_media(monkeypatch):
         examined.append(resource['emby_item_id'])
         return None,resource['provider_file_id'],{'pc':'abcdefghijklm123'}
     monkeypatch.setattr(cloud_mirrors,'file_info',info)
-    from orchestrator import background_budget
+    from orchestrator import background_budget,records
     monkeypatch.setattr(background_budget,'busy',lambda:False)
     with db.tx() as c:
         c.execute("UPDATE connectors SET config=config||%s WHERE id=%s",(Jsonb({'native_id_links':True}),row['id']))
@@ -73,6 +73,10 @@ def test_due_native_receipt_refresh_only_for_recently_played_media(monkeypatch):
                 (uuid.uuid4(),item,row['id'],'/A/'+item+'.mkv','a'*40,item,
                  Jsonb({cloud_links.REFRESH_DUE:int(time.time())-10})))
         c.execute("INSERT INTO playback_starts(connector_id,item_id,created_at) VALUES(%s,'played',now()-interval '2 days')",(row['id'],))
+        c.execute("INSERT INTO playback_starts(connector_id,item_id,created_at) VALUES(%s,'expired',now()-interval '4 days')",(row['id'],))
+    records.maintain()
+    with db.tx() as c:
+        assert c.execute('SELECT item_id FROM playback_starts WHERE connector_id=%s',(row['id'],)).fetchall()==[{'item_id':'played'}]
     db.save_setting('playback_startup',{'warm_links':False})
     cloud_links.prepare_one()
     assert not examined

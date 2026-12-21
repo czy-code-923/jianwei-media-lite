@@ -7,7 +7,7 @@ import json,os,posixpath,re,time
 import httpx
 from cryptography.fernet import InvalidToken
 from psycopg.types.json import Jsonb
-from . import db
+from . import config, db
 from .adapters import UpstreamError,CloudObjectMissing,DirectFileDenied,account_slot,anonymous_media_link
 from .security import digest,seal,unseal
 
@@ -149,7 +149,7 @@ def prepare_one():
     with db.tx() as c:
         resource=c.execute("""WITH recent AS MATERIALIZED (
                 SELECT connector_id,item_id FROM playback_starts
-                    WHERE created_at>now()-interval '3 days'
+                    WHERE created_at>now()-%(lookback)s*interval '1 day'
                     GROUP BY connector_id,item_id ORDER BY max(created_at) DESC LIMIT 12
             ) SELECT r.*,a.secret,a.config,a.enabled,a.kind FROM resources r
             JOIN connectors a ON a.id=r.connector_id
@@ -164,7 +164,7 @@ def prepare_one():
                     ELSE coalesce((r.labels->>%(due)s)::bigint,0)<=extract(epoch FROM now())
                         AND (a.id,r.emby_item_id) IN (SELECT connector_id,item_id FROM recent) END)
             ORDER BY (r.labels ? %(pending)s) DESC,coalesce((r.labels->>%(pending)s)::bigint,(r.labels->>%(due)s)::bigint,0)
-            LIMIT 1""",{'pending':PENDING,'due':REFRESH_DUE}).fetchone()
+            LIMIT 1""",{'pending':PENDING,'due':REFRESH_DUE,'lookback':config.PLAYBACK_HINT_LOOKBACK_DAYS}).fetchone()
     if not resource:return
     account={**resource,'id':resource['connector_id']}
     # Existing valid receipts can be scheduled without another provider call.
