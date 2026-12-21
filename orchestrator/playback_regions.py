@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from fastapi import Depends,HTTPException,Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel,Field
 from starlette.concurrency import run_in_threadpool
 
@@ -130,7 +131,8 @@ def install(app, admin):
         if not route:
             global_policy=await run_in_threadpool(policy)
             if global_policy['enabled'] and global_policy['apply_to_default']:source='global'
-        return {'province':province,'regional_mode':decision,'line':route['key'] if route else '',
+        return JSONResponse({'province':province,'regional_mode':decision,'line':route['key'] if route else '',
                 'region_policy':source,
                 'address_family':f'IPv{address.version}' if address else '',
-                'dataset':VERSION,'description':{'direct':'仅302直链','proxy':'仅服务器代理','auto':'302优先，允许已启用的代理兜底'}[decision]}
+                'dataset':VERSION,'description':{'direct':'仅302直链','proxy':'仅服务器代理','auto':'302优先，允许已启用的代理兜底'}[decision]},
+                headers={'Cache-Control':'private, no-store'})

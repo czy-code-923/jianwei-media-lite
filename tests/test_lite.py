@@ -897,6 +897,9 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert len(calls)==count+1
     assert calls[-1]['ua']=='Fixture-Video/2' and not calls[-1]['enforce'] and calls[-1]['media_source_id']=='media1'
     count=len(calls)
+    assert household.post('/emby/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers).status_code==200
+    assert len(calls)==count+1 and calls[-1]['ua']=='Fixture-Video/2' and not calls[-1]['enforce']
+    count=len(calls)
     secondary_headers=headers|{'Host':'another-playback-entry.example'}
     secondary=household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=secondary_headers)
     assert secondary.status_code==200 and len(calls)==count
@@ -1038,6 +1041,19 @@ def test_named_playback_lines_and_mteam_search_only(household):
         MTeam(connector).torrent({'id':'never-requested'})
 
 
+def test_playback_prewarm_only_reuses_an_unambiguous_engine_on_same_network():
+    from orchestrator import lite_emby
+    first=('fixture-emby','viewer','device','bf.example','171.219.200.1','/emby/')
+    second=first[:-1]+('/emby/line/sichuan/',)
+    third=first[:-1]+('/emby/line/direct/',)
+    lite_emby.remember_media_agent(first,'fixture-video/1')
+    assert lite_emby.known_media_agent(second)=='fixture-video/1'
+    assert lite_emby.known_media_agent(first[:-2]+('2001:250:2000::',first[-1])) is None
+    lite_emby.remember_media_agent(second,'fixture-other-engine/2')
+    assert lite_emby.known_media_agent(third) is None
+    assert lite_emby.known_media_agent(first)=='fixture-video/1'
+
+
 def test_playback_regions_routes_unknown_and_unselected_ip_through_relay(household,monkeypatch):
     import ipaddress
     from orchestrator import playback_regions as regions
@@ -1106,6 +1122,7 @@ def test_default_host_and_explicit_playback_lines_use_independent_policies(house
     payload=household.get('/emby/route-status')
     assert payload.json()['regional_mode']=='direct'
     assert payload.headers['cloudflare-cdn-cache-control']=='no-store'
+    assert payload.headers['cache-control']=='private, no-store'
     assert household.get('/emby/route-status?line=relay').json()['regional_mode']=='proxy'
     assert household.get('/emby/line/relay/route-status').json()['regional_mode']=='proxy'
     assert household.delete('/api/playback/lines/sichuan').status_code==409

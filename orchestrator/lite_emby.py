@@ -25,7 +25,7 @@ _playback_agent_lock=threading.Lock()
 
 def remember_media_agent(entry,ua):
     # Metadata and the media engine can use different User-Agents. Learn only
-    # from authorized video delivery on the same device and playback entry.
+    # from authorized video delivery.
     if not ua or len(ua)>512:return
     with _playback_agent_lock:
         _playback_agents[entry]=(ua,time.monotonic()+1800)
@@ -35,13 +35,14 @@ def remember_media_agent(entry,ua):
 
 def known_media_agent(entry):
     with _playback_agent_lock:
+        now=time.monotonic()
         cached=_playback_agents.get(entry)
-        if cached is None:return None
-        ua,expiry=cached
-        if expiry<=time.monotonic():
-            del _playback_agents[entry]
-            return None
-        return ua
+        if cached and cached[1]>now:
+            return cached[0]
+        # A new path on the same host and network can reuse one known engine.
+        # Mixed engines, alternate domains and network changes stay isolated.
+        siblings={ua for key,(ua,expiry) in _playback_agents.items() if expiry>now and key[:-1]==entry[:-1]}
+        return next(iter(siblings)) if len(siblings)==1 else None
 
 
 class EmbyTransport(httpx.AsyncBaseTransport):
@@ -555,7 +556,8 @@ def install(app, admin):
                 from .standalone import rate
                 rate('emby-login:' + request.client.host)
             viewer = ('emby:' + user['Id'] + ':' + session['device_key'][:24]) if user else ''
-            media_entry=(row['id'],user['Id'],session['device_key'],request.url.netloc.casefold(),stream_prefix) if user else None
+            media_entry=(row['id'],user['Id'],session['device_key'],request.url.netloc.casefold(),
+                         request.client.host,stream_prefix) if user else None
             if subtitle:
                 if not read_only:raise HTTPException(405,'字幕入口仅支持读取')
                 item,source,index,fmt=subtitle.groups()
