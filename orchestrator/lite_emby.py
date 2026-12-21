@@ -512,6 +512,8 @@ def install(app, admin):
         pool=getattr(request.app.state,'emby_transport',None)
         async with httpx.AsyncClient(timeout=20,follow_redirects=False,trust_env=False,transport=EmbyTransport(pool) if pool else None) as client:
             user = None
+            item_response=None
+            media=emby_streams.ORIGINAL.fullmatch(path)
             if not (public or public_image):
                 if not token:
                     raise HTTPException(401, '需要 Emby 用户授权')
@@ -519,7 +521,14 @@ def install(app, admin):
                 if not session:
                     raise HTTPException(401, '请通过当前播放入口重新登录 Emby')
                 # The user ID comes from a successful Emby login, never from client-supplied data.
-                verified = await client.get(base + '/Users/' + session['user_id'], headers={'X-Emby-Token': token})
+                user_url=base+'/Users/'+session['user_id']
+                user_check=client.get(user_url,headers={'X-Emby-Token':token})
+                if media and read_only:
+                    item_id=media[2] or media[4] or media[5]
+                    verified,item_response=await asyncio.gather(user_check,client.get(user_url+'/Items/'+item_id,headers=headers),
+                                                               return_exceptions=True)
+                    if isinstance(verified,BaseException):raise verified
+                else:verified=await user_check
                 if verified.status_code != 200:
                     raise HTTPException(401, 'Emby 用户授权无效')
                 user = verified.json()
@@ -527,7 +536,6 @@ def install(app, admin):
                     raise HTTPException(403, 'Emby 账号已停用')
                 if path_lower == 'users/me' and read_only:
                     return Response(verified.content, media_type='application/json', headers={'Cache-Control': 'no-store'})
-                media=emby_streams.ORIGINAL.fullmatch(path)
                 details=emby_streams.ITEM_DETAILS.fullmatch(path)
                 playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
                 protected_id=(media[2] or media[4] or media[5]) if media else subtitle[1] if subtitle else image[1] if image else playback_info[1] if playback_info else details[1] if details else None
@@ -572,11 +580,10 @@ def install(app, admin):
                     content_type={'vtt':'text/vtt','srt':'application/x-subrip','ass':'text/x-ssa','ssa':'text/x-ssa'}.get(fmt.lower(),'application/octet-stream')
                     outgoing={'Content-Length':declared} if request.method=='HEAD' and declared.isdecimal() else {}
                     return Response(bytes(body),media_type=content_type,headers=outgoing)
-            media = emby_streams.ORIGINAL.fullmatch(path)
             if media:
                 if not read_only:raise HTTPException(405,'原文件入口仅支持读取')
                 item_id = media[2] or media[4] or media[5]
-                item_response = await client.get(base + '/Users/' + user['Id'] + '/Items/' + item_id, headers=headers)
+                if isinstance(item_response,BaseException):raise item_response
                 if item_response.status_code != 200:
                     raise HTTPException(403, '无权访问此资源')
                 item = item_response.json()

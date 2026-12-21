@@ -144,12 +144,14 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
         row=rows[x['source']];cfg=row['config'];source=cfg.get('download_site_id') or x['source']
         prefer=int(source in preferred or x['source'] in preferred)
         quality=media.quality(x['title'])['resolution']
-        unlocked_pack=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked') and media.candidate_scope(x).get('pack'))
+        scope=media.candidate_scope(x)
+        unlocked_pack=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked') and scope.get('pack'))
         unlocked=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked'))
-        single=int(bool(policy.get('_prefer_single_episode') and not media.candidate_scope(x).get('pack')))
+        single=int(bool(policy.get('_prefer_single_episode') and not scope.get('pack')))
+        exact=int(bool(policy.get('_subscription_id') and policy.get('_cloud_episode') and scope.get('start') and not scope.get('pack')))
         if policy.get('_prefer_large_release'):
             return (single,(prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,media.resolution_rank(quality),
-                    comparable_size(x),unlocked_pack,unlocked,int(cfg.get('download_priority',50)),int(x['seeders']),fingerprint(x))
+                    exact,comparable_size(x),unlocked_pack,unlocked,int(cfg.get('download_priority',50)),int(x['seeders']),fingerprint(x))
         return (single,(prefer if policy.get('source_mode')=='prefer' else 0),quality==desired,unlocked_pack,unlocked,media.resolution_rank(quality),int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
     return sorted(selected,key=key,reverse=True)
 

@@ -57,6 +57,9 @@ def test_automatic_policy_prefers_resolution_then_comparable_size():
     choices=[light,pack,large,lower]
     assert sources.rank(choices,base|{'quality':'highest'},rows)==[large,pack,light,lower]
     assert sources.rank(choices,base|{'quality':'1080p'},rows)[0]==lower
+    follow=base|{'_subscription_id':'fixture','_cloud_episode':True,'quality':'highest'}
+    assert sources.rank(choices,follow,rows)==[large,light,pack,lower]
+    assert sources.rank([pack,lower],follow,rows)==[pack,lower]
 
 
 def test_empty_search_waits_for_the_first_actual_source_refresh():

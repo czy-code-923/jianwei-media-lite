@@ -275,10 +275,12 @@ async function refreshScanTimes(){
 setInterval(()=>{if(!document.hidden)updateScanTimes()},1000);
 setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
+const followEpisode=x=>x.follow_collection?`${mediaScope({media_type:'tv',season:x.follow_collection.season,episode_start:x.follow_collection.start,episode_end:x.follow_collection.end})} · ${x.follow_collection.remaining?'待入库 '+x.follow_collection.remaining+' 集':'已完成'}`:
+  x.follow_target?mediaScope({media_type:'tv',...x.follow_target}):'待检查';
 const overviewFollow=rows=>rows.map(x=>({...x,
-  detail:x.latest_episode!=null?`已入库 S${String(x.latest_season).padStart(2,'0')}E${String(x.latest_episode).padStart(2,'0')}`:'暂无已入库集数',
+  detail:['追新 '+followEpisode(x),x.latest_episode!=null?`已入库 S${String(x.latest_season).padStart(2,'0')}E${String(x.latest_episode).padStart(2,'0')}`:'暂无已入库集数'].join(' · '),
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
-const overviewFollowRows=rows=>table(['剧集','最高已入库','追新状态'],rows.map(x=>[esc(x.title),esc(x.detail),esc(x.label)]));
+const overviewFollowRows=rows=>table(['剧集','追新进度','追新状态'],rows.map(x=>[esc(x.title),esc(x.detail),esc(x.label)]));
 let overviewModel=null, followRefreshing=false;
 function overviewConnections(data){
   return data.items.map(row=>{
@@ -311,6 +313,24 @@ async function refreshOverviewFollow(){
 }
 setInterval(refreshOverviewFollow,15000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshOverviewFollow()});
+let subscriptionRefreshing=false;
+async function refreshSubscriptionEpisodes(){
+  if(me?.role!=='admin'||document.hidden||page!=='subscriptions'||archivedList||subscriptionRefreshing||$('#content').hasAttribute('aria-busy'))return;
+  const generation=loading,path=payload('subscriptions');
+  subscriptionRefreshing=true;
+  try{
+    const data=await api(path);
+    if(page!=='subscriptions'||generation!==loading||path!==payload('subscriptions'))return;
+    const values=new Map(data.items.map(x=>[x.id,followEpisode(x)]));
+    document.querySelectorAll('[data-follow-id]').forEach(node=>{
+      const value=values.get(node.dataset.followId);
+      if(value&&node.textContent!==value)node.textContent=value;
+    });
+  }catch{ /* Keep the currently shown episodes while the network is unavailable. */ }
+  finally{subscriptionRefreshing=false;}
+}
+setInterval(refreshSubscriptionEpisodes,10000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshSubscriptionEpisodes()});
 const bytes=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GiB':(Number(n||0)/1048576).toFixed(1)+' MiB';
 const storageModes={cloud_direct:'优先云端直存',local:'本地保留',upload_then_delete:'先下后传'};
 const storageLabel=storage=>[storageModes[storage?.mode],storage?.primary].filter(Boolean).join(' · ');
@@ -370,12 +390,13 @@ function jobDetails(job){
   if(job.target_account)plan.push(['目标网盘',job.target_account]);
   if(job.download_added)plan.push(['下载器', '已提交种子']);
   if(job.preferred_sources?.length)plan.push(['指定来源',job.preferred_sources.join('、')]);
-  const release=source?list([['资源名称',source.title],['资源站点',source.site],['大小',source.size?bytes(source.size):'—'],['当前做种',source.seeders??'—']]):'';
+  const release=source?list([['来源标题',source.title],['资源站点',source.site],['来源体积',source.size?bytes(source.size):'—'],['当前做种',source.seeders??'—']]):'';
+  const sliced=source?.collection&&i.episode;
   return `<h3 class="record-title">${esc(job.title)}</h3><div class="job-progress">${progress(job.progress)}</div>`+
     (job.last_error?`<p class="notice job-error">${esc(job.last_error)}</p>`:'')+
     box('任务进度',list(info))+box('入库与下载设置',list(plan))+
-    (release?box('已匹配资源',release):'')+
-    (job.file_count?box('文件',`<p class="muted">共 ${esc(job.file_count)} 个文件${job.file_count>job.files.length?'，显示前 '+job.files.length+' 个':''}</p>`+
+    (release?box(sliced?'来源合集 · 只取目标单集':'已匹配来源',release):'')+
+    (job.file_count?box(job.state==='completed'?'已入库文件':'任务文件',`<p class="muted">共 ${esc(job.file_count)} 个文件${job.file_count>job.files.length?'，显示前 '+job.files.length+' 个':''}</p>`+
       table(['文件名','大小'],job.files.map(x=>[esc(x.name),bytes(x.size)]))):'')+
     (job.history?.length?box('近期执行记录',`<ol class="job-history">${job.history.map(x=>`<li><time>${esc(date(x.created_at))}</time><span>${esc(x.message)}</span></li>`).join('')}</ol>`):'');
 }
@@ -611,15 +632,15 @@ else if(view==='jobs'){
   const d=await read(payload('jobs'));items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的任务':'持久任务',selectionBar('batch-jobs','批量操作')+table(['选择','内容','状态 / 进度','最后更新','操作'],items.map(x=>[
     rowChoice(x.id,x.title),
-    `<div class="record-content"><strong>${esc(x.title)}</strong><small>${esc([mediaScope(x.identity),jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.release_title&&x.release_title!==x.title?`<small class="release-name">${esc(x.release_title)}</small>`:''}</div>`,
+    `<div class="record-content"><strong>${esc(x.title)}</strong><small>${esc([mediaScope(x.identity),jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.episode_file?`<small class="release-name">${x.state==='completed'?'已入库':'已选文件'} · ${esc(x.episode_file)}</small>`:x.release_title&&x.release_title!==x.title?`<small class="release-name">来源 · ${esc(x.release_title)}</small>`:''}</div>`,
     `<div class="record-status"><span>${esc(jobStatus(x))}</span><div class="job-progress">${progress(x.progress)}</div>${x.last_error?`<small class="job-error-inline" title="${esc(x.last_error)}">${esc(x.last_error)}</small>`:''}</div>`,
     esc(date(x.updated_at)),jobActions(archivedList?{...x,archived_at:true}:x)
   ]))+listPaging.html,btn(archivedList?'返回任务':'查看归档','toggle-archive-list'));
 }
 else if(view==='subscriptions'){
   const [d,storage]=await Promise.all([read(payload('subscriptions')),read('lite/storage-policy')]);items=d.items;listPaging=paging(d);
-  html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','起始集','下载方式','状态','操作'],items.map(x=>[
-    rowChoice(x.id,x.title),esc(x.title),x.enabled?'自动追新':'仅手动检查',esc(x.policy.start_episode||1),
+  html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','追新集','下载方式','状态','操作'],items.map(x=>[
+    rowChoice(x.id,x.title),esc(x.title),x.enabled?'自动追新':'仅手动检查',`<span data-follow-id="${esc(x.id)}">${esc(followEpisode(x))}</span>`,
     esc((x.policy.execution_mode?'':'沿用全局 · ')+(x.effective_execution_mode==='manual'?'找到后待确认':'自动下载'))+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
     esc(x.last_error?x.last_error:x.manual_requested?'等待检查':x.enabled?'下次 '+date(x.next_run):x.last_checked?'上次 '+date(x.last_checked):'由你触发'),
     archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))

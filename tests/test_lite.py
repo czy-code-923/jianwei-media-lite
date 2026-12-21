@@ -208,6 +208,44 @@ def test_overview_follow_deduplicates_seasons_and_refreshes_only_mapped_episodes
     current=household.get('/api/overview/subscriptions').json()['items']
     assert (current[0]['latest_season'],current[0]['latest_episode'])==(2,11)
 
+
+def test_follow_progress_advances_on_live_mapping_and_preserves_gaps(household):
+    from test_automation import resource
+    ident={'source':'tmdb','media_type':'tv','media_id':236534,'season':1}
+    sid,collection=uuid.uuid4(),uuid.uuid4()
+    with db.tx() as c:
+        c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true)',
+                  (sid,'牧神记',Jsonb(ident),Jsonb({'start_episode':114,'_follow_plan':[[1,114],[1,115],[1,116],[1,117]]})))
+        c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true)',
+                  (collection,'范围测试',Jsonb(ident|{'episode_start':114,'episode_end':115}),Jsonb({'subscription_mode':'collection'})))
+    def read(identifier):
+        return next(x for x in household.get('/api/subscriptions').json()['items'] if x['id']==str(identifier))
+    assert read(sid)['follow_target']=={'season':1,'episode':114}
+    resource('/drive/e116.mkv',ident|{'episode':116},mapped=True)
+    resource('/drive/e115-pending.mkv',ident|{'episode':115})
+    resource('/drive/e114.mkv',ident|{'episode':114},mapped=True)
+    row=read(sid)
+    assert row['follow_target']=={'season':1,'episode':115}
+    assert row['policy']['start_episode']==114 and '_follow_plan' not in row['policy']
+    assert read(collection)['follow_collection']['remaining']==1
+    episode=resource('/drive/e115.mkv',ident|{'episode':115},mapped=True)
+    assert read(sid)['follow_target']=={'season':1,'episode':117}
+    assert read(collection)['follow_target'] is None
+    with db.tx() as c:c.execute('UPDATE resources SET available=false WHERE id=%s',(episode,))
+    assert read(sid)['follow_target']=={'season':1,'episode':115}
+
+
+def test_follow_range_job_lists_the_actual_single_file(household):
+    identity={'source':'tmdb','media_type':'tv','media_id':303287,'season':1,'episode':23}
+    candidate={'kind':'cloud_share','title':'一斩苍穹 S01E01 etc 23 files','dian_scope':'第1季 · 第 1-23 集'}
+    entry={'name':'一斩苍穹 S01E23 2160p.mkv','size':100}
+    job=workflow.create_job('一斩苍穹',identity,context={'candidate':candidate,'files':[entry]})
+    with db.tx() as c:c.execute("UPDATE jobs SET state='completed' WHERE id=%s",(job['id'],))
+    listing=household.get('/api/jobs').json()['items'][0]
+    assert listing['episode_file']==entry['name'] and listing['release_title']==candidate['title']
+    detail=household.get('/api/jobs/'+str(job['id'])).json()
+    assert detail['files']==[entry] and detail['candidate']['collection']
+
 def test_subscription_and_search_execution_save_real_source_uuids(household):
     from test_sources_and_retention import source
     dian=source('dianying')
@@ -749,16 +787,21 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
                   (rid,cloud_id,Jsonb({'playback_tracks':recorded})))
     real_client=httpx.AsyncClient
     warm_started=threading.Event();wait_for_warm=False
+    concurrent_item=threading.Event();require_parallel=False
     async def native(req):
         path=req.url.path
         if path=='/Users/AuthenticateByName':return httpx.Response(200,json={'AccessToken':'fake-emby-token','User':{'Id':'tester'}})
         assert req.headers['X-Emby-Token']=='fake-emby-token'
-        if path=='/Users/tester':return httpx.Response(200,json={'Id':'tester','Policy':{}})
+        if path=='/Users/tester':
+            if require_parallel:assert await asyncio.to_thread(concurrent_item.wait,2)
+            return httpx.Response(200,json={'Id':'tester','Policy':{}})
         if path=='/Items/77/PlaybackInfo':
             if wait_for_warm:assert await asyncio.to_thread(warm_started.wait,2)
             return httpx.Response(200,json={'MediaSources':[original]})
-        if path=='/Users/tester/Items/77':return httpx.Response(200,json={'Id':'77','Type':'Episode','Path':original['Path'],'MediaSources':[original],
-                                                                     'UserData':{'PlaybackPositionTicks':2400000000}})
+        if path=='/Users/tester/Items/77':
+            if require_parallel:concurrent_item.set()
+            return httpx.Response(200,json={'Id':'77','Type':'Episode','Path':original['Path'],'MediaSources':[original],
+                                            'UserData':{'PlaybackPositionTicks':2400000000}})
         if path=='/Users/tester/Items/Resume':
             assert req.url.params.get('Recursive')=='true' and req.url.params.get('EnableUserData') in ('false','true')
             assert req.url.params.get('MediaTypes') in ('Video,Audio','Audio')
@@ -799,7 +842,9 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     count=len(calls)
     assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':True},headers=headers).status_code==200
     assert len(calls)==count
+    require_parallel=True
     playback=household.get(media['Path'],headers={'User-Agent':'Fixture-Video/2'},follow_redirects=False)
+    require_parallel=False
     assert playback.status_code==302 and calls[-1]['ua']=='Fixture-Video/2' and calls[-1]['enforce']
     count=len(calls)
     assert household.post(prefix+'/Items/77/PlaybackInfo',json={'IsPlayback':False},headers=headers).status_code==200

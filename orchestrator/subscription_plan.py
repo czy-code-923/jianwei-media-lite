@@ -8,6 +8,8 @@ def edit_policy(old,identity,policy):
     value=dict(policy);refill=bool(value.pop('refill_cancelled',False))
     before=(old or {}).get('policy',{})
     changed=not old or old.get('archived_at') or old['identity']!=identity or any(before.get(k)!=value.get(k) for k in SELECTION_KEYS)
+    value.pop('_follow_plan',None)
+    if not changed and '_follow_plan' in before:value['_follow_plan']=before['_follow_plan']
     value['_selection_revision']=int(before.get('_selection_revision',0))+(1 if changed or refill else 0)
     return value
 
@@ -63,3 +65,52 @@ def mapped_versions(c,identity):
 
 def sufficient(rows,policy):
     return bool(rows) and (not policy.get('upgrade_quality') or max(media.resolution_rank(r['labels'].get('resolution','unknown')) for r in rows)>=media.resolution_rank(policy.get('quality','2160p')))
+
+
+def annotate_progress(c,subscriptions,default_quality):
+    """Read the live library once per page and find the first unresolved episode."""
+    if not subscriptions:return
+    keys={(x['identity']['source'],str(x['identity']['media_id'])) for x in subscriptions}
+    rows=c.execute("""SELECT r.identity,r.labels FROM resources r
+        JOIN jsonb_to_recordset(%s) AS w(provider text,media_id text)
+          ON r.identity->>'source'=w.provider AND r.identity->>'media_id'=w.media_id
+        LEFT JOIN connectors a ON a.id=r.connector_id
+        WHERE r.identity->>'media_type' IN ('tv','series') AND r.available AND r.retired_at IS NULL
+          AND (r.expires_at IS NULL OR r.expires_at>now()) AND r.verified_at IS NOT NULL
+          AND r.emby_item_id<>'' AND (r.connector_id IS NULL OR a.enabled)""",
+        (Jsonb([{'provider':provider,'media_id':number} for provider,number in keys]),)).fetchall()
+    mapped={}
+    for row in rows:
+        identity=row['identity']
+        season,episode=(str(identity.get(key,'')) for key in ('season','episode'))
+        if not (season.isdecimal() and episode.isdecimal()):continue
+        series=(identity['source'],str(identity['media_id']))
+        mapped.setdefault(series,{}).setdefault((int(season),int(episode)),[]).append(row)
+    for subscription in subscriptions:
+        identity=subscription['identity'];policy=subscription['policy']
+        season=int(identity.get('season') or 0);start=int(policy.get('start_episode',1))
+        collection=policy.get('subscription_mode')=='collection'
+        low=int(identity.get('episode_start') or start);high=int(identity.get('episode_end') or low)
+        versions=mapped.get((identity['source'],str(identity['media_id'])),{})
+        scoped={pair for pair in versions if media.season_in_scope(identity,pair[0])
+                and (low<=pair[1]<=high if collection else pair[1]>=start)}
+        wanted=policy|{'quality':policy.get('quality') or default_quality}
+        done={pair for pair in scoped if sufficient(versions[pair],wanted)}
+        if collection:
+            plan=[(season,n) for n in range(low,high+1)]
+        else:
+            plan=sorted({(s,n) for s,n in policy.get('_follow_plan',[])
+                         if media.season_in_scope(identity,s) and n>=start})
+            if not plan:
+                current=season or min((s for s,_ in scoped),default=int(identity.get('season_start') or 1))
+                last=max((n for s,n in scoped if s==current),default=start-1)
+                plan=[(current,n) for n in range(start,last+1)]
+        target=next((pair for pair in plan if pair not in done),None)
+        if target is None and not collection:
+            current,episode=plan[-1] if plan else (season or int(identity.get('season_start') or 1),start-1)
+            number=episode+1
+            while (current,number) in done:number+=1
+            target=(current,number)
+        subscription['follow_target']={'season':target[0],'episode':target[1]} if target else None
+        if collection:subscription['follow_collection']={'season':season,'start':low,'end':high,'remaining':len(set(plan)-done)}
+        if '_follow_plan' in policy:subscription['policy']={k:v for k,v in policy.items() if k!='_follow_plan'}

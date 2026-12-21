@@ -229,6 +229,7 @@ def install(app,admin):
                    target_account=names.get(str(policy.get('primary_account') or next(iter(policy.get('account_ids') or []),''))),
                    preferred_sources=[names.get(str(cid),'已移除来源') for cid in policy.get('site_ids') or []],
                    candidate={'title':candidate.get('title'),'site':names.get(str(candidate.get('source'))) or candidate.get('site'),
+                              'collection':bool(media.candidate_scope(candidate).get('pack')),
                               'size':candidate.get('size'),'seeders':candidate.get('seeders')} if candidate else None,
                    files=[{'name':str(x.get('name') or '')[:250],'size':x.get('size')} for x in files[:20] if isinstance(x,dict)])
         return row

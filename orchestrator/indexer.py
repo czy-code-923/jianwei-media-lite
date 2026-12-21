@@ -132,9 +132,11 @@ def subscriptions(manual_only=False):
         meta=media.metadata(identity,row['title'],force=refresh)
         today=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
         seasons=[meta['_season']] if meta.get('_season') else meta.get('_seasons',[])
-        episodes=[x|{'season_number':s.get('season_number',identity.get('season',1))} for s in seasons for x in s.get('episodes',[]) if x.get('air_date') and x['air_date']<=today]
         start=int(row['policy'].get('start_episode',1))
-        episodes=[x for x in episodes if int(x.get('episode_number',0))>=start]
+        calendar={(int(s.get('season_number') or identity.get('season') or 1),int(x.get('episode_number') or 0)):x['air_date']
+                  for s in seasons for x in s.get('episodes',[]) if x.get('air_date')}
+        plan=sorted((s,n) for s,n in calendar if n>=start and media.season_in_scope(identity,s))[:2000]
+        episodes=[(s,n) for s,n in plan if calendar[s,n]<=today]
         with db.tx() as c:
             fresh=c.execute('SELECT revision,enabled,archived_at FROM subscriptions WHERE id=%s FOR UPDATE',(row['id'],)).fetchone()
             if not fresh or fresh['archived_at'] or fresh['revision']!=row['revision']:
@@ -145,14 +147,14 @@ def subscriptions(manual_only=False):
                 # Older forms allowed collection bounds on a periodic episode
                 # subscription. Do not inherit them into every episode job.
                 parent={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}
-                identities=[parent | {'season':int(ep['season_number']),'episode':int(ep['episode_number'])} for ep in episodes[:2000]]
+                identities=[parent | {'season':season,'episode':episode} for season,episode in episodes]
             defaults=subscription_dispatch.policy(c)
             execution=row['policy'].get('execution_mode') or defaults['mode']
             for ident in identities:
                 from . import subscription_plan
                 last=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(media.asset_key(ident),)).fetchone()
                 if last and last['state']=='cancelled' and subscription_plan.cancelled_is_current(last,row):continue
-                policy=dict(row['policy'])|{'_subscription_id':str(row['id'])}
+                policy={k:v for k,v in row['policy'].items() if k!='_follow_plan'}|{'_subscription_id':str(row['id'])}
                 policy['quality']=policy.get('quality') or defaults['quality']
                 policy['_prefer_large_release']=True
                 policy['execution_mode']=execution
@@ -170,7 +172,10 @@ def subscriptions(manual_only=False):
                 created=workflow.create_job(row['title'],ident,policy,conn=c,recheck_completed=recheck)
                 if row['manual_requested']:
                     c.execute("UPDATE jobs SET context=context||'{\"manual_run\":true,\"subscription_check_only\":true}'::jsonb,next_run=now() WHERE id=%s AND policy->>'_subscription_id'=%s AND state='searching' AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now()) AND NOT(context ? 'execution_confirmed')",(created['id'],str(row['id'])))
-            if refresh:c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb({'_metadata_checked':int(time.time())}),row['id']))
+            if plan or refresh:
+                checkpoint={'_follow_plan':plan} if plan else {}
+                if refresh:checkpoint['_metadata_checked']=int(time.time())
+                c.execute('UPDATE subscriptions SET policy=policy||%s WHERE id=%s',(Jsonb(checkpoint),row['id']))
             c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE now()+interval_seconds*interval '1 second' END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(len(episodes),row['id']))
             db.audit('subscription','已核实播出集数，重复剧集自动去重',row['id'],{'episodes':len(episodes)},conn=c)
     except Exception as e:

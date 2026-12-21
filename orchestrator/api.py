@@ -168,8 +168,8 @@ def overview():
             'worker_seen':db.setting('worker_seen',0),'metadata_writable':os.access(config.ROOT/'metadata',os.W_OK)}
 
 def overview_subscriptions(c):
-    return c.execute("""WITH scoped AS (
-        SELECT id,title,identity,enabled,last_checked,last_count,next_run,last_error,created_at,
+    rows=c.execute("""WITH scoped AS (
+        SELECT id,title,identity,policy,enabled,last_checked,last_count,next_run,last_error,created_at,
           identity->>'source' AS provider,identity->>'media_id' AS media_id,
           greatest(last_checked,created_at) AS activity
         FROM subscriptions WHERE archived_at IS NULL AND identity->>'media_type' IN ('tv','series')
@@ -180,6 +180,7 @@ def overview_subscriptions(c):
           (array_agg(id ORDER BY activity DESC,id))[1] AS id,
           (array_agg(title ORDER BY activity DESC,id))[1] AS title,
           (array_agg(identity ORDER BY activity DESC,id))[1] AS identity,
+          (array_agg(policy ORDER BY activity DESC,id))[1] AS policy,
           (array_agg(last_count ORDER BY activity DESC,id))[1] AS last_count,
           min(next_run) FILTER (WHERE enabled) AS next_run
         FROM scoped GROUP BY provider,media_id
@@ -189,7 +190,7 @@ def overview_subscriptions(c):
       FROM recent LEFT JOIN LATERAL (
         SELECT (r.identity->>'season')::int AS season,(r.identity->>'episode')::int AS episode
         FROM resources r
-        WHERE r.retired_at IS NULL AND r.available AND r.emby_item_id<>''
+        WHERE r.retired_at IS NULL AND r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<>''
           AND (r.expires_at IS NULL OR r.expires_at>now())
           AND r.identity->>'source'=recent.provider AND r.identity->>'media_id'=recent.media_id
           AND r.identity->>'media_type' IN ('tv','series')
@@ -198,6 +199,10 @@ def overview_subscriptions(c):
             AND (coalesce(s.identity->>'season','0')='0' OR s.identity->>'season'=r.identity->>'season'))
         ORDER BY season DESC,episode DESC LIMIT 1
       ) latest ON true ORDER BY recent.activity DESC,recent.provider,recent.media_id""").fetchall()
+    from . import subscription_dispatch,subscription_plan
+    subscription_plan.annotate_progress(c,rows,subscription_dispatch.policy(c)['quality'])
+    for row in rows:row.pop('policy')
+    return rows
 
 @app.get('/api/overview/subscriptions',dependencies=[Depends(admin)])
 def overview_follow():
@@ -331,6 +336,8 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
             context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,next_run,
             coalesce(lease_until>now(),false) AS worker_active,
             context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
+            CASE WHEN identity ? 'episode' AND jsonb_typeof(context->'files')='array'
+              THEN CASE WHEN jsonb_array_length(context->'files')=1 THEN context->'files'->0->>'name' END END AS episode_file,
             source.name AS source_name,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs
             LEFT JOIN LATERAL (SELECT name FROM connectors WHERE id::text=coalesce(jobs.context->'candidate'->>'source',jobs.context->'selected_candidate'->>'source') LIMIT 1) source ON true
             WHERE """+where+' ORDER BY created_at DESC,id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
@@ -518,8 +525,10 @@ def subscriptions(page:int=1,q:str='',state:str='',archived:bool=False):
     with db.tx() as c:
         rows=c.execute('SELECT * FROM subscriptions WHERE '+where+' ORDER BY created_at DESC,id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM subscriptions WHERE '+where,args).fetchone()['n']
-        default=subscription_dispatch.policy(c)['mode']
-        for row in rows:row['effective_execution_mode']=row['policy'].get('execution_mode') or default
+        default=subscription_dispatch.policy(c)
+        for row in rows:row['effective_execution_mode']=row['policy'].get('execution_mode') or default['mode']
+        from . import subscription_plan
+        subscription_plan.annotate_progress(c,rows,default['quality'])
     return {'items':rows,'total':total,'page':page,'page_size':30}
 
 @app.put('/api/subscriptions/{sid}',dependencies=[Depends(admin)])
