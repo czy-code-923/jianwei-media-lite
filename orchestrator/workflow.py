@@ -468,6 +468,15 @@ def step(job):
                         chosen.append(entry)
             chosen=select_files(chosen,identity,ctx['expected'],job['policy'].get('quality','1080p'))
             if chosen and coverage(chosen,identity,ctx['expected']):
+                if ctx.get('range_status') and not job['policy'].get('secondary_accounts'):
+                    from .request_inventory import match
+                    with db.tx() as c:
+                        proof=match(c,job)
+                    if proof and proof['complete'] and set(proof['resource_ids'])=={f['id'] for f in chosen}:
+                        ctx.update(files=chosen,emby_id=proof['emby_id'],completed_by='local_inventory')
+                        ctx.pop('range_status',None)
+                        transition(job,'completed',100,ctx)
+                        return
                 ctx['files']=chosen
                 transition(job,'verifying',70,ctx)
                 return
@@ -745,7 +754,7 @@ def step(job):
                 p=local_path(f['path'],[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging'])
                 if p.stat().st_size!=f['size'] or time.time()-p.stat().st_mtime<30:
                     raise Deferred('文件未稳定落盘',retry_after=60)
-            f['id']=str(save_resource(job,f.get('connector_id'),f['path'],f['size']))
+            f['id']=str(save_resource(job,f.get('connector_id'),f['path'],f['size'],file_name=f['name']))
         if not coverage(ctx['files'],identity,ctx['expected']):
             raise UpstreamError('资源覆盖不完整，未标记完成',permanent=True)
         transition(job,'importing',80,ctx)
@@ -979,11 +988,16 @@ def refresh_file_references(job):
             entry['path']=r['path'];entry['name']=Path(r['path']).name
         if r['provider_hash']:entry['provider_hash']=r['provider_hash']
 
-def save_resource(job, connector_id, path, size):
+def save_resource(job, connector_id, path, size, *, file_name=None):
     identity=dict(job['identity'])
-    if identity.get('media_type')=='tv' and (ep:=media.episode_number(Path(path).name)):
-        identity={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
-        identity.update(season=ep[0],episode=ep[1])
+    if identity.get('media_type')=='tv':
+        # A verified file's normalized name identifies its episode even when
+        # the provider keeps a bare number or a different original filename.
+        ep=media.episode_number(file_name or Path(path).name)
+        if ep:
+            identity=media.season_identity(identity,ep[0])
+            identity={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
+            identity['episode']=ep[1]
     key=media.asset_key(identity)
     with db.tx() as c:
         old=c.execute('SELECT id FROM resources WHERE connector_id IS NOT DISTINCT FROM %s::uuid AND path=%s',(connector_id,path)).fetchone()

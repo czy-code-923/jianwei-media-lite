@@ -8,7 +8,7 @@
 
 ## 版本与验收
 
-当前源码版本 `0.1.21`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
+当前源码版本 `0.1.22`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
 
 [交付与验收边界](docs/验收与资源预算.md)区分自动化回归、隔离实测、供应商真实账号和目标硬件验收。没有新授权、真实新域名和客户端时，不能把测试夹具当作网盘转存、付费解锁、首帧或长期播放成功。
 

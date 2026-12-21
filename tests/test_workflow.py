@@ -74,6 +74,40 @@ def test_automatic_range_reuses_held_follow_slot_and_preserves_other_holds():
         assert c.execute("SELECT count(*) AS n FROM audit WHERE entity=%s AND category='task'",(str(root['id']),)).fetchone()['n']==1
 
 
+def test_range_verification_keeps_episode_of_an_opaque_storage_filename(tmp_path,monkeypatch):
+    scope={'source':'tmdb','media_id':223911,'media_type':'tv','season':1,'episode_start':161,'episode_end':162}
+    job=workflow.create_job('仙逆',scope)
+    files=[]
+    for number in (161,162):
+        path=tmp_path/'downloads'/f'{number} 4K.mkv'
+        path.write_bytes(b'episode fixture')
+        old=time.time()-60
+        os.utime(path,(old,old))
+        files.append({'path':str(path),'size':path.stat().st_size,'name':f'仙逆 - S01E{number}.mkv'})
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled,config) VALUES(%s,'emby','fixture',true,'{}')",(uuid.uuid4(),))
+        c.execute("UPDATE jobs SET state='verifying',context=%s WHERE id=%s",(Jsonb({'files':files,'expected':[161,162]}),job['id']))
+    monkeypatch.setattr(workflow,'adapter',lambda row:None)
+    workflow.step(workflow.claim('range-verify'))
+    with db.tx() as c:
+        rows=c.execute('SELECT id,identity FROM resources ORDER BY path').fetchall()
+        assert [x['identity'].get('episode') for x in rows]==[161,162]
+        assert all('episode_start' not in x['identity'] for x in rows)
+        for resource in rows:
+            c.execute("UPDATE resources SET emby_item_id=%s WHERE id=%s",(str(resource['identity']['episode']),resource['id']))
+            child=workflow.create_job('仙逆',resource['identity'],conn=c)
+            c.execute("UPDATE jobs SET state='completed',context=%s WHERE id=%s",
+                (Jsonb({'emby_id':'series','files':[{'id':str(resource['id'])}]}),child['id']))
+        c.execute("""UPDATE jobs SET state='searching',context='{"range_status":{"total":2,"verified":1}}',
+            lease_owner=NULL,lease_until=NULL,next_run=now() WHERE id=%s""",(job['id'],))
+    monkeypatch.setattr(workflow,'adapter',lambda row:type('Emby',(),{'find':lambda self,identity:[]})())
+    monkeypatch.setattr(media,'metadata',lambda *args:{'_title':'仙逆'})
+    workflow.step(workflow.claim('range-finish'))
+    with db.tx() as c:
+        finished=c.execute('SELECT state,context FROM jobs WHERE id=%s',(job['id'],)).fetchone()
+        assert finished['state']=='completed' and finished['context']['completed_by']=='local_inventory'
+
+
 
 
 
