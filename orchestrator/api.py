@@ -334,7 +334,7 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
     with db.tx() as c:
         rows=c.execute(f"""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
             context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,
-            context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,next_run,
+            context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,context->'range_status' AS range_status,next_run,
             coalesce(lease_until>now(),false) AS worker_active,
             context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
             CASE WHEN identity ? 'episode' AND jsonb_typeof(context->'files')='array'

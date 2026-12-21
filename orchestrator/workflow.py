@@ -150,7 +150,8 @@ def retry_share_source(job,reason,*,unavailable=False,partial=False):
         db.audit('source_fallback',reason+'，已排队重新检索缺失季集',job['id'],conn=c)
 
 
-def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False, *, recheck_completed=False, context=None):
+def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False, *, recheck_completed=False, context=None,
+               adopt_held_follow=False):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
     if not identity.get('media_id') or identity.get('source') not in ('tmdb','tvdb','musicbrainz','local_music'):
         raise ValueError('需要确认 TMDB/TVDB 编号')
@@ -174,6 +175,13 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
     def save(c):
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',(key,))
         old=c.execute('SELECT * FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1 FOR UPDATE',(key,)).fetchone()
+        adopt=(adopt_held_follow and old and old['state']=='blocked' and old['progress']==0
+               and old['policy'].get('_subscription_id') and not old['archived_at'] and not old['cancel_requested']
+               and old['context'].get('dispatch_hold') and old['context'].get('_resume_state')=='searching'
+               and (old['context'].get('subscription_scope_excluded') or old['context'].get('candidate_confirmation'))
+               and not any(old['context'].get(k) for k in ('execution_confirmed','dian_feed_id','downloader_seen','torrent_hash','files','manual_files'))
+               and not (old['lease_until'] and old['lease_until'].timestamp()>time.time())
+               and not c.execute("SELECT 1 FROM requests WHERE job_id=%s AND status IN ('accepted','downloading')",(old['id'],)).fetchone())
         if recheck_completed and old and old['state']=='cancelled' and old['context'].get('downloader_seen') and old['context'].get('candidate'):
             from .sources import fingerprint
             selected=(context or {}).get('selected_candidate')
@@ -185,7 +193,7 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
                 return c.execute("""UPDATE jobs SET state=%s,context=%s,archived_at=NULL,cancel_requested=false,next_run=now(),
                     lease_owner=NULL,lease_until=NULL,last_error='',attempt=0,updated_at=now() WHERE id=%s RETURNING *""",
                     ('blocked' if hold_for_dispatch else 'downloading',Jsonb(resumed),old['id'])).fetchone()
-        if old and not old['cancel_requested'] and old['state'] not in ('failed','cancelled'):
+        if old and not adopt and not old['cancel_requested'] and old['state'] not in ('failed','cancelled'):
             replay=not old['archived_at'] and any((context or {}).get(key) and context[key]==old['context'].get(key)
                                                   for key in ('search_result_id','recheck_parent_id'))
             if replay or old['state']!='completed' or not (recheck_completed or (policy or {}).get('upgrade')):
@@ -203,6 +211,14 @@ def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for
         initial=dict(context or {})
         if recheck_completed:initial['recheck_children']=True
         if hold_for_dispatch:initial.update(dispatch_hold=True,_resume_state='searching')
+        if adopt:
+            # The follow job only held a search candidate. Reuse its canonical
+            # slot, and search afresh with the authorized request's policy.
+            adopted=c.execute("""UPDATE jobs SET title=%s,identity=%s,policy=%s,state='searching',
+                context=%s,attempt=0,next_run=now(),lease_owner=NULL,lease_until=NULL,last_error='',updated_at=now()
+                WHERE id=%s RETURNING *""",(title[:250],Jsonb(ident),Jsonb(p),Jsonb(initial),old['id'])).fetchone()
+            db.audit('task','自动执行的求片已接续尚未分派的追新集，按求片来源重新检索',old['id'],conn=c)
+            return adopted
         return c.execute('INSERT INTO jobs(id,asset_key,generation,title,identity,policy,state,context) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *',
                          (ident_id,key,generation,title[:250],Jsonb(ident),Jsonb(p),'blocked' if hold_for_dispatch else 'searching',Jsonb(initial))).fetchone()
     if conn:
@@ -224,19 +240,21 @@ def emit(c, job, state, progress, note):
                    (uuid.UUID(payload['event_id']),request['require_key'],job['id'],seq,Jsonb(payload)))
         c.execute('UPDATE requests SET sequence=%s WHERE require_key=%s',(seq,request['require_key']))
 
-def transition(job, state, progress, context=None, wait=1):
+def transition(job, state, progress, context=None, wait=1, *, note=None):
     job['context']=context if context is not None else job['context']
     with db.tx() as c:
         fresh=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(job['id'],)).fetchone()
         if fresh['cancel_requested'] or fresh['lease_owner']!=job.get('lease_owner'):
             raise Deferred('任务已取消或租约已移交',retry_after=30)
         c.execute("UPDATE jobs SET state=%s,progress=%s,context=%s,attempt=0,last_error='',next_run=now()+%s*interval '1 second',updated_at=now() WHERE id=%s",(state,progress,Jsonb(job['context']),wait,job['id']))
-        emit(c,job,state,progress,LABEL.get(state,state))
+        message=note or LABEL.get(state,state)
+        unchanged_range=note and fresh['state']==state and fresh['progress']==progress and fresh['context'].get('range_status')==job['context'].get('range_status')
+        if not unchanged_range:emit(c,job,state,progress,message)
         if state=='completed':
             from . import notifications
             notifications.enqueue(c,job)
             c.execute("UPDATE feed_entries SET state='completed',error='' WHERE job_id=%s",(job['id'],))
-        db.audit('task',LABEL.get(state,state),job['id'],{'state':state,'progress':progress},conn=c)
+        if not unchanged_range:db.audit('task',message,job['id'],{'state':state,'progress':progress},conn=c)
     if state=='completed' and job['policy'].get('_subscription_id'):
         from . import subscription_windows
         from psycopg import Error
@@ -288,6 +306,47 @@ def select_storage(accounts,job):
     if not live:return None
     best=min(live,key=lambda r:(r['failures'],r['active'],max(0,r['next_allowed'].timestamp()-now),r['health'].get('latency_ms',0),str(r['id'])))
     return next(a for a in accounts if str(a['id'])==str(best['id']))
+
+
+def advance_episode_range(job, chosen):
+    identity,ctx,policy=(job[k] for k in ('identity','context','policy'))
+    target=set(ctx['expected'])
+    covered={ep[1] if identity.get('season') else ep[0]*100000+ep[1]
+             for entry in chosen if (ep:=media.episode_number(entry['name']))} & target
+    scope={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
+    children={}
+    for number in sorted(target-covered)[:2000]:
+        season,episode=(identity['season'],number) if identity.get('season') else divmod(number,100000)
+        child_identity=media.season_identity(scope,season)|{'episode':episode}
+        children[media.asset_key(child_identity)]=child_identity
+    with db.tx() as c:
+        existing={x['asset_key']:x for x in c.execute("""SELECT DISTINCT ON (asset_key) asset_key,state,policy,context,archived_at,cancel_requested
+            FROM jobs WHERE asset_key=ANY(%s) ORDER BY asset_key,generation DESC""",(list(children),)).fetchall()}
+    first_pass=ctx.get('recheck_children') and not (ctx.get('range_status') or ctx.get('range_children'))
+    confirmed_request=bool(policy.get('_request_origin') and policy.get('execution_mode')=='auto')
+    child_policy=policy|{'collection_only':False} if ctx.get('fallback_episode_children') else policy
+    totals={'total':len(target),'verified':len(covered),'attention':0,'waiting_source':0}
+    for key,child_identity in children.items():
+        child=existing.get(key)
+        held=confirmed_request and child and child['state']=='blocked' and child['policy'].get('_subscription_id')
+        reopen=(first_pass or job.get('manual_window_check')) and child and child['state'] in ('completed','failed','cancelled')
+        if not child or held or reopen:
+            flags={k:True for k in ('manual_run','prefer_single_episode') if ctx.get(k) or (k=='prefer_single_episode' and ctx.get('fallback_episode_children'))}
+            if reopen:flags['recheck_parent_id']=str(job['id'])
+            child=create_job(job['title'],child_identity,child_policy,recheck_completed=bool(reopen),context=flags,
+                             adopt_held_follow=confirmed_request)
+        if child['state'] in ('blocked','failed','cancelled','completed') or child['archived_at'] or child['cancel_requested']:
+            totals['attention']+=1
+        elif child['context'].get('_waiting_sources'):
+            totals['waiting_source']+=1
+    ctx['range_status']=totals
+    progress=min(75,10+len(covered)*60//len(target))
+    remaining=totals['total']-totals['verified']
+    note=f"已核实资源 {totals['verified']}/{totals['total']} 集，按缺集处理"
+    if totals['waiting_source']:note+=f"，{totals['waiting_source']} 集等待可用来源"
+    if totals['attention']:note+=f"，{totals['attention']} 集需要处理"
+    delay=300 if remaining>totals['attention'] else 900
+    transition(job,'searching',progress,ctx,delay,note=note)
 
 
 def step(job):
@@ -371,7 +430,7 @@ def step(job):
         if identity['media_type']=='tv' and not identity.get('season') and meta.get('_seasons_complete') is False:
             raise UpstreamError('此剧季数超过单次核验范围，请分段填写季数后提交',permanent=True)
         ctx['expected']=sorted(media.expected_episodes(meta,identity))
-        if identity['media_type']=='tv' and not identity.get('episode') and not identity.get('season_start') and not job['policy'].get('collection_only') and meta.get('status') in ('Returning Series','In Production','Planned'):
+        if identity['media_type']=='tv' and not any(identity.get(k) for k in ('episode','episode_start','episode_end','season_start')) and not job['policy'].get('collection_only') and meta.get('status') in ('Returning Series','In Production','Planned'):
             sid=uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-auto-follow:'+media.asset_key(identity))
             follow_policy=job['policy']|{'start_episode':1}
             if follow_policy.get('_request_origin'):follow_policy.pop('quality',None)
@@ -380,13 +439,16 @@ def step(job):
         if identity['media_type']=='tv' and not ctx['expected']:
             raise UpstreamError('缺少完整季集资料，需指定单集或补全资料',permanent=True)
         with db.tx() as c:
-            existing=c.execute("SELECT * FROM resources WHERE available AND identity->>'source'=%s AND identity->>'media_id'=%s AND identity->>'media_type'=%s ORDER BY verified_at DESC NULLS LAST",(identity['source'],str(identity['media_id']),identity['media_type'])).fetchall()
+            existing=c.execute("SELECT * FROM resources WHERE available AND retired_at IS NULL AND identity->>'source'=%s AND identity->>'media_id'=%s AND identity->>'media_type'=%s ORDER BY verified_at DESC NULLS LAST",(identity['source'],str(identity['media_id']),identity['media_type'])).fetchall()
         chosen=[]
         if existing and not upgrade_pending:
+            expected=set(ctx['expected'])
             for resource in existing:
                 bound=resource['identity']
                 ep=(int(bound['season']),int(bound['episode'])) if bound.get('season') and bound.get('episode') else media.episode_number(Path(resource['path']).name)
                 if identity['media_type']=='tv' and (not ep or not media.season_in_scope(identity,ep[0])):
+                    continue
+                if identity['media_type']=='tv' and (ep[1] if identity.get('season') else ep[0]*100000+ep[1]) not in expected:
                     continue
                 if identity.get('episode') and ep!=(identity['season'],identity['episode']):
                     continue
@@ -416,19 +478,7 @@ def step(job):
         if (identity['media_type']=='tv' and not identity.get('episode') and (not identity.get('season') or len(ctx['expected'])>1)
                 and not ctx.get('selected_candidate') and not ctx.get('dian_feed_id')
                 and (not job['policy'].get('collection_only') or ctx.get('fallback_episode_children'))):
-            covered={ep[1] if identity.get('season') else ep[0]*100000+ep[1]
-                     for entry in chosen if (ep:=media.episode_number(entry['name']))}
-            for number in sorted(set(ctx['expected'])-covered)[:2000]:
-                season=int(identity.get('season') or number//100000);episode=number if identity.get('season') else number%100000
-                child_identity=media.season_identity({k:v for k,v in identity.items() if k not in ('episode_start','episode_end')},season)
-                first_pass=ctx.get('recheck_children') and 'range_children' not in ctx
-                child_policy=job['policy']|{'collection_only':False} if ctx.get('fallback_episode_children') else job['policy']
-                child_context={'prefer_single_episode':True} if ctx.get('fallback_episode_children') else {}
-                if first_pass:child_context['recheck_parent_id']=str(job['id'])
-                create_job(job['title'],child_identity|{'episode':episode},child_policy,
-                           recheck_completed=bool(first_pass),context=child_context or None)
-            ctx['range_children']=len(ctx['expected'])
-            transition(job,'searching',min(75,10+len(covered)*60//len(ctx['expected'])),ctx,300)
+            advance_episode_range(job,chosen)
             return
         titles=[job['title'],meta.get('original_title',''),meta.get('original_name',''),meta.get('_title',''),*meta.get('_aliases',[])]
         if ctx.get('dian_feed_id'):

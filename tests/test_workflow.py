@@ -42,6 +42,38 @@ def test_job_dedup_and_reclaim():
     with pytest.raises(Exception):workflow.transition(claim,'downloading',10)
 
 
+def test_automatic_range_reuses_held_follow_slot_and_preserves_other_holds():
+    series={'source':'tmdb','media_id':223911,'media_type':'tv','season':1}
+    follow={'_subscription_id':str(uuid.uuid4()),'execution_mode':'manual'}
+    waiting={'candidate_confirmation':True,'subscription_scope_excluded':True,'candidate':{'title':'stale'}}
+    children={number:workflow.create_job('仙逆',series|{'episode':number},follow,
+                hold_for_dispatch=True,context=waiting) for number in (161,162,163,170)}
+    site=str(uuid.uuid4())
+    root=workflow.create_job('仙逆',series|{'episode_start':161,'episode_end':164},
+        {'_request_origin':True,'execution_mode':'auto','source_mode':'only','site_ids':[site]},
+        context={'expected':[161,162,163,164],'manual_run':True})
+    with db.tx() as c:
+        c.execute("INSERT INTO requests(require_key,job_id,requester,status,payload) VALUES('held',%s,'other','accepted','{}')",
+                  (children[162]['id'],))
+    claimed=workflow.claim('range')
+    assert claimed['id']==root['id']
+    files=[{'name':'仙逆 - S01E163.mkv'}]
+    workflow.advance_episode_range(claimed,files)
+    workflow.advance_episode_range(claimed,files)
+    with db.tx() as c:
+        updated=c.execute('SELECT * FROM jobs WHERE id=%s',(children[161]['id'],)).fetchone()
+        assert updated['state']=='searching' and not updated['context'].get('candidate')
+        assert updated['context']['manual_run']
+        assert updated['policy']['site_ids']==[site] and '_subscription_id' not in updated['policy']
+        blocked=c.execute("SELECT id FROM jobs WHERE state='blocked'").fetchall()
+        assert {x['id'] for x in blocked}=={children[n]['id'] for n in (162,163,170)}
+        added=c.execute("SELECT * FROM jobs WHERE identity->>'episode'='164'").fetchall()
+        assert len(added)==1 and added[0]['policy']['site_ids']==[site]
+        parent=c.execute('SELECT context FROM jobs WHERE id=%s',(root['id'],)).fetchone()
+        assert parent['context']['range_status']=={'total':4,'verified':1,'attention':1,'waiting_source':0}
+        assert c.execute("SELECT count(*) AS n FROM audit WHERE entity=%s AND category='task'",(str(root['id']),)).fetchone()['n']==1
+
+
 
 
 

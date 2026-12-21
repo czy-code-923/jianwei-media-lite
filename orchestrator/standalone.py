@@ -57,8 +57,10 @@ def member(request: Request):
     return row
 
 
-REQUEST_REVIEW_COLUMNS="""CASE WHEN j.state NOT IN ('blocked','failed','completed','cancelled') AND NOT j.cancel_requested AND j.last_error<>''
+REQUEST_REVIEW_COLUMNS="""CASE WHEN j.state NOT IN ('blocked','failed','completed','cancelled') AND NOT j.cancel_requested
+    AND (j.last_error<>'' OR j.context ? 'range_status')
     THEN j.next_run END AS next_review_at, coalesce(j.lease_until>now(),false) AS worker_active,
+    CASE WHEN j.state='searching' AND NOT j.cancel_requested THEN j.context->'range_status' END AS range_status,
     coalesce(j.cancel_requested,false) AS cancelling,coalesce(j.last_error=%s,false) AS share_issue,
     coalesce(j.last_error=%s,false) AS source_issue"""
 REQUEST_REVIEW_ARGS=(workflow.WAITING_VERIFIED_SHARE,workflow.WAITING_SOURCE)
@@ -152,7 +154,8 @@ def create_request(body, username, allow_source_override=False, dispatch_mode=No
             job = workflow.create_job(body.title, ident, {'_request_origin': True, 'execution_mode': 'auto',
                 'quality':dispatch['quality'],'_prefer_large_release':True,
                 **{k: dispatch[k] for k in ('source_mode', 'site_ids')},**selection,**storage}, conn=c, hold_for_dispatch=mode=='manual',
-                recheck_completed=True,context={'manual_run':True} if mode=='auto' else None)
+                recheck_completed=True,context={'manual_run':True} if mode=='auto' else None,
+                adopt_held_follow=mode=='auto' and bool(ident.get('episode')))
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         if dispatch_mode=='auto' and job['state']=='blocked' and job['context'].get('dispatch_hold'):

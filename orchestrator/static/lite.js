@@ -158,7 +158,13 @@ let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
-const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.review_in_progress?'正在复查':x.awaiting_share?'等待可用分享 · 自动复查':x.waiting_source?'等待下载来源 · 自动复查':x.next_review_at?'等待重试':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
+function rangeStatus(range){
+  const parts=['已核实资源 '+range.verified+'/'+range.total+' 集'];
+  if(range.waiting_source)parts.push(range.waiting_source+' 集等待来源');
+  if(range.attention)parts.push(range.attention+' 集需要处理');
+  return parts.join(' · ');
+}
+const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.range_status?rangeStatus(x.range_status):x.review_in_progress?'正在复查':x.awaiting_share?'等待可用分享 · 自动复查':x.waiting_source?'等待下载来源 · 自动复查':x.next_review_at?'等待重试':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
 const requestStatusCell=x=>esc(requestStatus(x))+(x.next_review_at?'<br><small>预计复查 <time datetime="'+esc(x.next_review_at)+'">'+esc(date(x.next_review_at))+'</time>（北京时间）</small>':'');
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
@@ -382,6 +388,7 @@ function jobStatus(job){
   if(job.cancel_requested&&!terminalJob.has(job.state))return '正在取消';
   if(job.subscription_scope_excluded&&job.state==='blocked')return '已超出当前追新范围';
   if(job.awaiting_dispatch)return '等待选择来源并执行';
+  if(job.range_status&&job.state==='searching')return rangeStatus(job.range_status);
   if(job.waiting_sources&&job.state==='searching')return '等待可用来源';
   return stateNames[job.state]||'等待处理';
 }
