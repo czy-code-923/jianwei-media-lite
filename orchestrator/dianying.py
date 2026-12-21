@@ -11,6 +11,7 @@ from .dian_codec import route
 
 class CandidateChanged(UpstreamError):pass
 class UnlockBudgetExceeded(Deferred):pass
+class DailyUnlockBudgetExceeded(UnlockBudgetExceeded):pass
 
 class Budget(BaseModel):
     allow_unlock:bool=False
@@ -67,6 +68,8 @@ class Dianying(Adapter):
                 if r.status_code==409 and (isinstance(detail,dict) and detail.get('code')=='candidate_changed' or detail=='目标分享已变化或存在歧义，请重新检索'):
                     raise CandidateChanged('无法唯一复核此分享，未转存；请换其他已核验来源',status=409,permanent=True)
                 message=str(detail)[:180]
+                if '今日解锁次数已达上限' in message or '今日解锁额度已用完' in message:
+                    raise DailyUnlockBudgetExceeded('癫影站点今日新增解锁次数已达上限',retry_after=600)
             except ValueError:message='页面读取失败，请检查登录或采集器'
             raise UpstreamError(message,retry_after=3600,permanent=r.status_code in (401,403,409))
         return r.json()
@@ -141,9 +144,9 @@ class Dianying(Adapter):
                     used=c.execute("SELECT count(*) AS n,coalesce(sum(cost),0) AS points,count(*) FILTER(WHERE state='intent') AS pending FROM dian_unlocks WHERE connector_id=%s AND day=%s AND state IN ('intent','complete')",(self.row['id'],day)).fetchone()
                     daily_unlocks=int(budget_cfg.get('daily_unlocks',5));daily_points=int(budget_cfg.get('daily_points',20))
                     if used['n']>=daily_unlocks:
-                        raise UnlockBudgetExceeded('癫影每日份数预算已满：'+str(used['n'])+'/'+str(daily_unlocks)+'，含待确认 '+str(used['pending'])+' 份；已解锁合集可继续复用',retry_after=600)
+                        raise DailyUnlockBudgetExceeded('癫影每日份数预算已满：'+str(used['n'])+'/'+str(daily_unlocks)+'，含待确认 '+str(used['pending'])+' 份；已解锁合集可继续复用',retry_after=60)
                     if cost and used['points']+cost>daily_points:
-                        raise UnlockBudgetExceeded('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(daily_points)+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=600)
+                        raise DailyUnlockBudgetExceeded('癫影每日积分预算不足：已用及预留 '+str(used['points'])+'/'+str(daily_points)+'，本次需 '+str(cost)+'；与每日份数单独限制',retry_after=60)
                     c.execute("INSERT INTO dian_unlocks(connector_id,candidate,day,cost,state) VALUES(%s,%s,%s,%s,'intent') ON CONFLICT(connector_id,candidate) DO UPDATE SET day=excluded.day,cost=excluded.cost,state='intent'",(self.row['id'],key,day,cost));allowed=True
         # Uncertain prior attempts may only read, never blindly pay again.
         try:

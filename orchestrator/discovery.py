@@ -36,11 +36,23 @@ def recent(viewer):
     if not client:return []
     try:
         data=client.api('GET',path,params={'IncludeItemTypes':'Movie,Series,Episode','Recursive':'true','SortBy':'DateCreated',
+                         'Fields':'ProviderIds',
                          'SortOrder':'Descending','EnableUserData':'false','EnableImages':'false','Limit':10}).json()
     except UpstreamError:return []
-    return [{'title':item['Name'],'type':item.get('Type'),'series':item.get('SeriesName'),
-             'season':item.get('ParentIndexNumber'),'episode':item.get('IndexNumber'),'year':item.get('ProductionYear')}
-            for item in data.get('Items',[]) if item.get('Name')]
+    result=[]
+    items=data.get('Items',[])
+    with db.tx() as c:
+        identities={r['emby_item_id']:r['identity'] for r in c.execute("""SELECT DISTINCT ON (emby_item_id) emby_item_id,identity
+            FROM resources WHERE available AND retired_at IS NULL AND emby_item_id=ANY(%s)
+            ORDER BY emby_item_id,verified_at DESC NULLS LAST""",([str(item.get('Id','')) for item in items],)).fetchall()}
+    for item in items:
+        if not item.get('Name'):continue
+        key=next(iter(sorted(provider_ids(item))),None)
+        identity=identities.get(str(item.get('Id'))) or ({'source':key[0],'media_type':key[1],'media_id':key[2]} if key else {})
+        identity={k:identity[k] for k in ('source','media_type','media_id','season','episode') if k in identity}
+        result.append({'title':item['Name'],'type':item.get('Type'),'series':item.get('SeriesName'),
+            'season':item.get('ParentIndexNumber'),'episode':item.get('IndexNumber'),'year':item.get('ProductionYear'),'identity':identity})
+    return result
 
 def titles(query,kind,viewer):
     if kind not in ('all',*KINDS) or not 2<=len(query)<=100:raise HTTPException(400,'请输入 2–100 字的片名并选择类型')
@@ -65,7 +77,7 @@ def titles(query,kind,viewer):
             if source not in ('tmdb','tvdb') or not title or not value.isascii() or not value.isdigit() or not 0<int(value)<=2147483647:continue
             external.setdefault((source,media_type,int(value)),{'title':title,'original':item.get('original_title') or item.get('original_name'),
                 'year':year(item.get('release_date') or item.get('first_air_date') or item.get('year')),
-                'source':source,'media_type':media_type,'media_id':int(value)})
+                'source':source,'media_type':media_type,'media_id':int(value),'poster_path':item.get('poster_path') if source=='tmdb' else None})
     # Translated titles can differ from Emby's display name. Verify candidates
     # using provider identity in the same authorized native library scope.
     ids=set().union(*(provider_ids(item) for item in owned))
@@ -84,6 +96,7 @@ def titles(query,kind,viewer):
         identities_seen.update(identities)
         key=next(iter(sorted(identities)),None)
         result.append({'title':item['Name'],'original':item.get('OriginalTitle'),'year':year(item.get('ProductionYear')),
-                       'source':key[0] if key else None,'media_id':key[2] if key else None,'media_type':media_type,'available':True})
+                       'source':key[0] if key else None,'media_id':key[2] if key else None,'media_type':media_type,'available':True,
+                       'poster_path':external.get(key,{}).get('poster_path')})
     result.extend(item|{'available':False if library_checked else None} for key,item in external.items() if key not in identities_seen)
     return {'items':result[:48],'catalog_partial':catalog_partial,'library_checked':library_checked}

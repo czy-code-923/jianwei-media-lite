@@ -5,7 +5,7 @@ from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
 from . import db,recognition
 
-DEFAULTS={'auto_import':False,'scan_enabled':True,'window_enabled':True,'scan_window_start':0,'scan_window_end':24,'scan_spacing_seconds':30,'scan_pages_per_hour':120,'scan_seconds':21600,'rss_seconds':900,'api_seconds':21600,'max_downloads':1,'people_images':False,'people_budget_mib':32,'media_artwork':True,'rich_metadata':True}
+DEFAULTS={'auto_import':False,'scan_enabled':True,'window_enabled':True,'scan_window_start':0,'scan_window_end':24,'scan_spacing_seconds':30,'scan_pages_per_hour':120,'scan_seconds':21600,'rss_seconds':900,'api_seconds':21600,'max_downloads':1,'people_images':False,'people_budget_mib':32,'media_artwork':True,'rich_metadata':True,'task_retry_minutes':10,'dashboard_thumbnails':True}
 
 def settings():return DEFAULTS|{'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1,'max_downloads':int(db.setting('policy',{}).get('max_active',2))}|db.setting('automation',{})
 
@@ -28,6 +28,8 @@ class Settings(BaseModel):
     rss_seconds:int=Field(default=900,ge=600,le=604800)
     api_seconds:int=Field(default=21600,ge=3600,le=604800)
     max_downloads:int=Field(default=1,ge=1,le=4)
+    task_retry_minutes:int=Field(default=10,ge=1,le=10080)
+    dashboard_thumbnails:bool=True
 
 def snapshot(row):return [row['path'],row['size'],row['provider_hash'],row['identity']]
 
@@ -86,6 +88,9 @@ def install(app,admin):
             c.execute("INSERT INTO settings(key,value) VALUES('automation',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(body.model_dump()),))
             if bool(previous and previous['value'].get('people_images'))!=body.people_images:
                 c.execute("DELETE FROM settings WHERE key=%s OR key LIKE 'people_queue:%%'",(POLICY_KEY,))
+            if (previous['value'].get('task_retry_minutes',10) if previous else 10)!=body.task_retry_minutes:
+                from .task_retry import reschedule
+                reschedule(c,body.task_retry_minutes)
         db.save_setting('policy',db.setting('policy',{})|{'max_active':body.max_downloads})
         db.save_setting('system',db.system()|{'index_interval':body.scan_seconds})
         with db.tx() as c:

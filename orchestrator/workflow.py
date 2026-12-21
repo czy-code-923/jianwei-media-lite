@@ -242,6 +242,8 @@ def emit(c, job, state, progress, note):
 
 def transition(job, state, progress, context=None, wait=1, *, note=None):
     job['context']=context if context is not None else job['context']
+    job['context'].pop('retry_schedule',None)
+    if state!='searching':job['context'].pop('daily_unlock_retry',None)
     with db.tx() as c:
         fresh=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(job['id'],)).fetchone()
         if fresh['cancel_requested'] or fresh['lease_owner']!=job.get('lease_owner'):
@@ -1037,9 +1039,13 @@ def work_once(owner,manual_only=False,foreground_only=False):
         failed=attempt>=job['max_attempts']
         state='failed' if failed else 'blocked' if permanent else job['state']
         job['context']['_resume_state']=job['state']
-        cap,base,jitter=(600,10,3) if job['foreground'] else (21600,30,15)
-        delay=max(getattr(e,'retry_after',0),min(cap,base*2**min(attempt,9)))+random.randint(0,jitter)
+        from . import task_retry
+        delay=task_retry.schedule(job,e,attempt)
+        if job['context']['retry_schedule']['kind']!='daily_rollover':
+            delay+=random.randint(0,3 if job['foreground'] else 15)
         msg=redacted_error(e)
+        if job['context']['retry_schedule']['kind']=='daily_rollover':
+            msg+='；今日连续 3 次预算不足，次日自动复查'
         with db.tx() as c:
             updated=c.execute("UPDATE jobs SET state=%s,last_error=%s,attempt=%s,next_run=now()+%s*interval '1 second',context=%s,updated_at=now() WHERE id=%s AND lease_owner=%s",(state,msg,attempt,delay,Jsonb(job['context']),job['id'],owner))
             if updated.rowcount and failed:

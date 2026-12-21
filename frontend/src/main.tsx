@@ -94,13 +94,20 @@ function Workspace() {
   </>
 }
 
-type Job = { id?: string; title: string; label: string; progress?: number }
-type Subscription = { id?: string; title: string; detail: string; label: string }
+type Job = { id?: string; title: string; label: string; progress?: number; thumbnail?: string }
+type Subscription = { id?: string; title: string; detail: string; label: string; thumbnail?: string }
 type Connection = { id: string; name: string; status: string; normal?: boolean; latency?: string; checked?: string }
 type Summary = {
   paused: boolean; worker: string; resources: number; free: number; completed: number; errors: number;
   memory?: { used: number; total: number; host: number; cpu: string };
   pipeline: [string, number][]; jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
+}
+
+function OverviewMedia({ title, thumbnail }: { title: string; thumbnail?: string }) {
+  return <span className="media-cell">
+    {thumbnail && <span className="media-thumbnail" aria-hidden="true"><img src={thumbnail} loading="lazy" decoding="async" alt="" width={42} height={63} onError={event => { event.currentTarget.hidden = true }}/></span>}
+    <span className="media-cell-text">{title}</span>
+  </span>
 }
 
 function Overview({ value }: { value: Summary }) {
@@ -134,11 +141,11 @@ function Overview({ value }: { value: Summary }) {
     </section>
     <section className="card overview-list">
       <div className="card-header"><h2>近期任务</h2><a href="#jobs">查看全部 <ArrowUpRight size={14}/></a></div>
-      {value.jobs.length ? <ul>{value.jobs.slice(0,5).map((x,i) => <li key={x.id ?? i}><span>{x.title}</span><small>{x.label}{Number.isFinite(x.progress) ? ` · ${x.progress}%` : ''}</small></li>)}</ul> : <p className="overview-empty">还没有任务。创建求片后可在这里查看进度。</p>}
+      {value.jobs.length ? <ul>{value.jobs.slice(0,5).map((x,i) => <li key={x.id ?? i}><OverviewMedia title={x.title} thumbnail={x.thumbnail}/><small>{x.label}{Number.isFinite(x.progress) ? ` · ${x.progress}%` : ''}</small></li>)}</ul> : <p className="overview-empty">还没有任务。创建求片后可在这里查看进度。</p>}
     </section>
     <section className="card overview-list">
       <div className="card-header"><h2>近期追新</h2><a href="#subscriptions">查看追新 <ArrowUpRight size={14}/></a></div>
-      {value.subscriptions.length ? <ul>{value.subscriptions.slice(0,5).map((x,i) => <li key={x.id ?? i}><span>{x.title}</span><small>{x.detail} · {x.label}</small></li>)}</ul> : <p className="overview-empty">还没有追新规则。</p>}
+      {value.subscriptions.length ? <ul>{value.subscriptions.slice(0,5).map((x,i) => <li key={x.id ?? i}><OverviewMedia title={x.title} thumbnail={x.thumbnail}/><small>{x.detail} · {x.label}</small></li>)}</ul> : <p className="overview-empty">还没有追新规则。</p>}
     </section>
     <section className="card overview-list">
       <div className="card-header"><h2>连接与刮削</h2><a href="#audit">查看记录 <ArrowUpRight size={14}/></a></div>

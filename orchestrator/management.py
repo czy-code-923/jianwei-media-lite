@@ -223,9 +223,11 @@ def install(app,admin):
             history=c.execute('SELECT category,message,created_at FROM audit WHERE entity=%s AND created_at>=%s ORDER BY id DESC LIMIT 12',
                               (str(jid),row['created_at'])).fetchall()
         files=context.get('files') or []
+        from .task_retry import interval
         row.update(awaiting_dispatch=bool(context.get('dispatch_hold')),waiting_sources=bool(context.get('_waiting_sources')),
                    subscription_scope_excluded=bool(context.get('subscription_scope_excluded')),
                    range_status=context.get('range_status'),
+                   retry_minutes=interval(row),retry_schedule=context.get('retry_schedule'),daily_unlock_retry=context.get('daily_unlock_retry'),
                    share_fallback=context.get('share_fallback',''),
                    emby_id=context.get('emby_id'),download_added=bool(context.get('downloader_seen')),
                    expected_count=len(context.get('expected') or []),file_count=len(files),history=history,

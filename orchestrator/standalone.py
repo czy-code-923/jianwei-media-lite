@@ -61,6 +61,7 @@ REQUEST_REVIEW_COLUMNS="""CASE WHEN j.state NOT IN ('blocked','failed','complete
     AND (j.last_error<>'' OR j.context ? 'range_status')
     THEN j.next_run END AS next_review_at, coalesce(j.lease_until>now(),false) AS worker_active,
     CASE WHEN j.state='searching' AND NOT j.cancel_requested THEN j.context->'range_status' END AS range_status,
+    CASE WHEN j.state='searching' AND NOT j.cancel_requested THEN j.context->'retry_schedule'->>'kind' END AS retry_kind,
     coalesce(j.cancel_requested,false) AS cancelling,coalesce(j.last_error=%s,false) AS share_issue,
     coalesce(j.last_error=%s,false) AS source_issue"""
 REQUEST_REVIEW_ARGS=(workflow.WAITING_VERIFIED_SHARE,workflow.WAITING_SOURCE)
@@ -205,7 +206,8 @@ def install(app, admin):
         try:
             admin(request)
             from .admin_accounts import current_name
-            return {'role': 'admin', 'username': current_name(request), 'version': config.VERSION}
+            return {'role': 'admin', 'username': current_name(request), 'version': config.VERSION,
+                    'dashboard_thumbnails':db.setting('automation',{}).get('dashboard_thumbnails',True)}
         except HTTPException as error:
             if error.status_code != 401:
                 raise
@@ -214,7 +216,8 @@ def install(app, admin):
         except HTTPException as error:
             if error.status_code!=401:raise
             raise HTTPException(401,'请登录',headers={'X-JW-Session':'expired'}) from None
-        return {'role':'member','version':config.VERSION}|viewer
+        return {'role':'member','version':config.VERSION,
+                'dashboard_thumbnails':db.setting('automation',{}).get('dashboard_thumbnails',True)}|viewer
 
     @app.post('/api/lite/logout')
     def logout(request: Request, response: Response):
@@ -307,7 +310,7 @@ def install(app, admin):
         info=me(request);key=info.get('owner_key',info['username'])
         with db.tx() as c:
             totals=c.execute('SELECT status,count(*) AS n FROM requests WHERE requester=%s AND archived_at IS NULL GROUP BY status',(key,)).fetchall()
-            latest=c.execute(f"""SELECT r.payload->>'title' AS title,r.status,j.state,j.progress,
+            latest=c.execute(f"""SELECT r.payload->>'title' AS title,r.payload->'identity' AS identity,r.status,j.state,j.progress,
                 coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,greatest(r.updated_at,j.updated_at) AS updated_at,
                 {REQUEST_REVIEW_COLUMNS}
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.requester=%s AND r.archived_at IS NULL
@@ -322,6 +325,26 @@ def install(app, admin):
         if kind not in ('movie','tv') or not 1<=len(q.strip())<=100:raise HTTPException(400,'请输入作品名和正确类型')
         from .catalog import canonical_search
         return canonical_search(q.strip(),kind,source)
+
+    @app.get('/api/lite/thumbnail/{source}/{kind}/{mid}')
+    def thumbnail(request:Request,source:str,kind:str,mid:int,season:int=0,episode:int=0,
+                  episode_start:int=0,episode_end:int=0,poster:str=''):
+        info=me(request)
+        if source not in ('tmdb','tvdb') or kind not in ('movie','tv') or not 0<mid<=2147483647:
+            raise HTTPException(400,'无效封面资料编号')
+        if not 0<=season<=999 or not all(0<=number<=10000 for number in (episode,episode_start,episode_end)) or len(poster)>155:
+            raise HTTPException(400,'无效封面范围')
+        from . import thumbnails
+        identity={'source':source,'media_type':kind,'media_id':mid}
+        if kind=='tv':
+            identity['season']=season
+            if episode:identity['episode']=episode
+            elif episode_start and episode_end:identity.update(episode_start=episode_start,episode_end=episode_end)
+        if not info['dashboard_thumbnails']:return Response(status_code=404)
+        rate('thumbnail:'+info['username'],240)
+        data=thumbnails.lookup(identity,poster.lstrip('/'))
+        if not data:return Response(status_code=404)
+        return Response(data,media_type='image/jpeg',headers={'Cache-Control':'private, max-age=1800'})
 
     @app.get('/api/lite/discovery')
     def discover(request:Request,q:str='',kind:str='all'):

@@ -67,7 +67,12 @@ async def protection(request,call_next):
         if (origin and origin not in allowed) or request.headers.get('x-jw-intent')!='admin':
             return JSONResponse({'detail':'请从媒体管家页面提交操作'},403)
     response=await call_next(request)
-    response.headers['Cache-Control']='private, no-store' if request.url.path.startswith('/emby/') else 'no-store'
+    if request.url.path.startswith('/api/lite/thumbnail/') and response.status_code==200 and response.headers.get('content-type')=='image/jpeg':
+        response.headers['Cache-Control']='private, max-age=1800'
+    elif request.url.path.startswith('/api/lite/thumbnail/') and response.status_code==404:
+        response.headers['Cache-Control']='private, max-age=60'
+    else:
+        response.headers['Cache-Control']='private, no-store' if request.url.path.startswith('/emby/') else 'no-store'
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Referrer-Policy']='no-referrer'
     response.headers['X-Frame-Options']='DENY'
@@ -335,6 +340,7 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
         rows=c.execute(f"""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
             context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,
             context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,context->'range_status' AS range_status,next_run,
+            context->'retry_schedule' AS retry_schedule,
             coalesce(lease_until>now(),false) AS worker_active,
             context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
             CASE WHEN identity ? 'episode' AND jsonb_typeof(context->'files')='array'
@@ -422,6 +428,28 @@ def retry(jid:uuid.UUID):
         workflow.emit(c,job,state,job['progress'],'管理员已安排立即处理原任务，将等待播放空闲和下载来源可用')
         db.audit('manual_retry','已安排原任务立即处理，沿用原来源和传输记录',jid,conn=c)
     return {'ok':True,'message':'已安排立即处理原任务，播放与来源限流优先'}
+
+
+class JobRetrySettings(BaseModel):
+    minutes:int=Field(default=0,ge=0,le=10080)
+
+
+@app.put('/api/jobs/{jid}/retry-policy',dependencies=[Depends(admin)])
+def update_job_retry_policy(jid:uuid.UUID,body:JobRetrySettings):
+    from . import task_retry
+    with db.tx() as c:
+        job=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(jid,)).fetchone()
+        if not job:raise HTTPException(404,'任务不存在')
+        if job['state'] in ('completed','cancelled') or job['cancel_requested'] or job['archived_at']:
+            raise HTTPException(409,'已结束的任务无需设置自动复查')
+        if body.minutes:
+            job['policy']['retry_minutes']=body.minutes
+        else:
+            job['policy'].pop('retry_minutes',None)
+        effective=task_retry.interval(job)
+        c.execute('UPDATE jobs SET policy=%s WHERE id=%s',(Jsonb(job['policy']),jid))
+        task_retry.reschedule(c,effective,jid)
+    return {'ok':True,'minutes':effective,'message':'自动复查间隔已保存，继续遵守来源等待时间和次日预算恢复时间'}
 
 @app.get('/api/requests',dependencies=[Depends(admin)])
 def requests(page:int=1,q:str='',state:str='',archived:bool=False):

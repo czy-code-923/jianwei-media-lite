@@ -253,3 +253,12 @@ body:has(.modern-ui) { background: var(--page); }
   .title-discovery { grid-template-columns: minmax(0, 1fr) auto; }
   .title-discovery > label:first-child { grid-column: 1 / -1; }
 }
+.media-cell { display:flex; align-items:center; gap:10px; min-width:0; }
+.media-cell-text { min-width:0; overflow-wrap:anywhere; }
+.media-thumbnail { display:grid; place-items:center; position:relative; flex:0 0 42px; width:42px; height:63px; overflow:hidden; background:var(--soft); border:1px solid var(--line); border-radius:6px; }
+.media-thumbnail::before { content:""; position:absolute; width:16px; height:22px; border:1px solid var(--muted); border-radius:3px; }
+.media-thumbnail img { z-index:1; width:100%; height:100%; object-fit:cover; display:block; }
+.media-thumbnail img[hidden] { display:none; }
+.overview-list li { align-items:center; }
+.overview-list li > small { min-width:0; text-align:right; }
+@media (max-width:600px) { .media-thumbnail { width:38px; flex-basis:38px; height:57px; } .media-cell { gap:8px; } }

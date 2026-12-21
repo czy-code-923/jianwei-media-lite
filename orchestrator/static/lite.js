@@ -164,7 +164,7 @@ function rangeStatus(range){
   if(range.attention)parts.push(range.attention+' 集需要处理');
   return parts.join(' · ');
 }
-const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.range_status?rangeStatus(x.range_status):x.review_in_progress?'正在复查':x.awaiting_share?'等待可用分享 · 自动复查':x.waiting_source?'等待下载来源 · 自动复查':x.next_review_at?'等待重试':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
+const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.retry_kind==='daily_rollover'?'每日预算不足 · 次日复查':x.range_status?rangeStatus(x.range_status):x.review_in_progress?'正在复查':x.awaiting_share?'等待可用分享 · 自动复查':x.waiting_source?'等待下载来源 · 自动复查':x.next_review_at?'等待重试':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
 const requestStatusCell=x=>esc(requestStatus(x))+(x.next_review_at?'<br><small>预计复查 <time datetime="'+esc(x.next_review_at)+'">'+esc(date(x.next_review_at))+'</time>（北京时间）</small>':'');
 const btn=(label,action,id='')=>`<button type="button" data-action="${esc(action)}" data-id="${esc(id)}">${esc(label)}</button>`;
 const more=actions=>actions?`<details class="row-more"><summary>更多</summary><div class="row-more-actions">${actions}</div></details>`:'';
@@ -299,10 +299,24 @@ function followStatus(x){
   const count=targets.filter(x=>x.status==='imported').length;
   return (targets.length?'本轮已入库 '+count+'/'+targets.length+' · ':'')+'下次 '+date(x.next_run);
 }
-const overviewFollow=rows=>rows.map(x=>({...x,
+function thumbnailUrl(identity,poster=''){
+  const id=identity?.media_id, source=identity?.source, kind=identity?.media_type;
+  if(me?.dashboard_thumbnails===false||!['tmdb','tvdb'].includes(source)||!['movie','tv','series'].includes(kind)||!/^\d+$/.test(String(id)))return '';
+  const params=new URLSearchParams();
+  for(const key of ['season','episode','episode_start','episode_end'])if(identity[key])params.set(key,identity[key]);
+  if(poster&&source==='tmdb')params.set('poster',poster);
+  const query=params.toString();
+  return '/api/lite/thumbnail/'+source+'/'+(kind==='series'?'tv':kind)+'/'+id+(query?'?'+query:'');
+}
+function mediaCell(identity,content,poster=''){
+  const url=thumbnailUrl(identity,poster);
+  return url?'<div class="media-cell"><span class="media-thumbnail" aria-hidden="true"><img src="'+esc(url)+'" alt="" loading="lazy" decoding="async" width="42" height="63"></span><div class="media-cell-text">'+content+'</div></div>':content;
+}
+document.addEventListener('error',event=>{if(event.target instanceof HTMLImageElement&&event.target.closest('.media-thumbnail'))event.target.hidden=true},true);
+const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),
   detail:['追新 '+followEpisode(x),x.latest_episode!=null?`已入库 S${String(x.latest_season).padStart(2,'0')}E${String(x.latest_episode).padStart(2,'0')}`:'暂无已入库集数'].join(' · '),
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
-const overviewFollowRows=rows=>table(['剧集','追新进度','追新状态'],rows.map(x=>[esc(x.title),esc(x.detail),esc(x.label)]));
+const overviewFollowRows=rows=>table(['剧集','追新进度','追新状态'],rows.map(x=>[mediaCell(x.identity,esc(x.title)),esc(x.detail),esc(x.label)]));
 let overviewModel=null, followRefreshing=false;
 function overviewConnections(data){
   return data.items.map(row=>{
@@ -388,6 +402,7 @@ function jobStatus(job){
   if(job.cancel_requested&&!terminalJob.has(job.state))return '正在取消';
   if(job.subscription_scope_excluded&&job.state==='blocked')return '已超出当前追新范围';
   if(job.awaiting_dispatch)return '等待选择来源并执行';
+  if(job.retry_schedule?.kind==='daily_rollover'&&job.state==='searching')return '每日预算不足 · 次日复查';
   if(job.range_status&&job.state==='searching')return rangeStatus(job.range_status);
   if(job.waiting_sources&&job.state==='searching')return '等待可用来源';
   return stateNames[job.state]||'等待处理';
@@ -409,6 +424,10 @@ function jobDetails(job){
   const i=job.identity||{},p=job.policy||{},source=job.candidate;
   const info=[['任务状态',jobStatus(job)],['媒体范围',mediaScope(i)],['创建于',date(job.created_at)],['最后更新',date(job.updated_at)]];
   if(!job.archived_at&&!terminalJob.has(job.state)&&!job.awaiting_dispatch)info.push(['下次尝试',date(job.next_run)]);
+  if(!job.archived_at&&!['completed','cancelled'].includes(job.state)){
+    info.push(['自动复查间隔',(p.retry_minutes?'本任务':'沿用全局')+' · '+job.retry_minutes+' 分钟']);
+    if(job.daily_unlock_retry?.count)info.push(['每日预算复查',job.daily_unlock_retry.count+' / 3 次 · '+job.daily_unlock_retry.day]);
+  }
   if(i.media_id)info.push(['资料编号',[i.source?.toUpperCase(),i.media_id].filter(Boolean).join(' ')]);
   if(job.emby_id)info.push(['Emby 媒体编号',job.emby_id]);
   if(job.expected_count)info.push(['预期覆盖',job.expected_count+' 集']);
@@ -583,8 +602,8 @@ if(view==='overview'&&me.role!=='admin'){
   const d=await read('lite/household');
   const c=d.counts;
   html=card('家庭媒体库','<div class="stats">'+[['最近入库',d.recent.length],['进行中求片',(c.accepted||0)+(c.downloading||0)],['已完成求片',c.completed||0]].map(([name,value])=>'<div class="stat card"><span>'+esc(name)+'</span><strong>'+esc(value)+'</strong></div>').join('')+'</div>','<a href="#search">搜索片名</a>')+
-    '<div class="dashboard-grid">'+card('最近入库',table(['作品','类型'],d.recent.map(x=>[esc(x.series||x.title)+(x.series?'<br><small>'+esc(x.title+(x.episode?' · 第 '+x.episode+' 集':''))+'</small>':''),esc(({Movie:'电影',Series:'剧集',Episode:'单集'})[x.type]||x.type)])))+
-    card('我的求片',table(['作品','状态','进度'],d.requests.map(x=>[esc(x.title),requestStatusCell(x),progress(x.progress||0)])),'<a href="#requests">查看求片</a>')+'</div>';
+    '<div class="dashboard-grid">'+card('最近入库',table(['作品','类型'],d.recent.map(x=>[mediaCell(x.identity,esc(x.series||x.title)+(x.series?'<br><small>'+esc(x.title+(x.episode?' · 第 '+x.episode+' 集':''))+'</small>':'')),esc(({Movie:'电影',Series:'剧集',Episode:'单集'})[x.type]||x.type)])))+
+    card('我的求片',table(['作品','状态','进度'],d.requests.map(x=>[mediaCell(x.identity,esc(x.title)),requestStatusCell(x),progress(x.progress||0)])),'<a href="#requests">查看求片</a>')+'</div>';
 }
 else if(view==='overview'){
   const [d,r,connections]=await Promise.all([read('overview'),read('lite/status'),read('overview/connections')]);
@@ -595,7 +614,7 @@ else if(view==='overview'){
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
       memory:b.shared_ready?{used:mib(b.memory_current_bytes),total:mib(b.memory_limit_bytes),host:mib(b.host_available_bytes),cpu:b.cpus}:undefined,
       pipeline:[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>[label,d.counts[key]||0]),
-      jobs:d.recent_jobs.map(x=>({...x,label:x.awaiting_dispatch?'等待确认':stateNames[x.state]||x.state})),
+      jobs:d.recent_jobs.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),label:x.awaiting_dispatch?'等待确认':stateNames[x.state]||x.state})),
       subscriptions:overviewFollow(d.subscriptions),
       connections:links,
     };
@@ -606,11 +625,11 @@ else if(view==='overview'){
     `<div class="stats">${[['已入库资源',d.resources],['可用空间',d.free_gb+' GiB'],['今日完成',d.completed_today],['自动任务',d.system.paused?'已暂停':'运行中']].map(([k,v])=>`<div class="stat card"><span>${k}</span><strong>${esc(v)}</strong></div>`).join('')}</div>`+
     resourceCard(r.resource_budget||{})+`<div class="dashboard-grid">`+
     card('任务流水线',`<ol class="pipeline">${[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>`<li><span>${label}</span><strong>${d.counts[key]||0}</strong></li>`).join('')}</ol>`+
-      table(['任务','状态','进度'],d.recent_jobs.map(x=>[esc(x.title),x.awaiting_dispatch?'等待确认':esc(stateNames[x.state]||x.state),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
+      table(['任务','状态','进度'],d.recent_jobs.map(x=>[mediaCell(x.identity,esc(x.title)),x.awaiting_dispatch?'等待确认':esc(stateNames[x.state]||x.state),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
-else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[esc(x.payload.title),esc(x.requester),requestStatusCell(x),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+(x.can_retry?btn(x.state==='failed'?'立即重试':'立即复查','retry-job',x.job_id):'')+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
+else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[mediaCell(x.payload.identity,esc(x.payload.title)),esc(x.requester),requestStatusCell(x),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+(x.can_retry?btn(x.state==='failed'?'立即重试':'立即复查','retry-job',x.job_id):'')+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
 else if(view==='search'){
   html=card('按片名搜索','<form id="title-discovery" class="title-discovery" role="search">'+
     field('q','片名',titleQuery,'search')+select('kind','类型',[['all','电影与剧集'],['movie','电影'],['tv','剧集']],'all')+
@@ -662,7 +681,7 @@ else if(view==='jobs'){
   const d=await read(payload('jobs'));items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的任务':'持久任务',selectionBar('batch-jobs','批量操作')+table(['选择','内容','状态 / 进度','最后更新','操作'],items.map(x=>[
     rowChoice(x.id,x.title),
-    `<div class="record-content"><strong>${esc(x.title)}</strong><small>${esc([mediaScope(x.identity),jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.episode_file?`<small class="release-name">${x.state==='completed'?'已入库':'已选文件'} · ${esc(x.episode_file)}</small>`:x.release_title&&x.release_title!==x.title?`<small class="release-name">来源 · ${esc(x.release_title)}</small>`:''}</div>`,
+    mediaCell(x.identity,`<div class="record-content"><strong>${esc(x.title)}</strong><small>${esc([mediaScope(x.identity),jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.episode_file?`<small class="release-name">${x.state==='completed'?'已入库':'已选文件'} · ${esc(x.episode_file)}</small>`:x.release_title&&x.release_title!==x.title?`<small class="release-name">来源 · ${esc(x.release_title)}</small>`:''}</div>`),
     `<div class="record-status"><span>${esc(jobStatus(x))}</span><div class="job-progress">${progress(x.progress)}</div>${x.last_error?`<small class="job-error-inline" title="${esc(x.last_error)}">${esc(x.last_error)}</small>`:''}</div>`,
     esc(date(x.updated_at)),jobActions(archivedList?{...x,archived_at:true}:x)
   ]))+listPaging.html,btn(archivedList?'返回任务':'查看归档','toggle-archive-list'));
@@ -670,7 +689,7 @@ else if(view==='jobs'){
 else if(view==='subscriptions'){
   const [d,storage]=await Promise.all([read(payload('subscriptions')),read('lite/storage-policy')]);items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','追新集','下载方式','状态','操作'],items.map(x=>[
-    rowChoice(x.id,x.title),esc(x.title),x.enabled?(x.policy.window?'按时间窗口':'自动追新'):'仅手动检查',`<span data-follow-id="${esc(x.id)}">${esc(followEpisode(x))}</span>`,
+    rowChoice(x.id,x.title),mediaCell(x.identity,esc(x.title)),x.enabled?(x.policy.window?'按时间窗口':'自动追新'):'仅手动检查',`<span data-follow-id="${esc(x.id)}">${esc(followEpisode(x))}</span>`,
     esc((x.policy.execution_mode?'':'沿用全局 · ')+(x.effective_execution_mode==='manual'?'找到后待确认':'自动下载'))+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
     `<span data-follow-status="${esc(x.id)}">${esc(followStatus(x))}</span>`,
     archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
@@ -685,7 +704,7 @@ else if(view==='resources'){
     const state=(x.imported??!!x.emby_item_id)?'已入库':!x.available?'待修复':disc?'原盘待处理':x.emby_item_id?'待核验':recognized==='manual'?'待确认':x.identity?.media_id?'身份已确认':'待识别';
     const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
     const subtitle=x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
-    return [canImport&&!x.emby_item_id?rowChoice(x.id,x.path.split('/').pop()):'',esc(x.path),bytes(x.size),state+(subtitle?'<br><small>'+esc(subtitle)+'</small>':''),
+    return [canImport&&!x.emby_item_id?rowChoice(x.id,x.path.split('/').pop()):'',mediaCell(x.identity,esc(x.path)),bytes(x.size),state+(subtitle?'<br><small>'+esc(subtitle)+'</small>':''),
       btn('位置与详情','resource-detail',x.id)+(canImport?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
       more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+(disc?'':btn('修复网盘路径','relocate',x.id)):'')+btn('删除','resource-delete',x.id))];
   }))+listPaging.html,btn('本地导入','import-local'))+
@@ -717,7 +736,7 @@ else if(view==='automation'){
   const hour=n=>String(n).padStart(2,'0')+':00';
   html=card('自动任务',list([['全局调度',d.paused?'已暂停':'运行中'],['网盘增量扫描',toggleLabel(a.scan_enabled)],
     ['确认身份后自动入库',toggleLabel(a.auto_import)],['每日允许时段',a.window_enabled?hour(a.scan_window_start)+'–'+hour(a.scan_window_end):'全天'],
-    ['目录重访',a.scan_seconds/3600+' 小时'],['RSS',a.rss_seconds+' 秒'],['资料检查',a.api_seconds/3600+' 小时'],['演员资料与头像',toggleLabel(a.people_images)],['片库封面与剧照',toggleLabel(a.media_artwork)]]),
+    ['目录重访',a.scan_seconds/3600+' 小时'],['任务自动复查',a.task_retry_minutes+' 分钟'],['每日预算不足','连续 3 次后北京时间次日复查'],['RSS',a.rss_seconds+' 秒'],['资料检查',a.api_seconds/3600+' 小时'],['演员资料与头像',toggleLabel(a.people_images)],['片库封面与剧照',toggleLabel(a.media_artwork)]]),
     btn('编辑自动化','automation')+btn(d.paused?'恢复自动任务':'暂停自动任务','pause'))+
     card('目录检查',table(['网盘','目录数','最近成功','异常目录'],d.accounts.map(x=>[esc(x.name),esc(x.directories),date(x.last_success),esc(x.failed)])),btn('增量扫描','resource-scan'))+
     card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
@@ -875,8 +894,8 @@ if(a==='metadata-lookup'){
       const q=f.get('q').trim(),kind=f.get('kind'),source=f.get('lookup_source');
       const d=await api('lite/metadata-search?'+new URLSearchParams({q,kind,source}));
       lookupQuery=q;
-      metadataItems=d.items.map(x=>({title:x.title||x.name,original:x.original_title||x.original_name,source:x.source||d.source,media_id:x.id,media_type:kind,year:Number(String(x.release_date||x.first_air_date||x.year||'').slice(0,4))||undefined}));
-      setTimeout(()=>modal('确认作品身份',table(['作品','年份','资料源','操作'],metadataItems.map((x,i)=>[esc(x.title)+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':''),esc(x.year),esc(x.source.toUpperCase()),btn('使用这部作品',target,String(i))]))+btn('重新查找','metadata-lookup')),0);
+      metadataItems=d.items.map(x=>({title:x.title||x.name,original:x.original_title||x.original_name,source:x.source||d.source,media_id:x.id,media_type:kind,poster_path:x.poster_path,year:Number(String(x.release_date||x.first_air_date||x.year||'').slice(0,4))||undefined}));
+      setTimeout(()=>modal('确认作品身份',table(['作品','年份','资料源','操作'],metadataItems.map((x,i)=>[mediaCell(x,esc(x.title)+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':''),x.poster_path),esc(x.year),esc(x.source.toUpperCase()),btn('使用这部作品',target,String(i))]))+btn('重新查找','metadata-lookup')),0);
       return {silent:true};
     },{label:'查找作品',pending:'正在查询资料源，请稍候。'});
 }
@@ -1049,8 +1068,14 @@ if(a==='browse'){
 }
 if(a==='job-detail'){
   const x=await api('jobs/'+id);
-  return modal('任务详情',jobDetails(x),canRunJob(x)?()=>api('jobs/'+id+'/retry','POST',{}):undefined,
+  const editable=!x.archived_at&&!x.cancel_requested&&!['completed','cancelled'].includes(x.state);
+  return modal('任务详情',jobDetails(x)+(editable?'<div class="actions">'+btn('设置自动复查','job-retry-policy',id)+'</div>':''),canRunJob(x)?()=>api('jobs/'+id+'/retry','POST',{}):undefined,
     {label:x.state==='failed'?'立即重试':'立即复查',pending:'正在提交原任务…'});
+}
+if(a==='job-retry-policy'){
+  const x=await api('jobs/'+id);
+  return modal('任务自动复查',field('minutes','自定义复查间隔（分钟）',x.policy?.retry_minutes||0,'number','0 沿用全局，1–10080 分钟。每日预算连续 3 次不足后，自动等到北京时间次日。短时播放、限流和传输状态按实际等待时间复查。'),
+    f=>api('jobs/'+id+'/retry-policy','PUT',{minutes:Number(f.get('minutes'))}));
 }
 if(a==='archive-job'||a==='restore-job'){
   const result=await api('jobs/'+id+'/'+(a==='archive-job'?'archive':'restore'),'POST',{});
@@ -1281,20 +1306,22 @@ if(a==='storage'){
 
 if(a==='automation'){
   const d=(await api('automation')).settings;
-  const binary=['scan_enabled','auto_import','window_enabled','people_images'];
-  const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','people_budget_mib'];
+  const binary=['scan_enabled','auto_import','window_enabled','people_images','dashboard_thumbnails'];
+  const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','people_budget_mib','task_retry_minutes'];
   return modal('编辑自动化',box('入库和检查',field('scan_enabled','定时检查网盘目录',d.scan_enabled,'checkbox')+
     field('auto_import','身份确认后自动入库',d.auto_import,'checkbox')+
     pair(field('scan_hours','目录重访间隔（小时）',d.scan_seconds/3600,'number'),field('api_hours','站点检索间隔（小时）',d.api_seconds/3600,'number'))+
-    pair(field('rss_minutes','RSS 检查间隔（分钟）',d.rss_seconds/60,'number'),field('download_slots','下载任务上限（1–4）',d.max_downloads,'number')))+
+    pair(field('rss_minutes','RSS 检查间隔（分钟）',d.rss_seconds/60,'number'),field('download_slots','下载任务上限（1–4）',d.max_downloads,'number'))+
+    field('task_retry_minutes','任务自动复查间隔（分钟）',d.task_retry_minutes,'number','1–10080 分钟。每日预算连续 3 次不足后按北京时间次日复查。'))+
     box('运行时间',field('window_enabled','按北京时间限制后台任务',d.window_enabled,'checkbox')+
       pair(field('scan_window_start','开始小时（0–23）',d.scan_window_start,'number'),field('scan_window_end','结束小时（0–24）',d.scan_window_end,'number')))+
     box('网盘与缓存',pair(field('scan_spacing_seconds','同账号分页间隔（秒）',d.scan_spacing_seconds,'number'),field('scan_pages_per_hour','单盘每小时最多翻页次数',d.scan_pages_per_hour,'number'))+
-      field('people_images','启用演员资料和头像',d.people_images,'checkbox')+field('people_budget_mib','演员头像最多占用（MiB）',d.people_budget_mib,'number')),
-    f=>api('automation','PUT',{...d,...Object.fromEntries(binary.map(k=>[k,f.has(k)])),...Object.fromEntries(integers.map(k=>[k,Number(f.get(k))])),
+      field('people_images','启用演员资料和头像',d.people_images,'checkbox')+field('people_budget_mib','演员头像最多占用（MiB）',d.people_budget_mib,'number')+
+      field('dashboard_thumbnails','后台列表显示作品缩略图',d.dashboard_thumbnails,'checkbox','仅按需加载小图，浏览器缓存，不额外保留服务器图片文件。')),
+    async f=>{const result=await api('automation','PUT',{...d,...Object.fromEntries(binary.map(k=>[k,f.has(k)])),...Object.fromEntries(integers.map(k=>[k,Number(f.get(k))])),
       scan_seconds:Math.round(Number(f.get('scan_hours'))*3600),api_seconds:Math.round(Number(f.get('api_hours'))*3600),
       rss_seconds:Math.round(Number(f.get('rss_minutes'))*60),max_downloads:Number(f.get('download_slots')),
-      workflow_concurrency:1,recognition_concurrency:1,transfer_concurrency:1}));
+      workflow_concurrency:1,recognition_concurrency:1,transfer_concurrency:1});me.dashboard_thumbnails=f.has('dashboard_thumbnails');return result;});
 }
 
 if(a==='relay-settings'){
@@ -1550,7 +1577,7 @@ function showTitleResults(){
   const out=$('#title-results');
   if(!out)return;
   out.innerHTML=titleResults.length?table(['作品','类型','馆藏','操作'],titleResults.map((x,i)=>[
-    '<strong>'+esc(x.title)+'</strong>'+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':'')+(x.year?'<br><small>'+esc(x.year)+'</small>':''),
+    mediaCell(x,'<strong>'+esc(x.title)+'</strong>'+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':'')+(x.year?'<br><small>'+esc(x.year)+'</small>':''),x.poster_path),
     x.media_type==='tv'?'剧集':'电影',x.available===true?'已入库':x.available===false?'可见库未入库':'馆藏暂未核对',
     x.available===true||!x.media_id?'':btn(me.role==='admin'?'提交入库任务':'填写求片','title-request',String(i))+
       (me.role==='admin'?btn('查下载源','title-download-sources',String(i)):'')

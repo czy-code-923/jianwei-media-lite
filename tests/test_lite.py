@@ -65,6 +65,22 @@ def test_household_discovery_review_and_private_overview(household,monkeypatch):
     assert sources.delivery_mode({'kind':'mteam','config':{}},{'kind':'torrent'},job['policy'])=='upload_then_delete'
 
 
+def test_job_retry_override_and_member_thumbnail_authorization(household,monkeypatch):
+    from orchestrator import thumbnails
+    job=workflow.create_job('样本',{'source':'tmdb','media_id':771,'media_type':'movie'})
+    path=f"/api/jobs/{job['id']}/retry-policy"
+    assert household.put(path,json={'minutes':17}).json()['minutes']==17
+    assert household.get(f"/api/jobs/{job['id']}").json()['retry_minutes']==17
+    assert household.put(path,json={'minutes':0}).json()['minutes']==10
+    member,_=member_client(household,'thumb-viewer')
+    monkeypatch.setattr(thumbnails,'lookup',lambda *a:b'jpeg')
+    result=member.get('/api/lite/thumbnail/tmdb/movie/771')
+    assert result.status_code==200 and result.headers['cache-control']=='private, max-age=1800'
+    assert member.put(path,json={'minutes':5}).status_code==401
+    from orchestrator.api import app
+    assert TestClient(app).get('/api/lite/thumbnail/tmdb/movie/771').status_code==401
+
+
 def test_playback_defers_scan_and_ingest_without_consuming_queue(household):
     from orchestrator import automation,recognition,scan_schedule
     from test_sources_and_retention import source
