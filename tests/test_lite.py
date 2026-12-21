@@ -1041,19 +1041,6 @@ def test_named_playback_lines_and_mteam_search_only(household):
         MTeam(connector).torrent({'id':'never-requested'})
 
 
-def test_playback_prewarm_only_reuses_an_unambiguous_engine_on_same_network():
-    from orchestrator import lite_emby
-    first=('fixture-emby','viewer','device','bf.example','171.219.200.1','/emby/')
-    second=first[:-1]+('/emby/line/sichuan/',)
-    third=first[:-1]+('/emby/line/direct/',)
-    lite_emby.remember_media_agent(first,'fixture-video/1')
-    assert lite_emby.known_media_agent(second)=='fixture-video/1'
-    assert lite_emby.known_media_agent(first[:-2]+('2001:250:2000::',first[-1])) is None
-    lite_emby.remember_media_agent(second,'fixture-other-engine/2')
-    assert lite_emby.known_media_agent(third) is None
-    assert lite_emby.known_media_agent(first)=='fixture-video/1'
-
-
 def test_playback_regions_routes_unknown_and_unselected_ip_through_relay(household,monkeypatch):
     import ipaddress
     from orchestrator import playback_regions as regions

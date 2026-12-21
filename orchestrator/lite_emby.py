@@ -39,10 +39,15 @@ def known_media_agent(entry):
         cached=_playback_agents.get(entry)
         if cached and cached[1]>now:
             return cached[0]
-        # A new path on the same host and network can reuse one known engine.
-        # Mixed engines, alternate domains and network changes stay isolated.
+        # Prefer an engine observed on the current network. Only the engine
+        # header is a hint, so a device that changes networks can also reuse
+        # it when the account, device and host have a single known engine.
+        # Prewarming still resolves for the current IP and line.
         siblings={ua for key,(ua,expiry) in _playback_agents.items() if expiry>now and key[:-1]==entry[:-1]}
-        return next(iter(siblings)) if len(siblings)==1 else None
+        if siblings:
+            return next(iter(siblings)) if len(siblings)==1 else None
+        engines={ua for key,(ua,expiry) in _playback_agents.items() if expiry>now and key[:-2]==entry[:-2]}
+        return next(iter(engines)) if len(engines)==1 else None
 
 
 class EmbyTransport(httpx.AsyncBaseTransport):
