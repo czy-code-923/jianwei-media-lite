@@ -3,6 +3,14 @@ from psycopg.types.json import Jsonb
 from . import media
 
 SELECTION_KEYS=('start_episode','subscription_mode','collection_only','quality','upgrade_quality','source_mode','site_ids')
+RESUMABLE_CANCELLED="""state='cancelled' AND policy ? '_subscription_id' AND identity ? 'episode'
+    AND NOT (policy ? '_request_origin') AND NOT (context ?| array['dian_feed_id','torrent_hash','downloader_seen','files','manual_files'])"""
+
+
+def can_resume_cancelled(c,job_id):
+    return c.execute(f"""SELECT 1 FROM jobs WHERE id=%s AND ({RESUMABLE_CANCELLED})
+        AND NOT EXISTS(SELECT 1 FROM jobs newer WHERE newer.asset_key=jobs.asset_key AND newer.generation>jobs.generation)""",
+        (job_id,)).fetchone() is not None
 
 def edit_policy(old,identity,policy):
     value=dict(policy);refill=bool(value.pop('refill_cancelled',False))

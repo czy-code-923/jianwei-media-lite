@@ -365,8 +365,9 @@ function jobStatus(job){
 }
 function jobActions(job){
   const view=btn('详情','job-detail',job.id);
-  if(job.archived_at)return view+btn('恢复','restore-job',job.id);
-  if(terminalJob.has(job.state))return view+(canRunJob(job)?btn('立即重试','retry-job',job.id):'')+btn('归档','archive-job',job.id);
+  const resume=job.can_resume_cancelled?btn('恢复执行','resume-follow-job',job.id):'';
+  if(job.archived_at)return view+btn('恢复记录','restore-job',job.id)+resume;
+  if(terminalJob.has(job.state))return view+resume+(canRunJob(job)?btn('立即重试','retry-job',job.id):'')+btn('归档','archive-job',job.id);
   if(job.cancel_requested)return view;
   const next=job.awaiting_dispatch?job.request_linked?'<a class="row-action-link" href="#requests">前往求片</a>':btn('确认执行','execute',job.id):
     canRunJob(job)?btn('立即复查','retry-job',job.id):'';
@@ -1022,6 +1023,9 @@ if(a==='archive-job'||a==='restore-job'){
   selectedRows.delete(id);
   return result;
 }
+if(a==='resume-follow-job')return modal('恢复执行此追新单集',
+  '<p class="muted">该集将按订阅的当前规则重新检查。若匹配到需解锁的癫影分享，仍按已设置的积分预算处理。旧任务记录保留。</p>',
+  ()=>api('jobs/'+id+'/resume-follow','POST',{}),{label:'恢复该集',pending:'正在重新排队…'});
 if(a==='cancel-job')return api('jobs/'+id+'/cancel','POST',{});
 if(a==='retry-job')return api('jobs/'+id+'/retry','POST',{});
 if(a==='batch-jobs'||a==='batch-subscriptions'){

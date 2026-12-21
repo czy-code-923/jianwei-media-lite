@@ -246,6 +246,28 @@ def test_follow_range_job_lists_the_actual_single_file(household):
     detail=household.get('/api/jobs/'+str(job['id'])).json()
     assert detail['files']==[entry] and detail['candidate']['collection']
 
+
+def test_archived_cancelled_follow_can_resume_once_with_current_rules(household):
+    sid=uuid.uuid4();series={'source':'tmdb','media_type':'tv','media_id':223911,'season':1}
+    old=workflow.create_job('仙逆',series|{'episode':172},{'_subscription_id':str(sid),'execution_mode':'auto'})
+    with db.tx() as c:
+        c.execute('INSERT INTO subscriptions(id,title,identity,policy,enabled) VALUES(%s,%s,%s,%s,true)',
+                  (sid,'仙逆',Jsonb(series),Jsonb({'execution_mode':'manual','start_episode':172})))
+        c.execute("UPDATE jobs SET state='cancelled',cancel_requested=true,archived_at=now() WHERE id=%s",(old['id'],))
+    listing=household.get('/api/jobs?archived=true').json()['items'][0]
+    assert listing['id']==str(old['id']) and listing['can_resume_cancelled']
+    reply=household.post(f"/api/jobs/{old['id']}/resume-follow",json={})
+    assert reply.status_code==200,reply.text
+    new=reply.json()['id']
+    assert household.post(f"/api/jobs/{old['id']}/resume-follow",json={}).json()['id']==new
+    with db.tx() as c:
+        previous=c.execute('SELECT * FROM jobs WHERE id=%s',(old['id'],)).fetchone()
+        assert previous['state']=='cancelled' and previous['archived_at']
+        job=c.execute('SELECT * FROM jobs WHERE id=%s',(new,)).fetchone()
+        assert job['identity']['episode']==172 and job['generation']==2
+        assert job['policy']['execution_mode']=='manual' and job['state']=='searching'
+    assert household.get('/api/jobs?archived=true').json()['items'][0]['can_resume_cancelled'] is False
+
 def test_subscription_and_search_execution_save_real_source_uuids(household):
     from test_sources_and_retention import source
     dian=source('dianying')

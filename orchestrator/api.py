@@ -329,20 +329,50 @@ def test_connector(cid:uuid.UUID):
 
 @app.get('/api/jobs',dependencies=[Depends(admin)])
 def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
+    from .subscription_plan import RESUMABLE_CANCELLED
     page=max(1,min(page,100000));where="(%s='' OR state=%s) AND (archived_at IS NOT NULL)=%s AND (title ILIKE %s OR asset_key ILIKE %s)";args=(state,state,archived,'%'+q[:200]+'%','%'+q[:200]+'%')
     with db.tx() as c:
-        rows=c.execute("""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
+        rows=c.execute(f"""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
             context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,
             context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,next_run,
             coalesce(lease_until>now(),false) AS worker_active,
             context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
             CASE WHEN identity ? 'episode' AND jsonb_typeof(context->'files')='array'
               THEN CASE WHEN jsonb_array_length(context->'files')=1 THEN context->'files'->0->>'name' END END AS episode_file,
+            (({RESUMABLE_CANCELLED}) AND NOT EXISTS(SELECT 1 FROM jobs newer WHERE newer.asset_key=jobs.asset_key
+              AND newer.generation>jobs.generation)) AS can_resume_cancelled,
             source.name AS source_name,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs
             LEFT JOIN LATERAL (SELECT name FROM connectors WHERE id::text=coalesce(jobs.context->'candidate'->>'source',jobs.context->'selected_candidate'->>'source') LIMIT 1) source ON true
             WHERE """+where+' ORDER BY created_at DESC,id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM jobs WHERE '+where,args).fetchone()['n']
     return {'items':rows,'total':total,'page':page,'page_size':30}
+
+
+@app.post('/api/jobs/{jid}/resume-follow',dependencies=[Depends(admin)])
+def resume_cancelled_follow(jid:uuid.UUID):
+    from . import subscription_plan,subscription_dispatch
+    with db.tx() as c:
+        old=c.execute('SELECT * FROM jobs WHERE id=%s',(jid,)).fetchone()
+        if not old:raise HTTPException(404,'任务不存在')
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',(old['asset_key'],))
+        latest=c.execute('SELECT id,state FROM jobs WHERE asset_key=%s ORDER BY generation DESC LIMIT 1',(old['asset_key'],)).fetchone()
+        if latest and latest['id']!=jid:
+            return {'ok':True,'id':latest['id'],'message':'此集已有后续任务，可在任务栏查看'}
+        if not subscription_plan.can_resume_cancelled(c,jid):
+            raise HTTPException(409,'仅尚未开始下载或转存的已取消追新单集可重新排队')
+        sub=c.execute('SELECT * FROM subscriptions WHERE id::text=%s AND archived_at IS NULL',(old['policy']['_subscription_id'],)).fetchone()
+        if not sub or not subscription_dispatch.in_scope(sub,old['identity']):
+            raise HTTPException(409,'此集已不在当前追新范围，请先调整追新设置')
+        default=subscription_dispatch.policy(c)
+        policy={k:v for k,v in sub['policy'].items() if k!='_follow_plan'}
+        policy.update(_subscription_id=str(sub['id']),execution_mode=policy.get('execution_mode') or default['mode'],
+                      quality=policy.get('quality') or default['quality'],_prefer_large_release=True)
+        context={k:old['context'][k] for k in ('selected_candidate','rejected_candidates','source_retry_at','dian_existing_only') if k in old['context']}
+        context.update(manual_run=True,subscription_check_only=True)
+        restarted=workflow.create_job(sub['title'],old['identity'],policy,conn=c,context=context)
+        db.audit('manual_retry','已恢复此追新单集，沿用订阅执行规则；旧任务记录保留',restarted['id'],conn=c)
+    return {'ok':True,'id':restarted['id'],'message':'已重新排队检查该集，执行遵守当前追新规则'}
+
 
 class Job(BaseModel):
     title:str=Field(min_length=1,max_length=250)

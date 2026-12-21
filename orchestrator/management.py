@@ -207,10 +207,12 @@ def install(app,admin):
 
     @app.get('/api/jobs/{jid}',dependencies=[Depends(admin)])
     def job_detail(jid:uuid.UUID):
+        from .subscription_plan import can_resume_cancelled
         with db.tx() as c:
             row=c.execute("""SELECT id,title,identity,policy,state,progress,last_error,attempt,generation,created_at,updated_at,
               next_run,archived_at,cancel_requested,coalesce(lease_until>now(),false) AS worker_active,context FROM jobs WHERE id=%s""",(jid,)).fetchone()
             if not row:raise HTTPException(404,'任务不存在')
+            row['can_resume_cancelled']=row['state']=='cancelled' and can_resume_cancelled(c,jid)
             context=row.pop('context')
             candidate=context.get('candidate') or context.get('selected_candidate') or {}
             policy=row['policy']
