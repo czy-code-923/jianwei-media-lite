@@ -45,7 +45,7 @@ def one(manual_only=False):
             raise UpstreamError('目录分页不完整或总数无效，保留原索引并重试',retry_after=120)
     except Exception as e:
         from .security import redacted_error
-        from .adapters import Deferred
+        from .adapters import Deferred,CloudObjectMissing
         if isinstance(e,Deferred):
             with db.tx() as c:
                 c.execute("UPDATE index_cursors SET next_run=now()+%s*interval '1 second',last_error=%s,lease_until=NULL WHERE connector_id=%s AND path=%s",(max(10,e.retry_after),redacted_error(e),row['id'],cursor['path']))
@@ -53,6 +53,11 @@ def one(manual_only=False):
         attempt=cursor['failures']+1
         delay=max(60,getattr(e,'retry_after',0),min(21600,30*2**min(attempt,10)))+random.randint(0,30)
         with db.tx() as c:
+            # A nested directory may itself have moved. Verify its mapped
+            # children individually without treating an inaccessible root as empty.
+            if isinstance(e,CloudObjectMissing) and cursor['path'].rstrip('/')!=row['config'].get('root','/').rstrip('/'):
+                from . import reconcile
+                reconcile.missing_directory(c,row['id'],cursor['path'])
             c.execute("UPDATE index_cursors SET failures=%s,last_error=%s,next_run=now()+%s*interval '1 second',lease_until=NULL WHERE connector_id=%s AND path=%s",
                       (attempt,redacted_error(e),delay,row['id'],cursor['path']))
             if attempt in (1,3,8):

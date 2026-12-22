@@ -1,6 +1,7 @@
 """Error-triggered, bounded repair. Never recursively scan or delete cloud media."""
 import posixpath,re,time,uuid,threading
 from pathlib import Path
+import httpx
 from psycopg.types.json import Jsonb
 from . import db,config
 from .adapters import OpenList,UpstreamError,Deferred,CloudObjectMissing
@@ -56,9 +57,10 @@ def native_path(account,data,name,root_id):
     return cloud_path(account['config']['root'].rstrip('/')+'/'+('/'.join(parts)),account['config']['root'])
 
 
-def locate_native(task,resource,account):
+def locate_native(task,resource,account,*,foreground=False):
     from .feeds import Share115
-    provider=Share115(account);root_id=str(provider.addition.get('root_folder_id') or '0');ctx=task['context']
+    provider=Share115(account,priority=True) if foreground else Share115(account)
+    root_id=str(provider.addition.get('root_folder_id') or '0');ctx=task['context']
     if 'candidate' in ctx and time.time()-float(ctx.get('lookup_checked_at',0))>120:
         # Old queued repairs may carry a pre-delete location forever. A bounded
         # ID recheck replaces that checkpoint; errors still do not imply delete.
@@ -76,10 +78,11 @@ def locate_native(task,resource,account):
                 if error.status not in (70005,231011,50003,50015):raise
                 response={'data':[]}
             found=response.get('data');complete=True
-        else:
+        if not fid.isdigit() or isinstance(found,list) and not found:
             # Provider-side indexed search, ONE page. It is not fs/search or a
             # directory traversal. Fuzzy server results are verified locally.
-            response=provider.request('GET','/files/search',params={'aid':1,'cid':root_id,'format':'json','offset':0,'limit':20,'search_value':resource.get('provider_hash') or posixpath.basename(resource['path']),'type':4,'count_folders':1})
+            query=posixpath.basename(resource['path']) if foreground else resource.get('provider_hash') or posixpath.basename(resource['path'])
+            response=provider.request('GET','/files/search',params={'aid':1,'cid':root_id,'format':'json','offset':0,'limit':20,'search_value':query,'type':4,'count_folders':1})
             found=response.get('data');count=response.get('count')
             complete=isinstance(count,(int,str)) and str(count).isdigit() and int(count)<=20
         if not isinstance(found,list):raise UpstreamError('文件定位没有返回有效结果，未撤下媒体')
@@ -93,6 +96,8 @@ def locate_native(task,resource,account):
             info={'id':str(value.get('fid') or ''),'name':value.get('n',''),'size':value.get('s',-1),'sha1':value.get('sha',''),'is_dir':not bool(value.get('fid')),'cid':str(value.get('cid',''))}
             if matches(resource,info):valid.append(info)
         if len(valid)>1:raise UpstreamError('存在多个等价位置，请在资源详情选择目标，未猜测路径',permanent=True)
+        if not complete:
+            valid=[]
         checkpoint(task,candidate=valid[0] if valid else None,lookup_complete=complete,lookup_checked_at=time.time())
     candidate=ctx['candidate']
     if not candidate:return None
@@ -193,15 +198,116 @@ def restore_mapping(resource):
     with db.tx() as c:c.execute("UPDATE resources SET labels=labels-'mapping_quarantine' WHERE id=%s",(resource['id'],))
 
 
+def rebind(task,resource,account,path,info):
+    if not matches(resource,info):
+        raise UpstreamError('新路径文件大小或强散列不符，未更新映射',permanent=True)
+    from .reconcile import fingerprint
+    fid,sha=fingerprint(info)
+    candidate=task['context'].get('candidate')
+    if account['config'].get('driver')=='115 Cloud' and candidate:
+        fid=candidate['id'];sha=sha or candidate['sha1'].lower()
+    with db.tx() as c:
+        fresh=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(resource['id'],)).fetchone()
+        if not fresh or fresh['path']!=resource['path'] or fresh['retired_at'] or fresh['size']!=resource['size'] or fresh['provider_hash']!=resource['provider_hash'] or fresh['mapping_version']!=resource['mapping_version']:
+            raise Deferred('资源已被其他操作更新，重新核对',retry_after=60)
+        duplicate=c.execute('SELECT * FROM resources WHERE connector_id=%s AND path=%s AND id<>%s FOR UPDATE',(account['id'],path,resource['id'])).fetchone()
+        if duplicate:
+            busy=c.execute("""SELECT 1 FROM jobs WHERE state NOT IN ('completed','cancelled','failed') AND context::text LIKE %s
+                UNION ALL SELECT 1 FROM replica_tasks WHERE source_id=%s LIMIT 1""",('%'+str(duplicate['id'])+'%',duplicate['id'])).fetchone()
+            if duplicate['emby_item_id'] or busy or not matches(resource,{'size':duplicate['size'],'id':duplicate['provider_file_id'],'sha1':duplicate['provider_hash']}):
+                raise UpstreamError('新路径已有独立资源或任务，需人工归并',permanent=True)
+            c.execute('DELETE FROM resources WHERE id=%s',(duplicate['id'],))
+        c.execute("""UPDATE resources SET path=%s,available=true,missing_since=NULL,provider_file_id=%s,provider_hash=%s,
+            verified_at=now(),last_seen_at=now(),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s""",
+            (path,fid,sha,Jsonb({'path_repair':'restored','previous_path':resource['path']}),resource['id']))
+        c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
+        c.execute('UPDATE resource_repairs SET context=context||%s WHERE resource_id=%s',
+                  (Jsonb({'applied':True}),resource['id']))
+        db.audit('path_restored','按稳定文件编号或强散列定向恢复路径，保留原STRM和原生媒体身份',resource['id'],conn=c)
+    task['context']['applied']=True
+
+
+def playback_repair(item_id,source_id,connector_id=None):
+    """Try one missing source while the same authenticated play request waits."""
+    from .play_deadline import budget,remaining,SlowResolution
+    from .mirror_runtime import urgent
+    try:
+        seconds=min(7,(remaining() or 19)-3)
+    except SlowResolution:
+        return False
+    if seconds<1.5:return False
+    with db.tx() as c:
+        resource=c.execute("""SELECT r.* FROM resources r JOIN connectors a ON a.id=r.connector_id
+          WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s)
+          AND (%s::uuid IS NULL OR r.connector_id=%s::uuid)
+          AND NOT r.available AND r.missing_since IS NOT NULL AND r.retired_at IS NULL
+          AND (r.expires_at IS NULL OR r.expires_at>now()) AND (r.provider_hash<>'' OR r.provider_file_id<>'')
+          AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false'
+          AND (a.circuit_until IS NULL OR a.circuit_until<=now())
+          AND (r.labels->>'content_changed') IS DISTINCT FROM 'true'
+          ORDER BY (r.labels->>'primary_source'='true') DESC NULLS LAST,r.missing_since DESC LIMIT 1""",
+          (item_id,source_id,source_id,connector_id,connector_id)).fetchone()
+        if not resource:return False
+        enqueue(resource,c)
+        task=c.execute("""UPDATE resource_repairs SET lease_until=now()+interval '3 minutes'
+          WHERE resource_id=%s AND state='queued' AND (lease_until IS NULL OR lease_until<now())
+          AND next_run<=now() AND NOT (context ? 'absence' OR context ? 'provider_deleted')
+          AND coalesce((context->>'playback_attempt_at')::bigint,0)<extract(epoch FROM now())-60
+          RETURNING *""",(resource['id'],)).fetchone()
+        if not task:return False
+        task['context']['playback_attempt_at']=int(time.time())
+        c.execute('UPDATE resource_repairs SET context=%s WHERE resource_id=%s',(Jsonb(task['context']),resource['id']))
+    turn=urgent.set(True)
+    try:
+        with budget(seconds):
+            account=next((account for account in db.connectors('openlist') if account['id']==resource['connector_id']),None)
+            if not account:return False
+            if account['config'].get('driver')=='115 Cloud':
+                path=locate_native(task,resource,account,foreground=True)
+                proof=task['context'].get('candidate')
+                if not path or not proof:
+                    # An exact-name query can miss renamed files. The worker
+                    # may use a hash lookup and fuller proof before hiding it.
+                    if not task['context'].get('provider_deleted'):
+                        for key in ('candidate','lookup_complete','lookup_checked_at','target'):
+                            task['context'].pop(key,None)
+                        checkpoint(task)
+                    return False
+            else:
+                with db.tx() as c:
+                    candidates=c.execute("""SELECT path FROM resources WHERE connector_id=%s AND id<>%s
+                        AND available AND retired_at IS NULL AND size=%s AND %s<>''
+                        AND provider_hash=%s LIMIT 2""",
+                        (account['id'],resource['id'],resource['size'],resource['provider_hash'],resource['provider_hash'])).fetchall()
+                if len(candidates)!=1:return False
+                path=candidates[0]['path']
+                proof=OpenList(account).stat(path)
+            if path==resource['path']:return False
+            rebind(task,resource,account,path,proof)
+            return True
+    except (UpstreamError,httpx.TransportError,ValueError):
+        return False
+    finally:
+        urgent.reset(turn)
+        with db.tx() as c:
+            c.execute('UPDATE resource_repairs SET lease_until=NULL WHERE resource_id=%s AND lease_until=%s',
+                      (resource['id'],task['lease_until']))
+
+
 def perform(task,resource,account):
     ctx=task['context']
     if ctx.get('applied'):
         restore_mapping(resource);return 'completed'
+    if ctx.get('observed_path',resource['path'])!=resource['path']:
+        return 'completed'
+    if ctx.get('absence') and resource['available'] and not resource['missing_since'] and ctx.get('observed_version')!=resource['mapping_version']:
+        return 'completed'
     if ctx.get('absence'):
         with db.tx() as c:
             c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),mapping_version=mapping_version+1 WHERE id=%s AND path=%s AND available AND retired_at IS NULL",(resource['id'],resource['path']))
-        from . import primary_lifecycle
-        primary_lifecycle.confirmed_missing(resource)
+        if ctx.get('provider_deleted'):
+            from . import primary_lifecycle
+            primary_lifecycle.confirmed_missing(resource)
         hide_mapping(task,resource);return 'missing'
     cloud=OpenList(account)
     native=account['config'].get('driver')=='115 Cloud'
@@ -214,9 +320,14 @@ def perform(task,resource,account):
         target=copies[0]['path'] if len(copies)==1 else resource['path']
     path=target or resource['path']
     if ctx.get('provider_deleted'):
-        checkpoint(task,absence=True)
         with db.tx() as c:
-            c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),mapping_version=mapping_version+1 WHERE id=%s AND path=%s",(resource['id'],resource['path']))
+            changed=c.execute("""UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),
+              mapping_version=mapping_version+1 WHERE id=%s AND path=%s AND mapping_version=%s
+              AND last_seen_at IS NOT DISTINCT FROM %s AND retired_at IS NULL RETURNING id""",
+                (resource['id'],resource['path'],resource['mapping_version'],resource['last_seen_at'])).fetchone()
+            if not changed:raise Deferred('资源已更新，等下一次复核',retry_after=60)
+            c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
+        checkpoint(task,absence=True)
         from . import primary_lifecycle
         primary_lifecycle.confirmed_missing(resource)
         hide_mapping(task,resource);return 'missing'
@@ -236,22 +347,7 @@ def perform(task,resource,account):
         try:info=cloud.stat(path)
         except CloudObjectMissing:info=None
     if info and (target or matches(resource,info)):
-        if not matches(resource,info):raise UpstreamError('新路径文件大小或强散列不符，未更新映射',permanent=True)
-        from .reconcile import fingerprint
-        fid,sha=fingerprint(info)
-        if native and ctx.get('candidate'):fid=ctx['candidate']['id'];sha=sha or ctx['candidate']['sha1'].lower()
-        with db.tx() as c:
-            fresh=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(resource['id'],)).fetchone()
-            if not fresh or fresh['path']!=resource['path'] or fresh['retired_at'] or fresh['size']!=resource['size'] or fresh['provider_hash']!=resource['provider_hash']:raise Deferred('资源已被其他操作更新，重新核对',retry_after=60)
-            duplicate=c.execute('SELECT * FROM resources WHERE connector_id=%s AND path=%s AND id<>%s',(account['id'],path,resource['id'])).fetchone()
-            if duplicate:
-                busy=c.execute("SELECT 1 FROM jobs WHERE state NOT IN ('completed','cancelled','failed') AND context::text LIKE %s LIMIT 1",('%'+str(duplicate['id'])+'%',)).fetchone()
-                if duplicate['emby_item_id'] or busy or not matches(resource,{'size':duplicate['size'],'id':duplicate['provider_file_id'],'sha1':duplicate['provider_hash']}):raise UpstreamError('新路径已有独立资源或任务，需人工归并',permanent=True)
-                c.execute('DELETE FROM resources WHERE id=%s',(duplicate['id'],))
-            c.execute("UPDATE resources SET path=%s,available=true,missing_since=NULL,provider_file_id=%s,provider_hash=%s,verified_at=now(),last_seen_at=now(),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s",(path,fid,sha,Jsonb({'path_repair':'restored','previous_path':resource['path']}),resource['id']))
-            c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-            db.audit('path_restored','按稳定文件编号或强散列定向恢复路径，保留原STRM和原生媒体身份',resource['id'],conn=c)
-        checkpoint(task,applied=True)
+        rebind(task,resource,account,path,info)
         restore_mapping(resource)
         return 'completed'
     if info:raise UpstreamError('旧路径已被其他文件占用，请人工核对',permanent=True)
@@ -262,13 +358,14 @@ def perform(task,resource,account):
         if listing is None:listing=refresh_parent(task,cloud,path)
         entries=listing.get('content',[])
         if type(listing.get('total')) is not int or listing['total']!=len(entries) or any(e.get('name')==posixpath.basename(path) for e in entries):raise UpstreamError('目录快照不完整或仍有同名项，保留待人工定位',permanent=True)
+        if native and ctx.get('lookup_complete') is False:
+            raise UpstreamError('115 搜索结果未完整核实，暂时保留 STRM',permanent=True)
         checkpoint(task,absence=True)
     with db.tx() as c:
-        changed=c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s AND path=%s AND retired_at IS NULL RETURNING id",(Jsonb({'path_repair':'missing'}),resource['id'],resource['path'])).fetchone()
+        changed=c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s AND path=%s AND mapping_version=%s AND last_seen_at IS NOT DISTINCT FROM %s AND retired_at IS NULL RETURNING id",
+                          (Jsonb({'path_repair':'missing'}),resource['id'],resource['path'],resource['mapping_version'],resource['last_seen_at'])).fetchone()
         if not changed:raise Deferred('资源已变更，稍后重新核对',retry_after=60)
         c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-    from . import primary_lifecycle
-    primary_lifecycle.confirmed_missing(resource)
     hide_mapping(task,resource)
     return 'missing'
 

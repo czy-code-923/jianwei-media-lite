@@ -108,6 +108,8 @@ class Share115:
         from .network_pool import provider_client
         from .mirror_runtime import urgent
         pressure=urgent.get()
+        from .play_deadline import timeout
+        if bounded:=timeout():kwargs['timeout']=bounded
         # Interactive copies cannot inherit the bulk control-plane 40-second
         # read timeout. Only a GET can be automatically retried after this
         # short timeout; POST uncertainty must retain its existing receipt.

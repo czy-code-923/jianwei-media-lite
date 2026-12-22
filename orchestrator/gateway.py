@@ -140,7 +140,7 @@ def new_ready_mapping(item_id,media_source_id,known):
     with db.tx() as c:
         return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
-def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy=''):
+def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy='',_repair_attempted=False):
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
     policy_settings=db.setting('gateway_policy',{})
@@ -188,9 +188,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
             # HTTP request. A slow transfer cannot exhaust the playback budget.
             while time.monotonic()<until:
                 if dynamic_mirrors.ready_capacity(rows,viewer):
-                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy)
+                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted)
                 ready=new_ready_mapping(source_item_id or item_id,media_source_id,known)
-                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy)
+                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted)
                 time.sleep(.2)
     available=[]
     for row in rows:
@@ -381,10 +381,15 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         try:left=remaining()
         except SlowResolution:left=0
         if (left is None or left>.5) and new_ready_mapping(source_item_id or item_id,media_source_id,[r['id'] for r in rows]):
-            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy)
+            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted)
+    if enforce and method=='GET' and not warming and not _repair_attempted and (missing or not rows):
+        from . import path_repair
+        if path_repair.playback_repair(source_item_id or item_id,media_source_id,connector_id):
+            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,
+                           route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=True)
     if relay_failed:raise HTTPException(503,'原视频取流暂不可用，已尝试同文件的已验证副本',headers={'Retry-After':'2'})
     if slow:raise HTTPException(503,'网盘直链签发暂慢，已保留授权；稍后重试或选择健康等价副本',headers={'Retry-After':'2'})
-    if missing:raise HTTPException(409,'所选版本的网盘路径暂未找到，请刷新影片资料或在媒体管家重新定位；其他版本及账号未被停用')
+    if missing:raise HTTPException(409,'网盘原路径不可用，已排队核对移动或删除，请稍后重试播放')
     if denied:raise HTTPException(424,'网盘拒绝此文件的原文件直链权限，请检查会员、授权或切换已验证副本；未使用VPS视频代理')
     if capacity:
         headers={'Retry-After':'2'}

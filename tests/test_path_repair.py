@@ -24,6 +24,60 @@ def fixture(tmp_path,driver='115 Cloud'):
     return rid,task,account,mapping
 
 
+@pytest.mark.parametrize('mode',['direct','proxy'])
+def test_failed_old_path_repairs_then_retries_same_play_request(tmp_path,monkeypatch,mode):
+    from orchestrator import gateway,feeds
+    from orchestrator.adapters import VerifiedMediaURL
+    rid,_,account,mapping=fixture(tmp_path)
+    old=row(rid)['path'];new='/drive/new/Series.S01E169.mkv';calls=[]
+    with db.tx() as c:
+        c.execute("UPDATE resources SET available=true,missing_since=NULL WHERE id=%s",(rid,))
+        c.execute("DELETE FROM resource_repairs WHERE resource_id=%s",(rid,))
+        c.execute('UPDATE connectors SET config=config||%s WHERE id=%s',
+          (Jsonb({'delivery_mode':'auto','redirect_compatible':True,'stream_proxy_enabled':True}),account['id']))
+
+    class Drive:
+        def __init__(self,*a):pass
+        def link(self,path,ua,priority=False):
+            calls.append(path)
+            if path==old:raise CloudObjectMissing()
+            return VerifiedMediaURL('https://media.example/recovered',100,ua)
+        def proxy_link(self,path,ua,priority=False):
+            calls.append(path)
+            if path==old:raise CloudObjectMissing()
+            return {'url':'https://media.example/p/recovered','headers':{}}
+
+    class Provider:
+        addition={'root_folder_id':'0'}
+        def __init__(self,*args,priority=False):assert priority
+        def request(self,method,path,**kwargs):
+            if path=='/files/search':
+                assert kwargs['params']['search_value']=='Series.S01E169.mkv'
+                return {'count':1,'data':[{'fid':'12','cid':'22','n':'Series.S01E169.mkv','s':100,'sha':SHA}]}
+            return {'path':[{'cid':'0','name':'root'},{'cid':'22','name':'new'}]}
+
+    monkeypatch.setattr(gateway,'OpenList',Drive)
+    monkeypatch.setattr(feeds,'Share115',Provider)
+    answer=gateway.choose('native','Player','1.2.3.4','a'*64,media_source_id='version',delivery=True,route_mode=mode)
+    assert answer['mode']==('redirect' if mode=='direct' else 'proxy')
+    result=row(rid)
+    assert calls==[old,new] and result['path']==new and result['available']
+    assert result['emby_item_id']=='native' and mapping.read_text()=='internal source'
+
+
+def test_scanning_missing_nested_directory_only_queues_owned_resource_checks(tmp_path):
+    rid,_,account,mapping=fixture(tmp_path)
+    with db.tx() as c:
+        c.execute("UPDATE resources SET available=true,missing_since=NULL WHERE id=%s",(rid,))
+        c.execute('DELETE FROM resource_repairs WHERE resource_id=%s',(rid,))
+    sibling=resource('/drive/older/Series.S01E168.mkv',IDENT,account['id'],SHA,mapped=True)
+    with db.tx() as c:
+        reconcile.missing_directory(c,account['id'],'/drive/old')
+        tasks=c.execute('SELECT resource_id FROM resource_repairs').fetchall()
+    assert [task['resource_id'] for task in tasks]==[rid]
+    assert row(rid)['available'] and row(sibling)['available'] and mapping.exists()
+
+
 def test_physical_move_refuses_same_size_collision_and_preserves_native_binding(tmp_path,monkeypatch):
     from orchestrator import media_move
     rid,_,account,_=fixture(tmp_path)

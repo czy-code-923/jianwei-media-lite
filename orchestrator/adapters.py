@@ -392,7 +392,10 @@ class OpenList(Adapter):
 
     def proxy_link(self,path,ua,priority=False):
         data=self.json('POST','/api/fs/get',json={'path':self.path(path),'password':self.secret.get('path_password','')},headers={'Authorization':self.secret.get('token',''),'User-Agent':ua},playback_priority=priority)
-        if data.get('code')!=200:raise UpstreamError('无法取得网盘代理引用',int(data.get('code',500)))
+        if data.get('code')!=200:
+            if int(data.get('code',500)) in (404,500) and 'failed to get file: object not found' in str(data.get('message','')).lower():
+                raise CloudObjectMissing()
+            raise UpstreamError('无法取得网盘代理引用',int(data.get('code',500)))
         result=data.get('data') or {}
         # OpenList performs vendor-specific authentication/header handling. The
         # signed reference and its management token never reach the client.

@@ -44,6 +44,7 @@ def observed(c,row,path,entry):
             c.execute('DELETE FROM link_cache WHERE connector_id=%s',(row['id'],))
             db.audit('resource_content_changed','同路径文件内容变化，保留原文件并隔离旧播放映射，需重新核实',prior['id'],conn=c)
         c.execute("""UPDATE resources SET size=%s,available=(retired_at IS NULL),missing_since=NULL,last_seen_at=now(),
+            mapping_version=mapping_version+CASE WHEN missing_since IS NOT NULL OR (retired_at IS NULL)<>available THEN 1 ELSE 0 END,
             provider_file_id=coalesce(nullif(%s,''),provider_file_id),provider_hash=coalesce(nullif(%s,''),provider_hash),
             labels=labels||%s,updated_at=CASE WHEN size<>%s OR missing_since IS NOT NULL OR (retired_at IS NULL)<>available
                 OR nullif(%s,'') IS DISTINCT FROM nullif(provider_file_id,'') AND %s<>''
@@ -71,5 +72,19 @@ def missing(c,connector,directory,started):
     from . import db
     c.execute("UPDATE resources SET available=false,mapping_version=mapping_version+1 WHERE connector_id=%s AND available AND missing_since<now()-%s*interval '1 hour'",(connector,int(db.system()['missing_grace_hours'])))
     from . import path_repair
-    for row in c.execute("SELECT id FROM resources WHERE connector_id=%s AND missing_since IS NOT NULL AND last_seen_at<%s AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0 AND emby_item_id<>'' AND retired_at IS NULL LIMIT 20",(connector,started,prefix,prefix)).fetchall():
+    for row in c.execute("""SELECT r.id FROM resources r LEFT JOIN resource_repairs q ON q.resource_id=r.id
+          WHERE r.connector_id=%s AND r.missing_since IS NOT NULL AND r.last_seen_at<%s AND starts_with(r.path,%s)
+          AND position('/' in substring(r.path from length(%s)+1))=0 AND r.emby_item_id<>'' AND r.retired_at IS NULL
+          ORDER BY (q.resource_id IS NOT NULL),q.updated_at NULLS FIRST LIMIT 20""",(connector,started,prefix,prefix)).fetchall():
         path_repair.enqueue(row,conn=c)
+
+
+def missing_directory(c,connector,directory):
+    """An explicit missing directory queues bounded child checks, never a bulk removal."""
+    from . import path_repair
+    prefix=directory.rstrip('/')+'/'
+    rows=c.execute("""SELECT r.id FROM resources r LEFT JOIN resource_repairs q ON q.resource_id=r.id
+      WHERE r.connector_id=%s AND starts_with(r.path,%s) AND r.emby_item_id<>'' AND r.retired_at IS NULL
+      AND (q.resource_id IS NULL OR q.context->>'observed_path' IS DISTINCT FROM r.path OR q.state='completed' AND r.available)
+      ORDER BY r.last_seen_at LIMIT 20 FOR UPDATE OF r SKIP LOCKED""",(connector,prefix)).fetchall()
+    for row in rows:path_repair.enqueue(row,conn=c)
