@@ -27,7 +27,9 @@ with sync_playwright() as p:
             page.get_by_role('navigation',name='主导航').get_by_role('link',name='求片',exact=True).click()
             assert menu.get_attribute('aria-expanded')=='false'
         if width==360:
-            assert page.locator('tbody .cell-label').first.is_visible()
+            assert page.locator('tbody .media-main-cell .media-cell').first.is_visible()
+            state=page.locator('tbody .cell-label').filter(has_text='状态').first
+            assert state.is_visible(), 'mobile metadata label must remain visible'
             assert page.get_by_role('button',name='选择来源并执行',exact=True).first.evaluate(
                 "(el) => el.scrollWidth <= el.clientWidth")
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
@@ -45,6 +47,13 @@ with sync_playwright() as p:
         assert '暂未完成' not in page.locator('#content').inner_text(),name
         if name=='overview':
             page.screenshot(path='/tmp/lite-overview-1440.png',full_page=True)
+        if name=='security':
+            page.get_by_role('button',name='生成恢复码',exact=True).click()
+            page.locator('#editor [name=password]').fill(credentials['password'])
+            page.locator('#save').click()
+            page.locator('#revealed-recovery-code').wait_for()
+            assert page.locator('#revealed-recovery-code code').inner_text()
+            page.locator('#cancel').click()
         if name=='subscriptions':
             page.get_by_role('button',name='默认下载方式',exact=True).click()
             page.get_by_text('执行方式同时应用于当前追新范围内尚未开始下载的任务；立即检查不会改变执行方式。',exact=True).wait_for()
@@ -55,6 +64,22 @@ with sync_playwright() as p:
     page.get_by_role('button',name='关闭浏览器',exact=True).click()
     page.get_by_role('dialog').get_by_text('停止接收新采集。',exact=False).wait_for()
     page.locator('#cancel').click()
+    member=browser.new_page(viewport={'width':360,'height':900})
+    member.on('pageerror',lambda e:failures.append(str(e)))
+    member.goto('http://lite:8080')
+    member.locator('#login-form [name=username]').fill('household')
+    member.locator('#login-form [name=password]').fill('isolated-household-test-password')
+    member.locator('#login-form button.primary').click()
+    member.locator('.family-hero').wait_for()
+    assert '主机预算' not in member.locator('#description').inner_text()
+    assert member.locator('.family-metrics').is_visible()
+    member.goto('http://lite:8080/#security')
+    member.get_by_role('button',name='查看恢复码',exact=True).click()
+    member.locator('#editor [name=password]').fill('isolated-household-test-password')
+    member.locator('#save').click()
+    member.locator('#revealed-recovery-code code').wait_for()
+    assert member.locator('#revealed-recovery-code code').inner_text()
+    member.close()
     assert not failures,failures
     browser.close()
 print('UI_RESPONSIVE_AND_REQUEST_FLOW_OK')

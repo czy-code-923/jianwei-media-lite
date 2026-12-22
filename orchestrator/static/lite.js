@@ -325,7 +325,9 @@ function familyOverview(d){
   const c=d.counts||{};
   const recent=d.recent.map(x=>{
     const kind=({Movie:'电影',Series:'剧集',Episode:'单集'})[x.type]||x.type;
-    const subtitle=x.series?[mediaScope(x.identity),x.title].filter(Boolean).join(' · '):kind;
+    const episodeIdentity={media_type:'tv',season:x.season,episode:x.episode,...x.identity};
+    const genericEpisode=/^(?:第\s*\d+\s*[集话]|Episode\s*\d+|S\d+E\d+)$/i.test(x.title||'');
+    const subtitle=x.series?[mediaScope(episodeIdentity),genericEpisode?'':x.title].filter(Boolean).join(' · '):kind;
     return `<article class="family-media">${mediaCell(x.identity,`<strong>${esc(x.series||x.title)}</strong><small>${esc(subtitle)}</small>`)}</article>`;
   }).join('');
   const requests=d.requests.map(x=>`<article class="family-request">${mediaCell(x.identity,`<strong>${esc(x.title)}</strong><small>${requestStatusCell(x)}</small>`)}<div class="family-progress">${progress(x.progress||0)}</div></article>`).join('');
@@ -715,7 +717,7 @@ else if(view==='shares'){items=(await read('feeds?kind=share')).items;html=card(
 else if(view==='feeds'){items=(await read('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
 else if(view==='resources'){
   const [d,b,removals,scan]=await Promise.all([read(payload('resources')),read('resources/automation'),read('resources/deletions/list'),read('resources/scan-settings')]);
-  items=d.items;listPaging=paging(d);html=scanSummary(scan)+card('资源与映射',selectionBar('resource-batch','批量识别 / 入库')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>{
+  items=d.items;listPaging=paging(d);html=scanSummary(scan)+card('资源与映射',selectionBar('resource-batch','批量处理')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>{
     const disc=x.labels?.disc_image,canImport=x.available&&!disc,recognized=x.labels?.recognition?.state;
     const state=(x.imported??!!x.emby_item_id)?'已入库':!x.available?'待修复':disc?'原盘待处理':x.emby_item_id?'待核验':recognized==='manual'?'待确认':x.identity?.media_id?'身份已确认':'待识别';
     const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
