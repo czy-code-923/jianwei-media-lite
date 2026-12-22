@@ -110,6 +110,19 @@ def test_animation_category_distinguishes_exact_same_title_adaptations():
  assert metadata_policy.exact(candidates,parsed|{'category':'japanese_animation'},'tmdb')==candidates
 
 
+@pytest.mark.parametrize('untyped_seasons,resolved',[( [5],True),([1],False),([],False)])
+def test_incomplete_same_title_record_does_not_override_explicit_animated_season(monkeypatch,untyped_seasons,resolved):
+ candidates=[{'id':96316,'name':'租借女友','genre_ids':[16,35]},
+             {'id':201910,'name':'租借女友','genre_ids':[18,35]},
+             {'id':320068,'name':'租借女友','genre_ids':[]}]
+ def detail(identity,*_):
+  assert identity['media_id']==320068
+  return {'seasons':[{'season_number':s} for s in untyped_seasons],'genres':[]}
+ monkeypatch.setattr(media,'search_metadata',detail)
+ parsed={'title':'租借女友','media_type':'tv','season':1,'episode':10,'category':'japanese_animation'}
+ assert metadata_policy.exact(candidates,parsed,'tmdb')==(candidates[:1] if resolved else candidates)
+
+
 def test_alternative_alias_request_is_bounded_and_cached(monkeypatch):
  source('tmdb');calls=[]
  monkeypatch.setattr(media.TMDB,'__init__',lambda self,*a:None)

@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT = Path(os.getenv('JW_DATA', '/data')).absolute()
 DSN = os.getenv('JW_DATABASE_URL', '')
 MODE = os.getenv('JW_MODE', 'api')
-VERSION = '0.1.45'
+VERSION = '0.1.46'
 PLAYBACK_HINT_LOOKBACK_DAYS = 3
 DEFAULT_POLICY = {'mode': 'cloud_direct', 'account_ids': [], 'max_size_gb': 1000, 'min_free_gb': 5,
                   'retain_seeding': True, 'seed_enabled': True, 'delete_after_upload': False, 'quality': '2160p',

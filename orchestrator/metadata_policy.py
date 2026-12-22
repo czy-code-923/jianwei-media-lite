@@ -68,21 +68,23 @@ def exact(values,parsed,source):
         if narrowed:matches=narrowed
     if (source=='tmdb' and parsed['media_type']=='tv' and parsed.get('category') in
             {'japanese_animation','chinese_animation','other_animation'} and 1<len(matches)<=4):
-        # A dedicated animation folder is independent evidence against a
-        # same-title live-action adaptation. Every candidate needs genre data.
-        genres=[]
+        # Only exclude an untyped result when its provider explicitly lists
+        # seasons and the requested season is absent. An empty list is unknown.
+        typed=[]
         for value in matches:
             ids=value.get('genre_ids')
             if not ids:
                 identity={'source':source,'media_id':int(value['id']),'media_type':'tv'}
-                try:meta=media.metadata(identity,parsed['title'])
+                try:meta=media.search_metadata(identity,parsed['title'])
                 except UpstreamError as error:
                     if error.status==404:return matches
                     raise
+                seasons={s['season_number'] for s in meta.get('seasons',[]) if isinstance(s.get('season_number'),int)}
+                if parsed.get('season') and seasons and int(parsed['season']) not in seasons:continue
                 ids=[x['id'] for x in meta.get('genres',[]) if isinstance(x,dict) and isinstance(x.get('id'),int)]
-            genres.append(set(ids))
-        animation=[value for value,ids in zip(matches,genres) if 16 in ids]
-        if all(genres) and len(animation)==1:matches=animation
+            typed.append((value,set(ids)))
+        animation=[value for value,ids in typed if 16 in ids]
+        if all(ids for _,ids in typed) and len(animation)==1:matches=animation
     return matches
 
 def match(parsed,source=''):
