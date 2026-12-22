@@ -33,6 +33,11 @@ class Account(BaseModel):
     new_password:str=Field(default='',max_length=200)
     otp:str=Field(default='',max_length=10)
 
+class EmbyAdminSync(BaseModel):
+    enabled:bool
+    password:str=Field(min_length=1,max_length=200)
+    otp:str=Field(default='',max_length=10)
+
 class OTPChange(BaseModel):
     password:str=Field(min_length=1,max_length=200)
     otp:str=Field(default='',max_length=10)
@@ -254,33 +259,72 @@ def install(app,admin):
         return Response(bytes(raw),media_type='image/png' if filename.endswith('.png') else 'image/jpeg')
     @app.get('/api/security',dependencies=[Depends(admin)])
     def security_info(request:Request):
-        from .admin_accounts import current_name,totp_key
+        from .admin_accounts import current_name,primary,totp_key
+        from . import admin_password_sync
         with db.tx() as c:others=c.execute('SELECT username,enabled,created_at FROM administrators ORDER BY created_at').fetchall()
-        return {'username':current_name(request),'totp_enabled':bool(db.setting(totp_key(request))),'backup_administrators':others}
+        name=current_name(request)
+        sync=admin_password_sync.summary(db.setting(admin_password_sync.SETTING,{})) if name==primary() else None
+        return {'username':name,'totp_enabled':bool(db.setting(totp_key(request))),'backup_administrators':others,'emby_password_sync':sync}
+
+    def confirm_security(conn, body, request):
+        from . import admin_accounts,admin_password_sync
+        primary=admin_password_sync.read(conn,'admin_username','admin')
+        session=conn.execute('SELECT username FROM sessions WHERE token_hash=%s AND expires_at>now()',
+                             (digest(request.cookies.get('jw_admin','')),)).fetchone()
+        if not session:raise HTTPException(401,'管理会话已过期，请重新登录')
+        name=session['username'] or primary
+        record=admin_accounts.credential(name)
+        if not record or not password_check(body.password,record['password_hash']):
+            raise HTTPException(403,'当前密码不正确')
+        otp=admin_password_sync.read(conn,'admin_totp' if name==primary else 'admin_totp:'+name,record.get('totp',''))
+        if otp and not verify_otp(unseal(otp)['secret'],body.otp):
+            raise HTTPException(403,'动态验证码不正确')
+        return name,primary
+
+    @app.put('/api/security/emby-admin-sync',dependencies=[Depends(admin)])
+    def emby_admin_sync(body:EmbyAdminSync,request:Request):
+        from . import admin_password_sync
+        with admin_password_sync.serialized() as c, c.transaction():
+            name,primary=confirm_security(c,body,request)
+            if name!=primary:raise HTTPException(403,'仅主管理员可配置原生管理员密码同步')
+            admin_password_sync.configure(c,body.enabled,body.password)
+            message='已启用 Emby 原生管理员密码同步' if body.enabled else '已关闭 Emby 原生管理员密码同步'
+            db.audit('security',message,conn=c)
+        return {'ok':True,'message':message}
 
     @app.put('/api/security/account',dependencies=[Depends(admin)])
     def account(body:Account,request:Request):
-        from . import admin_accounts
-        if not admin_accounts.check(request,body.password):raise HTTPException(403,'当前密码不正确')
-        if db.setting(admin_accounts.totp_key(request)) and not verify_otp(unseal(db.setting(admin_accounts.totp_key(request)))['secret'],body.otp):raise HTTPException(403,'动态验证码不正确')
+        from . import admin_accounts,admin_password_sync
         if body.new_password and len(body.new_password)<12:raise HTTPException(400,'新密码至少 12 位')
-        name=admin_accounts.current_name(request)
-        if name!=admin_accounts.primary():
-            if body.username!=name:raise HTTPException(400,'备用管理员用户名固定；可以修改独立密码')
-            if body.new_password:
-                with db.tx() as c:c.execute('UPDATE administrators SET password_hash=%s WHERE username=%s',(password_hash(body.new_password),name))
-        else:
-            if body.username!=name and admin_accounts.credential(body.username):raise HTTPException(409,'该管理员用户名已存在')
-            if body.username!=name:
-                previous_email=db.setting('recovery_email:'+name,'')
-                if previous_email:db.save_setting('recovery_email:'+body.username,previous_email)
-            db.save_setting('admin_username',body.username)
-            if body.new_password:db.save_setting('admin_hash',password_hash(body.new_password))
-        with db.tx() as c:
-            c.execute('DELETE FROM sessions')
+        synced=False
+        with admin_password_sync.serialized() as c:
+            name,primary=confirm_security(c,body,request)
+            new_hash=password_hash(body.new_password) if body.new_password else ''
+            if name!=primary:
+                if body.username!=name:raise HTTPException(400,'备用管理员用户名固定；可以修改独立密码')
+                if new_hash:
+                    c.execute('UPDATE administrators SET password_hash=%s WHERE username=%s',(new_hash,name))
+            else:
+                if body.username!=name and admin_accounts.credential(body.username):
+                    raise HTTPException(409,'该管理员用户名已存在')
+                state=admin_password_sync.read(c,admin_password_sync.SETTING,{})
+                if state.get('pending') and not new_hash:
+                    raise HTTPException(409,'请先用相同的新密码完成待确认的同步')
+                if new_hash and state.get('binding'):
+                    admin_password_sync.synchronize(c,state,body,new_hash)
+                    admin_password_sync.write(c,admin_password_sync.SETTING,{'binding':state['binding']})
+                    synced=True
+                if body.username!=name:
+                    previous_email=admin_password_sync.read(c,'recovery_email:'+name,'')
+                    if previous_email:admin_password_sync.write(c,'recovery_email:'+body.username,previous_email)
+                    admin_password_sync.write(c,'admin_username',body.username)
+                if new_hash:admin_password_sync.write(c,'admin_hash',new_hash)
+            c.execute("DELETE FROM sessions WHERE username=%s OR (%s AND coalesce(username,'')='')",(name,name==primary))
             c.execute('DELETE FROM recovery_codes WHERE username=ANY(%s)',([name,body.username],))
-        db.audit('security','管理账号已更新，已有管理会话已撤销')
-        return {'ok':True}
+            message='Lite 和 Emby 原生管理员密码已同步，Emby 新密码登录已验证' if synced else '管理账号已更新'
+            db.audit('security',message,conn=c)
+            c.commit()
+        return {'ok':True,'emby_password_synced':synced,'message':message}
 
     @app.post('/api/security/totp/prepare',dependencies=[Depends(admin)])
     def totp_prepare(body:OTPChange,request:Request):

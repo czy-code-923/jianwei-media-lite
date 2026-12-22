@@ -8,7 +8,7 @@
 
 ## 版本与验收
 
-当前源码版本 `0.1.33`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
+当前源码版本 `0.1.34`。正式安装资产以 [Releases](https://github.com/czy-code-923/jianwei-media-lite/releases) 的固定镜像 ID、`release.json` 与 `SHA256SUMS` 为准。[自动检查](https://github.com/czy-code-923/jianwei-media-lite/actions)使用独立数据库和隔离容器。
 
 [交付与验收边界](docs/验收与资源预算.md)区分自动化回归、隔离实测、供应商真实账号和目标硬件验收。没有新授权、真实新域名和客户端时，不能把测试夹具当作网盘转存、付费解锁、首帧或长期播放成功。
 
@@ -48,6 +48,8 @@ sudo sh install.sh --root /opt/jianwei-lite --assets /path/to/release-downloads 
 只使用外部 Emby、无需可选组件时传 `--profiles ''`。缺少所选开源组件离线镜像或本人取得的匹配Emby镜像会停止安装；不会改用浮动远程镜像。安装器再次核验所用资产 SHA256，再将已核验归档导入后的本地不可变镜像 ID 写入实例配置。Docker旧镜像库与containerd镜像库可能显示不同ID，来源ID与本地ID的映射保存到runtime/image-resolution.json；不会退回在线拉取。正式安装不需要在线 pip、npm 或 apt。
 
 默认总控为 `http://127.0.0.1:13200`。首次随机管理员密码在 `/opt/jianwei-lite/runtime/data/initial-admin.txt`（0600）；用户名 `admin`。通过 SSH 端口转发访问并立即更改密码。没有通用默认口令。
+
+主管理员可在「账号安全 → Emby 密码同步」选用与原生 `rn-media-admin` 共用密码，默认关闭。开启时验证当前密码一致，之后在 Lite 修改密码会先核验 Emby 登录，再更新 Lite。本功能只变更这一个原生管理员，保留家庭账号和播放会话。该原生管理员正在播放时，改密会等待用户停止播放后再由用户提交。如果同步中断，请用同一个新密码重试。使用恢复码重置 Lite 密码后，同步关闭，可在两边当前密码一致时重新启用。
 
 ```sh
 ssh -L 13200:127.0.0.1:13200 user@YOUR_NEW_SERVER

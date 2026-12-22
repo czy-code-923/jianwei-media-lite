@@ -76,6 +76,13 @@ def reset(body):
     with db.tx() as c:
         if admin:
             kind,key='admin','primary' if admin.get('primary') else 'backup:'+name
+            if key=='primary':
+                from . import admin_password_sync
+                if not c.execute('SELECT pg_try_advisory_xact_lock(%s) AS acquired',
+                                 (admin_password_sync.LOCK,)).fetchone()['acquired']:
+                    raise HTTPException(409,'另一项管理员密码操作正在进行，请稍后再试')
+                if admin_password_sync.read(c,'admin_username','admin')!=name:
+                    raise invalid
         else:
             legacy=c.execute('SELECT username FROM lite_users WHERE lower(username)=lower(%s) AND enabled',(name,)).fetchone()
             if legacy:kind,key='legacy',legacy['username']
@@ -92,7 +99,11 @@ def reset(body):
             otp=db.setting('admin_totp' if key=='primary' else 'admin_totp:'+name,'')
             if otp and not verify_otp(unseal(otp)['secret'],body.otp):raise invalid
             hashed=password_hash(body.new_password)
-            if key=='primary':c.execute("UPDATE settings SET value=%s,updated_at=now() WHERE key='admin_hash'",(Jsonb(hashed),))
+            if key=='primary':
+                c.execute("UPDATE settings SET value=%s,updated_at=now() WHERE key='admin_hash'",(Jsonb(hashed),))
+                # Recovery authenticates via a recovery code. The old Emby
+                # password is not available for a verified self-service change.
+                c.execute('DELETE FROM settings WHERE key=%s',(admin_password_sync.SETTING,))
             else:c.execute('UPDATE administrators SET password_hash=%s WHERE username=%s AND enabled',(hashed,name))
             c.execute("DELETE FROM sessions WHERE username=%s OR (%s AND coalesce(username,'')='')",(name,key=='primary'))
         elif kind=='legacy':

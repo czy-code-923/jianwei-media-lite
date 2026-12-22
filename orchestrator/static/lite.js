@@ -843,7 +843,13 @@ else if(view==='users'){
 else if(view==='security'){
   const r=await read('lite/account-recovery');
   html=card('恢复码',list([['当前账号',r.username],['状态',r.configured?'已设置':'尚未生成'],['更新时间',r.configured?date(r.updated_at):'—']])+'<p class="muted">可自行设定恢复码或由系统随机生成。查看或更新时需验证密码，使用后自动轮换。</p>',(r.configured?btn('查看恢复码','recovery-view'):'')+btn(r.configured?'重新生成':'生成恢复码','recovery-rotate')+btn('自设恢复码','recovery-custom'));
-  if(me.role==='admin'){const d=await read('security');html+=card('独立管理员',`<p>当前账号：${esc(d.username)} · 动态验证码：${d.totp_enabled?'已启用':'未启用'}</p>`,btn('修改密码','password')+btn('设置动态验证码','totp'))}
+  if(me.role==='admin'){
+    const d=await read('security'), sync=d.emby_password_sync;
+    const state=sync?(sync.pending?'待确认，请用相同的新密码重试':sync.enabled?'已开启':'已关闭'):'';
+    html+=card('独立管理员',list([['当前账号',d.username],['动态验证码',d.totp_enabled?'已启用':'未启用'],
+      ...(sync?[['Emby 管理员密码同步',state]]:[])]),btn('修改密码','password')+btn('设置动态验证码','totp')+
+      (sync?btn('Emby 密码同步','emby-admin-sync'):''));
+  }
   else{const d=await read('lite/member-password');html=card('登录密码',list([['加密保存',d.saved?'已开启':'未开启']])+`<p class="muted">${d.shared?'Lite 与 Emby 共用此密码。':'此账号使用 Lite 独立密码。'}${d.saved?'本人验证当前密码后可查看。':'可选择加密保存，之后可在这里查看。'}</p>`,(d.saved?btn('查看密码','member-password-view'):'')+btn('修改密码','member-password-change',d.saved?'saved':'')+btn(d.saved?'停止保存':'保存当前密码','member-password-storage',d.saved?'remove':'keep'))+html;}
 }
 else if(view==='system'){
@@ -1536,7 +1542,23 @@ if(a==='member-password-change')return modal('修改我的密码',field('passwor
   if(f.get('new_password')!==f.get('confirm_password'))throw Error('两次输入的新密码不一致');
   return api('lite/member-password','PUT',{password:f.get('password'),new_password:f.get('new_password'),save_password:f.has('save_password')});
 });
-if(a==='password')return modal('修改管理员密码',field('username','账号',me.username)+field('password','当前密码','','password')+field('new_password','新密码（至少12位）','','password')+field('otp','当前动态验证码（已启用时）'),f=>api('security/account','PUT',Object.fromEntries(f.entries())));
+if(a==='password'){
+  const d=await api('security'),sync=d.emby_password_sync;
+  return modal('修改管理员密码',
+    (sync?.enabled?'<p class="notice">'+(sync.pending?'上一次同步待确认，请使用相同的新密码重试。':'新密码也会更新到 rn-media-admin，并验证 Emby 登录。')+'</p>':'')+
+    field('username','账号',d.username)+field('password','当前密码','','password')+
+    field('new_password','新密码（至少 12 位）','','password')+
+    (d.totp_enabled?field('otp','当前动态验证码'):''),f=>api('security/account','PUT',Object.fromEntries(f.entries())),
+    {pending:'正在更新密码并核对登录…'});
+}
+if(a==='emby-admin-sync'){
+  const d=await api('security'),sync=d.emby_password_sync;
+  return modal('Emby 管理员密码同步',
+    field('enabled','同步到 rn-media-admin',sync?.enabled,'checkbox','开启时会验证两个账号当前密码一致。使用恢复码重置 Lite 密码后，同步自动关闭。')+
+    field('password','Lite 当前管理员密码','','password')+
+    (d.totp_enabled?field('otp','当前动态验证码'):''),
+    f=>api('security/emby-admin-sync','PUT',{enabled:f.has('enabled'),password:f.get('password'),otp:f.get('otp')||''}));
+}
 if(a==='totp')return modal('准备动态验证码',field('password','当前密码','','password'),async f=>{const d=await api('security/totp/prepare','POST',{password:f.get('password')});setTimeout(()=>modal('绑定验证器',detail(d)+field('password','当前密码','','password')+field('otp','验证器中的验证码'),f=>api('security/totp/enable','POST',{password:f.get('password'),otp:f.get('otp')})),0)});
 if(a==='emby-users'){const d=await api('lite/emby/users');return modal('家庭 Emby 账号',embyUsers(d.items)+btn('创建 Emby 账号','emby-user','new'))}
 if(a==='emby-native-admin')return modal('维护 Emby 原生管理员','<p>请使用 SSH 隧道打开 Emby 原生管理台。进入「设置 → 用户」，选择原生管理员，在「个人资料」修改名称，在「密码」修改密码。</p><p>若按 Lite 的默认端口映射，可在本机打开 <a href="http://127.0.0.1:13296/web/index.html" target="_blank" rel="noopener noreferrer">Emby 原生管理台</a>。</p>');

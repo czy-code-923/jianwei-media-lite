@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import ssl
+import secrets
 import subprocess
 import sys
 import tarfile
@@ -84,6 +85,62 @@ def api(path,body=None,cookie='',method=None):
             if isinstance(detail,str):print('API_FAILURE',path,error.code,detail[:250])
         except Exception:pass
         raise
+
+
+def emby_password_sync_check(lite_password,lite_cookie,existing_member,native_token):
+    base='http://127.0.0.1:13296/emby'
+    native={'X-Emby-Token':native_token}
+    family_name='CI shared family'
+    family_password=secrets.token_urlsafe(24)
+    for name,password,administrator in (
+            ('rn-media-admin',lite_password,True),(family_name,family_password,False)):
+        user=http(base+'/Users/New',{'Name':name},native)
+        uid=user['Id']
+        http(base+'/Users/'+uid+'/Password',{'CurrentPw':'','NewPw':password},native)
+        settings=user.get('Policy',{})|{'IsAdministrator':administrator,'EnableAllFolders':True}
+        http(base+'/Users/'+uid+'/Policy',settings,native)
+
+    def login(name,password):
+        header={'X-Emby-Authorization':
+                f'Emby Client="Lite CI", Device="CI password sync", DeviceId="{uuid.uuid4().hex}", Version="1"'}
+        data=http(base+'/Users/AuthenticateByName',{'Username':name,'Pw':password},header)
+        return data['User']['Id'],header|{'X-Emby-Token':data['AccessToken']}
+
+    family_uid,family=login(family_name,family_password)
+    _, headers=api('lite/login',{'username':family_name,'password':family_password})
+    family_cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_member='))
+    item=http(base+'/Items?Recursive=true&IncludeItemTypes=Movie&Limit=1',headers=native)['Items'][0]['Id']
+    media=base+'/Videos/'+item+'/stream?Static=true'
+    progress={'ItemId':item,'PlaySessionId':uuid.uuid4().hex,'PositionTicks':1000000,'IsPaused':False}
+    http(base+'/Sessions/Playing',progress,family)
+    assert any(str(x.get('UserId'))==family_uid and (x.get('NowPlayingItem') or {}).get('Id')==item
+               for x in http(base+'/Sessions',headers=native))
+
+    def read_range(start):
+        req=urllib.request.Request(media,headers=family|{'Range':f'bytes={start}-{start+31}'})
+        with urllib.request.urlopen(req,timeout=12) as response:
+            assert response.status==206 and len(response.read())==32
+
+    read_range(0)
+    api('security/emby-admin-sync',{'enabled':True,'password':lite_password},lite_cookie,method='PUT')
+    new_password=secrets.token_urlsafe(26)
+    change={'username':'admin','password':lite_password,'new_password':new_password}
+    result,_=api('security/account',change,lite_cookie,method='PUT')
+    assert result['emby_password_synced']
+    _,headers=api('lite/login',{'username':'admin','password':new_password})
+    new_cookie=next(x.split(';')[0] for x in headers.get_all('Set-Cookie') if x.startswith('jw_admin='))
+    assert api('security',cookie=new_cookie)[0]['emby_password_sync']['enabled']
+    _,new_native=login('rn-media-admin',new_password)
+    http(base+'/Sessions/Logout',{},new_native)
+    assert api('lite/me',cookie=existing_member)[0]['username']=='household'
+    assert api('lite/me',cookie=family_cookie)[0]['username']==family_name
+    assert any(str(x.get('UserId'))==family_uid and (x.get('NowPlayingItem') or {}).get('Id')==item
+               for x in http(base+'/Sessions',headers=native))
+    read_range(32)
+    http(base+'/Sessions/Playing/Stopped',progress,family)
+    http(base+'/Sessions/Logout',{},family)
+    api('security/emby-admin-sync',{'enabled':False,'password':new_password},new_cookie,method='PUT')
+    return new_password,new_cookie
 
 
 def sample(stop):
@@ -312,6 +369,14 @@ finally:
         PHASE='emby_300_movie_index'
         REPORT['emby_library_fixture'],native_token=emby_library(manager)
         REPORT['checks']['emby_300_local_movie_index']=True
+        cid=str(uuid.uuid4())
+        api('connectors/'+cid,{'kind':'emby','name':'CI Emby','enabled':True,
+            'config':{'url':'http://emby:8096/emby','allow_private':True},
+            'credentials':{'token':native_token}},cookie,method='PUT')
+        PHASE='real_emby_admin_password_sync_and_family_playback'
+        password,cookie=emby_password_sync_check(password,cookie,member,native_token)
+        REPORT['checks']['emby_admin_password_sync_preserves_family_playback']=True
+        PHASE='emby_300_movie_index'
         raw=run(['docker','stats','--no-stream','--format','{{json .}}'],capture_output=True,text=True).stdout
         REPORT['loaded_library_snapshot']=[json.loads(x) for x in raw.splitlines() if 'jianwei-lite-' in x]
         REPORT['loaded_library_cgroup']=cgroup_values()
