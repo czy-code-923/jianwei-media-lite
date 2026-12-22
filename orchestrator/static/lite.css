@@ -325,16 +325,16 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
   .media-table thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
   .modern-ui .media-table tbody tr,.media-table tbody tr { position:relative; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 12px; padding:14px; margin-bottom:10px; border-radius:12px; }
   .modern-ui .media-table tbody tr:last-child,.media-table tbody tr:last-child { margin-bottom:0; }
-  .modern-ui .media-table tbody td,.modern-ui .media-table tbody tr:last-child td,.media-table tbody td { display:grid; grid-template-columns:minmax(0,1fr); align-items:start; gap:3px; padding:0; width:auto; min-width:0; max-width:none; border:0; }
+  .modern-ui .media-table tbody td,.modern-ui .media-table tbody tr:last-child td,.media-table tbody td,.media-table tbody tr:last-child td { display:grid; grid-template-columns:minmax(0,1fr); align-items:start; gap:3px; padding:0; width:auto; min-width:0; max-width:none; border:0; }
   .modern-ui .media-table tbody td.media-main-cell,.media-table tbody td.media-main-cell { grid-column:1/-1; grid-row:1; width:100%; min-width:0; padding-bottom:9px; border-bottom:1px solid var(--line); }
   .media-table .selectable-row .media-main-cell { padding-inline-end:27px; }
   .modern-ui .media-table tbody td.selection-cell,.media-table tbody td.selection-cell { position:absolute; top:12px; right:12px; width:22px; min-width:0; text-align:right; z-index:1; }
-  .media-table .media-main-cell .cell-label,.media-table .selection-cell .cell-label { display:none; }
+  .media-table :is(.media-main-cell,.selection-cell,.action-cell) .cell-label { display:none; }
   .modern-ui .media-table tbody td.action-cell,.media-table tbody td.action-cell { grid-column:1/-1; margin-top:0; padding-top:8px; border-top:1px solid var(--line); }
   .media-table .media-thumbnail,.family-dashboard .media-thumbnail { width:48px; flex-basis:48px; height:72px; }
   .media-table .media-cell { align-items:flex-start; gap:11px; }
   .media-table .record-status,.media-table .job-progress { width:100%; }
-  .media-table .row-actions { justify-content:flex-start; }
+  .media-table .row-actions { display:flex; flex-wrap:wrap; justify-content:flex-start; }
   .family-hero { flex-direction:column; align-items:flex-start; padding:18px; gap:12px; }
   .family-hero-actions { width:100%; }
   .family-hero-actions > * { flex:1; min-height:42px; }
