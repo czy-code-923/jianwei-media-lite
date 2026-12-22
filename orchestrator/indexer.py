@@ -84,6 +84,7 @@ def one(manual_only=False):
         complete=consistent and not more and (not bounded or len(seen)==total)
         restart=not consistent or not more and not complete
         directory_count=c.execute('SELECT count(*) AS n FROM index_cursors WHERE connector_id=%s',(row['id'],)).fetchone()['n'] if any(e.get('is_dir') for e in content) else 0
+        media_count=0
         for entry in content:
             name=entry.get('name','')
             if not name or '/' in name or '\\' in name or name in ('.','..'):
@@ -95,12 +96,14 @@ def one(manual_only=False):
                     allow_new=directory_count<directory_limit,modified=scan_schedule.modified_at(entry.get('modified')))
             elif Path(name).suffix.lower() in media.VIDEO|media.DISC_IMAGES:
                 reconcile.observed(c,row,path,entry)
+                media_count+=1
             else:
                 from . import subtitles
                 subtitles.observe(c,row,path,entry)
         if complete and bounded:reconcile.missing(c,row['id'],cursor['path'],started)
         delay=120 if restart else limits['spacing_seconds'] if more else limits['revisit_seconds']
         saved={} if restart or complete else {'total':total,'page':cursor['page'],'seen':sorted(seen) if bounded else names,'bounded':bounded}
+        saved['last_page']={'page':cursor['page'],'entries':len(content),'media':media_count,'total':total}
         c.execute("UPDATE index_cursors SET page=%s,scan_state=%s,next_run=now()+%s*interval '1 second',last_success=now(),fingerprint=%s,failures=0,last_error=%s,lease_until=NULL WHERE connector_id=%s AND path=%s",
                   (1 if restart or not more else cursor['page']+1,Jsonb(saved),delay,
                    hashlib.sha256(json.dumps(content,sort_keys=True).encode()).hexdigest(),'分页快照变化或未完整，保留索引并重新核对本目录' if restart else '',row['id'],cursor['path']))

@@ -251,7 +251,7 @@ function scanSummary(scan){
     <div class="scan-account-head"><h3>${esc(x.name)}</h3><span class="scan-pill" data-scan-state></span></div>
     <div class="scan-clock"><time></time><small data-scan-countdown></small></div>
     <div class="scan-path" data-scan-path></div>
-    <div class="scan-account-meta"><span data-scan-last></span><span data-scan-used></span><span data-scan-due></span></div>
+    <div class="scan-account-meta"><span data-scan-last></span><span data-scan-used></span><span data-scan-due></span><span data-scan-page></span></div>
     <div class="actions scan-account-actions">${btn('扫描指定目录','resource-scan',x.id)}${btn('限流设置','resource-scan-limit',x.id)}</div>
   </article>`).join('');
   return `<section class="card scan-overview" aria-label="下次网盘扫描">
@@ -283,6 +283,8 @@ function updateScanTimes(data){
     scanText(node,'[data-scan-last]',row.last_scan?'最近扫到 '+format.format(new Date(row.last_scan)):'还没有成功记录');
     scanText(node,'[data-scan-used]',row.used+' / '+row.effective.pages_per_hour+' 页 · 近一小时');
     scanText(node,'[data-scan-due]',(row.due_count||0)+' 个目录待扫'+(row.errors?' · '+row.errors+' 个退避':''));
+    const last=row.last_page;
+    scanText(node,'[data-scan-page]',last?'上次第 '+last.page+' 页 · '+last.entries+' 项 · '+last.media+' 个媒体文件':'');
   }
 }
 let scanRefreshing=false;
@@ -294,6 +296,29 @@ async function refreshScanTimes(){
 setInterval(()=>{if(!document.hidden)updateScanTimes()},1000);
 setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
+let queueRefreshing=false;
+function renderQueue(queue){
+  const n=queue.stages||{};
+  const stages=[['检索',n.searching],['识别 / 核验',n.recognition],['刮削 / 入库',n.importing],
+    ['下载检查',n.downloading],['转存 / 上传',n.transfer],['网盘扫描',n.scanning]];
+  return `<div class="stats queue-stats">${stages.map(([label,count])=>`<div class="stat"><span>${label}</span><strong>${Number(count)||0}</strong></div>`).join('')}</div>`+
+    list([['业务总并发',String(queue.configured_total??1)+' 设置 / '+(queue.stale?'等待工作器上报':String(queue.effective_total??1)+' 当前上限')],
+      ['分项准入','任务 '+(queue.effective?.workflow_concurrency??'—')+' · 识别 '+(queue.effective?.recognition_concurrency??'—')+' · 转存 '+(queue.effective?.transfer_concurrency??'—')],
+      ['待处理','可检索 '+(queue.waiting?.ready||0)+' · 等待复查 '+(queue.waiting?.deferred||0)+' · 待识别 '+(queue.waiting?.recognition_queued||0)],
+      ['降档原因',queue.reasons?.join('、')||'无'],['网盘扫描','独立执行，每盘限额与播放优先继续生效']]);
+}
+async function refreshQueueActivity(){
+  if(me?.role!=='admin'||page!=='automation'||document.hidden||queueRefreshing)return;
+  const region=$('#queue-live');
+  if(!region)return;
+  queueRefreshing=true;
+  try{
+    const data=await api('automation/activity');
+    if(region.isConnected&&page==='automation')region.innerHTML=renderQueue(data);
+  }catch{}finally{queueRefreshing=false}
+}
+setInterval(refreshQueueActivity,10000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshQueueActivity()});
 const followEpisode=x=>x.follow_collection?`${mediaScope({media_type:'tv',season:x.follow_collection.season,episode_start:x.follow_collection.start,episode_end:x.follow_collection.end})} · ${x.follow_collection.remaining?'待入库 '+x.follow_collection.remaining+' 集':'已完成'}`:
   x.follow_target?mediaScope({media_type:'tv',...x.follow_target}):'待检查';
 function followStatus(x){
@@ -774,7 +799,8 @@ else if(view==='storage'){
 else if(view==='automation'){
   const d=await read('automation'), a=d.settings;
   const hour=n=>String(n).padStart(2,'0')+':00';
-  html=card('自动任务',list([['全局调度',d.paused?'已暂停':'运行中'],['网盘增量扫描',toggleLabel(a.scan_enabled)],
+  html=card('实时执行',`<div id="queue-live">${renderQueue(d.queue||{})}</div>`,btn('并发设置','automation'))+
+    card('自动任务',list([['全局调度',d.paused?'已暂停':'运行中'],['网盘增量扫描',toggleLabel(a.scan_enabled)],
     ['确认身份后自动入库',toggleLabel(a.auto_import)],['每日允许时段',a.window_enabled?hour(a.scan_window_start)+'–'+hour(a.scan_window_end):'全天'],
     ['目录重访',a.scan_seconds/3600+' 小时'],['任务自动复查',a.task_retry_minutes+' 分钟'],['每日预算不足','连续 3 次后北京时间次日复查'],['RSS',a.rss_seconds+' 秒'],['资料检查',a.api_seconds/3600+' 小时'],['演员资料与头像',toggleLabel(a.people_images)],['片库封面与剧照',toggleLabel(a.media_artwork)]]),
     btn('编辑自动化','automation')+btn(d.paused?'恢复自动任务':'暂停自动任务','pause'))+
@@ -1375,12 +1401,16 @@ if(a==='storage'){
 if(a==='automation'){
   const d=(await api('automation')).settings;
   const binary=['scan_enabled','auto_import','window_enabled','people_images','dashboard_thumbnails'];
-  const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','people_budget_mib','task_retry_minutes'];
+  const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','people_budget_mib','task_retry_minutes',
+    'background_concurrency','workflow_concurrency','recognition_concurrency','transfer_concurrency'];
   return modal('编辑自动化',box('入库和检查',field('scan_enabled','定时检查网盘目录',d.scan_enabled,'checkbox')+
     field('auto_import','身份确认后自动入库',d.auto_import,'checkbox')+
     pair(field('scan_hours','目录重访间隔（小时）',d.scan_seconds/3600,'number'),field('api_hours','站点检索间隔（小时）',d.api_seconds/3600,'number'))+
     pair(field('rss_minutes','RSS 检查间隔（分钟）',d.rss_seconds/60,'number'),field('download_slots','下载任务上限（1–4）',d.max_downloads,'number'))+
     field('task_retry_minutes','任务自动复查间隔（分钟）',d.task_retry_minutes,'number','1–10080 分钟。每日预算连续 3 次不足后按北京时间次日复查。'))+
+    box('执行并发',field('background_concurrency','业务总并发（1–4）',d.background_concurrency??1,'number','低内存或负载较高时降到 1。已开始的任务正常结束。网盘扫描独立。')+
+      pair(field('workflow_concurrency','任务执行上限（1–4）',d.workflow_concurrency,'number'),field('recognition_concurrency','识别与入库上限（1–3）',d.recognition_concurrency,'number'))+
+      field('transfer_concurrency','转存与上传上限（1–2）',d.transfer_concurrency,'number'))+
     box('运行时间',field('window_enabled','按北京时间限制后台任务',d.window_enabled,'checkbox')+
       pair(field('scan_window_start','开始小时（0–23）',d.scan_window_start,'number'),field('scan_window_end','结束小时（0–24）',d.scan_window_end,'number')))+
     box('网盘与缓存',pair(field('scan_spacing_seconds','同账号分页间隔（秒）',d.scan_spacing_seconds,'number'),field('scan_pages_per_hour','单盘每小时最多翻页次数',d.scan_pages_per_hour,'number'))+
@@ -1388,8 +1418,7 @@ if(a==='automation'){
       field('dashboard_thumbnails','后台列表显示作品缩略图',d.dashboard_thumbnails,'checkbox','仅按需加载小图，浏览器缓存，不额外保留服务器图片文件。')),
     async f=>{const result=await api('automation','PUT',{...d,...Object.fromEntries(binary.map(k=>[k,f.has(k)])),...Object.fromEntries(integers.map(k=>[k,Number(f.get(k))])),
       scan_seconds:Math.round(Number(f.get('scan_hours'))*3600),api_seconds:Math.round(Number(f.get('api_hours'))*3600),
-      rss_seconds:Math.round(Number(f.get('rss_minutes'))*60),max_downloads:Number(f.get('download_slots')),
-      workflow_concurrency:1,recognition_concurrency:1,transfer_concurrency:1});me.dashboard_thumbnails=f.has('dashboard_thumbnails');return result;});
+      rss_seconds:Math.round(Number(f.get('rss_minutes'))*60),max_downloads:Number(f.get('download_slots'))});me.dashboard_thumbnails=f.has('dashboard_thumbnails');return result;});
 }
 
 if(a==='relay-settings'){

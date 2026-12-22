@@ -59,25 +59,27 @@ def test_queue_pressure_downgrades_new_work(monkeypatch):
 
 
 def test_concurrent_lanes_keep_manual_gates_and_hot_reload_without_interrupt(monkeypatch):
-    cfg=dict(queue_capacity.PRESETS['balanced']);release=threading.Event();calls=[];lock=threading.Lock()
+    cfg=queue_capacity.PRESETS['balanced']|{'background_concurrency':3};release=threading.Event();calls=[];lock=threading.Lock()
     monkeypatch.setattr(automation,'settings',lambda:cfg)
     monkeypatch.setattr(automation,'in_window',lambda cfg:False)
-    monkeypatch.setattr(queue_capacity,'decision',lambda cfg:{'effective':{k:v for k,v in cfg.items() if k.endswith('_concurrency')}})
+    monkeypatch.setattr(queue_capacity,'decision',lambda cfg:{
+        'effective':queue_capacity.configured(cfg),'effective_total':cfg['background_concurrency']})
     def action(kind,manual_only):
         with lock:calls.append((kind,manual_only))
         release.wait(3)
-    monkeypatch.setattr(workflow,'work_once',lambda owner,manual_only:action('job',manual_only))
+        return True
+    monkeypatch.setattr(workflow,'work_once',lambda owner,manual_only,foreground_only=False:action('job',manual_only))
     monkeypatch.setattr(recognition,'one',lambda manual_only:action('match',manual_only))
-    monkeypatch.setattr(feeds,'transfer_one',lambda manual_only:action('transfer',manual_only))
+    monkeypatch.setattr(feeds,'transfer_one',lambda manual_only,foreground_only=False:action('transfer',manual_only))
     lanes=queue_service.Lanes()
     try:
         active=lanes.tick('fixture')
-        assert sum(active.values())==5
+        assert sum(active.values())==3
         cfg.update(queue_capacity.PRESETS['quiet']);again=lanes.tick('fixture')
-        assert sum(again.values())==5 # reducing admission never cancels in-flight work
+        assert sum(again.values())==3 # reducing admission never cancels in-flight work
         release.set()
         for future in lanes.running.values():future.result(timeout=3)
-        assert sorted(x[0] for x in calls)==['job','job','match','match','transfer']
+        assert sorted(x[0] for x in calls)==['job','match','transfer']
         assert all(x[1] for x in calls)
     finally:release.set();lanes.pool.shutdown(wait=True)
 

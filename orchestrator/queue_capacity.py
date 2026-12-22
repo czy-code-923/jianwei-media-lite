@@ -3,9 +3,9 @@ import os
 from pathlib import Path
 from . import db,background_budget
 
-PRESETS={'quiet':{'label':'节制','workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1},
-         'balanced':{'label':'均衡 · 推荐','workflow_concurrency':2,'recognition_concurrency':2,'transfer_concurrency':1},
-         'fast':{'label':'批量整理','workflow_concurrency':4,'recognition_concurrency':2,'transfer_concurrency':2}}
+PRESETS={'quiet':{'label':'节制','background_concurrency':1,'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1},
+         'balanced':{'label':'均衡 · 推荐','background_concurrency':2,'workflow_concurrency':2,'recognition_concurrency':2,'transfer_concurrency':1},
+         'fast':{'label':'批量整理','background_concurrency':4,'workflow_concurrency':4,'recognition_concurrency':2,'transfer_concurrency':2}}
 CGROUP=Path('/sys/fs/cgroup')
 
 def host():
@@ -42,7 +42,9 @@ def decision(cfg):
     if memory.get('limit_bytes') and memory['working_set_bytes']>memory['limit_bytes']*.85:reasons.append('工作器不可回收工作集超过内存上限85%')
     if memory.get('stall_avg10',0)>=2:reasons.append('工作器出现持续内存回收等待')
     # Falling limits stop new admissions; in-flight operations finish safely.
-    return {'configured':values,'effective':{k:1 for k in values} if reasons else values,'reasons':reasons,'worker_memory':memory}
+    requested=max(1,min(4,int(cfg.get('background_concurrency',1))))
+    return {'configured':values,'effective':{k:1 for k in values} if reasons else values,
+            'configured_total':requested,'effective_total':1 if reasons else requested,'reasons':reasons,'worker_memory':memory}
 
 def limits(cfg):return decision(cfg)['effective']
 
@@ -50,7 +52,7 @@ def snapshot(cfg):
     info=host()
     recommendation='balanced' if info['cpu_threads']>=4 and info['memory_available_mib']>=2048 else 'quiet'
     from . import lite_worker
-    activity=lite_worker.activity() or db.setting('queue_activity',{})
+    activity=db.setting('queue_activity',{}) or lite_worker.activity() or {}
     import time
     age=max(0,int(time.time()-activity.get('at',0)))
     # The API is a different cgroup. Never present its memory decision as the
@@ -58,7 +60,10 @@ def snapshot(cfg):
     with db.tx() as c:
         waiting=c.execute("SELECT count(*) FILTER(WHERE state='searching' AND next_run<=now() AND coalesce(context->>'dispatch_hold','false')<>'true') AS ready,count(*) FILTER(WHERE state NOT IN ('completed','failed','cancelled') AND next_run>now()) AS deferred,count(*) FILTER(WHERE state='blocked' AND context->>'dispatch_hold'='true') AS held FROM jobs WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true'").fetchone()
         waiting['recognition_queued']=c.execute("SELECT count(*) AS n FROM resource_automation WHERE state='queued'").fetchone()['n']
+    from .queue_service import stage_activity
     return {'host':info,'recommended':recommendation,'presets':PRESETS,'configured':configured(cfg),'waiting':waiting,
             'effective':activity.get('effective',{}),'activity':activity,'heartbeat_age_seconds':age,'stale':age>=30,
+            'configured_total':int(cfg.get('background_concurrency',1)),'effective_total':activity.get('effective_total'),
+            'stages':stage_activity(),
             'reasons':activity.get('reasons',[]),'worker_memory':activity.get('worker_memory',{}),
             'note':'设定上限、实际准入和在途任务分别统计。仅真实工作集、持续内存等待或CPU/IO压力触发降档；可回收文件缓存不单独触发。账号间隔、每盘槽位、下载并发、空间水位及单路Emby后台探测独立生效；降档不打断进行中操作。'}

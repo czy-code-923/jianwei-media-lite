@@ -40,7 +40,7 @@ def test_112_files_lexical_second_page_discovers_88_through_99(monkeypatch):
         rows=c.execute('SELECT path,missing_since FROM resources').fetchall()
     assert calls==[1,2] and len(rows)==112 and all(not r['missing_since'] for r in rows)
     assert all(any(f'E{i:02d}.' in r['path'] for r in rows) for i in range(88,100))
-    assert cursor(cid)['scan_state']=={}
+    assert cursor(cid)['scan_state']=={'last_page':{'page':2,'entries':12,'media':12,'total':112}}
 
 
 @pytest.mark.parametrize('mode',['repeated','changed','truncated','legacy'])

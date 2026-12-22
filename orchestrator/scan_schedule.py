@@ -136,7 +136,7 @@ def install(app,admin):
             rule=limits(row,cfg);roots=media_roots(row)
             with db.tx() as c:
                 cursor=c.execute(f"""WITH folders AS (
-                    SELECT path,page,last_success,last_error,lease_until,manual_until,greatest({MEDIA_DUE},lease_until) AS due
+                    SELECT path,page,last_success,last_error,lease_until,manual_until,scan_state,greatest({MEDIA_DUE},lease_until) AS due
                     FROM index_cursors WHERE connector_id=%s AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
                 ) SELECT min(due) AS next_at,bool_or(lease_until>now()) AS running,
                     min(due) FILTER (WHERE manual_until>greatest(now(),due)) AS manual_at,
@@ -147,13 +147,14 @@ def install(app,admin):
                     (array_agg(path ORDER BY lease_until) FILTER (WHERE lease_until>now()))[1] AS running_path,
                     max(last_success) AS last_scan,
                     (array_agg(path ORDER BY last_success DESC NULLS LAST) FILTER (WHERE last_success IS NOT NULL))[1] AS last_path,
+                    (array_agg(scan_state->'last_page' ORDER BY last_success DESC NULLS LAST) FILTER (WHERE last_success IS NOT NULL))[1] AS last_page,
                     count(*) AS directories,count(*) FILTER (WHERE due<=now()) AS due_count,
                     count(*) FILTER (WHERE last_error<>'') AS errors FROM folders""",(roots,rule['media_revisit_seconds'],row['id'])).fetchone()
             next_at,state=estimate(row,cfg,gate,cursor,now,system['paused'],zone)
             items.append({'id':row['id'],'name':row['name'],'root':row['config'].get('root','/'),'limits':row['config'].get('index_limits',{}),
                           'effective':rule,'used':len(recent(gate,now)),'next_at':next_at,'state':state,'media_roots':roots,
                           'next_path':cursor['running_path'] or (cursor['manual_path'] if system['paused'] else cursor['next_path']) or row['config'].get('root','/'),
-                          **{key:cursor[key] for key in ('last_scan','last_path','directories','due_count','errors')}})
+                          **{key:cursor[key] for key in ('last_scan','last_path','last_page','directories','due_count','errors')}})
         return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'playback_active':playback_active(),
                 'host_busy':busy(),'auto_import':cfg['auto_import'],'now':int(now*1000),'timezone':zone.key,'items':items}
 

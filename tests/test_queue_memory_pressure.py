@@ -20,6 +20,7 @@ def test_real_unreclaimable_memory_pressure_limits_new_admissions(tmp_path,monke
     memory(tmp_path,monkeypatch,reclaim=20,slab=0)
     result=queue_capacity.decision(queue_capacity.PRESETS['fast'])
     assert set(result['effective'].values())=={1}
+    assert result['effective_total']==1 and result['configured_total']==4
     assert any('85%' in x for x in result['reasons'])
 
 def test_memory_stalls_are_not_hidden_by_cached_pages(tmp_path,monkeypatch):

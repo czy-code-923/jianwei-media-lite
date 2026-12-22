@@ -1,4 +1,4 @@
-"""One persistent worker, one operation at a time; restart recovery uses DB leases."""
+"""Persistent worker with independent scan and bounded intake dispatch."""
 import threading
 import time
 import uuid
@@ -6,8 +6,8 @@ from . import db
 
 _activity=None
 LANES={'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1}
-FOREGROUND_INTAKE={'foreground-workflow','foreground-transfer','foreground-feed','subscription'}
-BACKGROUND_INTAKE={'workflow','recognition','transfer','feed','index','auto-import','subtitles'}
+FOREGROUND_INTAKE={'foreground-feed','subscription'}
+BACKGROUND_INTAKE={'feed','auto-import','subtitles'}
 
 
 def activity():
@@ -24,29 +24,32 @@ def start():
 
 def run(stop):
     global _activity
-    from . import workflow, recognition, feeds, indexer, automation, tracking, resource_delete
+    from . import workflow, feeds, indexer, automation, tracking, resource_delete
     from . import seed_sources, mappings, subtitles, request_inventory, replicas, records, cloud
     from . import dianying, libraries, share_intake, share_mirrors, people
     from . import lite_storage, mirror_service, primary_lifecycle, path_repair, library_art
-    from . import region_update, cloud_links, connector_health
+    from . import region_update, cloud_links, connector_health,queue_service
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
     next_heartbeat=0
     _activity=''
     def manual_only():return db.system()['paused'] or not automation.in_window()
 
+    def scan():
+        while not stop.is_set():
+            try:indexer.one(manual_only=db.system()['paused'])
+            except Exception as error:record_error('index',error)
+            stop.wait(5)
+
+    queue_stop,queue_thread=queue_service.start(owner)
+    scanner=threading.Thread(target=scan,name='lite-scan',daemon=True)
+    scanner.start()
     actions = [
         ('outbox', 3, tracking.dispatch_one, True),
-        ('foreground-workflow', 3, lambda: workflow.work_once(owner,manual_only=manual_only(),foreground_only=True), True),
-        ('foreground-transfer', 5, lambda: feeds.transfer_one(manual_only=manual_only(),foreground_only=True), True),
         ('foreground-feed', 5, lambda: feeds.one(manual_only=manual_only(),foreground_only=True), True),
         ('subscription', 15, lambda: indexer.subscriptions(manual_only=manual_only()), True),
         ('native-playback-hint', 90, cloud_links.prepare_one, True),
-        ('workflow', 3, lambda: workflow.work_once(owner,manual_only=manual_only()), True),
-        ('recognition', 5, lambda: recognition.one(manual_only=manual_only()), True),
-        ('transfer', 5, lambda: feeds.transfer_one(manual_only=manual_only()), True),
         ('feed', 30, lambda: feeds.one(manual_only=manual_only()), True),
-        ('index', 15, lambda: indexer.one(manual_only=db.system()['paused']), True),
         ('auto-import', 60, automation.one, False),
         ('request-inventory', 30, request_inventory.one, True),
         ('resource-delete', 15, resource_delete.one, True),
@@ -104,6 +107,9 @@ def run(stop):
         except Exception as error:
             record_error('worker', error)
         stop.wait(3)
+    queue_stop.set()
+    queue_thread.join(timeout=3)
+    scanner.join(timeout=3)
     _activity=None
 
 

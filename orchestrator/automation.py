@@ -10,6 +10,7 @@ DEFAULTS={'auto_import':False,'scan_enabled':True,'window_enabled':True,'scan_wi
 def settings():return DEFAULTS|{'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1,'max_downloads':int(db.setting('policy',{}).get('max_active',2))}|db.setting('automation',{})
 
 class Settings(BaseModel):
+    background_concurrency:int=Field(default=1,ge=1,le=4)
     workflow_concurrency:int=Field(default=1,ge=1,le=4)
     recognition_concurrency:int=Field(default=1,ge=1,le=3)
     transfer_concurrency:int=Field(default=1,ge=1,le=2)
@@ -70,6 +71,11 @@ def one():
     return submitted
 
 def install(app,admin):
+    @app.get('/api/automation/activity',dependencies=[Depends(admin)])
+    def activity():
+        from . import queue_capacity
+        return queue_capacity.snapshot(settings())
+
     @app.get('/api/automation',dependencies=[Depends(admin)])
     def view():
         from . import queue_capacity,people
