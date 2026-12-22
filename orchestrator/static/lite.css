@@ -87,7 +87,7 @@ main { max-width: 1440px; margin: auto; min-width: 0; padding: 29px clamp(18px,3
 .filters label { flex: 1 1 180px; }
 #state-label { flex: 0 1 145px; }
 .filters button { min-height: 40px; }
-.pager span { line-height: 1; min-width: 2ch; text-align: center; }
+#state { min-height: 40px; cursor: pointer; }
 .table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 9px; scrollbar-width: thin; }
 table { width: 100%; border-collapse: collapse; font-size: .89rem; text-align: left; }
 th { white-space: nowrap; color: var(--muted); background: #f2f5fa; font-size: .79rem; font-weight: 650; }
@@ -143,6 +143,7 @@ dialog::backdrop { background: #17253b77; }
   .card { padding: 12px; }
   .stats { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .filters label:first-child { flex-basis: 100%; }
+  #state-label { flex: 1; min-width: 100px; }
   .page-header h1 { font-size: 1.65rem; }
   .page-header p { font-size: .85rem; }
   .table-wrap { overflow: visible; border: 0; }

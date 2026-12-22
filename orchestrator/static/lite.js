@@ -54,15 +54,10 @@ function renderNav(role) {
   }).join('');
   document.querySelectorAll('#mobile-nav a').forEach(a=>a.hidden=role!=='admin'&&!familyViews.has(a.hash.slice(1)));
 }
-function syncPageControls(view,states){
+function syncPageControls(view){
   document.querySelectorAll('#mobile-nav a').forEach(a=>{
     if(a.hash==='#'+view)a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
   });
-  if($('#filter-drawer')){
-    $('#filter-drawer').hidden=!states;
-    $('#state-label').hidden=true;
-    $('#filter-drawer').setAttribute('aria-label','按状态筛选');
-  }
   const link=$('#nav a[aria-current="page"]');
   if(link?.closest('details'))link.closest('details').open=true;
 }
@@ -158,6 +153,9 @@ let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
+const pageStates={jobs:['blocked','searching','downloading','uploading','verifying','importing','completed','failed','cancelled'],
+  requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']};
+const mappingStates={pending:'待入库',unmatched:'待匹配',imported:'已入库'};
 function rangeStatus(range){
   const parts=['已核实资源 '+range.verified+'/'+range.total+' 集'];
   if(range.waiting_source)parts.push(range.waiting_source+' 集等待来源');
@@ -239,7 +237,7 @@ function paging(data){
   const total=Number.isFinite(data.total)?data.total:(pageNo-1)*size+data.items.length;
   const max=Math.max(1,Math.ceil(total/size));
   const label=`第 ${Math.min(pageNo,max)} / ${max} 页 · 共 ${total} 项`;
-  return {max,label,html:total>size?`<nav class="record-pager" aria-label="列表分页"><button type="button" data-action="previous-page" ${pageNo<=1?'disabled':''}>上一页</button><span>${label}</span><button type="button" data-action="next-page" ${pageNo>=max?'disabled':''}>下一页</button></nav>`:''};
+  return {max,html:total>size?`<nav class="record-pager" aria-label="列表分页"><button type="button" data-action="previous-page" ${pageNo<=1?'disabled':''}>上一页</button><span>${label}</span><button type="button" data-action="next-page" ${pageNo>=max?'disabled':''}>下一页</button></nav>`:''};
 }
 const detail=x=>`<pre>${esc(JSON.stringify(x,null,2))}</pre>`;
 const timeDisplay=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
@@ -639,11 +637,6 @@ function showPage(result,view,keepMarkup=false){
   }
   clearOverview();
   pageCount=result.listPaging?.max||1;
-  if(result.listPaging){
-    $('#page').textContent=result.listPaging.label;
-    $('#prev').disabled=pageNo<=1;
-    $('#next').disabled=pageNo>=pageCount;
-  }
   if(!keepMarkup){
     node.innerHTML=result.html;
     compactActions(node);syncSelection();
@@ -666,12 +659,23 @@ if(!pages[page]||me.role!=='admin'&&!familyViews.has(page)){
   page='overview';
   history.replaceState(history.state,'','#overview');
 }
-const view=page;$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];$('#description').textContent=view==='overview'&&me.role!=='admin'?'查看最近入库与我的求片进展。':descriptions[view];const states={jobs:['searching','downloading','uploading','importing','completed','failed','cancelled','blocked'],requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']}[view];$('#state-label').hidden=!states;if(statePage!==view){$('#state').innerHTML='<option value="">全部</option>'+(states||[]).map(x=>'<option value="'+x+'">'+esc(({pending:'待入库',unmatched:'待匹配',imported:'已入库'})[x]||stateNames[x]||x)+'</option>').join('');statePage=view;}$('#page').textContent=pageNo;$('#prev').disabled=true;$('#next').disabled=true;$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);$('#prev').hidden=$('#next').hidden=$('#page').hidden=!pagedViews.has(view);document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});const content=$('#content'),key=JSON.stringify([view,pageNo,archivedList,$('#query').value,$('#state').value]);
+const view=page;
+$('#page-title').textContent=pages[view];$('#section-label').textContent=pages[view];
+$('#description').textContent=view==='overview'&&me.role!=='admin'?'查看最近入库与我的求片进展。':descriptions[view];
+const states=pageStates[view];
+$('#state-label').hidden=!states;
+if(statePage!==view){
+  $('#state').replaceChildren(new Option('全部状态',''),...(states||[]).map(state=>new Option(mappingStates[state]||stateNames[state],state)));
+  statePage=view;
+}
+$('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);
+document.querySelectorAll('#nav a').forEach(a=>{if(a.hash==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
+const content=$('#content'),key=JSON.stringify([view,pageNo,archivedList,$('#query').value,$('#state').value]);
 loadController?.abort();
 const controller=new AbortController();
 loadController=controller;
 const read=resource=>api(resource,'GET',undefined,controller.signal);
-syncPageControls(view,states);
+syncPageControls(view);
 const previous=pageSnapshots.get(key);
 if(navigate&&previous){
   showPage(previous,view);
@@ -1717,15 +1721,7 @@ $('#content').addEventListener('change',event=>{
 $('#state').onchange=resetPage;
 $('#refresh').onclick=load;
 $('.filters').onsubmit=event=>{event.preventDefault();resetPage()};
-$('#prev').onclick=()=>turnPage(-1);
-$('#next').onclick=()=>turnPage(1);
 window.onhashchange=()=>{archivedList=false;$('#query').value='';pageNo=1;selectedRows.clear();void load({navigate:true})};
-$('#filter-drawer')?.addEventListener('click',()=>{
-  const options=Array.from($('#state').options,o=>[o.value,o.label]);
-  modal('按状态筛选',select('filter_state','状态',options,$('#state').value),f=>{
-    $('#state').value=f.get('filter_state');pageNo=1;selectedRows.clear();return {message:'筛选已应用'};
-  });
-});
 let queuedTitle='';
 const discoveryAvailability=x=>x.available===true?'已入库':x.available===false?'可见库未入库':'馆藏暂未核对';
 function showTitleResults(){

@@ -227,7 +227,6 @@ body:has(.modern-ui) { background: var(--page); }
   .domain-alias { grid-template-columns: minmax(0,1fr) auto; }
   .domain-alias > label:first-child { grid-column: 1 / -1; }
   .modern-ui td button { min-height: 36px; }
-  .modern-ui .filters .pager { margin-left: auto; }
 }
 @media (max-width: 740px) {
   .modern-ui .table-wrap { overflow: visible; border: 0; }

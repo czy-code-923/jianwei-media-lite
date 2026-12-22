@@ -72,10 +72,8 @@ function Workspace() {
           <header className="page-header"><div><h1 id="page-title">总览</h1><p id="description"/></div><button id="refresh"><RefreshCw size={15}/>刷新</button></header>
           <form className="card filters" role="search" aria-label="当前页面筛选">
             <label>搜索<input id="query" type="search" placeholder="按名称查找"/></label>
-            <label id="state-label" hidden>状态<select id="state"/></label>
             <button type="submit" id="search"><Search size={15}/>查找</button>
-            <button type="button" id="filter-drawer" hidden><SlidersHorizontal size={15}/>筛选</button>
-            <div className="pager" aria-label="分页"><button type="button" id="prev">上一页</button><span id="page" aria-label="当前页">1</span><button type="button" id="next">下一页</button></div>
+            <label id="state-label" hidden>状态筛选<select id="state"/></label>
           </form>
           <div id="content" aria-live="polite" tabIndex={-1}/>
           <footer><span>见微 · 媒体管家 Lite <span id="version"/></span><span>AGPL-3.0</span></footer>
