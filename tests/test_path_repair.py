@@ -207,6 +207,35 @@ def missing_drive(monkeypatch,listing=None):
     monkeypatch.setattr(repair,'refresh_parent',lambda *a:listing or {'total':0,'content':[]})
 
 
+def test_115_missing_file_number_requires_search_and_fresh_directory_before_hiding(tmp_path,monkeypatch):
+    from orchestrator import feeds
+    rid,task,account,mapping=fixture(tmp_path)
+    with db.tx() as c:c.execute("UPDATE resources SET provider_file_id='12' WHERE id=%s",(rid,))
+    current=row(rid);calls=[]
+    class Native:
+        addition={'root_folder_id':'0'}
+        def __init__(self,*args):pass
+        def request(self,method,path,params):
+            calls.append(path)
+            if path=='/files/get_info':raise CloudObjectMissing()
+            assert params['search_value']==Path(current['path']).name
+            return {'data':[],'count':0}
+    class Drive:
+        def __init__(self,*args):pass
+        def stat(self,path):raise AssertionError('a complete fresh listing proved absence')
+    def fresh(task,drive,path):
+        calls.append('list')
+        assert mapping.is_file()
+        return {'total':0,'content':[]}
+    monkeypatch.setattr(feeds,'Share115',Native)
+    monkeypatch.setattr(repair,'OpenList',Drive)
+    monkeypatch.setattr(repair,'refresh_parent',fresh)
+    monkeypatch.setattr(repair,'notify',lambda *_:None)
+    assert repair.perform(task,current,account)=='missing'
+    assert calls==['/files/get_info','/files/search','list']
+    assert not row(rid)['available'] and not mapping.exists()
+
+
 def test_absent_file_is_reversibly_hidden_and_can_restore_same_strm(tmp_path,monkeypatch):
     rid,task,account,mapping=fixture(tmp_path);data=mapping.read_bytes();notified=[]
     missing_drive(monkeypatch)

@@ -77,6 +77,11 @@ def locate_native(task,resource,account,*,foreground=False):
             # Stable provider identity also survives a rename. Authentication
             # failures are not evidence of deletion and are never suppressed.
             try:response=provider.request('GET','/files/get_info',params={'file_id':fid})
+            except CloudObjectMissing:
+                # Native 115 can return a typed missing response for a stale
+                # file ID. Continue with the bounded search and fresh parent
+                # listing before deciding whether to hide the STRM.
+                response={'data':[]}
             except UpstreamError as error:
                 if error.status not in (70005,231011,50003,50015):raise
                 response={'data':[]}
@@ -84,7 +89,7 @@ def locate_native(task,resource,account,*,foreground=False):
         if not fid.isdigit() or isinstance(found,list) and not found:
             # Provider-side indexed search, ONE page. It is not fs/search or a
             # directory traversal. Fuzzy server results are verified locally.
-            query=posixpath.basename(resource['path']) if foreground else resource.get('provider_hash') or posixpath.basename(resource['path'])
+            query=posixpath.basename(resource['path'])
             response=provider.request('GET','/files/search',params={'aid':1,'cid':root_id,'format':'json','offset':0,'limit':20,'search_value':query,'type':4,'count_folders':1})
             found=response.get('data');count=response.get('count')
             complete=isinstance(count,(int,str)) and str(count).isdigit() and int(count)<=20
