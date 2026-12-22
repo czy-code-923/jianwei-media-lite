@@ -213,8 +213,11 @@ def test_pipeline_includes_pending_and_today_without_counting_archived_or_duplic
                 (uuid.uuid4(),state,state,datetime.now(timezone.utc),datetime.now(timezone.utc) if archived else None))
         c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,updated_at) VALUES(%s,'old','Fixture','{}','{}','completed',%s)", (uuid.uuid4(),datetime.now(timezone.utc)-timedelta(days=2)))
         c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,context) VALUES(%s,'duplicate','Fixture','{}','{}','searching','{\"duplicate_of\":\"parent\"}')",(uuid.uuid4(),))
+        c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,context) VALUES(%s,'excluded','Fixture','{}','{}','blocked','{\"subscription_scope_excluded\":true}')",(uuid.uuid4(),))
+        c.execute("UPDATE jobs SET lease_until=now()+interval '2 minutes' WHERE asset_key='searching'")
+        c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,next_run) VALUES(%s,'retry','Fixture','{}','{}','importing',now()+interval '5 minutes')",(uuid.uuid4(),))
     result=household.get('/api/overview/task-pipeline').json()
-    assert result=={'stages':{'blocked':1,'searching':1},'completed_today':1}
+    assert result=={'stages':{'blocked':1,'searching':1,'importing':1},'completed_today':1,'running':1,'deferred':1}
     assert household.get('/api/overview').json()['pipeline']==result
 
 

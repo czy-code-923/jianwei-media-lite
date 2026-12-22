@@ -184,13 +184,19 @@ def overview():
             'worker_seen':db.setting('worker_seen',0),'metadata_writable':os.access(config.ROOT/'metadata',os.W_OK)}
 
 def task_pipeline(c):
-    rows=c.execute("""SELECT state,count(*) AS n FROM jobs WHERE archived_at IS NULL
-      AND state IN ('blocked','searching','downloading','uploading','verifying','importing')
-      AND NOT cancel_requested AND NOT context?'duplicate_of'
-      AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true' GROUP BY state""").fetchall()
-    completed=c.execute("""SELECT count(*) AS n FROM jobs WHERE state='completed' AND NOT context?'duplicate_of'
-      AND updated_at>=date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'""").fetchone()['n']
-    return {'stages':{row['state']:row['n'] for row in rows},'completed_today':completed}
+    rows=c.execute("""SELECT state,count(*) AS n,
+        count(*) FILTER (WHERE lease_until>now() AND state<>'completed') AS running,
+        count(*) FILTER (WHERE state NOT IN ('blocked','completed')
+          AND COALESCE(lease_until<=now(),true) AND next_run>now()) AS deferred
+      FROM jobs WHERE NOT cancel_requested AND NOT context?'duplicate_of'
+        AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true'
+        AND (archived_at IS NULL AND state IN ('blocked','searching','downloading','uploading','verifying','importing')
+          OR state='completed' AND updated_at>=date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai')
+      GROUP BY state""").fetchall()
+    completed=next((row['n'] for row in rows if row['state']=='completed'),0)
+    active=[row for row in rows if row['state']!='completed']
+    return {'stages':{row['state']:row['n'] for row in active},'completed_today':completed,
+            'running':sum(row['running'] for row in active),'deferred':sum(row['deferred'] for row in active)}
 
 
 @app.get('/api/overview/task-pipeline',dependencies=[Depends(admin)])

@@ -198,10 +198,29 @@ body { background: #f3f5fa; }
 .dashboard-banner p span { display: block; margin-top: 5px; }
 .dashboard-banner button { background: #ffffff26; color: #fff; border-color: #ffffff60; }
 .dashboard-banner .actions button:first-child { background: #fff; color: #3444a5; }
-.stat { background: white; border-top: 3px solid #929df3; }
+.stat { background: var(--white); border-top: 3px solid #929df3; }
 .stat:nth-child(2) { border-top-color: #4ea993; }
 .stat:nth-child(3) { border-top-color: #c69157; }
 .stat:nth-child(4) { border-top-color: #a77cda; }
+.stats.queue-stats { grid-template-columns: repeat(6,minmax(0,1fr)); gap: 10px; }
+.queue-stat { min-width: 0; min-height: 78px; padding: 10px 12px; background: var(--soft); border: 1px solid var(--line); border-radius: 9px; }
+.queue-stat span { display: block; color: var(--muted); font-size: .84rem; }
+.queue-stat strong { display: block; margin-top: 4px; color: var(--ink); font-size: 1.4rem; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.queue-stat.is-running { background: var(--accent-bg); border-color: var(--accent); }
+.queue-stat.is-running strong { color: var(--accent); }
+.queue-capacity { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; margin-top: 12px; }
+.queue-capacity section { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
+.queue-capacity h4 { margin: 0; color: var(--ink); font-size: .9rem; }
+.queue-capacity .settings-list { grid-template-columns: minmax(6em,auto) minmax(0,1fr); margin: 8px 0 0; }
+.queue-runtime { margin: 10px 0 0; color: var(--muted); font-size: .84rem; }
+.queue-runtime.is-limited { color: var(--ink); }
+@media (max-width: 1120px) { .stats.queue-stats { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+@media (max-width: 620px) {
+  .stats.queue-stats { gap: 7px; }
+  .queue-stat { padding: 8px; min-height: 68px; }
+  .queue-stat span { font-size: .78rem; }
+  .queue-capacity { grid-template-columns: minmax(0,1fr); gap: 8px; }
+}
 .capacity-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 .capacity-row b { font-size: 1.2rem; }
 progress { width: 100%; display: block; height: 10px; border: 0; border-radius: 20px; overflow: hidden; accent-color: var(--accent); background: var(--soft); margin-bottom: 10px; }

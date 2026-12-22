@@ -54,7 +54,7 @@ def test_queue_pressure_downgrades_new_work(monkeypatch):
     monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda:True)
     assert set(queue_capacity.limits(queue_capacity.PRESETS['fast']).values())=={1}
     monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda:False)
-    monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':500})
+    monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':275})
     assert set(queue_capacity.limits(queue_capacity.PRESETS['fast']).values())=={1}
 
 

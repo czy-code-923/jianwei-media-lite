@@ -20,16 +20,15 @@ def business_activity():
 
 def stage_activity():
     with db.tx() as c:
-        jobs=c.execute("""SELECT state,count(*) AS count FROM jobs WHERE lease_until>now()
-           AND archived_at IS NULL GROUP BY state""").fetchall()
-        scan=c.execute('SELECT count(*) AS count FROM index_cursors WHERE lease_until>now()').fetchone()['count']
-        recognition=c.execute("SELECT count(*) AS count FROM resource_automation WHERE state='running' AND lease_until>now()").fetchone()['count']
-        feeds=c.execute('SELECT count(*) AS count FROM feed_entries WHERE lease_until>now()').fetchone()['count']
-    counts={row['state']:row['count'] for row in jobs}
-    return {'searching':counts.get('searching',0),'recognition':recognition+counts.get('verifying',0),
-            'importing':counts.get('importing',0)+counts.get('scraping',0),'downloading':counts.get('downloading',0),
-            'transfer':counts.get('uploading',0)+feeds,'scanning':scan,'other':sum(count for state,count in counts.items()
-              if state not in ('searching','verifying','importing','scraping','downloading','uploading'))}
+        return c.execute("""SELECT count(*) FILTER (WHERE state='searching') AS searching,
+            count(*) FILTER (WHERE state='verifying')+(SELECT count(*) FROM resource_automation
+                WHERE state='running' AND lease_until>now()) AS recognition,
+            count(*) FILTER (WHERE state IN ('importing','scraping')) AS importing,
+            count(*) FILTER (WHERE state='downloading') AS downloading,
+            count(*) FILTER (WHERE state='uploading')+(SELECT count(*) FROM feed_entries WHERE lease_until>now()) AS transfer,
+            (SELECT count(*) FROM index_cursors WHERE lease_until>now()) AS scanning,
+            count(*) FILTER (WHERE state NOT IN ('searching','verifying','importing','scraping','downloading','uploading')) AS other
+            FROM jobs WHERE lease_until>now() AND archived_at IS NULL""").fetchone()
 
 
 class Lanes:

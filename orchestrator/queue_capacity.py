@@ -1,12 +1,13 @@
 """Hot-reloadable task lanes; provider and ffprobe limits stay independent."""
 import os
 from pathlib import Path
-from . import db,background_budget
+from . import db,background_budget,resource_budget
 
 PRESETS={'quiet':{'label':'节制','background_concurrency':1,'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1},
          'balanced':{'label':'均衡 · 推荐','background_concurrency':2,'workflow_concurrency':2,'recognition_concurrency':2,'transfer_concurrency':1},
          'fast':{'label':'批量整理','background_concurrency':4,'workflow_concurrency':4,'recognition_concurrency':2,'transfer_concurrency':2}}
 CGROUP=Path('/sys/fs/cgroup')
+MIB=1024**2
 
 def host():
     try:
@@ -37,14 +38,32 @@ def worker_memory():
 
 def decision(cfg):
     values=configured(cfg);info=host();memory=worker_memory();reasons=[]
-    if background_budget.busy():reasons.append('主机CPU或磁盘IO繁忙')
-    if info.get('memory_available_mib') and info['memory_available_mib']<1024:reasons.append('主机可用内存不足1GiB')
-    if memory.get('limit_bytes') and memory['working_set_bytes']>memory['limit_bytes']*.85:reasons.append('工作器不可回收工作集超过内存上限85%')
-    if memory.get('stall_avg10',0)>=2:reasons.append('工作器出现持续内存回收等待')
-    # Falling limits stop new admissions; in-flight operations finish safely.
     requested=max(1,min(4,int(cfg.get('background_concurrency',1))))
-    return {'configured':values,'effective':{k:1 for k in values} if reasons else values,
-            'configured_total':requested,'effective_total':1 if reasons else requested,'reasons':reasons,'worker_memory':memory}
+    shared=resource_budget.snapshot()
+    available=info.get('memory_available_mib',0)
+    # Keep headroom for the host and other services. Budget extra admissions
+    # independently in the effective shared slice and the worker container.
+    worker_free=(memory['limit_bytes']-memory['working_set_bytes'])//MIB if memory.get('limit_bytes') else None
+    shared_free=shared['available_bytes']//MIB if shared.get('shared_ready') and shared.get('available_bytes') is not None else None
+    limits=[]
+    if available or info.get('memory_total_mib'):
+        limits.append((max(1,1+(available-256)//96),'宿主机可用内存约 '+str(available)+' MiB'))
+    if shared_free is not None:
+        limits.append((max(1,shared_free//64),'Lite 共享内存余量约 '+str(shared_free)+' MiB'))
+    if worker_free is not None:
+        limits.append((max(1,worker_free//48),'Lite 工作容器内存余量约 '+str(worker_free)+' MiB'))
+    total=min([requested,*[limit for limit,_ in limits]])
+    reasons.extend(reason for limit,reason in limits if limit<requested)
+    if background_budget.busy():
+        total=1;reasons.append('主机 CPU、磁盘 I/O 或共享预算处于高压')
+    if memory.get('limit_bytes') and memory['working_set_bytes']>memory['limit_bytes']*.85:
+        total=1;reasons.append('Lite 工作容器工作集超过内存上限 85%')
+    if memory.get('stall_avg10',0)>=2:
+        total=1;reasons.append('Lite 工作容器出现持续内存回收等待')
+    budget={'host_available_mib':available,'shared_available_mib':shared_free,'worker_available_mib':worker_free,
+            'shared_limit_mib':round(shared['memory_limit_bytes']/MIB) if shared.get('memory_limit_bytes') else None}
+    return {'configured':values,'effective':{k:min(value,total) for k,value in values.items()},
+            'configured_total':requested,'effective_total':total,'reasons':reasons,'worker_memory':memory,'memory_budget':budget}
 
 def limits(cfg):return decision(cfg)['effective']
 
@@ -65,5 +84,5 @@ def snapshot(cfg):
             'effective':activity.get('effective',{}),'activity':activity,'heartbeat_age_seconds':age,'stale':age>=30,
             'configured_total':int(cfg.get('background_concurrency',1)),'effective_total':activity.get('effective_total'),
             'stages':stage_activity(),
-            'reasons':activity.get('reasons',[]),'worker_memory':activity.get('worker_memory',{}),
-            'note':'设定上限、实际准入和在途任务分别统计。仅真实工作集、持续内存等待或CPU/IO压力触发降档；可回收文件缓存不单独触发。账号间隔、每盘槽位、下载并发、空间水位及单路Emby后台探测独立生效；降档不打断进行中操作。'}
+            'reasons':activity.get('reasons',[]),'worker_memory':activity.get('worker_memory',{}),'memory_budget':activity.get('memory_budget',{}),
+            'note':'宿主机余量、Lite 共享预算和工作容器余量共同决定可接任务数。限额变化只影响后续准入，网盘限流和播放优先独立生效。'}

@@ -8,6 +8,7 @@ def memory(tmp_path,monkeypatch,current=768,reclaim=280,slab=40,stall=0):
     monkeypatch.setattr(queue_capacity,'CGROUP',tmp_path)
     monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':9000})
     monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda:False)
+    monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{})
 
 def test_full_cgroup_with_reclaimable_cache_keeps_saved_lanes(tmp_path,monkeypatch):
     memory(tmp_path,monkeypatch)
@@ -22,6 +23,25 @@ def test_real_unreclaimable_memory_pressure_limits_new_admissions(tmp_path,monke
     assert set(result['effective'].values())=={1}
     assert result['effective_total']==1 and result['configured_total']==4
     assert any('85%' in x for x in result['reasons'])
+
+
+def test_small_host_without_pressure_keeps_four_slots(tmp_path,monkeypatch):
+    memory(tmp_path,monkeypatch,current=197,reclaim=44,slab=4)
+    monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':778,'memory_total_mib':1973})
+    monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{
+        'shared_ready':True,'available_bytes':578*1048576,'memory_limit_bytes':1200*1048576})
+    result=queue_capacity.decision(queue_capacity.PRESETS['fast'])
+    assert result['effective_total']==4 and result['reasons']==[]
+    assert result['memory_budget']['shared_limit_mib']==1200
+
+
+def test_shared_slice_limits_admission_gradually(tmp_path,monkeypatch):
+    memory(tmp_path,monkeypatch)
+    monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{
+        'shared_ready':True,'available_bytes':160*1048576,'memory_limit_bytes':900*1048576})
+    result=queue_capacity.decision(queue_capacity.PRESETS['fast'])
+    assert result['effective_total']==2 and result['effective']['workflow_concurrency']==2
+    assert result['configured_total']==4 and len(result['reasons'])==1
 
 def test_memory_stalls_are_not_hidden_by_cached_pages(tmp_path,monkeypatch):
     memory(tmp_path,monkeypatch,stall=3)

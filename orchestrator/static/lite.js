@@ -301,11 +301,19 @@ function renderQueue(queue){
   const n=queue.stages||{};
   const stages=[['检索',n.searching],['识别 / 核验',n.recognition],['刮削 / 入库',n.importing],
     ['下载检查',n.downloading],['转存 / 上传',n.transfer],['网盘扫描',n.scanning]];
-  return `<div class="stats queue-stats">${stages.map(([label,count])=>`<div class="stat"><span>${label}</span><strong>${Number(count)||0}</strong></div>`).join('')}</div>`+
-    list([['业务总并发',String(queue.configured_total??1)+' 设置 / '+(queue.stale?'等待工作器上报':String(queue.effective_total??1)+' 当前上限')],
+  const effective=queue.stale?null:queue.effective_total;
+  const throttled=effective!=null&&effective<queue.configured_total;
+  const memory=queue.memory_budget||{};
+  const mib=value=>value==null?'—':`${Number(value)} MiB`;
+  return `<div class="stats queue-stats">${stages.map(([label,count])=>`<div class="queue-stat${count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong></div>`).join('')}</div>`+
+    `<div class="queue-capacity"><section><h4>并发和队列</h4>${list([
+      ['业务总并发',String(queue.configured_total??1)+' 设置 / '+(effective==null?'等待工作器上报':String(effective)+' 当前上限')],
       ['分项准入','任务 '+(queue.effective?.workflow_concurrency??'—')+' · 识别 '+(queue.effective?.recognition_concurrency??'—')+' · 转存 '+(queue.effective?.transfer_concurrency??'—')],
-      ['待处理','可检索 '+(queue.waiting?.ready||0)+' · 等待复查 '+(queue.waiting?.deferred||0)+' · 待识别 '+(queue.waiting?.recognition_queued||0)],
-      ['降档原因',queue.reasons?.join('、')||'无'],['网盘扫描','独立执行，每盘限额与播放优先继续生效']]);
+      ['待处理','可检索 '+(queue.waiting?.ready||0)+' · 待复查 '+(queue.waiting?.deferred||0)+' · 待识别 '+(queue.waiting?.recognition_queued||0)]])}</section>`+
+    `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
+      ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
+      ['工作容器可用',mib(memory.worker_available_mib)]])}</section></div>`+
+    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'网盘扫描独立执行，遵守每盘限额和播放优先。'}</p>`;
 }
 async function refreshQueueActivity(){
   if(me?.role!=='admin'||page!=='automation'||document.hidden||queueRefreshing)return;
@@ -348,11 +356,13 @@ const recordTime=value=>value?`<time datetime="${esc(value)}">${esc(date(value))
 const pipelineStages=[['待处理','blocked'],['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']];
 function pipelinePresentation(data){
   const active=pipelineStages.map(([label,key])=>[label,data?.stages?.[key]||0]);
-  return {pipeline:[...active,['今日完成',data?.completed_today||0]],pipelineIdle:active.every(([,count])=>count===0)};
+  const total=active.reduce((sum,[,count])=>sum+count,0);
+  const description=total?`未结束 ${total} · 执行中 ${data?.running||0} · 延后调度 ${data?.deferred||0}`:'当前没有待处理或执行中的任务。';
+  return {pipeline:[...active,['今日完成',data?.completed_today||0]],pipelineDescription:description};
 }
 function pipelineMarkup(data){
-  const {pipeline,pipelineIdle}=pipelinePresentation(data);
-  return `<p class="pipeline-description">${pipelineIdle?'当前没有待处理或执行中的任务。':'各阶段显示当前任务数，今日完成按北京时间统计。'}</p><ol class="pipeline">${pipeline.map(([label,n])=>`<li><span>${label}</span><strong>${n}</strong></li>`).join('')}</ol>`;
+  const {pipeline,pipelineDescription}=pipelinePresentation(data);
+  return `<p class="pipeline-description">${esc(pipelineDescription)}</p><ol class="pipeline">${pipeline.map(([label,n])=>`<li><span>${label}</span><strong>${n}</strong></li>`).join('')}</ol>`;
 }
 function resourceTitle(path){
   const parts=String(path||'').split('/');const name=parts.pop();
@@ -375,7 +385,7 @@ const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:thumbnailUrl(x.identity)
   detail:['追新 '+followEpisode(x),x.latest_episode!=null?`已入库 S${String(x.latest_season).padStart(2,'0')}E${String(x.latest_episode).padStart(2,'0')}`:'暂无已入库集数'].join(' · '),
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
 const overviewFollowRows=rows=>table(['剧集','追新进度','追新状态'],rows.map(x=>[mediaCell(x.identity,esc(x.title)),esc(x.detail),esc(x.label)]));
-let overviewModel=null, followRefreshing=false;
+let overviewModel=null, followRefreshing=false, pipelineRefreshing=false;
 function overviewConnections(data){
   return data.items.map(row=>{
     const age=row.last_test?data.now-Date.parse(row.last_test)/1000:Infinity;
@@ -391,22 +401,34 @@ async function refreshOverviewFollow(){
   const generation=loading;
   followRefreshing=true;
   try{
-    const [data,connections,pipeline]=await Promise.all([api('overview/subscriptions'),api('overview/connections'),api('overview/task-pipeline').catch(()=>null)]);
+    const [data,connections]=await Promise.all([api('overview/subscriptions'),api('overview/connections')]);
     if(page!=='overview'||generation!==loading)return;
     const rows=overviewFollow(data.items);
     if(overviewModel&&$('#content').hasAttribute('data-react-overview')){
       overviewModel.subscriptions=rows;
       overviewModel.connections=overviewConnections(connections);
-      if(pipeline)Object.assign(overviewModel,pipelinePresentation(pipeline),{completed:pipeline.completed_today});
       window.JianweiUI.showOverview($('#content'),overviewModel);
     }else if($('#overview-follow-rows')){
       $('#overview-follow-rows').innerHTML=overviewFollowRows(rows);
       $('#overview-connection-rows').innerHTML=connectionRows(overviewConnections(connections));
-      if(pipeline&&$('#overview-pipeline'))$('#overview-pipeline').innerHTML=pipelineMarkup(pipeline);
     }
   }catch{ /* Preserve the last available overview if refreshing fails. */ }
   finally{followRefreshing=false;}
 }
+async function refreshOverviewPipeline(){
+  if(me?.role!=='admin'||document.hidden||page!=='overview'||pipelineRefreshing||$('#content').hasAttribute('aria-busy'))return;
+  const generation=loading;
+  pipelineRefreshing=true;
+  try{
+    const pipeline=await api('overview/task-pipeline');
+    if(page!=='overview'||generation!==loading)return;
+    if(overviewModel&&$('#content').hasAttribute('data-react-overview')){
+      Object.assign(overviewModel,pipelinePresentation(pipeline),{completed:pipeline.completed_today});
+      window.JianweiUI.showOverview($('#content'),overviewModel);
+    }else if($('#overview-pipeline'))$('#overview-pipeline').innerHTML=pipelineMarkup(pipeline);
+  }catch{}finally{pipelineRefreshing=false}
+}
+setInterval(refreshOverviewPipeline,10000);
 setInterval(refreshOverviewFollow,15000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshOverviewFollow()});
 let subscriptionRefreshing=false;
@@ -1408,7 +1430,7 @@ if(a==='automation'){
     pair(field('scan_hours','目录重访间隔（小时）',d.scan_seconds/3600,'number'),field('api_hours','站点检索间隔（小时）',d.api_seconds/3600,'number'))+
     pair(field('rss_minutes','RSS 检查间隔（分钟）',d.rss_seconds/60,'number'),field('download_slots','下载任务上限（1–4）',d.max_downloads,'number'))+
     field('task_retry_minutes','任务自动复查间隔（分钟）',d.task_retry_minutes,'number','1–10080 分钟。每日预算连续 3 次不足后按北京时间次日复查。'))+
-    box('执行并发',field('background_concurrency','业务总并发（1–4）',d.background_concurrency??1,'number','低内存或负载较高时降到 1。已开始的任务正常结束。网盘扫描独立。')+
+    box('执行并发',field('background_concurrency','业务总并发（1–4）',d.background_concurrency??1,'number','根据宿主机和 Lite 的实际余量逐档调整准入。已开始的任务正常结束，网盘扫描独立。')+
       pair(field('workflow_concurrency','任务执行上限（1–4）',d.workflow_concurrency,'number'),field('recognition_concurrency','识别与入库上限（1–3）',d.recognition_concurrency,'number'))+
       field('transfer_concurrency','转存与上传上限（1–2）',d.transfer_concurrency,'number'))+
     box('运行时间',field('window_enabled','按北京时间限制后台任务',d.window_enabled,'checkbox')+
