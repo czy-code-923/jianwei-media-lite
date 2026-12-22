@@ -10,6 +10,7 @@ import httpx
 from . import db, playback_regions
 from .adapters import Deferred, UpstreamError
 from .play_deadline import budget, record, remaining
+from .security import GuardError
 
 
 _private = tuple(ipaddress.ip_network(value) for value in (
@@ -86,9 +87,11 @@ def attempt(proxy, fetch):
                     result=fetch(client)
             if time.monotonic()-started > seconds:
                 raise TimeoutError()
-        except (httpx.TransportError, httpx.InvalidURL, Deferred, UpstreamError, OSError):
+        except (httpx.TransportError, httpx.InvalidURL, Deferred, UpstreamError, GuardError, OSError) as error:
             with _lock:
                 _status = (proxy, 'fallback', time.monotonic()+60)
+            if isinstance(error, UpstreamError) and error.status in (401, 429):
+                raise
             return None
         finally:
             record('115-sichuan', started)

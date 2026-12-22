@@ -207,7 +207,7 @@ function table(headers,rows,options={}){
   const columnClass=(name,i)=>name==='操作'?'action-cell':name==='选择'?'selection-cell':i===mediaIndex?'media-main-cell':'';
   return `<div class="table-wrap${mediaIndex>=0?' media-table':''}${options.compact?' media-table-compact':''}"><table role="table"><thead role="rowgroup"><tr role="row">${headers.map((x,i)=>`<th scope="col" role="columnheader" class="${x==='操作'?'action-column':columnClass(x,i)}">${esc(x)}</th>`).join('')}</tr></thead><tbody role="rowgroup">${rows.map(r=>`<tr role="row"${headers.includes('选择')?' class="selectable-row"':''}>${r.map((x,i)=>`<td role="cell" class="${columnClass(headers[i],i)}${options.mobileHidden?.includes(i)?' desktop-data':''}"><span class="cell-label" aria-hidden="true">${esc(headers[i])}</span><div class="cell-value${headers[i]==='操作'?' row-actions':''}">${x??''}</div></td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
-const card=(title,content,actions='')=>`<section class="card"><div class="card-header"><h2>${esc(title)}</h2><div class="actions">${actions}</div></div>${content}</section>`;
+const card=(title,content,actions='',className='')=>`<section class="card${className?' '+className:''}"><div class="card-header"><h2>${esc(title)}</h2><div class="actions">${actions}</div></div>${content}</section>`;
 const rowChoice=(id,label)=>`<input type="checkbox" data-row-select value="${esc(id)}" aria-label="选择 ${esc(label)}">`;
 function selectionBar(action,label){
   return `<div class="selection-bar"><label class="select-page"><input type="checkbox" data-select-page> 本页全选</label><span data-selected-count aria-live="polite"></span><div class="actions">${btn('清空选择','clear-selection')}${btn(label,action)}</div></div>`;
@@ -733,7 +733,7 @@ else if(view==='subscriptions'){
     esc((x.policy.execution_mode?'':'沿用全局 · ')+(x.effective_execution_mode==='manual'?'找到后待确认':'自动下载'))+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
     `<span data-follow-status="${esc(x.id)}">${esc(followStatus(x))}</span>`,
     archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn('详情','subscription-detail',x.id)+btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
-  ]),{compact:true,mobileHidden:[2,3,4,5]})+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'));
+  ]),{compact:true,mobileHidden:[2,3,4,5]})+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'),'fill-panel');
 }
 else if(view==='shares'){items=(await read('feeds?kind=share')).items;html=card('分享即时入库',table(['名称','状态','错误'],items.map(x=>[esc(x.name),x.enabled?'持续检查':'仅本次',esc(x.last_error)])),btn('粘贴分享','share'))}
 else if(view==='feeds'){items=(await read('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
@@ -837,8 +837,8 @@ else if(view==='gateway'){
 else if(view==='users'){
   const [household,emby]=await Promise.all([read('lite/users'),read('lite/emby/users').catch(error=>({items:[],error:error.message}))]);
   items=household.items;
-  html=card('共享家庭账号',emby.error?'<p class="notice">'+esc(emby.error)+'</p>':embyUsers(emby.items),emby.error?'':btn('创建家庭账号','emby-user','new'))+
-    (items.length?card('原有 Lite 账号',table(['账号','状态','密码','操作'],items.map(x=>[esc(x.username),toggleLabel(x.enabled),'已设置',btn('编辑账号','user',x.username)]))):'');
+  html=card('共享家庭账号',emby.error?'<p class="notice">'+esc(emby.error)+'</p>':embyUsers(emby.items),emby.error?'':btn('创建家庭账号','emby-user','new'),'fill-panel account-panel')+
+    (items.length?card('原有 Lite 账号',table(['账号','状态','密码','操作'],items.map(x=>[esc(x.username),toggleLabel(x.enabled),'已设置',btn('编辑账号','user',x.username)])),'','account-panel'):'');
 }
 else if(view==='security'){
   const r=await read('lite/account-recovery');
@@ -875,7 +875,7 @@ function clearOverview(){
   if($('#content').hasAttribute('data-react-overview')){window.JianweiUI.clearOverview();$('#content').removeAttribute('data-react-overview');}
 }
 function embyUsers(rows){return table(['账号','状态','密码','同播上限','当前设备','操作'],rows.map(x=>[
-  esc(x.name),toggleLabel(x.enabled),x.password_saved?'已加密保存':x.has_password?'已设置':'未设置',x.device_limit?esc(x.device_limit)+' 台':'不限',
+  `<strong>${esc(x.name)}</strong>${x.administrator?'<small class="account-role">Emby 管理员</small>':''}`,toggleLabel(x.enabled),x.password_saved?'已加密保存':x.has_password?'已设置':'未设置',x.device_limit?esc(x.device_limit)+' 台':'不限',
   x.active_devices?.length?x.active_devices.map(d=>esc(d.name)).join('、'):'无活跃设备',x.administrator?btn('原生管理说明','emby-native-admin'):btn('编辑账号','emby-user',x.id)+(x.password_saved?btn('查看密码','emby-user-password',x.id):'')+btn('删除','emby-user-delete',x.id),
 ]));}
 

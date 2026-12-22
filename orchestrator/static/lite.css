@@ -302,6 +302,55 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
 .pipeline-description { color:var(--muted); font-size:.82rem; margin:0 0 10px; }
 .pipeline { grid-template-columns:repeat(auto-fit,minmax(58px,1fr)); }
 .mobile-record-detail { display:none; }
+.workspace:has(.fill-panel) { display:flex; flex-direction:column; min-block-size:100vh; min-block-size:100dvh; }
+.workspace main:has(.fill-panel) { display:flex; flex:1; flex-direction:column; width:100%; max-width:none; margin:0; }
+#content:has(> .fill-panel) { display:flex; flex:1; flex-direction:column; gap:14px; min-width:0; }
+#content:has(> .fill-panel) > .card { margin:0; }
+.fill-panel { display:flex; flex:1; flex-direction:column; }
+.fill-panel > .record-pager { margin-top:auto; padding-top:12px; }
+.fill-panel > .empty { flex:1; display:grid; place-items:center; min-height:115px; }
+.account-panel .account-role { display:block; color:var(--muted); }
+@media (min-width:1101px) {
+  [data-view=subscriptions] .media-table table { table-layout:fixed; }
+  [data-view=subscriptions] .media-table th.selection-cell { width:52px; }
+  [data-view=subscriptions] .media-table th.media-main-cell { width:27%; }
+  [data-view=subscriptions] .media-table th.action-column { width:212px; }
+  [data-view=subscriptions] .media-table td.media-main-cell { width:auto; min-width:0; }
+}
+@media (max-width:1100px) {
+  .fill-panel > .record-pager { margin-top:0; }
+  [data-view=subscriptions] .media-table,
+  .account-panel .table-wrap { overflow:visible; border:0; }
+  [data-view=subscriptions] .media-table :is(table,tbody),
+  .account-panel :is(table,tbody) { display:block; width:100%; }
+  [data-view=subscriptions] .media-table thead,
+  .account-panel thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  #content[data-view=subscriptions] .media-table tbody tr,
+  #content[data-view=users] .account-panel tbody tr {
+    position:relative; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px 14px;
+    padding:12px; border:1px solid var(--line); border-radius:10px; margin:0 0 8px;
+  }
+  #content[data-view=subscriptions] .media-table tbody tr:last-child,
+  #content[data-view=users] .account-panel tbody tr:last-child { margin-bottom:0; }
+  #content[data-view=subscriptions] .media-table tbody td,
+  #content[data-view=users] .account-panel tbody td {
+    display:grid; grid-template-columns:minmax(0,1fr); gap:2px;
+    min-width:0; max-width:none; width:100%; border:0; padding:0;
+  }
+  #content[data-view=subscriptions] .media-table td.desktop-data { display:none; }
+  #content[data-view=subscriptions] .media-table .mobile-record-detail { display:block; }
+  #content[data-view=subscriptions] .media-table td.media-main-cell,
+  #content[data-view=users] .account-panel td:first-child { grid-column:1/-1; padding-bottom:8px; border-bottom:1px solid var(--line); }
+  #content[data-view=subscriptions] .media-table td.media-main-cell { padding-inline-end:31px; }
+  #content[data-view=subscriptions] .media-table td.selection-cell { position:absolute; inset:12px 12px auto auto; width:22px; }
+  #content[data-view=subscriptions] .media-table td.action-cell,
+  #content[data-view=users] .account-panel td.action-cell { grid-column:1/-1; padding-top:8px; border-top:1px solid var(--line); text-align:left; margin-top:0; }
+  #content .account-panel .cell-label { display:block; color:var(--muted); font-size:.78rem; }
+  #content .account-panel :is(td:first-child,.action-cell) .cell-label { display:none; }
+  #content .fill-panel .row-actions,
+  #content .account-panel .row-actions { display:flex; flex-wrap:wrap; justify-content:flex-start; }
+  #content[data-view=subscriptions] .media-table .media-cell { align-items:center; }
+}
 .family-dashboard > .card { display:flex; flex-direction:column; min-height:0; height:clamp(290px,39vh,390px); }
 .family-panel-body { flex:1; min-height:0; overflow:auto; scrollbar-width:thin; overscroll-behavior:contain; padding-inline-end:2px; }
 @media (min-width:901px) {

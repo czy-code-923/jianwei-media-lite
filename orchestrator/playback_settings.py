@@ -61,12 +61,12 @@ def install(app, admin):
 
     @app.put('/api/playback/startup', dependencies=[Depends(admin)])
     def save_startup(body: Startup):
-        if body.default_line and not any(line['key']==body.default_line and line['enabled']
-                for line in db.setting('playback_lines',[])):
-            raise HTTPException(400,'默认入口只能绑定已启用的线路')
         original=db.setting('playback_startup',{})
         changes=body.model_dump(exclude_unset=True)
         values=Startup.model_validate(original|changes).model_dump()
+        if 'default_line' in changes and values['default_line'] and not any(
+                line['key']==values['default_line'] and line['enabled'] for line in db.setting('playback_lines',[])):
+            raise HTTPException(400,'默认入口只能绑定已启用的线路')
         proxy=local_signing.private_proxy(values['sichuan_signing_proxy'].strip())
         ip=playback_regions.public_address(values['sichuan_signing_ip'].strip())
         if values['sichuan_signing'] and (not proxy or not ip or ip.version!=4 or playback_regions.identify(str(ip))!='四川'):
