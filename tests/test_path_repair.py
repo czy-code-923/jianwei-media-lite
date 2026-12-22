@@ -333,6 +333,32 @@ def test_deleted_episode_notifies_and_validates_known_ssd_season_only(tmp_path,m
     assert row(rid)['labels']['mapping_parent_id']=='season'
 
 
+def test_deleted_movie_validates_only_its_physical_folder(tmp_path,monkeypatch):
+    from orchestrator import adapters,background_budget
+    _,_,_,mapping=fixture(tmp_path);source('emby')
+    remote='/media/jianwei/'+mapping.relative_to(config.ROOT/'library').as_posix()
+    folder=str(Path(remote).parent)
+    calls=[]
+    class Reply:
+        def __init__(self,items):self.items=items
+        def json(self):return {'Items':self.items}
+    class Native:
+        def __init__(self,*args):pass
+        def api(self,method,path,**kwargs):
+            calls.append((method,path,kwargs))
+            if method=='GET' and 'Ids' in kwargs['params']:
+                return Reply([{'Type':'Movie','Path':remote,'ParentId':'collection'}])
+            if method=='GET':
+                return Reply([{'Type':'Folder','Path':folder,'Id':'physical'}])
+            return Reply([])
+    monkeypatch.setattr(adapters,'Emby',Native)
+    monkeypatch.setattr(background_budget,'busy',lambda **kwargs:False)
+    repair.notify(mapping,'Deleted')
+    assert [(verb,path) for verb,path,_ in calls]==[('POST','/Library/Media/Updated'),('GET','/Items'),('GET','/Items'),('POST','/Items/physical/Refresh')]
+    assert calls[2][2]['params']['Path']==folder
+    assert calls[-1][2]['params']['Recursive']=='false' and calls[-1][2]['params']['MetadataRefreshMode']=='ValidationOnly'
+
+
 def test_native_validation_retry_never_repeats_cloud_lookup(tmp_path,monkeypatch):
     rid,task,account,mapping=fixture(tmp_path);task['context']['absence']=True
     monkeypatch.setattr(repair,'OpenList',lambda *a:pytest.fail('no repeated cloud lookup'))

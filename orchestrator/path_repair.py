@@ -1,5 +1,6 @@
 """Error-triggered, bounded repair. Never recursively scan or delete cloud media."""
 import posixpath,re,time,uuid,threading
+from itertools import islice
 from pathlib import Path
 import httpx
 from psycopg.types.json import Jsonb
@@ -169,7 +170,8 @@ def notify(path,kind):
     from .adapters import Emby
     accounts=db.connectors('emby')
     if accounts:
-        remote=str(path).replace(str(config.ROOT/'library'),'/media/jianwei')
+        local=local_path(path,[config.ROOT/'library'],exists=False)
+        remote=str(Path('/media/jianwei')/local.relative_to(config.ROOT/'library'))
         emby=Emby(accounts[0])
         emby.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':remote,'UpdateType':kind}]})
         with db.tx() as c:
@@ -177,10 +179,10 @@ def notify(path,kind):
         ids=[r['emby_item_id'] for r in rows if r['emby_item_id']]
         parents={r['parent'] for r in rows if r['parent']}
         if ids:
-            items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'Path','Limit':20}).json().get('Items',[])
+            items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'Path,ParentId','Limit':20}).json().get('Items',[])
             for item in items:
-                # Never escalate a missing movie to its whole library. Known
-                # episode parents are bounded SSD season directories only.
+                if kind=='Deleted' and item.get('Type')=='Movie' and item.get('Path')==remote:
+                    verify_movie_folder(emby,local,remote,item.get('ParentId'))
                 if item.get('Type')=='Episode' and item.get('Path')==remote and item.get('SeasonId'):
                     parent=str(item['SeasonId']);parents.add(parent)
                     with db.tx() as c:c.execute('UPDATE resources SET labels=labels||%s WHERE id=ANY(%s)',(Jsonb({'mapping_parent_id':parent}),[r['id'] for r in rows]))
@@ -191,6 +193,36 @@ def notify(path,kind):
                   ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE operation_leases.expires_at<now() RETURNING key""",('native-season-check:'+parent,)).fetchone()
             if not gate:raise Deferred('对应季目录刚完成或正在校验，合并后稍后确认',retry_after=15)
             emby.api('POST','/Items/'+parent+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'ValidationOnly','ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
+
+
+def verify_movie_folder(emby,local,remote,parent_id):
+    """Validate the physical SSD folder holding a removed movie mapping."""
+    from .background_budget import busy,playback_active
+    if busy(memory_floor_mib=48,reclaim_clean_cache=True) or playback_active():
+        raise Deferred('播放或主机负载优先，稍后核对电影映射',retry_after=30)
+    expected=str(Path(remote).parent)
+    hints={'Fields':'Path','IncludeItemTypes':'Folder','Limit':2}
+    folders=emby.api('GET','/Items',params=hints|{'Path':expected,'Recursive':'true'}).json().get('Items',[])
+    exact=[f for f in folders if f.get('Type')=='Folder' and f.get('Path')==expected]
+    if not exact and re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(parent_id or '')):
+        # A film's own folder may be flattened. Only its immediate physical
+        # parent on the SSD can be checked, never a virtual collection.
+        folders=emby.api('GET','/Items',params=hints|{'Ids':str(parent_id)}).json().get('Items',[])
+        direct={expected,str(Path(expected).parent)}
+        exact=[f for f in folders if f.get('Type')=='Folder' and f.get('Path') in direct]
+    if len(exact)!=1:return
+    folder_id=str(exact[0].get('Id',''))
+    base=Path('/media/jianwei');directory=Path(exact[0]['Path'])
+    if directory==base or not directory.is_relative_to(base) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',folder_id):return
+    host=local_path(config.ROOT/'library'/directory.relative_to(base),[config.ROOT/'library'],exists=False)
+    if not host.is_dir() or len(list(islice(host.iterdir(),101)))>100:return
+    with db.tx() as c:
+        admitted=c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,'repair',now()+interval '60 seconds')
+          ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE operation_leases.expires_at<now() RETURNING key""",
+          ('native-movie-check:'+folder_id,)).fetchone()
+    if not admitted:raise Deferred('电影目录刚完成或正在校验，稍后确认',retry_after=60)
+    emby.api('POST','/Items/'+folder_id+'/Refresh',params={'Recursive':'false','MetadataRefreshMode':'ValidationOnly',
+        'ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
 
 
 def restore_mapping(resource):
