@@ -390,6 +390,9 @@ def install(app, admin):
         elif user['Name']!=body.name:
             from .household_access import owner
             with db.tx() as c:c.execute('UPDATE lite_emby_members SET username=%s WHERE owner_key=%s',(body.name,owner(connector['id'],uid)))
+        if body.password:
+            from .household_access import owner
+            with db.tx() as c:c.execute("DELETE FROM account_recovery_keys WHERE kind='emby' AND owner_key=%s",(owner(connector['id'],uid),))
         db.audit('emby_user','Emby家庭账号已维护',uid)
         return {'ok':True,'id':uid}
 
@@ -444,6 +447,8 @@ def install(app, admin):
         emby.api('DELETE','/Users/'+uid)
         forget_password(connector['id'],uid)
         clear_user_sessions(connector['id'],uid)
+        from .household_access import owner
+        with db.tx() as c:c.execute("DELETE FROM account_recovery_keys WHERE kind='emby' AND owner_key=%s",(owner(connector['id'],uid),))
         db.audit('emby_user','已删除共享家庭账号，保留其历史求片记录',uid)
         return {'ok':True,'message':'家庭账号已删除'}
 
@@ -489,6 +494,7 @@ def install(app, admin):
             line,path,stream_prefix=await run_in_threadpool(playback_lines.match,'line/'+relative_line+'/'+path,request.url.hostname)
         token = emby_streams.restore_token(request,stream_prefix,path,next(iter(tokens),''),reference)
         image=emby_images.IMAGE.fullmatch(path) if read_only else None
+        if image and image[2].lower()=='chapter':raise HTTPException(404,'章节图片已关闭')
         public_image=False
         native_tag=None
         if image:
@@ -571,6 +577,13 @@ def install(app, admin):
                 candidates=[s for s in item_reply.json().get('MediaSources',[]) if str(s.get('Id'))==source]
                 if len(candidates)!=1:raise HTTPException(403,'字幕版本不属于此资源')
                 streams=candidates[0].get('MediaStreams') or []
+                if not emby_streams.has_primary_track(streams):
+                    tracks=await run_in_threadpool(emby_streams.stored_tracks,item,{source})
+                    _,aliases=emby_streams.complete_tracks(streams,tracks.get(source,[]))
+                    if int(index) in aliases:
+                        native_index=aliases[int(index)]
+                        path=re.sub(r'/Subtitles/'+index+'/',f'/Subtitles/{native_index}/',path,flags=re.I)
+                        index=str(native_index)
                 if streams and not any(track.get('Type')=='Subtitle' and track.get('Index')==int(index) for track in streams):
                     raise HTTPException(404,'该字幕轨道尚未就绪')
                 from .subtitles import MAX_BYTES
@@ -681,8 +694,7 @@ def install(app, admin):
                     await run_in_threadpool(remember_session, row['id'], body)
                     return Response(bytes(body), media_type='application/json', headers={'Cache-Control': 'no-store'})
                 if (user and request.method=='GET' and upstream.status_code==200 and 'application/json' in kind
-                        and (similar or emby_images.ITEM_READ.fullmatch(path) or emby_streams.MOVIE_RECOMMENDATIONS.fullmatch(path))
-                        and (not expose_people or len(body)<4*1024*1024)):
+                        and (similar or emby_images.ITEM_READ.fullmatch(path) or emby_streams.MOVIE_RECOMMENDATIONS.fullmatch(path))):
                     if len(body)>=4*1024*1024:raise HTTPException(413,'媒体列表超出响应预算，请分页读取')
                     data=json.loads(body)
                     if not expose_people:
@@ -694,8 +706,8 @@ def install(app, admin):
                         image_secret=await run_in_threadpool(emby_images.user_secret,image_secret,user['Id'])
                         emby_images.image_tags(data,image_secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
                     item=data.get('Id') if isinstance(data,dict) else None
-                    missing={s['Id'] for s in (data.get('MediaSources') or []) if s.get('Id') and not s.get('MediaStreams')} if item else set()
-                    tracks=await run_in_threadpool(emby_streams.stored_tracks,str(item),missing) if missing else {}
+                    missing=emby_streams.missing_tracks(data)
+                    tracks=await run_in_threadpool(emby_streams.stored_tracks_for_items,missing) if missing else {}
                     background=None
                     detail=emby_streams.ITEM_DETAILS.fullmatch(path)
                     if detail and str(item)==detail[1] and data.get('Type') in ('Movie','Episode','Video','Audio'):
@@ -706,7 +718,7 @@ def install(app, admin):
                             if startup.get('warm_links',True) and startup.get('warm_on_details',True):
                                 background=BackgroundTask(warm_playback,str(item),versions[0]['Id'],viewer,
                                     media_ua,request.client.host,line,startup.get('warm_seconds',8),detail=True)
-                    data=emby_streams.project(data,request,stream_prefix,token,tracks=tracks)
+                    data=emby_streams.project(data,request,stream_prefix,token,tracks_by_item=tracks)
                     return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
@@ -718,7 +730,7 @@ def install(app, admin):
                     data = json.loads(body)
                     item=playback_info[1]
                     sources=data.get('MediaSources') or []
-                    missing={s['Id'] for s in sources if s.get('Id') and not s.get('MediaStreams')}
+                    missing={s['Id'] for s in sources if s.get('Id') and not emby_streams.has_primary_track(s.get('MediaStreams'),audio=str(s.get('Container','')).lower() in emby_streams.AUDIO)}
                     tracks=await run_in_threadpool(emby_streams.stored_tracks,item,missing) if missing else {}
                     background=None
                     if requested is not None:

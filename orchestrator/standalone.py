@@ -94,6 +94,7 @@ class Recover(BaseModel):
     username: str = Field(max_length=64)
     recovery_code: str = Field(max_length=200)
     new_password: str = Field(min_length=12, max_length=200)
+    otp: str = Field(default='',max_length=10)
 
 
 class StorageBudget(BaseModel):
@@ -246,24 +247,32 @@ def install(app, admin):
                 if not body.enabled:c.execute('DELETE FROM lite_sessions WHERE username=%s',(body.username,))
             return {'ok':True,'message':'求片账号状态已更新'}
         if len(body.password)<12:raise HTTPException(400,'密码至少12位')
-        recovery = secrets.token_urlsafe(32)
         with db.tx() as c:
             c.execute('INSERT INTO lite_users(username,password_hash,enabled,recovery_hash) VALUES(%s,%s,%s,%s) ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash,enabled=excluded.enabled,recovery_hash=excluded.recovery_hash',
-                      (body.username, password_hash(body.password), body.enabled, digest(recovery)))
+                      (body.username, password_hash(body.password), body.enabled, ''))
+            from .account_recovery import rotate
+            recovery=rotate(c,'legacy',body.username)
             c.execute('DELETE FROM lite_sessions WHERE username=%s', (body.username,))
         return {'ok': True, 'recovery_code': recovery, 'message': '恢复码仅显示本次，请交给账号本人保管'}
 
     @app.post('/api/lite/recover')
     def recover(body: Recover, request: Request):
         rate('lite-recover:' + request.client.host, 5)
+        from . import account_recovery
+        rate('lite-recover-user:'+digest(body.username.casefold()),5)
+        result=account_recovery.reset(body)
+        if result:return result
         with db.tx() as c:
             user = c.execute('SELECT * FROM lite_users WHERE username=%s FOR UPDATE', (body.username,)).fetchone()
-            if not user or not secrets.compare_digest(user['recovery_hash'], digest(body.recovery_code)):
+            if not user or not user['enabled'] or not secrets.compare_digest(user['recovery_hash'], digest(body.recovery_code)):
                 raise HTTPException(400, '账号或恢复码不正确')
-            new_code = secrets.token_urlsafe(32)
-            c.execute('UPDATE lite_users SET password_hash=%s,recovery_hash=%s WHERE username=%s', (password_hash(body.new_password), digest(new_code), body.username))
+            new_code=account_recovery.rotate(c,'legacy',body.username)
+            c.execute('UPDATE lite_users SET password_hash=%s WHERE username=%s', (password_hash(body.new_password), body.username))
             c.execute('DELETE FROM lite_sessions WHERE username=%s', (body.username,))
         return {'ok': True, 'recovery_code': new_code}
+
+    from . import account_recovery
+    account_recovery.install(app,me)
 
     def submit_for_viewer(body,request, *, discovery=False):
         info=me(request);administrator=info['role']=='admin'

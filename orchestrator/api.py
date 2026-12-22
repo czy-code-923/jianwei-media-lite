@@ -542,9 +542,13 @@ class Rescrape(Job):
 
 @app.post('/api/metadata/rescrape',dependencies=[Depends(admin)])
 def rescrape(body:Rescrape):
+    return rescrape_selected(body)
+
+
+def rescrape_selected(body:Rescrape,resource_id=None):
     data=media.metadata(body.identity,body.title,force=body.force)
     with db.tx() as c:
-        rows=c.execute("SELECT * FROM resources WHERE available AND identity->>'source'=%s AND identity->>'media_id'=%s ORDER BY updated_at DESC LIMIT 100",(body.identity['source'],str(body.identity['media_id']))).fetchall()
+        rows=c.execute("SELECT * FROM resources WHERE available AND retired_at IS NULL AND identity->>'source'=%s AND identity->>'media_id'=%s AND (%s::uuid IS NULL OR id=%s) ORDER BY updated_at DESC LIMIT 100",(body.identity['source'],str(body.identity['media_id']),resource_id,resource_id)).fetchall()
     changed=[];processed=[]
     for resource in rows:
         ident=resource['identity']

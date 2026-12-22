@@ -870,18 +870,18 @@ def step(job):
             return
         for f in ctx['files']:
             if f['id'] in ctx.get('native_probed',[]):continue
-            with db.tx() as c:resource=c.execute('SELECT emby_item_id,emby_source_id,labels,size,provider_hash FROM resources WHERE id=%s',(f['id'],)).fetchone()
+            with db.tx() as c:resource=c.execute('SELECT emby_item_id,emby_source_id,labels,size,provider_hash,path FROM resources WHERE id=%s',(f['id'],)).fetchone()
             if not resource or not resource['emby_item_id']:raise Deferred('等待文件映射提交后再探测媒体',retry_after=60)
             info=emby.probe(resource['emby_item_id'],resource['emby_source_id'])
-            source=next((s for s in info['MediaSources'] if s.get('Id')==resource['emby_source_id'] and s.get('MediaStreams')),None)
+            from .emby_streams import verified_probe
+            source=next((s for s in info['MediaSources'] if s.get('Id')==resource['emby_source_id'] and verified_probe(s,resource)),None)
             if not source:
                 # Emby can replace provisional STRM source IDs after probe.
                 # Rebind only a unique exact owned path and verified size.
-                exact=[s for s in info['MediaSources'] if f['id'] in s.get('Path','') and s.get('MediaStreams') and int(s.get('Size') or 0)==int(f['size'])]
+                exact=[s for s in info['MediaSources'] if f['id'] in s.get('Path','') and verified_probe(s,resource) and int(s.get('Size') or 0)==int(f['size'])]
                 if len(exact)==1:source=exact[0]
             if not source or not source.get('MediaStreams'):raise Deferred('原生媒体版本仍在更新，等待重新探测',retry_after=60)
             labels=media.native_labels(resource['labels'],{'MediaSources':[source]})
-            from .emby_streams import verified_probe
             probe=verified_probe(source,resource)
             if probe:labels['playback_tracks']=probe
             new_source=str(source.get('Id') or resource['emby_source_id'])

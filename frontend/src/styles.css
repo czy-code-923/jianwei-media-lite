@@ -261,4 +261,10 @@ body:has(.modern-ui) { background: var(--page); }
 .media-thumbnail img[hidden] { display:none; }
 .overview-list li { align-items:center; }
 .overview-list li > small { min-width:0; text-align:right; }
-@media (max-width:600px) { .media-thumbnail { width:38px; flex-basis:38px; height:57px; } .media-cell { gap:8px; } }
+.overview-list .media-cell { flex:1; min-width:0; }
+.overview-list .media-cell-text { display:grid; gap:4px; }
+.overview-list .media-cell-text strong { font-weight:600; }
+@media (max-width:600px) {
+  .overview-list .media-cell { gap:11px; }
+  .overview-list .media-thumbnail { width:44px; flex-basis:44px; height:66px; }
+}

@@ -88,6 +88,11 @@ class ShareUnavailable(UpstreamError):
         super().__init__('115 确认分享已取消或过期',status,600,True)
 
 
+class ShareTransportError(UpstreamError):
+    # Share endpoints and raw video signing have independent availability.
+    account_wide=False
+
+
 class Share115:
     def __init__(self,row,priority=False):
         self.row=row
@@ -112,7 +117,7 @@ class Share115:
             try:r=client.request(method,host+path,headers={'Cookie':self.cookie,'User-Agent':'Mozilla/5.0','Referer':'https://115.com/'},**kwargs)
             except httpx.HTTPError as e:
                 if pressure and method.upper()=='GET':raise Deferred('115查询短时超时，保留副本进度并快速重试',retry_after=2) from e
-                raise UpstreamError('115 分享连接失败（'+type(e).__name__+'）',retry_after=2 if pressure else 60) from e
+                raise ShareTransportError('115 分享连接失败（'+type(e).__name__+'），本分享按退避重试',retry_after=2 if pressure else 60) from e
             if r.status_code==429:raise UpstreamError('115 分享接口限流，等待退避',429,600)
             if r.status_code!=200:raise UpstreamError('115 分享接口暂不可用',r.status_code,600)
             try:data=r.json()

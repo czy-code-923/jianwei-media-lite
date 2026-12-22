@@ -710,6 +710,73 @@ def test_recovery_rotates_code_and_revokes_sessions(household):
     assert client.post('/api/lite/recover', json=data).status_code == 400
 
 
+def test_account_recovery_is_self_only_and_password_protected(household):
+    member,member_code=member_client(household,'recovery-member')
+    password={'password':'admin-test-long-password'}
+    assert not household.get('/api/lite/account-recovery').json()['configured']
+    assert household.post('/api/lite/account-recovery/view',json=password).status_code==404
+    code=household.post('/api/lite/account-recovery/rotate',json=password).json()['recovery_code']
+    assert code!=member_code
+    assert household.post('/api/lite/account-recovery/view',json=password).json()['recovery_code']==code
+    assert member.post('/api/lite/account-recovery/view',json=password).status_code==403
+    own=member.post('/api/lite/account-recovery/view',json={'password':'member-long-password'})
+    assert own.json()['recovery_code']==member_code and 'no-store' in own.headers['cache-control']
+    assert household.post('/api/lite/recover',json={'username':'admin','recovery_code':member_code,'new_password':'another-admin-password'}).status_code==400
+    answer=household.post('/api/lite/recover',json={'username':'admin','recovery_code':code,'new_password':'another-admin-password'})
+    assert answer.status_code==200 and answer.json()['recovery_code']!=code
+    assert household.get('/api/lite/me').status_code==401
+    assert member.get('/api/lite/me').status_code==200
+
+
+def test_shared_emby_recovery_resets_native_password_and_rotates_key(household,monkeypatch):
+    from orchestrator import household_access,lite_emby
+    from test_sources_and_retention import source
+    from orchestrator.api import app
+    from fastapi import HTTPException
+    cid=source('emby',url='http://emby:8096')
+    connector=db.connectors('emby')[0]
+    user={'Id':'shared-user','Name':'shared','Policy':{'IsAdministrator':False,'IsDisabled':False,'SimultaneousStreamLimit':2},'HasPassword':True}
+    credentials={'password':'old-emby-password'}
+    def authenticate(name,password):
+        if name!=user['Name'] or password!=credentials['password']:raise HTTPException(401,'invalid')
+        return connector,user
+    class Native:
+        def __init__(self,*a):pass
+        def api(self,method,path,**kwargs):
+            if method=='GET':return httpx.Response(200,json=user)
+            if path.endswith('/Policy'):user['Policy']=kwargs['json']
+            elif path.endswith('/Password'):
+                assert user['Policy']['IsDisabled']
+                credentials['password']='' if kwargs['json'].get('ResetPassword') else kwargs['json']['NewPw']
+            else:raise AssertionError(path)
+            return httpx.Response(204)
+    monkeypatch.setattr(household_access,'authenticate',authenticate)
+    monkeypatch.setattr(lite_emby,'HouseholdEmby',Native)
+    client=TestClient(app);client.headers['X-JW-Intent']='admin'
+    assert client.post('/api/lite/login',json={'username':'shared','password':credentials['password']}).status_code==200
+    code=client.post('/api/lite/account-recovery/rotate',json=credentials).json()['recovery_code']
+    assert client.post('/api/lite/account-recovery/view',json=credentials).json()['recovery_code']==code
+    result=client.post('/api/lite/recover',json={'username':'shared','recovery_code':code,'new_password':'new-emby-password'})
+    assert result.status_code==200 and result.json()['recovery_code']!=code
+    assert credentials['password']=='new-emby-password' and not user['Policy']['IsDisabled'] and user['Policy']['SimultaneousStreamLimit']==2
+    assert client.get('/api/lite/me').status_code==401
+    assert client.post('/api/lite/login',json={'username':'shared','password':'new-emby-password'}).status_code==200
+    assert client.post('/api/lite/recover',json={'username':'shared','recovery_code':code,'new_password':'unused-password'}).status_code==400
+
+
+def test_subtitle_only_native_tracks_restore_verified_video_and_sidecar():
+    from orchestrator import emby_streams
+    native=[{'Type':'Subtitle','Codec':'ass','Index':0,'IsExternal':True}]
+    verified=[{'Type':'Video','Codec':'h264','Index':0},{'Type':'Audio','Codec':'dts','Index':1}]
+    tracks,aliases=emby_streams.complete_tracks(native,verified)
+    assert [track['Type'] for track in tracks]==['Video','Audio','Subtitle']
+    assert tracks[-1]['Index']==2 and aliases=={2:0} and native[0]['Index']==0
+    value={'Chapters':[{'Name':'one'}],'MediaSources':[{'Chapters':[{}],'MediaStreams':tracks}],'Items':[{'Chapters':[]}]}
+    emby_streams.hide_chapters(value)
+    assert 'Chapters' not in value and 'Chapters' not in value['MediaSources'][0] and 'Chapters' not in value['Items'][0]
+    assert value['MediaSources'][0]['MediaStreams']==tracks
+
+
 def test_csrf_and_untrusted_origin_are_rejected(household):
     household.headers.pop('X-JW-Intent')
     assert household.post('/api/lite/requests', json=body()).status_code == 403

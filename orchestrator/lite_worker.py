@@ -62,6 +62,7 @@ def run(stop):
         ('seeding-policy', 60, workflow.stop_seeding_if_disabled, True),
         ('dian-budget', 600, dianying.reconcile_one, False),
         ('library', 300, libraries.sync_one, False),
+        ('chapter-policy', 3600, libraries.disable_chapter_task, False),
         ('library-covers', 12, library_art.one, True),
         ('region-data', 240, region_update.one, False),
         ('connection-latency', 20, connector_health.one, True),

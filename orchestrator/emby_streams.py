@@ -28,6 +28,42 @@ STREAM_FIELDS=frozenset(('Type','Index','Codec','Profile','Level','Language','Di
     'Channels','ChannelLayout','SampleRate','IsDefault','IsForced','IsExternal','IsTextSubtitleStream'))
 
 
+def has_primary_track(tracks, *, audio=False):
+    return any(track.get('Type')==('Audio' if audio else 'Video') and track.get('Codec')
+               for track in tracks or [])
+
+
+def complete_tracks(native,verified, *, audio=False):
+    """Restore verified embedded tracks when Emby only reports sidecar subtitles."""
+    native=native or []
+    if has_primary_track(native,audio=audio) or not has_primary_track(verified,audio=audio):
+        return native,{}
+    merged=[dict(track) for track in verified]
+    used={track['Index'] for track in merged}
+    next_index=max(used,default=-1)+1
+    aliases={}
+    for track in native:
+        if track.get('Type')!='Subtitle' or not track.get('IsExternal') or not isinstance(track.get('Index'),int):continue
+        native_index=track['Index']
+        projected=native_index
+        if projected in used:
+            while next_index in used:next_index+=1
+            projected=next_index
+        used.add(projected)
+        aliases[projected]=native_index
+        merged.append(dict(track,Index=projected))
+    return merged,aliases
+
+
+def hide_chapters(value):
+    if isinstance(value,list):
+        for item in value:hide_chapters(item)
+    elif isinstance(value,dict):
+        for key in ('Chapters','ChapterImages','ChapterImageTags'):value.pop(key,None)
+        for key in ('Items','SearchHints','MediaSources','Recommendations'):hide_chapters(value.get(key))
+    return value
+
+
 def verified_probe(source,resource):
     """Keep bounded, portable track data from a successful native probe."""
     if source.get('Size') and source['Size']!=resource['size']:
@@ -39,7 +75,8 @@ def verified_probe(source,resource):
             continue
         streams.append({key:value for key,value in row.items() if key in STREAM_FIELDS
                         and isinstance(value,(str,int,float,bool)) and len(str(value))<=256})
-    if not any(x['Type'] in ('Video','Audio') for x in streams):
+    audio=str(resource.get('path','')).rsplit('.',1)[-1].lower() in AUDIO
+    if not has_primary_track(streams,audio=audio):
         return {}
     return {'source':str(source['Id']),'bytes':resource['size'],'hash':resource['provider_hash'] or '',
             'streams':streams}
@@ -48,16 +85,43 @@ def verified_probe(source,resource):
 def stored_tracks(item,sources):
     if not item or not sources:
         return {}
+    return stored_tracks_for_items({item:set(sources)}).get(item,{})
+
+
+def stored_tracks_for_items(items):
+    if not items:return {}
+    sources={source for values in items.values() for source in values}
+    if not sources:return {}
     with db.tx() as c:
-        rows=c.execute("""SELECT emby_source_id,labels->'playback_tracks' AS probe
-          FROM resources WHERE emby_item_id=%s AND emby_source_id=ANY(%s)
+        rows=c.execute("""SELECT emby_item_id,emby_source_id,labels->'playback_tracks' AS probe
+          FROM resources WHERE emby_item_id=ANY(%s) AND emby_source_id=ANY(%s)
             AND available AND verified_at IS NOT NULL AND retired_at IS NULL
             AND (expires_at IS NULL OR expires_at>now()) AND labels?'playback_tracks'
             AND labels#>>'{playback_tracks,source}'=emby_source_id
             AND labels#>>'{playback_tracks,bytes}'=size::text
             AND labels#>>'{playback_tracks,hash}'=coalesce(provider_hash,'')
-          ORDER BY updated_at""",(item,list(sources))).fetchall()
-    return {row['emby_source_id']:row['probe']['streams'] for row in rows}
+          ORDER BY updated_at""",(list(items),list(sources))).fetchall()
+    result={}
+    for row in rows:
+        item,source=row['emby_item_id'],row['emby_source_id']
+        if source in items.get(item,()):result.setdefault(item,{})[source]=row['probe']['streams']
+    return result
+
+
+def missing_tracks(data,requested=''):
+    items={}
+    def walk(value):
+        if isinstance(value,list):
+            for item in value:walk(item)
+        elif isinstance(value,dict):
+            item=str(value.get('Id') or requested)
+            if item:
+                for s in value.get('MediaSources') or []:
+                    audio=value.get('Type')=='Audio' or str(s.get('Container','')).lower() in AUDIO
+                    if s.get('Id') and not has_primary_track(s.get('MediaStreams'),audio=audio):items.setdefault(item,set()).add(s['Id'])
+            for key in ('Items','SearchHints','Recommendations'):walk(value.get(key))
+    walk(data)
+    return items
 
 
 def private_path(value):
@@ -180,7 +244,7 @@ def personal_read(path,params,user_id):
     return path,params
 
 
-def project(data,request,prefix,token,requested='',playback=False,tracks=None):
+def project(data,request,prefix,token,requested='',playback=False,tracks=None,tracks_by_item=None):
     """Keep native IDs and media metadata, replacing internal stream addresses."""
     def walk(value):
         if isinstance(value,list):
@@ -188,20 +252,26 @@ def project(data,request,prefix,token,requested='',playback=False,tracks=None):
             return
         if not isinstance(value,dict):return
         item=str(value.get('Id') or requested)
+        known=(tracks_by_item or {}).get(item,tracks or {})
         sources=value.get('MediaSources') or []
         for source in sources:
             managed=private_path(source.get('Path')) or private_path(value.get('Path'))
             if not managed and not playback:continue
-            public,direct=playback_url(request,prefix,item,source,token,
-                                      audio=value.get('Type')=='Audio' or str(source.get('Container','')).lower() in AUDIO)
+            audio=value.get('Type')=='Audio' or str(source.get('Container','')).lower() in AUDIO
+            public,direct=playback_url(request,prefix,item,source,token,audio=audio)
             for key in ('ProbePath','ProbeProtocol','EncoderPath','TranscodingUrl','TranscodingContainer','TranscodingSubProtocol'):
                 source.pop(key,None)
             source['SupportsTranscoding']=False
             if public:
                 source.update(Path=public,DirectStreamUrl=direct,Protocol='Http',IsRemote=True,
                               SupportsDirectPlay=True,SupportsDirectStream=True)
-                if tracks and not source.get('MediaStreams') and source.get('Id') in tracks:
-                    source['MediaStreams']=tracks[source['Id']]
+                if source.get('Id') in known and not has_primary_track(source.get('MediaStreams'),audio=audio):
+                    merged,_=complete_tracks(source.get('MediaStreams'),known[source['Id']],audio=audio)
+                    source['MediaStreams']=merged
+                    if len(sources)==1:value['MediaStreams']=[dict(track) for track in merged]
+                    audio_indexes=[track['Index'] for track in merged if track.get('Type')=='Audio']
+                    if audio_indexes and source.get('DefaultAudioStreamIndex') not in audio_indexes:
+                        source['DefaultAudioStreamIndex']=audio_indexes[0]
                 subtitle_tracks(source.get('MediaStreams'),request,prefix,item,str(source.get('Id') or ''),token)
             else:
                 source.pop('DirectStreamUrl',None)
@@ -210,6 +280,7 @@ def project(data,request,prefix,token,requested='',playback=False,tracks=None):
         if private_path(value.get('Path')):value['Path']=''
         if len(sources)==1:
             subtitle_tracks(value.get('MediaStreams'),request,prefix,item,str(sources[0].get('Id') or ''),token)
-        for key in ('Items','SearchHints'):walk(value.get(key))
+        for key in ('Items','SearchHints','Recommendations'):walk(value.get(key))
     walk(data)
+    hide_chapters(data)
     return data

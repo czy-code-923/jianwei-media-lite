@@ -225,6 +225,9 @@ def _account_slot(row, scope='api',waiter=None):
             # One removed or restricted file is not an account authentication
             # failure and must not take all other media out of service.
             raise
+        if getattr(e,'account_wide',True) is False:
+            db.audit('share_transport',e.safe_message,row['id'],{'status':e.status})
+            raise
         if e.status==404 and row.get('kind') in ('tmdb','tvdb','bangumi','tvmaze','openlibrary','musicbrainz'):
             # A removed search result or absent season is not an account fault.
             # Do not let a few missing titles disable all metadata requests.
@@ -647,7 +650,8 @@ class Emby(Adapter):
             result=self.api('POST','/Items/'+str(item_id)+'/PlaybackInfo',json={'UserId':owner['Id'],'IsPlayback':True,'EnableDirectPlay':True,'EnableDirectStream':False,'EnableTranscoding':False,'AutoOpenLiveStream':False,**({'MediaSourceId':source_id} if source_id else {})},timeout=90).json()
         sources=result.get('MediaSources') or []
         if source_id:sources=[s for s in sources if s.get('Id')==source_id]
-        if result.get('ErrorCode') or not sources or not any(s.get('MediaStreams') for s in sources):
+        from .emby_streams import has_primary_track
+        if result.get('ErrorCode') or not sources or not any(has_primary_track(s.get('MediaStreams')) or has_primary_track(s.get('MediaStreams'),audio=True) for s in sources):
             raise Deferred('Emby 尚未取得真实媒体编码信息，保留资源并稍后重试',retry_after=300)
         return {'Id':str(item_id),'MediaSources':sources}
 

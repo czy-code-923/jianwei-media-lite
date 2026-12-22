@@ -21,7 +21,7 @@ def valid_user(user):
 def owner(connector,uid):return 'emby:'+str(connector)+':'+uid
 
 
-def sign_in(username,password):
+def authenticate(username,password):
     accounts=db.connectors('emby')
     if len(accounts)!=1:raise HTTPException(401,'账号或密码不正确')
     row=accounts[0];base=row['config']['url'].rstrip('/')
@@ -40,6 +40,11 @@ def sign_in(username,password):
     except HTTPException:raise
     except (RuntimeError,httpx.HTTPError,ValueError):raise HTTPException(503,'Emby 登录暂不可用') from None
     if not token or not valid_user(user) or user['Name'].casefold()!=username.casefold():raise HTTPException(401,'账号或密码不正确')
+    return row,user
+
+
+def sign_in(username,password):
+    row,user=authenticate(username,password)
     key=owner(row['id'],user['Id']);session=secrets.token_urlsafe(40)
     with db.tx() as c:
         c.execute('INSERT INTO lite_emby_members(owner_key,connector_id,user_id,username) VALUES(%s,%s,%s,%s) ON CONFLICT(owner_key) DO UPDATE SET username=excluded.username',

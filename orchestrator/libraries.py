@@ -270,6 +270,21 @@ def create_native(emby,item,existing):
     emby.api('POST','/Library/VirtualFolders',json={'Name':item['name'],'CollectionType':kind,'RefreshLibrary':False,'Paths':[item['emby_path']],'LibraryOptions':opts})
     return True
 
+
+def disable_chapter_task():
+    """Disable Emby's chapter/preview extraction schedule without touching scans."""
+    from .adapters import Emby
+    accounts=db.connectors('emby')
+    if len(accounts)!=1:return False
+    emby=Emby(accounts[0])
+    tasks=emby.api('GET','/ScheduledTasks').json()
+    for task in tasks:
+        if task.get('Key')=='RefreshChapterImages' and task.get('Triggers'):
+            emby.api('POST','/ScheduledTasks/'+task['Id']+'/Triggers',json=[])
+            db.audit('chapter_policy','已关闭 Emby 章节预览图定时提取',task['Id'])
+            return True
+    return False
+
 def provision(basic=False,switch_default_bindings=False,cover=True):
     rows=db.connectors('emby')
     if not rows:raise HTTPException(409,'请先连接 Emby')

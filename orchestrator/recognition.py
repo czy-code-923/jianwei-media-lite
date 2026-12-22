@@ -197,6 +197,7 @@ class AutoOrganize(BaseModel):
     q:str=Field(default='',max_length=200)
     source:str=Field(default='',max_length=30)
     identity:dict=Field(default_factory=dict)
+    rescrape_mapped:bool=False
 
 def submit(body,automatic=False):
     from . import providers
@@ -204,15 +205,17 @@ def submit(body,automatic=False):
     if body.identity:
         if not media.valid_identity(body.identity) or body.identity.get('media_type') not in ('tv','movie'):raise HTTPException(400,'批量绑定需有效TMDB/TVDB作品身份')
         if any(k not in ('source','media_id','media_type','season','category','metadata_links') for k in body.identity):raise HTTPException(400,'批量仅绑定作品与季数；每个文件的集数独立识别')
+    if body.rescrape_mapped and (body.all_pending or not body.ids or body.identity or body.source):raise HTTPException(400,'重刮资料仅接受明确选择的资源，不重新匹配身份')
     options={'source':body.source,'identity':body.identity,'automatic':automatic}
+    if body.rescrape_mapped:options['rescrape_mapped']=True
     with db.tx() as c:
         needle='%'+body.q+'%'
-        rows=c.execute("""SELECT id FROM resources WHERE retired_at IS NULL AND available AND emby_item_id='' AND (%s OR id=ANY(%s))
+        rows=c.execute("""SELECT id FROM resources WHERE retired_at IS NULL AND available AND NOT coalesce((labels->>'disc_image')::boolean,false) AND ((%s AND emby_item_id<>'' AND verified_at IS NOT NULL) OR (NOT %s AND emby_item_id='')) AND (%s OR id=ANY(%s))
           AND (%s='' OR coalesce(identity->>'category',labels->>'category')=%s)
           AND (NOT %s OR path ILIKE %s OR identity::text ILIKE %s OR labels->>'title' ILIKE %s)
-          ORDER BY updated_at,id LIMIT 1000""",(body.all_pending,body.ids,body.category,body.category,body.all_pending,needle,needle,needle)).fetchall()
+          ORDER BY updated_at,id LIMIT 1000""",(body.rescrape_mapped,body.rescrape_mapped,body.all_pending,body.ids,body.category,body.category,body.all_pending,needle,needle,needle)).fetchall()
         ids=[str(x['id']) for x in rows]
-        if not ids:return {'ok':True,'skipped':True,'message':'没有待识别或待入库资源'}
+        if not ids:return {'ok':True,'skipped':True,'message':'所选资源中没有可重刮的已入库项' if body.rescrape_mapped else '没有待识别或待入库资源'}
         key=digest(json.dumps([sorted(ids),body.organize,options],sort_keys=True))
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,42))',(key,))
         existing=c.execute("SELECT id FROM resource_automation WHERE fingerprint=%s AND state IN ('queued','running')",(key,)).fetchone()
@@ -272,15 +275,24 @@ def one(manual_only=False):
         if not resource:result={'state':'skipped','reason':'资源已移除'}
         else:
             options=batch.get('options') or {}
-            result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
-            if result['state']=='matched' and batch['organize']:
-                queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
-                result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
+            if options.get('rescrape_mapped'):
+                if not resource['emby_item_id'] or not resource['verified_at'] or resource['labels'].get('content_changed'):
+                    result={'state':'skipped','reason':'资源身份或映射需要核对，未重刮'}
+                else:
+                    from .api import Rescrape,rescrape_selected
+                    title=resource['labels'].get('title') or Path(resource['path']).stem
+                    rescrape_selected(Rescrape(title=title,identity=resource['identity']),rid)
+                    result={'state':'completed','reason':'已刷新所选资源的元数据和封面'}
+            else:
+                result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
+                if result['state']=='matched' and batch['organize']:
+                    queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
+                    result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
         if result['state']=='manual':
             from . import title_identity
             title_identity.notice(resource,result['reason'])
         result.update(id=str(rid),path=resource['path'] if resource else '')
-        if resource:
+        if resource and not batch.get('options',{}).get('rescrape_mapped'):
             with db.tx() as c:c.execute("UPDATE resources SET labels=labels||jsonb_build_object('automation_snapshot',jsonb_build_array(path,size,provider_hash,identity,%s::int)) WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s",(RECOGNITION_VERSION,rid,resource['path'],resource['size'],resource['provider_hash']))
         with db.tx() as c:
             next_cursor=batch['cursor']+1
