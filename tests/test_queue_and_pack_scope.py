@@ -51,9 +51,9 @@ def test_pressure_copy_uses_short_retry_without_bypassing_account_spacing(monkey
 
 def test_queue_pressure_downgrades_new_work(monkeypatch):
     monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':8192})
-    monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda:True)
+    monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda **kwargs:True)
     assert set(queue_capacity.limits(queue_capacity.PRESETS['fast']).values())=={1}
-    monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda:False)
+    monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda **kwargs:False)
     monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':275})
     assert set(queue_capacity.limits(queue_capacity.PRESETS['fast']).values())=={1}
 

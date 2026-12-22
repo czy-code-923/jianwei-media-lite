@@ -90,7 +90,7 @@ def test_native_id_playback_still_checks_moved_path_without_waiting_for_scan(tmp
         repair.checkpoint(task,candidate={'id':'12','size':100,'sha1':SHA,'is_dir':False})
         return target
     monkeypatch.setattr(repair,'locate_native',locate)
-    monkeypatch.setattr(background_budget,'busy',lambda:True)
+    monkeypatch.setattr(background_budget,'busy',lambda **kwargs:True)
     repair.check_played_path(row(rid))
     assert repair.one()
     assert row(rid)['path']==target and row(rid)['emby_item_id']=='native' and mapping.exists()

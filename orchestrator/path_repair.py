@@ -418,7 +418,7 @@ def perform(task,resource,account):
 
 def one():
     from .background_budget import busy
-    active=busy()
+    active=busy(memory_floor_mib=48,reclaim_clean_cache=True)
     with db.tx() as c:
         task=c.execute("""SELECT * FROM resource_repairs WHERE state='queued' AND next_run<=now()
           AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR context @> '{"played_path_check":true}')

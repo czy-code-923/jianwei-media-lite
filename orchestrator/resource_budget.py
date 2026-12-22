@@ -34,7 +34,9 @@ def snapshot(reclaim_clean_cache=False):
         shared={'shared_ready':False}
     else:shared=dict(shared,shared_ready=True)
     amounts=[]
-    if shared.get('available_bytes') is not None:amounts.append(int(shared['available_bytes']))
+    if shared.get('available_bytes') is not None:
+        shared['shared_available_bytes']=int(shared['available_bytes'])
+        amounts.append(shared['shared_available_bytes'])
     try:
         root=Path('/sys/fs/cgroup')
         maximum=(root/'memory.max').read_text().strip()
@@ -48,6 +50,7 @@ def snapshot(reclaim_clean_cache=False):
                 # within this collector's cgroup; shmem and dirty pages cannot.
                 clean=int(stats.get('file',0))-sum(int(stats.get(k,0)) for k in ('shmem','file_dirty','file_writeback'))
                 reclaimable=max(reclaimable,clean)
+            reclaimable=min(memory,reclaimable+int(stats.get('slab_reclaimable',0)))
             amounts.append(int(maximum)-memory+reclaimable)
     except (OSError,ValueError):pass
     try:

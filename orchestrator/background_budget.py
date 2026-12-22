@@ -18,11 +18,11 @@ def io_pressure():
         return any(line.startswith('full ') and float(dict(x.split('=',1) for x in line.split()[1:])['avg10'])>=20 for line in lines)
     except (OSError,ValueError,KeyError):return False
 
-def busy():
+def busy(*,memory_floor_mib=96,reclaim_clean_cache=False):
     global _last,_busy,_shared_last
     if os.environ.get('JW_TEST_MODE')=='disposable':return False
     from .resource_budget import snapshot
-    state=snapshot()
+    state=snapshot(reclaim_clean_cache=reclaim_clean_cache)
     if state.get('shared_ready'):
         now=time.monotonic();usage=state.get('cpu_usage_usec',0);prior=_shared_last
         if prior is None or now-prior[0]>=2:
@@ -30,7 +30,7 @@ def busy():
             if prior and now>prior[0]:
                 load=(usage-prior[1])/((now-prior[0])*max(.25,state.get('cpus') or 1)*1e6)
                 _busy=load>.8
-        return _busy or state.get('host_cpu_busy',False) or (state.get('available_bytes') or 0)<96*1024**2 or io_pressure()
+        return _busy or state.get('host_cpu_busy',False) or (state.get('available_bytes') or 0)<memory_floor_mib*1024**2 or io_pressure()
     try:
         with _lock:
             now=time.monotonic()

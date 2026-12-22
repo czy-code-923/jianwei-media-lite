@@ -156,7 +156,7 @@ def install(app,admin):
                           'next_path':cursor['running_path'] or (cursor['manual_path'] if system['paused'] else cursor['next_path']) or row['config'].get('root','/'),
                           **{key:cursor[key] for key in ('last_scan','last_path','last_page','directories','due_count','errors')}})
         return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'playback_active':playback_active(),
-                'host_busy':busy(),'auto_import':cfg['auto_import'],'now':int(now*1000),'timezone':zone.key,'items':items}
+                'host_busy':busy(memory_floor_mib=48,reclaim_clean_cache=True),'auto_import':cfg['auto_import'],'now':int(now*1000),'timezone':zone.key,'items':items}
 
     @app.put('/api/resources/scan-settings/{cid}',dependencies=[Depends(admin)])
     def save(cid:uuid.UUID,body:Limits):
@@ -200,7 +200,7 @@ def recent(gate,now):
 
 def claim(manual_only=False):
     from .background_budget import busy,playback_active
-    if busy():return None
+    if busy(memory_floor_mib=48,reclaim_clean_cache=True):return None
     cfg=automation.settings()
     if not cfg['scan_enabled']:return None
     manual_only=manual_only or not automation.in_window(cfg)

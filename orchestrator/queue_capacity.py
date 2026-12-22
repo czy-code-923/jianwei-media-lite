@@ -44,7 +44,7 @@ def decision(cfg):
     # Keep headroom for the host and other services. Budget extra admissions
     # independently in the effective shared slice and the worker container.
     worker_free=(memory['limit_bytes']-memory['working_set_bytes'])//MIB if memory.get('limit_bytes') else None
-    shared_free=shared['available_bytes']//MIB if shared.get('shared_ready') and shared.get('available_bytes') is not None else None
+    shared_free=shared['shared_available_bytes']//MIB if shared.get('shared_available_bytes') is not None else None
     limits=[]
     if available or info.get('memory_total_mib'):
         limits.append((max(1,1+(available-256)//96),'宿主机可用内存约 '+str(available)+' MiB'))
@@ -54,8 +54,8 @@ def decision(cfg):
         limits.append((max(1,worker_free//48),'Lite 工作容器内存余量约 '+str(worker_free)+' MiB'))
     total=min([requested,*[limit for limit,_ in limits]])
     reasons.extend(reason for limit,reason in limits if limit<requested)
-    if background_budget.busy():
-        total=1;reasons.append('主机 CPU、磁盘 I/O 或共享预算处于高压')
+    if background_budget.busy(memory_floor_mib=0):
+        total=1;reasons.append('主机 CPU 或磁盘 I/O 处于高压')
     if memory.get('limit_bytes') and memory['working_set_bytes']>memory['limit_bytes']*.85:
         total=1;reasons.append('Lite 工作容器工作集超过内存上限 85%')
     if memory.get('stall_avg10',0)>=2:

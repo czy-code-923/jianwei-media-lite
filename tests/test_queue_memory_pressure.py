@@ -7,7 +7,7 @@ def memory(tmp_path,monkeypatch,current=768,reclaim=280,slab=40,stall=0):
         (tmp_path/name).write_text(value)
     monkeypatch.setattr(queue_capacity,'CGROUP',tmp_path)
     monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':9000})
-    monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda:False)
+    monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda **kwargs:False)
     monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{})
 
 def test_full_cgroup_with_reclaimable_cache_keeps_saved_lanes(tmp_path,monkeypatch):
@@ -29,7 +29,7 @@ def test_small_host_without_pressure_keeps_four_slots(tmp_path,monkeypatch):
     memory(tmp_path,monkeypatch,current=197,reclaim=44,slab=4)
     monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':778,'memory_total_mib':1973})
     monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{
-        'shared_ready':True,'available_bytes':578*1048576,'memory_limit_bytes':1200*1048576})
+        'shared_ready':True,'available_bytes':64*1048576,'shared_available_bytes':578*1048576,'memory_limit_bytes':1200*1048576})
     result=queue_capacity.decision(queue_capacity.PRESETS['fast'])
     assert result['effective_total']==4 and result['reasons']==[]
     assert result['memory_budget']['shared_limit_mib']==1200
@@ -38,10 +38,25 @@ def test_small_host_without_pressure_keeps_four_slots(tmp_path,monkeypatch):
 def test_shared_slice_limits_admission_gradually(tmp_path,monkeypatch):
     memory(tmp_path,monkeypatch)
     monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{
-        'shared_ready':True,'available_bytes':160*1048576,'memory_limit_bytes':900*1048576})
+        'shared_ready':True,'available_bytes':128*1048576,'shared_available_bytes':160*1048576,'memory_limit_bytes':900*1048576})
     result=queue_capacity.decision(queue_capacity.PRESETS['fast'])
     assert result['effective_total']==2 and result['effective']['workflow_concurrency']==2
     assert result['configured_total']==4 and len(result['reasons'])==1
+
+
+def test_lightweight_checks_can_use_clean_cache_headroom(monkeypatch):
+    from orchestrator import background_budget,resource_budget
+
+    monkeypatch.delenv('JW_TEST_MODE',raising=False)
+    monkeypatch.setattr(background_budget,'_busy',False)
+    monkeypatch.setattr(background_budget,'_shared_last',None)
+    monkeypatch.setattr(background_budget,'io_pressure',lambda:False)
+    monkeypatch.setattr(resource_budget,'snapshot',lambda reclaim_clean_cache=False:{
+        'shared_ready':True,'available_bytes':(76 if reclaim_clean_cache else 8)*1048576})
+    assert background_budget.busy()
+    assert not background_budget.busy(memory_floor_mib=48,reclaim_clean_cache=True)
+    monkeypatch.setattr(background_budget,'io_pressure',lambda:True)
+    assert background_budget.busy(memory_floor_mib=48,reclaim_clean_cache=True)
 
 def test_memory_stalls_are_not_hidden_by_cached_pages(tmp_path,monkeypatch):
     memory(tmp_path,monkeypatch,stall=3)
