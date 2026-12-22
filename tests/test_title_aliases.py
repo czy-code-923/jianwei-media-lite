@@ -22,6 +22,7 @@ from test_sources_and_retention import source
  ('1917',['1917'],2019),
  ('모가디슈 Escape from Mogadishu',['모가디슈','Escape from Mogadishu'],2021),
  ('劇場版 鬼滅の刃 Demon Slayer',['劇場版 鬼滅の刃','Demon Slayer'],2020),
+ ('八号出口 Exit 8',['8号出口','Exit 8'],2025),
  ('पटना शुक्ला',['पटना शुक्ला'],2024)])
 def test_verified_multilingual_alias_equivalence(value,aliases,year):
  assert titles.matches_names(value,aliases,year)
@@ -30,7 +31,8 @@ def test_verified_multilingual_alias_equivalence(value,aliases,year):
 @pytest.mark.parametrize('value,aliases',[
  ('抓娃娃 Avatar',['抓娃娃','Successor']),('头脑特工队 Inside Out 2',['头脑特工队','Inside Out']),
  ('Aliens',['Alien']),('仙逆传',['仙逆']),('Johnny English',['Johnny']),
- ('The Other Film',['Film']),('2023 最后一场战斗',['最后一场战斗'])])
+ ('The Other Film',['Film']),('2023 最后一场战斗',['最后一场战斗']),
+ ('八号出口 Exit 9',['8号出口','Exit 8']),('九号出口',['8号出口'])])
 def test_real_conflicts_sequels_and_substrings_stay_blocked(value,aliases):
  assert not titles.matches_names(value,aliases,2024)
 
@@ -85,6 +87,27 @@ def test_bilingual_without_parent_searches_using_bounded_component_queries(monke
  monkeypatch.setattr(media,'metadata',lambda *a:{'_title':'抓娃娃','_aliases':['Successor']})
  ident,_=metadata_policy.match({'title':'抓娃娃 Successor','media_type':'movie','year':2024})
  assert ident['media_id']==1299537 and queries==['抓娃娃']
+
+
+def test_numbered_cn_title_finds_regional_spelling(monkeypatch):
+ source('tmdb')
+ assert '8号出口' in titles.queries('八号出口 Exit 8')
+ seen=[]
+ def search(query,*_):
+  seen.append(query)
+  return {'items':[{'id':80,'title':'8号出口','original_title':'Exit 8','release_date':'2025-08-29'}] if query=='8号出口' else []}
+ monkeypatch.setattr(metadata_policy.catalog,'search',search)
+ assert metadata_policy.match({'title':'八号出口 Exit 8','file_title':'Exit 8','media_type':'movie','year':2025})[0]['media_id']==80
+ assert '8号出口' in seen
+
+
+def test_animation_category_distinguishes_exact_same_title_adaptations():
+ candidates=[{'id':1,'name':'租借女友','genre_ids':[16,35]}, {'id':2,'name':'租借女友','genre_ids':[18,35]}]
+ parsed={'title':'租借女友','media_type':'tv','season':1}
+ assert metadata_policy.exact(candidates,parsed,'tmdb')==candidates
+ assert metadata_policy.exact(candidates,parsed|{'category':'japanese_animation'},'tmdb')==candidates[:1]
+ candidates[1]['genre_ids'].append(16)
+ assert metadata_policy.exact(candidates,parsed|{'category':'japanese_animation'},'tmdb')==candidates
 
 
 def test_alternative_alias_request_is_bounded_and_cached(monkeypatch):

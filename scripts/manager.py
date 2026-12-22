@@ -35,6 +35,12 @@ def run(args, **kwargs):
     return subprocess.run([str(x) for x in args], check=True, **kwargs)
 
 
+def worker_memory_mib(shared_mib):
+    if shared_mib < 1152:
+        return 320
+    return 448 if shared_mib < 1536 else 512
+
+
 def write(path, text, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + '.new')
@@ -222,7 +228,8 @@ class Manager:
         run(['systemctl','daemon-reload'])
         run(['systemctl','start',parent])
         run(['systemctl','set-property','--runtime',parent,'MemoryMax='+str(memory_mib)+'M','MemorySwapMax=0','CPUQuota='+str(cpus*100)+'%'])
-        return {'JW_CGROUP_PARENT':parent,'JW_RESOURCE_MEMORY_MIB':str(memory_mib),'JW_RESOURCE_CPUS':str(cpus)}
+        return {'JW_CGROUP_PARENT':parent,'JW_RESOURCE_MEMORY_MIB':str(memory_mib),'JW_RESOURCE_CPUS':str(cpus),
+                'JW_WORKER_MEMORY_MIB':str(worker_memory_mib(memory_mib))}
 
     def set_resources(self,memory_mib=None,cpus=None):
         values=self.env()
@@ -245,8 +252,26 @@ class Manager:
             raise ValueError('宿主机可用内存不足，需给其他服务留出至少 384 MiB 余量')
         if cpus > (os.cpu_count() or 1):
             raise ValueError('CPU 上限不能超过主机实际核心数')
+        worker=worker_memory_mib(memory_mib)
+        container=PROJECT+'-lite-1'
+        pid,previous,swap=map(int,run(['docker','inspect','--format','{{.State.Pid}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}',container],capture_output=True,text=True).stdout.split())
+        if previous and worker*1024**2<previous:
+            group=Path('/sys/fs/cgroup')/next(line[3:].lstrip('/') for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines() if line.startswith('0::'))
+            current_bytes=int((group/'memory.current').read_text())
+            stats=dict(line.split() for line in (group/'memory.stat').read_text().splitlines())
+            if current_bytes-int(stats.get('inactive_file',0))+64*1024**2>worker*1024**2:
+                raise ValueError('Lite 工作容器接近新限额，请等待后台任务空闲后再降低')
         limits = self.resource_limits(memory_mib, cpus)
-        self.save_env(values | limits)
+        changed=previous!=worker*1024**2
+        try:
+            if changed:run(['docker','update','--memory',f'{worker}m','--memory-swap',f'{worker*2}m',container])
+            try:self.save_env(values | limits)
+            except OSError:
+                if changed:run(['docker','update','--memory',previous,'--memory-swap',swap,container])
+                raise
+        except Exception:
+            self.resource_limits(current,float(values.get('JW_RESOURCE_CPUS',1)))
+            raise
         return {'ok': True, 'memory_mib': memory_mib, 'cpus': cpus, 'message': '资源上限已实时调整，无需重启容器'}
 
     def compose(self, *args, **kwargs):

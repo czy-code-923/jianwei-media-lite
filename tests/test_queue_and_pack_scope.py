@@ -64,6 +64,7 @@ def test_concurrent_lanes_keep_manual_gates_and_hot_reload_without_interrupt(mon
     monkeypatch.setattr(automation,'in_window',lambda cfg:False)
     monkeypatch.setattr(queue_capacity,'decision',lambda cfg:{
         'effective':queue_capacity.configured(cfg),'effective_total':cfg['background_concurrency']})
+    monkeypatch.setattr(queue_service,'ready_lanes',lambda manual:{'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1})
     def action(kind,manual_only):
         with lock:calls.append((kind,manual_only))
         release.wait(3)
@@ -90,6 +91,57 @@ def test_parallel_workflow_claims_have_distinct_persistent_leases():
         claimed=list(pool.map(lambda i:workflow.claim('lane-'+str(i)),range(4)))
     assert {str(x['id']) for x in claimed}=={str(x['id']) for x in jobs}
     assert workflow.claim('extra') is None
+
+
+def test_ready_workflow_uses_all_slots_when_other_queues_are_empty(monkeypatch):
+    cfg=queue_capacity.PRESETS['fast']
+    release=threading.Event()
+    monkeypatch.setattr(automation,'settings',lambda:cfg)
+    monkeypatch.setattr(automation,'in_window',lambda _:True)
+    monkeypatch.setattr(queue_capacity,'decision',lambda _:dict(effective=queue_capacity.configured(cfg),effective_total=4))
+    for i in range(5):workflow.create_job(str(i),IDENT|{'media_id':i+100})
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET next_run=now()+interval '1 hour' WHERE title='4'")
+    assert queue_service.ready_lanes(True)==dict(workflow_concurrency=0,recognition_concurrency=0,transfer_concurrency=0)
+    db.save_setting('system',{'paused':False})
+    monkeypatch.setattr(workflow,'work_once',lambda *args,**kwargs:release.wait(4))
+    lanes=queue_service.Lanes()
+    try:
+        assert lanes.tick('fixture')==dict(workflow_concurrency=4,recognition_concurrency=0,transfer_concurrency=0)
+    finally:
+        release.set();lanes.pool.shutdown(wait=True)
+
+
+def test_mapped_import_reuses_exact_resource_tracks_without_probe(monkeypatch,tmp_path):
+    from orchestrator import replicas
+    identity=IDENT|{'media_type':'tv','season':1,'episode':6}
+    path=tmp_path/'library'/'tv'/'Fixture'/'Season 01'/'Episode 06.strm'
+    path.parent.mkdir(parents=True);path.write_text('https://example.invalid/fixture')
+    rid=resource('/drive/Fixture.S01E06.mkv',identity=identity,sha='abc',mapped=True,labels={'library_path':str(path)})
+    native_path=workflow.emby_paths([str(path)])[0]
+    root=workflow.emby_paths([str(tmp_path/'library'/'tv')])[0]
+    source={'Id':'version','Path':native_path,'Size':100,'MediaStreams':[{'Type':'Video','Index':0,'Codec':'hevc'}]}
+    native={'Id':'native','Type':'Episode','SeriesId':'series','Path':native_path,
+            'ParentIndexNumber':1,'IndexNumber':6,'MediaSources':[source]}
+    ctx={'files':[{'id':str(rid),'size':100,'provider_hash':'abc'}],'organized':[str(path)],'emby_id':'series',
+         'mapping_refreshed':True,'artwork_synced':True,'expected':[6]}
+    job={'identity':identity,'context':ctx};seen=[]
+    def api(method,url,*,params):
+        assert (method,url,params['Ids'])==('GET','/Items','native')
+        return SimpleNamespace(json=lambda:{'Items':[native]})
+    def no_probe(*args):pytest.fail('a verified native source should avoid another probe')
+    emby=SimpleNamespace(api=api,probe=no_probe)
+    monkeypatch.setattr(workflow,'cleanup_uploaded',lambda j:seen.append('cleanup'))
+    monkeypatch.setattr(replicas,'plan_job',lambda j:seen.append('replicas'))
+    monkeypatch.setattr(workflow,'transition',lambda j,state,progress,*args:seen.append((state,progress)))
+    library={'paths':[root]}
+    assert workflow.resume_mapped_import(job,emby,library,{})
+    assert seen==['cleanup','replicas',('completed',100)] and ctx['native_probed']==[str(rid)]
+    with db.tx() as c:
+        row=c.execute('SELECT labels FROM resources WHERE id=%s',(rid,)).fetchone()
+        assert row['labels']['playback_tracks']['source']=='version'
+    native['IndexNumber']=7
+    assert not workflow.resume_mapped_import(job,emby,library,{})
 
 
 def test_dispatch_survives_unavailable_database_and_failed_error_logging(monkeypatch):

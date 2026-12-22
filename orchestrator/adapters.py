@@ -648,11 +648,11 @@ class Emby(Adapter):
         if busy():raise Deferred('主机繁忙，媒体探测稍后继续，优先保障播放',retry_after=60)
         # STRM streams are probed by PlaybackInfo, not by a metadata refresh.
         # This call emits no Sessions/Playing events or watch-time updates.
-        users=self.api('GET','/Users').json()
-        owner=next((u for u in users if u.get('Policy',{}).get('IsAdministrator') and not u.get('Policy',{}).get('IsDisabled')),None)
-        if not owner:raise Deferred('缺少可用于媒体探测的 Emby 管理用户',retry_after=600)
         from .probe_guard import permission
         with permission(item_id):
+            users=self.api('GET','/Users').json()
+            owner=next((u for u in users if u.get('Policy',{}).get('IsAdministrator') and not u.get('Policy',{}).get('IsDisabled')),None)
+            if not owner:raise Deferred('缺少可用于媒体探测的 Emby 管理用户',retry_after=600)
             result=self.api('POST','/Items/'+str(item_id)+'/PlaybackInfo',json={'UserId':owner['Id'],'IsPlayback':True,'EnableDirectPlay':True,'EnableDirectStream':False,'EnableTranscoding':False,'AutoOpenLiveStream':False,**({'MediaSourceId':source_id} if source_id else {})},timeout=90).json()
         sources=result.get('MediaSources') or []
         if source_id:sources=[s for s in sources if s.get('Id')==source_id]

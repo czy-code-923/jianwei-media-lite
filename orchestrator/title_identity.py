@@ -8,12 +8,18 @@ from .security import digest
 
 CJK=r'\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af'
 CONFLICT='文件夹与文件名片名不一致，需人工选择，不自动格式化'
+NUMBERED_TITLE=re.compile(r'^([一二三四五六七八九])(?=\s*[号番][\u3400-\u9fff])')
+
+
+def numbered_title(value):
+    return NUMBERED_TITLE.sub(lambda m:str('零一二三四五六七八九'.index(m[1])), value)
 
 
 @lru_cache(maxsize=8192)
 def key(value):
     value=unicodedata.normalize('NFKC',str(value)).casefold()
     if re.search(r'[\u3400-\u9fff]',value):value=_simplifier().convert(value)
+    value=numbered_title(value)
     value=re.sub(r'(?<=\d)\s*[×✕]\s*(?=\d)','x',value)
     value=value.replace('&',' and ')
     return re.sub(r'[\W_]+','',value)
@@ -57,9 +63,9 @@ def matches_names(value,aliases,year=None):
 
 def queries(value):
     chunks=parts(value)
-    if len(chunks)<=1:return [value]
-    preferred=sorted(chunks,key=lambda x:not bool(re.search('['+CJK+']',x)))
-    return list(dict.fromkeys([*preferred,value]))[:3]
+    preferred=sorted(chunks,key=lambda x:not bool(re.search('['+CJK+']',x))) if len(chunks)>1 else [value]
+    variants=[numbered_title(x) for x in preferred if numbered_title(x)!=x]
+    return list(dict.fromkeys([*preferred,*variants,value]))[:4]
 
 
 def alternative_aliases(meta,identity):

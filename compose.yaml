@@ -29,7 +29,7 @@ services:
     read_only: true
     networks: [default, dian]
     tmpfs: ["/tmp:size=33554432,mode=1777"]
-    mem_limit: 320m
+    mem_limit: ${JW_WORKER_MEMORY_MIB:-320}m
     cpus: 0.6
     stop_grace_period: 100s
     environment:

@@ -31,6 +31,22 @@ def stage_activity():
             FROM jobs WHERE lease_until>now() AND archived_at IS NULL""").fetchone()
 
 
+def ready_lanes(manual_only):
+    """Avoid assigning an execution slot to a queue with no due work."""
+    with db.tx() as c:
+        return c.execute("""SELECT
+            (SELECT count(*) FROM jobs WHERE archived_at IS NULL AND next_run<=now()
+              AND (lease_until IS NULL OR lease_until<now()) AND (state NOT IN ('completed','failed','cancelled','blocked')
+                OR state='blocked' AND cancel_requested)
+              AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested)) AS workflow_concurrency,
+            (SELECT count(*) FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now()
+              AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR coalesce(options->>'automatic','false')<>'true')) AS recognition_concurrency,
+            (SELECT count(*) FROM feed_entries e JOIN feeds f ON f.id=e.feed_id WHERE f.config->>'deleted' IS DISTINCT FROM 'true'
+              AND e.state IN ('pending','transferring') AND e.next_run<=now() AND (e.lease_until IS NULL OR e.lease_until<now())
+              AND (e.manual_run OR (NOT %s AND (f.enabled OR f.config->>'automatic_intake'='true') AND f.config->>'auto_transfer'='true')))
+              AS transfer_concurrency""",(manual_only,)*3).fetchone()
+
+
 class Lanes:
     def __init__(self):
         self.pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix='intake')
@@ -60,13 +76,15 @@ class Lanes:
         offset=getattr(self,'offset',0)
         self.offset=(offset+1)%len(order)
         total=self.capacity['effective_total']
+        ready=ready_lanes(manual)
         for slot in range(max(limits.values())):
             for key in order[offset:]+order[:offset]:
                 if len(self.running)>=total:break
                 name=key,slot
                 count=sum(kind==key for kind,_ in self.running)
-                if slot>=limits[key] or count>=limits[key] or name in self.running:continue
+                if not ready[key] or slot>=limits[key] or count>=limits[key] or name in self.running:continue
                 self.running[name]=self.pool.submit(actions[key])
+                ready[key]-=1
         return {key:sum(1 for (kind,_),f in self.running.items() if kind==key and not f.done()) for key in actions}
 
 def start(owner):

@@ -33,7 +33,7 @@ def search(q,kind='tv',source='tmdb'):
     else:
         search_kind='movie' if kind=='movie' else 'tv'
         data=media.TMDB(rows[0]).get('search/'+search_kind,query=q,include_adult='false')
-        items=[{k:x.get(k) for k in ('id','name','title','original_name','original_title','overview','poster_path','first_air_date','release_date')}|{'source':'tmdb','canonical':True} for x in data.get('results',[])[:20]]
+        items=[{k:x.get(k) for k in ('id','name','title','original_name','original_title','overview','poster_path','first_air_date','release_date','genre_ids')}|{'source':'tmdb','canonical':True} for x in data.get('results',[])[:20]]
     result={'items':items,'source':source}
     with db.tx() as c:c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+interval '6 hours') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(result)))
     return result

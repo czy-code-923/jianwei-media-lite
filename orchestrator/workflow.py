@@ -786,6 +786,7 @@ def step(job):
             from . import replicas
             replicas.plan_job(job)
             transition(job,'completed',100,ctx);return
+        if resume_mapped_import(job,emby,library,meta):return
         if not ctx.get('organized'):
             if job['policy'].get('organize_cloud'):
                 from . import libraries
@@ -849,7 +850,13 @@ def step(job):
                 if len(sources)>1 and not source:raise Deferred('Emby 已识别媒体但版本路径尚未核实',retry_after=60)
                 probe=match|{'MediaSources':[source],'MediaStreams':source.get('MediaStreams',[])} if source else match
                 labels=media.native_labels(media.quality(f['name']),probe)|{'primary_source':bool(source and sources and source.get('Id')==sources[0].get('Id'))}
-                c.execute("UPDATE resources SET emby_item_id=%s,emby_source_id=%s,labels=(labels-'library_detached')||%s,mapping_version=mapping_version+1 WHERE id=%s",(str(match['Id']),str(source.get('Id') or ''),Jsonb(labels),f['id']))
+                item_id,source_id=str(match['Id']),str(source.get('Id') or '')
+                c.execute("""UPDATE resources SET emby_item_id=%s,emby_source_id=%s,labels=(labels-'library_detached')||%s,
+                  mapping_version=mapping_version+CASE WHEN emby_item_id<>%s OR emby_source_id<>%s OR labels?'library_detached' THEN 1 ELSE 0 END
+                  WHERE id=%s""",(item_id,source_id,Jsonb(labels),item_id,source_id,f['id']))
+        if ctx.get('emby_id') and ctx['emby_id']!=str(parent['Id']):
+            for key in ('mapping_refreshed','artwork_synced','season_covers_synced','native_probed'):
+                ctx.pop(key,None)
         ctx['emby_id']=str(parent['Id'])
         if identity['media_type']=='tv' and not ctx.get('season_covers_synced'):
             media.sync_season_covers(emby,parent['Id'],identity)
@@ -862,41 +869,108 @@ def step(job):
             ctx['mapping_refreshed']=True
             transition(job,'importing',95,ctx,2)
             return
-        if not ctx.get('artwork_synced'):
-            from . import artwork
-            artwork.tracking(emby,parent['Id'],identity,ctx['files'],meta)
-            ctx['artwork_synced']=True
-            transition(job,'importing',96,ctx,5)
-            return
-        for f in ctx['files']:
-            if f['id'] in ctx.get('native_probed',[]):continue
-            with db.tx() as c:resource=c.execute('SELECT emby_item_id,emby_source_id,labels,size,provider_hash,path FROM resources WHERE id=%s',(f['id'],)).fetchone()
-            if not resource or not resource['emby_item_id']:raise Deferred('等待文件映射提交后再探测媒体',retry_after=60)
-            info=emby.probe(resource['emby_item_id'],resource['emby_source_id'])
-            from .emby_streams import verified_probe
+        finish_import(job,emby,meta)
+
+
+def resume_mapped_import(job,emby,library,meta):
+    """Use exact persisted native mappings instead of enumerating a whole series again."""
+    identity,ctx=job['identity'],job['context']
+    files,paths=ctx.get('files') or [],ctx.get('organized') or []
+    if (not ctx.get('mapping_refreshed') or not ctx.get('emby_id') or not library or
+            identity['media_type'] not in ('movie','tv') or not files or len(files)>100 or len(files)!=len(paths)):
+        return False
+    ids=[uuid.UUID(str(f['id'])) for f in files]
+    with db.tx() as c:
+        rows={str(r['id']):r for r in c.execute('SELECT * FROM resources WHERE id=ANY(%s)',(ids,)).fetchall()}
+    expected_paths=emby_paths(paths)
+    if len(expected_paths)!=len(files) or not all(any(p.startswith(root.rstrip('/')+'/') for root in library['paths']) for p in expected_paths):return False
+    resources=[]
+    for f,path in zip(files,paths):
+        row=rows.get(str(f['id']))
+        if (not row or not row['available'] or row['retired_at'] or not row['verified_at'] or not row['emby_item_id']
+                or not row['emby_source_id'] or row['size']!=f['size'] or row['labels'].get('library_path')!=path
+                or row['labels'].get('content_changed') or row['labels'].get('library_detached')
+                or any(str(row['identity'].get(k,''))!=str(identity.get(k,'')) for k in ('source','media_id','media_type'))
+                or f.get('provider_hash') and f['provider_hash']!=row['provider_hash']):return False
+        if not local_path(path,[config.ROOT/'library'],exists=False).is_file():return False
+        resources.append(row)
+    native_ids=list(dict.fromkeys(r['emby_item_id'] for r in resources))
+    items={}
+    data=emby.api('GET','/Items',params={'Ids':','.join(native_ids),
+        'Fields':'Path,ProviderIds,MediaSources,MediaStreams','Limit':100}).json()
+    items={str(x['Id']):x for x in data.get('Items',[])}
+    sources={};episodes=set()
+    for f,row,path in zip(files,resources,expected_paths):
+        item=items.get(row['emby_item_id'],{})
+        if item.get('Type')!=('Episode' if identity['media_type']=='tv' else 'Movie'):return False
+        source=next((s for s in item.get('MediaSources') or [] if s.get('Id')==row['emby_source_id']),None)
+        if not source or path not in (item.get('Path'),source.get('Path')):return False
+        if len(item.get('MediaSources') or [])>1 and source.get('Path')!=path:return False
+        if identity['media_type']=='tv':
+            season,number=int(item.get('ParentIndexNumber') or 0),int(item.get('IndexNumber') or 0)
+            if (not season or not number or item.get('SeriesId') and str(item['SeriesId'])!=str(ctx['emby_id'])
+                    or identity.get('season') and season!=int(identity['season'])
+                    or str(row['identity'].get('season'))!=str(season) or str(row['identity'].get('episode'))!=str(number)):return False
+            episodes.add(number if identity.get('season') else season*100000+number)
+        sources[str(f['id'])]=source
+    if identity['media_type']=='tv' and (not ctx.get('expected') or not set(ctx['expected']).issubset(episodes)):return False
+    if identity['media_type']=='movie' and str(ctx['emby_id']) not in items:return False
+    finish_import(job,emby,meta,sources)
+    return True
+
+
+def finish_import(job,emby,meta,known_sources=None):
+    from .emby_streams import verified_probe,has_primary_track,AUDIO
+    identity,ctx=job['identity'],job['context']
+    if not ctx.get('artwork_synced'):
+        from . import artwork
+        artwork.tracking(emby,ctx['emby_id'],identity,ctx['files'],meta)
+        ctx['artwork_synced']=True
+        transition(job,'importing',96,ctx,1)
+        return
+    native_call=False
+    for f in ctx['files']:
+        with db.tx() as c:resource=c.execute("""SELECT emby_item_id,emby_source_id,labels,size,provider_hash,path FROM resources
+            WHERE id=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL
+              AND labels->>'content_changed' IS DISTINCT FROM 'true'""",(f['id'],)).fetchone()
+        if not resource or not resource['emby_item_id']:raise Deferred('等待文件映射提交后再探测媒体',retry_after=60)
+        stored=resource['labels'].get('playback_tracks') or {}
+        audio=Path(resource['path']).suffix.lower().lstrip('.') in AUDIO
+        confirmed=(stored.get('source')==resource['emby_source_id'] and stored.get('bytes')==resource['size']
+            and stored.get('hash','')==(resource['provider_hash'] or '') and has_primary_track(stored.get('streams'),audio=audio))
+        completed=ctx.setdefault('native_probed',[])
+        if confirmed:
+            if f['id'] not in completed:completed.append(f['id'])
+            continue
+        if f['id'] in completed:completed.remove(f['id'])
+        source=(known_sources or {}).get(str(f['id']))
+        if not source or source.get('Id')!=resource['emby_source_id'] or not verified_probe(source,resource):
+            if native_call:
+                transition(job,'importing',97,ctx,1)
+                return
+            info=emby.probe(resource['emby_item_id'],resource['emby_source_id']);native_call=True
             source=next((s for s in info['MediaSources'] if s.get('Id')==resource['emby_source_id'] and verified_probe(s,resource)),None)
             if not source:
-                # Emby can replace provisional STRM source IDs after probe.
-                # Rebind only a unique exact owned path and verified size.
+                # Emby may replace provisional STRM source IDs after probing.
                 exact=[s for s in info['MediaSources'] if f['id'] in s.get('Path','') and verified_probe(s,resource) and int(s.get('Size') or 0)==int(f['size'])]
                 if len(exact)==1:source=exact[0]
-            if not source or not source.get('MediaStreams'):raise Deferred('原生媒体版本仍在更新，等待重新探测',retry_after=60)
-            labels=media.native_labels(resource['labels'],{'MediaSources':[source]})
-            probe=verified_probe(source,resource)
-            if probe:labels['playback_tracks']=probe
-            new_source=str(source.get('Id') or resource['emby_source_id'])
-            with db.tx() as c:
-                c.execute('UPDATE resources SET labels=labels||%s,emby_source_id=%s WHERE id=%s',(Jsonb(labels),new_source,f['id']))
-                if new_source!=resource['emby_source_id']:
-                    c.execute("UPDATE resources SET emby_source_id=%s,mapping_version=mapping_version+1 WHERE labels->>'replica_of'=%s AND emby_item_id=%s AND emby_source_id=%s",(new_source,f['id'],resource['emby_item_id'],resource['emby_source_id']))
-                    c.execute('DELETE FROM link_cache')
-            ctx.setdefault('native_probed',[]).append(f['id'])
-            transition(job,'importing',97,ctx,5)
-            return
-        cleanup_uploaded(job)
-        from . import replicas
-        replicas.plan_job(job)
-        transition(job,'completed',100,ctx)
+        if not source or not (proof:=verified_probe(source,resource)):raise Deferred('原生媒体版本仍在更新，等待重新探测',retry_after=60)
+        labels=media.native_labels({}, {'MediaSources':[source]})|{'playback_tracks':proof}
+        new_source=str(source.get('Id') or resource['emby_source_id'])
+        with db.tx() as c:
+            changed=c.execute("""UPDATE resources SET labels=labels||%s,emby_source_id=%s,
+              mapping_version=mapping_version+CASE WHEN emby_source_id<>%s THEN 1 ELSE 0 END
+              WHERE id=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id=%s AND emby_source_id=%s AND size=%s AND provider_hash=%s
+              AND labels->>'content_changed' IS DISTINCT FROM 'true' RETURNING id""",(Jsonb(labels),new_source,new_source,f['id'],resource['emby_item_id'],resource['emby_source_id'],resource['size'],resource['provider_hash'])).fetchone()
+            if not changed:raise Deferred('媒体版本在探测期间变化，请重新确认',retry_after=30)
+            if new_source!=resource['emby_source_id']:
+                c.execute("UPDATE resources SET emby_source_id=%s,mapping_version=mapping_version+1 WHERE labels->>'replica_of'=%s AND emby_item_id=%s AND emby_source_id=%s",(new_source,f['id'],resource['emby_item_id'],resource['emby_source_id']))
+                c.execute('DELETE FROM link_cache')
+        completed.append(f['id'])
+    cleanup_uploaded(job)
+    from . import replicas
+    replicas.plan_job(job)
+    transition(job,'completed',100,ctx)
 
 def cleanup_uploaded(job):
     ctx=job['context']
