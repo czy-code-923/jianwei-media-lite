@@ -1,7 +1,7 @@
 """Native Emby policy, confirmed with Lite administrator credentials."""
 from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from . import db, stream_proxy
+from . import db, local_signing, playback_regions, stream_proxy
 
 class Relay(BaseModel):
     local_enabled: bool = False
@@ -17,6 +17,9 @@ class Startup(BaseModel):
     warm_on_details: bool = True
     warm_seconds: int = Field(default=8, ge=2, le=12)
     default_line: str = Field(default='',pattern=r'^(?:[a-z][a-z0-9-]{1,29})?$')
+    sichuan_signing: bool = False
+    sichuan_signing_proxy: str = Field(default='',max_length=96)
+    sichuan_signing_ip: str = Field(default='',max_length=15)
 
 class SimilarItems(BaseModel):
     enabled: bool
@@ -43,7 +46,11 @@ def install(app, admin):
 
     @app.get('/api/playback/startup', dependencies=[Depends(admin)])
     def startup():
-        return Startup().model_dump()|db.setting('playback_startup',{})|{'similar_items_enabled':db.setting('playback_similar_items',True)}
+        values=Startup().model_dump()|db.setting('playback_startup',{})
+        return values|{
+            'similar_items_enabled':db.setting('playback_similar_items',True),
+            'sichuan_signing_status':local_signing.snapshot(values['sichuan_signing_proxy']),
+        }
 
     @app.put('/api/playback/similar-items',dependencies=[Depends(admin)])
     def similar_items(body: SimilarItems):
@@ -57,7 +64,18 @@ def install(app, admin):
         if body.default_line and not any(line['key']==body.default_line and line['enabled']
                 for line in db.setting('playback_lines',[])):
             raise HTTPException(400,'默认入口只能绑定已启用的线路')
-        db.save_setting('playback_startup',body.model_dump())
+        original=db.setting('playback_startup',{})
+        changes=body.model_dump(exclude_unset=True)
+        values=Startup.model_validate(original|changes).model_dump()
+        proxy=local_signing.private_proxy(values['sichuan_signing_proxy'].strip())
+        ip=playback_regions.public_address(values['sichuan_signing_ip'].strip())
+        if values['sichuan_signing'] and (not proxy or not ip or ip.version!=4 or playback_regions.identify(str(ip))!='四川'):
+            raise HTTPException(400,'请填写可由 Lite 访问的私网取链节点，以及该节点和播放器共用的四川公网 IPv4')
+        if (values['sichuan_signing_proxy'] and not proxy) or (values['sichuan_signing_ip'] and (not ip or ip.version!=4)):
+            raise HTTPException(400,'取链地址须为私网 HTTP 地址，出口须为公网 IPv4')
+        values['sichuan_signing_proxy']=proxy
+        values['sichuan_signing_ip']=str(ip) if ip else ''
+        db.save_setting('playback_startup',values)
         return {'ok':True}
 
     @app.get('/api/playback/server', dependencies=[Depends(admin)])

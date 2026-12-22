@@ -63,12 +63,13 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
     if not _playback_warming.acquire(blocking=False):
         return
     try:
-        from . import playback_regions,play_deadline
+        from . import local_signing,playback_regions,play_deadline
         mapped=mapped_source(item,source)
         if not mapped or not mapped['connector_id']:
             return
         connector=(line or {}).get('connector_id')
         mode=playback_regions.mode_for((line or {}).get('mode','auto'),line,ip)
+        proxy=local_signing.route_for(line,mode,ip)
         if detail:
             if time.monotonic()-_last_detail_warm<15:return
             with db.tx() as c:
@@ -82,7 +83,8 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
         with play_deadline.budget(seconds):
             gateway.choose(item,ua,ip,viewer,enforce=False,media_source_id=source,delivery=True,
                            connector_id=uuid.UUID(connector) if connector else None,route_mode=mode,
-                           source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item else '',warming=True)
+                           source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item else '',warming=True,
+                           **({'local_proxy':proxy} if proxy else {}))
     except (HTTPException,Deferred):
         pass  # The real GET still follows the normal authorization and error path.
     finally:
@@ -626,7 +628,9 @@ def install(app, admin):
                     original_path=('Audio' if path_lower.startswith('audio/') else 'Videos')+'/'+item_id+'/stream'
                     local_params=[(k,v) for k,v in params if k.lower()!='static']+[('Static','true')]
                     return await local_response(row,base,original_path,local_params,headers,request,viewer,admit)
+                from . import local_signing
                 route_mode=await run_in_threadpool(playback_regions.mode_for,line['mode'] if line else 'auto',line,request.client.host)
+                proxy=await run_in_threadpool(local_signing.route_for,line,route_mode,request.client.host) if admit else ''
                 resolve_started=time.monotonic()
                 media_ua=request.headers.get('user-agent','')
                 def open_relay(ticket,alternate=False):
@@ -638,7 +642,8 @@ def install(app, admin):
                     result = await run_in_threadpool(gateway.choose, item_id, media_ua, request.client.host,
                         viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                         source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
-                        connector_id=uuid.UUID(connector_id) if connector_id else None,route_mode=route_mode,open_relay=open_relay)
+                        connector_id=uuid.UUID(connector_id) if connector_id else None,route_mode=route_mode,open_relay=open_relay,
+                        **({'local_proxy':proxy} if proxy else {}))
                 phase_header=''.join(f', {key};dur={value:.1f}' for key,value in phases.items())
                 if result['mode'] == 'proxy':
                     relay=result['response']

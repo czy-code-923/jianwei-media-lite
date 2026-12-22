@@ -424,12 +424,15 @@ class VerifiedMediaURL(str):
     def __new__(cls,value,total_size=None,ua=''):
         result=super().__new__(cls,value);result.verified_total_size=total_size;result.verified_ua=ua;return result
 
-def anonymous_media_link(url,ua):
+def anonymous_media_link(url,ua,*,tunnel=None):
+    from contextlib import nullcontext
     from .network_pool import range_client
-    with range_client() as client:
+    with (nullcontext(tunnel) if tunnel is not None else range_client()) as client:
         for _ in range(4):
             if hasattr(client,'cookies'):client.cookies.clear()
             if urlsplit(url).scheme!='https':raise UpstreamError('免Cookie直链跳转不是HTTPS')
+            if tunnel is not None and not (urlsplit(url).hostname or '').endswith('.115cdn.net'):
+                raise UpstreamError('四川取链节点仅允许校验115媒体直链')
             endpoint(url)
             from .play_deadline import timeout
             bounded=timeout()

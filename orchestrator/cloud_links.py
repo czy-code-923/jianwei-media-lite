@@ -4,6 +4,7 @@ The provider response is still bound to the account, file ID, name and size;
 anonymous Range verification is mandatory before any URL reaches a player.
 """
 import json,os,posixpath,re,time
+from contextlib import nullcontext
 import httpx
 from cryptography.fernet import InvalidToken
 from psycopg.types.json import Jsonb
@@ -27,7 +28,7 @@ def remember(resource,account,fid,pc):
     db.save_setting(key,seal({'signature':signature,'fid':fid,'pc':pc,'at':time.time()}))
 
 
-def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=False):
+def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=False,tunnel=None):
     from p115cipher import rsa_encrypt,rsa_decrypt
     from .feeds import Share115
     from .network_pool import provider_client
@@ -39,7 +40,7 @@ def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=Fals
     key=os.urandom(16);payload=rsa_encrypt(json.dumps({'pickcode':pickcode}).encode(),key).decode()
     endpoint('https://proapi.115.com/app/chrome/downurl')
     started=time.monotonic()
-    with account_slot(account,'link' if priority else 'api'),provider_client() as client:
+    with account_slot(account,'link' if priority else 'api'),(nullcontext(tunnel) if tunnel is not None else provider_client()) as client:
         record('115-wait',started)
         bounded=timeout()
         kwargs={'timeout':bounded} if bounded is not None else {'timeout':httpx.Timeout(6,connect=3,write=6,pool=2)} if urgent.get() else {}
@@ -72,7 +73,7 @@ def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=Fals
         if urlsplit(url['url']).scheme!='https':raise DirectFileDenied()
         return endpoint(url['url'])
     started=time.monotonic()
-    try:link=anonymous_media_link(url['url'],ua)
+    try:link=anonymous_media_link(url['url'],ua,tunnel=tunnel) if tunnel is not None else anonymous_media_link(url['url'],ua)
     finally:record('115-verify',started)
     if link.verified_total_size!=size:raise UpstreamError('115原文件大小校验不符，未下发直链',permanent=True)
     return link
@@ -99,7 +100,7 @@ def hint_scope(resource,account):
         resource['provider_hash'],resource['mapping_version'],account['config'].get('root'),account.get('secret','')]))
 
 
-def prepared(resource,account,ua,priority=True, *, relay=False):
+def prepared(resource,account,ua,priority=True, *, relay=False,local_proxy=''):
     if account['config'].get('driver')!='115 Cloud' or not resource.get('provider_hash'):
         return None
     with db.tx() as c:
@@ -109,7 +110,12 @@ def prepared(resource,account,ua,priority=True, *, relay=False):
     except (InvalidToken,ValueError):return None
     if not hint or str(resource.get('provider_file_id') or hint['file'])!=hint['file']:
         return None
-    return download(account,hint['file'],hint['pickcode'],posixpath.basename(resource['path']),resource['size'],ua,priority=priority,relay=relay)
+    args=account,hint['file'],hint['pickcode'],posixpath.basename(resource['path']),resource['size'],ua
+    if local_proxy and not relay:
+        from .local_signing import attempt
+        target=attempt(local_proxy,lambda client:download(*args,priority=priority,tunnel=client))
+        if target is not None:return target
+    return download(*args,priority=priority,relay=relay)
 
 
 def queue_hint(resource,account, *, invalidate=False):

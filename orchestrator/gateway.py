@@ -130,17 +130,17 @@ def same_playback_file(a,b):
                 and a['emby_source_id']==b['emby_source_id'])
 
 
-def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None):
+def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None,local_proxy=''):
     from .play_deadline import budget,SlowResolution
     try:
-        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay)
+        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay,local_proxy=local_proxy if route_mode=='direct' else '')
     except SlowResolution:raise HTTPException(503,'网盘直链签发暂慢，请稍后重试；没有回退到VPS视频代理',headers={'Retry-After':'2'}) from None
 
 def new_ready_mapping(item_id,media_source_id,known):
     with db.tx() as c:
         return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
-def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None):
+def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy=''):
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
     policy_settings=db.setting('gateway_policy',{})
@@ -188,9 +188,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
             # HTTP request. A slow transfer cannot exhaust the playback budget.
             while time.monotonic()<until:
                 if dynamic_mirrors.ready_capacity(rows,viewer):
-                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay)
+                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy)
                 ready=new_ready_mapping(source_item_id or item_id,media_source_id,known)
-                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay)
+                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy)
                 time.sleep(.2)
     available=[]
     for row in rows:
@@ -254,7 +254,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         # 缓存隔离至账号、资源、UA、客户端 IP 和映射版本。
         # OpenList proxy references are server-side and never leave Lite. The
         # viewer still receives a separate bound ticket after normal admission.
-        scope=(ua,) if mode=='proxy' else (viewer,ua,ip)
+        scope=(ua,) if mode=='proxy' else (viewer,ua,ip,local_proxy) if local_proxy else (viewer,ua,ip)
         key=digest('\0'.join((str(r['id']),str(r['mapping_version']),mode,*scope)))
         def result(value):
             if not delivery:return value['url']
@@ -274,8 +274,14 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                         # Let the only usable direct source finish its anonymous
                         # Range check after a brief account queue wait. The
                         # equivalent-copy and outer request deadlines still win.
-                        with budget(6 if mode=='redirect' and not alternate else 4):
-                            target=cloud_links.prepared(r,connector,ua,priority=priority,relay=mode=='proxy')
+                        options={}
+                        seconds=6 if mode=='redirect' and not alternate else 4
+                        if local_proxy and mode=='redirect' and not alternate:
+                            from .local_signing import LAN_BUDGET
+                            seconds+=LAN_BUDGET
+                            options['local_proxy']=local_proxy
+                        with budget(seconds):
+                            target=cloud_links.prepared(r,connector,ua,priority=priority,relay=mode=='proxy',**options)
                     except (UpstreamError,httpx.TransportError) as error:
                         if getattr(error,'status',0) in (401,429):raise
                         # A stale optional hint is not proof that the indexed
@@ -287,7 +293,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                     if target:
                         return {'url':str(target),'headers':{},'host':urlsplit(target).hostname,'native_relay':True}
                     return OpenList(connector).proxy_link(r['path'],ua,priority=priority)
-                source='115-id' if target is not None else 'openlist'
+                source=getattr(target,'source','115-id') if target is not None else 'openlist'
                 if target is None:target=OpenList(connector).link(r['path'],ua,priority=priority)
                 from .adapters import VerifiedMediaURL
                 return {'url':str(target) if isinstance(target,VerifiedMediaURL) else verified_direct_url(target,ua),'source':source}
@@ -375,7 +381,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         try:left=remaining()
         except SlowResolution:left=0
         if (left is None or left>.5) and new_ready_mapping(source_item_id or item_id,media_source_id,[r['id'] for r in rows]):
-            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay)
+            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy)
     if relay_failed:raise HTTPException(503,'原视频取流暂不可用，已尝试同文件的已验证副本',headers={'Retry-After':'2'})
     if slow:raise HTTPException(503,'网盘直链签发暂慢，已保留授权；稍后重试或选择健康等价副本',headers={'Retry-After':'2'})
     if missing:raise HTTPException(409,'所选版本的网盘路径暂未找到，请刷新影片资料或在媒体管家重新定位；其他版本及账号未被停用')
