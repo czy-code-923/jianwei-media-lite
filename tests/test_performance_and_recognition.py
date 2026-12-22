@@ -54,7 +54,7 @@ def test_batch_identity_preserves_each_episode_and_unique_canonical_season(monke
     with db.tx() as c:assert c.execute('SELECT state FROM resource_automation WHERE id=%s',(submitted['id'],)).fetchone()['state']=='completed'
 
 def test_high_load_defers_scan_without_claiming_budget(monkeypatch):
-    monkeypatch.setattr(background_budget,'busy',lambda:True)
+    monkeypatch.setattr(background_budget,'busy',lambda **kwargs:True)
     assert scan_schedule.claim() is None
     with db.tx() as c:assert not c.execute("SELECT 1 FROM settings WHERE key='scan_account_budget'").fetchone()
 
