@@ -29,6 +29,7 @@ with sync_playwright() as p:
         if width==360:
             assert page.locator('tbody .media-main-cell .media-cell').first.is_visible()
             assert page.locator('tbody .mobile-record-detail').first.is_visible(), 'mobile status summary must remain visible'
+            assert all(not cell.is_visible() for cell in page.locator('tbody td.desktop-data').all())
             assert page.get_by_role('button',name='选择来源并执行',exact=True).first.evaluate(
                 "(el) => el.scrollWidth <= el.clientWidth")
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
@@ -72,6 +73,8 @@ with sync_playwright() as p:
     member.locator('.family-hero').wait_for()
     assert '主机预算' not in member.locator('#description').inner_text()
     assert member.locator('.family-metrics').is_visible()
+    assert member.locator('.family-metric').first.get_by_text('已入库资源',exact=True).is_visible()
+    assert len(set(member.locator('.family-dashboard > .card').evaluate_all('(cards) => cards.map(x => x.offsetHeight)')))==1
     member.goto('http://lite:8080/#security')
     member.get_by_role('button',name='查看恢复码',exact=True).click()
     member.locator('#editor [name=password]').fill('isolated-household-test-password')

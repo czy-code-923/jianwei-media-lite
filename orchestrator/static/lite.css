@@ -339,6 +339,6 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
   .media-table-compact .media-cell { align-items:center; }
   .media-table-compact .media-main-cell { min-width:0; }
   .media-table-compact .mobile-record-detail { display:block; }
-  .media-table-compact .desktop-detail,.modern-ui .media-table-compact tbody td.desktop-data,.media-table-compact tbody td.desktop-data { display:none; }
-  .family-dashboard > .card { height:clamp(270px,40vh,350px); }
+  #content .media-table-compact td.desktop-data,#title-results .media-table-compact td.desktop-data,.media-table-compact .desktop-detail { display:none; }
+  .family-dashboard > .card { height:clamp(225px,30vh,300px); }
 }
