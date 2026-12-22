@@ -63,8 +63,8 @@ def serve():
     stop=threading.Event()
     while not stop.wait(2):
         try:
-            if background_budget.busy():continue
-            watch();path_repair.one()
+            if not background_budget.busy():watch()
+            path_repair.one()
         except Exception as error:observability.error('primary-presence',error)
 
 

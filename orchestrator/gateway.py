@@ -351,6 +351,10 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                     if error.status_code!=503 or not alternate:raise
                     relay_failed=r
                     continue
+            if enforce and method=='GET' and (value.get('source') in ('115-id','115-sichuan') or value.get('native_relay')):
+                from . import path_repair
+                try:path_repair.check_played_path(r)
+                except Exception:pass
             return resolved|{'cache_hit':hit} if delivery else resolved
         except Exception as e:
             if isinstance(e,HTTPException):raise

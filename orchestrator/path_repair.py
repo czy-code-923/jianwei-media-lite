@@ -18,6 +18,9 @@ def enqueue(resource,conn=None,cooldown=300):
           WHERE resource_repairs.state IN ('completed','missing','review') AND
             (resource_repairs.updated_at<now()-%s*interval '1 second' OR resource_repairs.context->'observed_version' IS DISTINCT FROM excluded.context->'observed_version'
              OR resource_repairs.context->>'observed_path' IS DISTINCT FROM excluded.context->>'observed_path')
+            OR resource_repairs.state='queued' AND resource_repairs.context @> '{"played_path_check":true}'
+               AND (resource_repairs.lease_until IS NULL OR resource_repairs.lease_until<now())
+               AND resource_repairs.context->'observed_version' IS DISTINCT FROM excluded.context->'observed_version'
           RETURNING resource_id""",(resource['id'],Jsonb(stamp),cooldown)).fetchone()
     if conn:return bool(save(conn))
     with db.tx() as c:return bool(save(c))
@@ -255,6 +258,7 @@ def playback_repair(item_id,source_id,connector_id=None):
           AND coalesce((context->>'playback_attempt_at')::bigint,0)<extract(epoch FROM now())-60
           RETURNING *""",(resource['id'],)).fetchone()
         if not task:return False
+        task['context'].pop('played_path_check',None)
         task['context']['playback_attempt_at']=int(time.time())
         c.execute('UPDATE resource_repairs SET context=%s WHERE resource_id=%s',(Jsonb(task['context']),resource['id']))
     turn=urgent.set(True)
@@ -294,10 +298,52 @@ def playback_repair(item_id,source_id,connector_id=None):
                       (resource['id'],task['lease_until']))
 
 
+def check_played_path(resource):
+    """A native link may still play by file ID after the directory has changed."""
+    if not resource.get('provider_file_id','').isdigit():
+        return
+    with db.tx() as c:
+        key='native-path-check:'+str(resource['id'])
+        admitted=c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,'repair',now()+interval '10 minutes')
+          ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE operation_leases.expires_at<now()
+          RETURNING key""",(key,)).fetchone()
+        if not admitted:return
+        context=Jsonb({'played_path_check':True,'observed_path':resource['path'],'observed_version':resource['mapping_version']})
+        c.execute("""INSERT INTO resource_repairs(resource_id,context) VALUES(%s,%s)
+          ON CONFLICT(resource_id) DO UPDATE SET state='queued',context=excluded.context,attempts=0,error='',next_run=now()
+          WHERE resource_repairs.state='completed' AND (resource_repairs.lease_until IS NULL OR resource_repairs.lease_until<now())""",
+          (resource['id'],context))
+
+
+def check_played(task,resource,account):
+    from .play_deadline import budget
+    if not resource['available'] or task['context'].get('observed_version')!=resource['mapping_version']:
+        return 'completed'
+    if not resource['provider_file_id'].isdigit() or account['config'].get('driver')!='115 Cloud':
+        return 'completed'
+    with budget(6):
+        try:path=locate_native(task,resource,account)
+        except (UpstreamError,httpx.TransportError,ValueError):return 'completed'
+        proof=task['context'].get('candidate')
+        if path and path!=resource['path'] and proof:
+            rebind(task,resource,account,path,proof)
+        elif task['context'].get('provider_deleted'):
+            task['context'].pop('played_path_check',None)
+            checkpoint(task)
+            raise Deferred('播放链接仍可用，空闲时复核原文件的删除状态',retry_after=10)
+    return 'completed'
+
+
 def perform(task,resource,account):
     ctx=task['context']
     if ctx.get('applied'):
         restore_mapping(resource);return 'completed'
+    if ctx.get('played_path_check'):
+        if resource['available'] or not resource['missing_since']:
+            return check_played(task,resource,account)
+        ctx.pop('played_path_check',None)
+        checkpoint(task)
+        raise Deferred('等待空闲后复核已失效路径',retry_after=10)
     if ctx.get('observed_path',resource['path'])!=resource['path']:
         return 'completed'
     if ctx.get('absence') and resource['available'] and not resource['missing_since'] and ctx.get('observed_version')!=resource['mapping_version']:
@@ -372,9 +418,11 @@ def perform(task,resource,account):
 
 def one():
     from .background_budget import busy
-    if busy():return False
+    active=busy()
     with db.tx() as c:
-        task=c.execute("SELECT * FROM resource_repairs WHERE state='queued' AND next_run<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_run FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
+        task=c.execute("""SELECT * FROM resource_repairs WHERE state='queued' AND next_run<=now()
+          AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR context @> '{"played_path_check":true}')
+          ORDER BY (context @> '{"played_path_check":true}') DESC,next_run FOR UPDATE SKIP LOCKED LIMIT 1""",(active,)).fetchone()
         if not task:return False
         c.execute("UPDATE resource_repairs SET lease_until=now()+interval '3 minutes' WHERE resource_id=%s",(task['resource_id'],))
         resource=c.execute('SELECT * FROM resources WHERE id=%s AND retired_at IS NULL',(task['resource_id'],)).fetchone()
@@ -391,7 +439,7 @@ def one():
             account=next((x for x in db.connectors('openlist') if x['id']==resource['connector_id']),None)
             if not account:raise Deferred('目标账号未启用，等待恢复',retry_after=600)
             from .task_priority import operation
-            with operation():state=perform(task,resource,account)
+            with operation(not task['context'].get('played_path_check')):state=perform(task,resource,account)
         with db.tx() as c:
             c.execute("UPDATE resource_repairs SET state=%s,error='',lease_until=NULL,updated_at=now() WHERE resource_id=%s",(state,task['resource_id']))
             if state=='missing':db.audit('path_missing_hidden','原路径已确认缺失，已撤下无健康副本的STRM；保留可恢复资料，不删除网盘文件',task['resource_id'],conn=c)

@@ -78,6 +78,26 @@ def test_scanning_missing_nested_directory_only_queues_owned_resource_checks(tmp
     assert row(rid)['available'] and row(sibling)['available'] and mapping.exists()
 
 
+def test_native_id_playback_still_checks_moved_path_without_waiting_for_scan(tmp_path,monkeypatch):
+    from orchestrator import background_budget
+    rid,_,_,mapping=fixture(tmp_path)
+    with db.tx() as c:
+        c.execute("UPDATE resources SET available=true,missing_since=NULL,provider_file_id='12' WHERE id=%s",(rid,))
+        c.execute('DELETE FROM resource_repairs WHERE resource_id=%s',(rid,))
+    target='/drive/new/Series.S01E169.mkv'
+    def locate(task,resource,account):
+        assert resource['id']==rid and task['context']['played_path_check']
+        repair.checkpoint(task,candidate={'id':'12','size':100,'sha1':SHA,'is_dir':False})
+        return target
+    monkeypatch.setattr(repair,'locate_native',locate)
+    monkeypatch.setattr(background_budget,'busy',lambda:True)
+    repair.check_played_path(row(rid))
+    assert repair.one()
+    assert row(rid)['path']==target and row(rid)['emby_item_id']=='native' and mapping.exists()
+    repair.check_played_path(row(rid))
+    assert not repair.one()
+
+
 def test_physical_move_refuses_same_size_collision_and_preserves_native_binding(tmp_path,monkeypatch):
     from orchestrator import media_move
     rid,_,account,_=fixture(tmp_path)
