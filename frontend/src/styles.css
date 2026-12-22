@@ -146,11 +146,10 @@ body:has(.modern-ui) { background: var(--page); }
 .modern-ui .login-card { border-radius: 12px; }
 .modern-ui progress { height: 7px; }
 .modern-ui progress::-webkit-progress-value { background: var(--accent); }
-.modern-ui #dialog { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(100vw, 560px); height: 100dvh; max-height: none; max-width: none; border-width: 0 0 0 1px; border-radius: 0; background: var(--white); box-shadow: none; }
+.modern-ui #dialog { --dialog-limit:100dvh; --dialog-gutter:22px; position:fixed; inset:0 0 0 auto; margin:0; width:min(100vw,560px); height:var(--dialog-limit); max-width:none; border-width:0 0 0 1px; border-radius:0; background:var(--white); box-shadow:none; }
 .modern-ui #dialog::backdrop { background: rgb(0 0 0 / .38); }
-.modern-ui #editor { min-height: 100%; grid-template-rows: max-content 1fr max-content max-content; padding: 22px; }
+.modern-ui #editor { height:100%; }
 .modern-ui #fields { align-content: start; }
-.modern-ui .dialog-actions { bottom: -22px; }
 .modern-ui #toast { background: var(--ink); color: var(--white); }
 .overview-grid { gap: 13px; }
 .overview-grid .card { margin: 0; }
@@ -205,9 +204,8 @@ body:has(.modern-ui) { background: var(--page); }
   #mobile-nav a[aria-current=page] { background: var(--accent-bg); color: var(--accent); font-weight: 650; }
   .modern-ui main { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
   .modern-ui #toast { bottom: calc(72px + env(safe-area-inset-bottom)); }
-  .modern-ui #dialog { inset: auto 0 0; height: auto; max-height: 87dvh; max-height: 87svh; width: 100%; border-width: 1px 0 0; border-radius: 15px 15px 0 0; }
-  .modern-ui #editor { padding: 17px 15px calc(17px + env(safe-area-inset-bottom)); }
-  .modern-ui .dialog-actions { bottom: -17px; }
+  .modern-ui #dialog { --dialog-limit:87dvh; --dialog-gutter:15px; inset:auto 0 0; height:auto; width:100%; border-width:1px 0 0; border-radius:15px 15px 0 0; }
+  .modern-ui #editor { height:auto; max-block-size:calc(var(--dialog-limit) - 1px); }
   .modern-ui .dialog-actions > button { flex: 1; min-height: 43px; }
 }
 @media (max-width: 600px) {

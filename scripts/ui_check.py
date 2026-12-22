@@ -28,10 +28,22 @@ with sync_playwright() as p:
             assert menu.get_attribute('aria-expanded')=='false'
         if width==360:
             assert page.locator('tbody .media-main-cell .media-cell').first.is_visible()
+            assert page.locator('tbody td.media-main-cell').first.evaluate(
+                '(cell) => cell.offsetWidth >= cell.closest("tr").clientWidth - 32'), 'mobile title must fill the row'
             assert page.locator('tbody .mobile-record-detail').first.is_visible(), 'mobile status summary must remain visible'
             assert all(not cell.is_visible() for cell in page.locator('tbody td.desktop-data').all())
             assert page.get_by_role('button',name='选择来源并执行',exact=True).first.evaluate(
                 "(el) => el.scrollWidth <= el.clientWidth")
+            page.set_viewport_size({'width':360,'height':430})
+            page.get_by_role('button',name='详情',exact=True).first.click()
+            close=page.locator('#cancel')
+            assert close.evaluate('''button => {
+                const b=button.getBoundingClientRect();
+                const d=button.closest('dialog').getBoundingClientRect();
+                return b.top>=d.top && b.bottom<d.bottom && b.bottom<=window.innerHeight;
+            }'''), 'mobile drawer action must stay inside the viewport'
+            close.click()
+            page.set_viewport_size({'width':360,'height':1000})
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
     page.get_by_role('button',name='提交求片',exact=True).click()
     page.locator('#editor [name=title]').fill('界面测试电影')
@@ -75,6 +87,12 @@ with sync_playwright() as p:
     assert member.locator('.family-metrics').is_visible()
     assert member.locator('.family-metric').first.get_by_text('已入库资源',exact=True).is_visible()
     assert len(set(member.locator('.family-dashboard > .card').evaluate_all('(cards) => cards.map(x => x.offsetHeight)')))==1
+    member.set_viewport_size({'width':1440,'height':1000})
+    assert member.locator('.family-dashboard').evaluate('''grid => {
+        const bottom=grid.getBoundingClientRect().bottom;
+        const last=grid.closest('main').querySelector('footer').getBoundingClientRect();
+        return Math.abs(last.top-bottom)<3 && last.bottom>=window.innerHeight-24;
+    }'''), 'desktop panels must reach the footer'
     member.goto('http://lite:8080/#security')
     member.get_by_role('button',name='查看恢复码',exact=True).click()
     member.locator('#editor [name=password]').fill('isolated-household-test-password')

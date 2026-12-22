@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
 <meta name="theme-color" content="#fafafa">
   <title>见微 · 媒体管家 Lite</title>
   <link rel="stylesheet" href="/static/lite.css">
@@ -60,10 +60,11 @@
 <dialog id="dialog" aria-labelledby="dialog-title">
   <form id="editor">
     <h2 id="dialog-title"></h2>
-    <div id="fields"></div>
-    <p id="form-status" role="status" hidden></p>
-    <p id="form-error" role="alert"></p>
-    <div class="dialog-actions"><button type="button" id="cancel">取消</button><button id="save" class="primary">保存</button></div>
+    <div class="dialog-body"><div id="fields"></div>
+      <p id="form-status" role="status" hidden></p>
+      <p id="form-error" role="alert"></p>
+    </div>
+    <div class="dialog-actions"><button type="button" id="cancel">关闭</button><button id="save" class="primary">保存</button></div>
   </form>
 </dialog>
 <div id="toast" hidden role="status"></div>

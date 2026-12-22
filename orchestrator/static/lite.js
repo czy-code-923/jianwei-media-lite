@@ -527,7 +527,7 @@ function showLogin(message=''){
   $('#login-error').textContent=message;
   $('#login').hidden=false;
 }
-function modal(title,html,fn,options={}){const save=$('#save');$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';save.hidden=!fn;save.textContent=options.label||'保存';save.dataset.pending=options.pending||'正在保存，请稍候…';callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal()}
+function modal(title,html,fn,options={}){const save=$('#save');$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';save.hidden=!fn;save.textContent=options.label||'保存';save.dataset.pending=options.pending||'正在保存，请稍候…';callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal();const body=$('#dialog .dialog-body');if(body)body.scrollTop=0}
 $('#cancel').onclick=()=>$('#dialog').close();
 $('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault()});
 $('#dialog').addEventListener('close',()=>{if(!$('#dialog').open){$('#revealed-family-password')?.remove();$('#revealed-recovery-code')?.remove()}});
@@ -624,6 +624,7 @@ loadController?.abort();
 const controller=new AbortController();
 loadController=controller;
 const read=resource=>api(resource,'GET',undefined,controller.signal);
+syncPageControls(view,states);
 const previous=pageSnapshots.get(key);
 if(navigate&&previous){
   showPage(previous,view);
@@ -636,7 +637,6 @@ content.dataset.view=view;
 content.dataset.refreshing='';
 content.setAttribute('aria-busy','true');
 try{let html='',items=[],connectors=windowConnectors,listPaging=null,downloads=torrentRows;
-syncPageControls(view,states);
 if(view==='overview'&&me.role!=='admin'){html=familyOverview(await read('lite/household'))}
 else if(view==='overview'){
   const [d,r,connections]=await Promise.all([read('overview'),read('lite/status'),read('overview/connections')]);
