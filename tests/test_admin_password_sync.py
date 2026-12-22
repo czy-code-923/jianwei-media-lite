@@ -5,7 +5,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from orchestrator import admin_password_sync as sync, api, db
+from orchestrator import admin_password_sync as sync, api, db, standalone
 from orchestrator.security import password_hash
 from test_workflow import isolated
 
@@ -50,6 +50,7 @@ def admin_fixture(monkeypatch):
         yield native
 
     monkeypatch.setattr(sync,'native_admin',connect)
+    standalone.bootstrap()
     db.save_setting('admin_hash',password_hash(OLD))
     client=TestClient(api.app,headers={'X-JW-Intent':'admin'})
     assert client.post('/api/lite/login',json={'username':'admin','password':OLD}).status_code==200
@@ -64,11 +65,12 @@ def test_sync_is_opt_in_and_keeps_other_sessions(admin_fixture):
     assert client.put('/api/security/emby-admin-sync',json={'enabled':True,'password':OLD}).status_code==409
     native.password=OLD
     assert client.put('/api/security/emby-admin-sync',json={'enabled':True,'password':OLD}).status_code==200
+    family=TestClient(api.app,headers={'X-JW-Intent':'admin'})
+    assert client.put('/api/lite/users',json={'username':'family','password':'family-fixture-password'}).status_code==200
+    assert family.post('/api/lite/login',json={'username':'family','password':'family-fixture-password'}).status_code==200
     with db.tx() as c:
         c.execute('INSERT INTO sessions(token_hash,username,expires_at) VALUES(%s,%s,now()+interval \'1 hour\')',
                   ('other-admin-token','another-admin'))
-        c.execute("INSERT INTO lite_users(username,password_hash) VALUES('family',%s)",(password_hash('family-fixture-password'),))
-        c.execute("INSERT INTO lite_sessions VALUES('family-session','family',now()+interval '1 hour')")
     body={'username':'admin','password':OLD,'new_password':NEW}
     native.playing=True
     assert client.put('/api/security/account',json=body).status_code==409
@@ -80,7 +82,7 @@ def test_sync_is_opt_in_and_keeps_other_sessions(admin_fixture):
     assert client.post('/api/lite/login',json={'username':'admin','password':NEW}).status_code==200
     with db.tx() as c:
         assert c.execute("SELECT 1 FROM sessions WHERE token_hash='other-admin-token'").fetchone()
-        assert c.execute("SELECT 1 FROM lite_sessions WHERE token_hash='family-session'").fetchone()
+    assert family.get('/api/lite/me').json()['username']=='family'
 
 
 def test_interrupted_sync_resumes_without_sending_password_change_twice(admin_fixture):
