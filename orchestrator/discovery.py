@@ -2,7 +2,7 @@
 from fastapi import HTTPException
 
 from . import catalog, db
-from .adapters import Emby, UpstreamError
+from .adapters import Deferred, Emby, UpstreamError
 
 KINDS={'movie':'Movie','tv':'Series'}
 
@@ -31,6 +31,16 @@ def native_lookup(viewer):
     return client,'/Users/'+owner[len(prefix):]+'/Items'
 
 
+def library_total(viewer):
+    client,path=native_lookup(viewer)
+    if not client:return None
+    try:
+        value=client.api('GET',path,params={'IncludeItemTypes':'Movie,Episode,Video,Audio','Recursive':'true',
+            'EnableTotalRecordCount':'true','EnableImages':'false','EnableUserData':'false','Limit':1}).json().get('TotalRecordCount')
+    except (Deferred,UpstreamError):return None
+    return value if type(value) is int and value>=0 else None
+
+
 def recent(viewer):
     client,path=native_lookup(viewer)
     if not client:return []
@@ -38,7 +48,7 @@ def recent(viewer):
         data=client.api('GET',path,params={'IncludeItemTypes':'Movie,Series,Episode','Recursive':'true','SortBy':'DateCreated',
                          'Fields':'ProviderIds',
                          'SortOrder':'Descending','EnableUserData':'false','EnableImages':'false','Limit':10}).json()
-    except UpstreamError:return []
+    except (Deferred,UpstreamError):return []
     result=[]
     items=data.get('Items',[])
     with db.tx() as c:

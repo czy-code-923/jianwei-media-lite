@@ -169,8 +169,8 @@ def create_request(body, username, allow_source_override=False, dispatch_mode=No
             job=c.execute("""UPDATE jobs SET state=%s,next_run=now(),context=context||'{"dispatch_hold":false,"manual_run":true,"execution_confirmed":true}'::jsonb
                 WHERE id=%s RETURNING *""",(state,job['id'])).fetchone()
         state = 'completed' if job['state'] == 'completed' else 'accepted'
-        c.execute('INSERT INTO requests(require_key,job_id,requester,status,payload) VALUES(%s,%s,%s,%s,%s)',
-                  (key, job['id'], username, state, Jsonb({'title':body.title,'identity':ident,'storage_mode':body.storage_mode,'source_selection':selection})))
+        c.execute('INSERT INTO requests(require_key,job_id,requester,status,payload,completed_at) VALUES(%s,%s,%s,%s,%s,CASE WHEN %s=\'completed\' THEN now() END)',
+                  (key, job['id'], username, state, Jsonb({'title':body.title,'identity':ident,'storage_mode':body.storage_mode,'source_selection':selection}),state))
         workflow.emit(c, job, job['state'] if job['state'] != 'blocked' else 'searching', job['progress'], '求片已接收，先查现库，等待管理员确认执行' if job['context'].get('dispatch_hold') else '求片已接收，先查现库')
         db.audit('request', '已提交独立求片', key, {'username': username}, conn=c)
     from .operations import storage_summary
@@ -252,6 +252,7 @@ def install(app, admin):
                       (body.username, password_hash(body.password), body.enabled, ''))
             from .account_recovery import rotate
             recovery=rotate(c,'legacy',body.username)
+            c.execute('DELETE FROM lite_member_saved_passwords WHERE username=%s',(body.username,))
             c.execute('DELETE FROM lite_sessions WHERE username=%s', (body.username,))
         return {'ok': True, 'recovery_code': recovery, 'message': '恢复码仅显示本次，请交给账号本人保管'}
 
@@ -268,6 +269,7 @@ def install(app, admin):
                 raise HTTPException(400, '账号或恢复码不正确')
             new_code=account_recovery.rotate(c,'legacy',body.username)
             c.execute('UPDATE lite_users SET password_hash=%s WHERE username=%s', (password_hash(body.new_password), body.username))
+            c.execute('DELETE FROM lite_member_saved_passwords WHERE username=%s',(body.username,))
             c.execute('DELETE FROM lite_sessions WHERE username=%s', (body.username,))
         return {'ok': True, 'recovery_code': new_code}
 
@@ -299,7 +301,7 @@ def install(app, admin):
         args=(info['role']=='admin',info.get('owner_key',info['username']),'%'+q[:100]+'%',status,status)
         with db.tx() as c:
             items=c.execute(f"""SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,
-                greatest(r.updated_at,j.updated_at) AS updated_at,j.state,j.progress,j.last_error,j.policy->>'mode' AS storage_mode,
+                greatest(r.updated_at,j.updated_at) AS updated_at,r.completed_at,j.state,CASE WHEN r.status='completed' THEN 100 ELSE j.progress END AS progress,j.last_error,j.policy->>'mode' AS storage_mode,
                 coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,{REQUEST_REVIEW_COLUMNS}
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN lite_emby_members m ON m.owner_key=r.requester
                 {where} ORDER BY greatest(r.updated_at,j.updated_at) DESC,r.require_key LIMIT 30 OFFSET %s""",
@@ -315,17 +317,17 @@ def install(app, admin):
 
     @app.get('/api/lite/household')
     def household_overview(request:Request):
-        from .discovery import recent
+        from .discovery import library_total,recent
         info=me(request);key=info.get('owner_key',info['username'])
         with db.tx() as c:
             totals=c.execute('SELECT status,count(*) AS n FROM requests WHERE requester=%s AND archived_at IS NULL GROUP BY status',(key,)).fetchall()
-            latest=c.execute(f"""SELECT r.payload->>'title' AS title,r.payload->'identity' AS identity,r.status,j.state,j.progress,
+            latest=c.execute(f"""SELECT r.payload->>'title' AS title,r.payload->'identity' AS identity,r.status,r.completed_at,j.state,CASE WHEN r.status='completed' THEN 100 ELSE j.progress END AS progress,
                 coalesce(j.context->>'dispatch_hold','false')='true' AS awaiting_dispatch,greatest(r.updated_at,j.updated_at) AS updated_at,
                 {REQUEST_REVIEW_COLUMNS}
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.requester=%s AND r.archived_at IS NULL
                 ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(*REQUEST_REVIEW_ARGS,key)).fetchall()
         request_review_fields(latest)
-        return {'requests':latest,'counts':{x['status']:x['n'] for x in totals},'recent':recent(info)}
+        return {'requests':latest,'counts':{x['status']:x['n'] for x in totals},'recent':recent(info),'library_total':library_total(info)}
 
     @app.get('/api/lite/metadata-search')
     def metadata_search(request:Request,q:str='',kind:str='movie',source:str='auto'):

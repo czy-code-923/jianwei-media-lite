@@ -79,6 +79,17 @@ async def protection(request,call_next):
     response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     return response
 
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request,exc):
+    if request.url.path.startswith(('/api/lite/account-recovery/','/api/lite/member-password','/api/lite/recover')):
+        return JSONResponse({'detail':'账号安全表单不完整或超出长度限制'},422)
+    return await request_validation_exception_handler(request,exc)
+
+
 @app.exception_handler(Exception)
 async def unexpected(request,exc):
     db.audit('api_error',redacted_error(exc))
@@ -165,12 +176,27 @@ def overview():
         recent=c.execute("SELECT id,title,state,progress,identity,policy,last_error,updated_at,coalesce(context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM jobs WHERE archived_at IS NULL AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true' ORDER BY (state IN ('cancelled','failed')),updated_at DESC LIMIT 5").fetchall()
         subscriptions=overview_subscriptions(c)
         accounts=c.execute("SELECT c.id,count(l.viewer) FILTER(WHERE l.expires_at>now()) AS active FROM connectors c LEFT JOIN playback_leases l ON l.connector_id=c.id GROUP BY c.id").fetchall()
-        today=c.execute("SELECT count(*) AS count FROM jobs WHERE state='completed' AND NOT context ? 'duplicate_of' AND updated_at>=date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'").fetchone()['count']
+        pipeline=task_pipeline(c)
     disk=shutil.disk_usage(config.ROOT)
     return {'version':config.VERSION,'counts':counts,'resources':resources,'outbox':outbox,'errors':errors,
             'free_gb':round(disk.free/1024**3,1),'total_gb':round(disk.total/1024**3,1),'system':db.system(),'audit':audit,
-            'recent_jobs':recent,'subscriptions':subscriptions,'account_load':accounts,'completed_today':today,
+            'recent_jobs':recent,'subscriptions':subscriptions,'account_load':accounts,'completed_today':pipeline['completed_today'],'pipeline':pipeline,
             'worker_seen':db.setting('worker_seen',0),'metadata_writable':os.access(config.ROOT/'metadata',os.W_OK)}
+
+def task_pipeline(c):
+    rows=c.execute("""SELECT state,count(*) AS n FROM jobs WHERE archived_at IS NULL
+      AND state IN ('blocked','searching','downloading','uploading','verifying','importing')
+      AND NOT cancel_requested AND NOT context?'duplicate_of'
+      AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true' GROUP BY state""").fetchall()
+    completed=c.execute("""SELECT count(*) AS n FROM jobs WHERE state='completed' AND NOT context?'duplicate_of'
+      AND updated_at>=date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'""").fetchone()['n']
+    return {'stages':{row['state']:row['n'] for row in rows},'completed_today':completed}
+
+
+@app.get('/api/overview/task-pipeline',dependencies=[Depends(admin)])
+def overview_task_pipeline():
+    with db.tx() as c:return task_pipeline(c)
+
 
 def overview_subscriptions(c):
     rows=c.execute("""WITH scoped AS (

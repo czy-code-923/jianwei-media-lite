@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS administrators(username text PRIMARY KEY,password_has
 CREATE TABLE IF NOT EXISTS account_recovery_keys(
  kind text NOT NULL, owner_key text NOT NULL, code_hash text NOT NULL UNIQUE, encrypted text NOT NULL,
  updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(kind,owner_key));
+CREATE TABLE IF NOT EXISTS lite_member_saved_passwords(username text PRIMARY KEY,encrypted text NOT NULL);
 CREATE TABLE IF NOT EXISTS connectors(
  id uuid PRIMARY KEY, kind text NOT NULL, name text NOT NULL, enabled boolean NOT NULL DEFAULT false,
  config jsonb NOT NULL DEFAULT '{}', secret text NOT NULL DEFAULT '',
@@ -24,12 +25,16 @@ CREATE INDEX IF NOT EXISTS jobs_claim ON jobs(next_run, lease_until) WHERE state
 CREATE TABLE IF NOT EXISTS requests(
  require_key text PRIMARY KEY, job_id uuid REFERENCES jobs(id), revision bigint NOT NULL DEFAULT 0,
  sequence bigint NOT NULL DEFAULT 0, remote_job text NOT NULL DEFAULT '', requester text NOT NULL DEFAULT '',
- status text NOT NULL, payload jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+ status text NOT NULL, payload jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),completed_at timestamptz);
+ALTER TABLE requests ADD COLUMN IF NOT EXISTS completed_at timestamptz;
+UPDATE requests SET completed_at=updated_at WHERE status='completed' AND completed_at IS NULL;
 CREATE TABLE IF NOT EXISTS outbox(
  id uuid PRIMARY KEY, require_key text NOT NULL REFERENCES requests(require_key), job_id uuid NOT NULL,
  sequence bigint NOT NULL, payload jsonb NOT NULL, sent_at timestamptz,
- next_run timestamptz NOT NULL DEFAULT now(), attempts integer NOT NULL DEFAULT 0,
+ next_run timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(),attempts integer NOT NULL DEFAULT 0,
  last_error text NOT NULL DEFAULT '', UNIQUE(require_key, sequence));
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS created_at timestamptz;
+ALTER TABLE outbox ALTER COLUMN created_at SET DEFAULT now();
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(next_run) WHERE sent_at IS NULL;
 ALTER TABLE outbox DROP CONSTRAINT IF EXISTS outbox_require_key_sequence_key;
 CREATE UNIQUE INDEX IF NOT EXISTS outbox_job_sequence ON outbox(require_key,job_id,sequence);

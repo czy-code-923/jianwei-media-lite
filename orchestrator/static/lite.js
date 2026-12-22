@@ -201,11 +201,11 @@ function provinceChoices(options,selected){
   return '<div class="province-choices">'+options.map(name=>
     `<label class="settings-toggle"><span>${esc(name)}</span><input name="provinces" type="checkbox" value="${esc(name)}" ${current.has(name)?'checked':''}></label>`).join('')+'</div>';
 }
-function table(headers,rows){
+function table(headers,rows,options={}){
   if(!rows.length)return '<div class="empty">这里还没有记录。</div>';
   const mediaIndex=rows.some(row=>row.some(cell=>typeof cell==='string'&&cell.includes('class="media-cell"')))?headers.findIndex((_,i)=>rows.some(row=>typeof row[i]==='string'&&row[i].includes('class="media-cell"'))):-1;
   const columnClass=(name,i)=>name==='操作'?'action-cell':name==='选择'?'selection-cell':i===mediaIndex?'media-main-cell':'';
-  return `<div class="table-wrap${mediaIndex>=0?' media-table':''}"><table role="table"><thead role="rowgroup"><tr role="row">${headers.map((x,i)=>`<th scope="col" role="columnheader" class="${x==='操作'?'action-column':columnClass(x,i)}">${esc(x)}</th>`).join('')}</tr></thead><tbody role="rowgroup">${rows.map(r=>`<tr role="row"${headers.includes('选择')?' class="selectable-row"':''}>${r.map((x,i)=>`<td role="cell" class="${columnClass(headers[i],i)}"><span class="cell-label" aria-hidden="true">${esc(headers[i])}</span><div class="cell-value${headers[i]==='操作'?' row-actions':''}">${x??''}</div></td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap${mediaIndex>=0?' media-table':''}${options.compact?' media-table-compact':''}"><table role="table"><thead role="rowgroup"><tr role="row">${headers.map((x,i)=>`<th scope="col" role="columnheader" class="${x==='操作'?'action-column':columnClass(x,i)}">${esc(x)}</th>`).join('')}</tr></thead><tbody role="rowgroup">${rows.map(r=>`<tr role="row"${headers.includes('选择')?' class="selectable-row"':''}>${r.map((x,i)=>`<td role="cell" class="${columnClass(headers[i],i)}${options.mobileHidden?.includes(i)?' desktop-data':''}"><span class="cell-label" aria-hidden="true">${esc(headers[i])}</span><div class="cell-value${headers[i]==='操作'?' row-actions':''}">${x??''}</div></td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
 const card=(title,content,actions='')=>`<section class="card"><div class="card-header"><h2>${esc(title)}</h2><div class="actions">${actions}</div></div>${content}</section>`;
 const rowChoice=(id,label)=>`<input type="checkbox" data-row-select value="${esc(id)}" aria-label="选择 ${esc(label)}">`;
@@ -317,6 +317,18 @@ function mediaCell(identity,content,poster=''){
   const url=thumbnailUrl(identity,poster);
   return '<div class="media-cell">'+(url?'<span class="media-thumbnail" aria-hidden="true"><img src="'+esc(url)+'" alt="" loading="lazy" decoding="async" width="42" height="63"></span>':'')+'<div class="media-cell-text">'+content+'</div></div>';
 }
+const mediaRecord=(title,detail='',extra='')=>`<div class="record-content"><strong>${esc(title)}</strong>${detail?`<small>${esc(detail)}</small>`:''}${extra}</div>`;
+const mobileRecord=html=>`<small class="mobile-record-detail">${html}</small>`;
+const recordTime=value=>value?`<time datetime="${esc(value)}">${esc(date(value))}</time>`:'—';
+const pipelineStages=[['待处理','blocked'],['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']];
+function pipelinePresentation(data){
+  const active=pipelineStages.map(([label,key])=>[label,data?.stages?.[key]||0]);
+  return {pipeline:[...active,['今日完成',data?.completed_today||0]],pipelineIdle:active.every(([,count])=>count===0)};
+}
+function pipelineMarkup(data){
+  const {pipeline,pipelineIdle}=pipelinePresentation(data);
+  return `<p class="pipeline-description">${pipelineIdle?'当前没有待处理或执行中的任务。':'各阶段显示当前任务数，今日完成按北京时间统计。'}</p><ol class="pipeline">${pipeline.map(([label,n])=>`<li><span>${label}</span><strong>${n}</strong></li>`).join('')}</ol>`;
+}
 function resourceTitle(path){
   const parts=String(path||'').split('/');const name=parts.pop();
   return `<div class="record-content resource-title"><strong>${esc(name)}</strong><small title="${esc(path)}">${esc(parts.join('/')+'/')}</small></div>`;
@@ -330,8 +342,8 @@ function familyOverview(d){
     const subtitle=x.series?[mediaScope(episodeIdentity),genericEpisode?'':x.title].filter(Boolean).join(' · '):kind;
     return `<article class="family-media">${mediaCell(x.identity,`<strong>${esc(x.series||x.title)}</strong><small>${esc(subtitle)}</small>`)}</article>`;
   }).join('');
-  const requests=d.requests.map(x=>`<article class="family-request">${mediaCell(x.identity,`<strong>${esc(x.title)}</strong><small>${requestStatusCell(x)}</small>`)}<div class="family-progress">${progress(x.progress||0)}</div></article>`).join('');
-  return `<section class="card family-hero"><div><p class="family-kicker">家庭媒体库</p><h2>欢迎回来，${esc(me.username)}</h2><p>查找作品、提交求片，随时了解入库进展。</p></div><div class="family-hero-actions"><a class="family-primary" href="#search">查找作品</a>${btn('提交求片','request')}</div></section><div class="family-metrics">${[['近期入库',d.recent.length],['进行中的求片',(c.accepted||0)+(c.downloading||0)],['已完成求片',c.completed||0]].map(([label,value])=>`<article class="card family-metric"><span>${label}</span><strong>${esc(value)}</strong></article>`).join('')}</div><div class="family-dashboard">${card('最近入库',recent?`<div class="family-recent">${recent}</div>`:'<div class="empty">暂时没有新的入库作品。</div>')} ${card('我的求片',requests?`<div class="family-requests">${requests}</div>`:'<div class="empty">暂时没有求片记录。</div>','<a href="#requests">查看全部 →</a>')}</div>`;
+  const requests=d.requests.map(x=>`<article class="family-request">${mediaCell(x.identity,`<strong>${esc(x.title)}</strong><small>${requestStatusCell(x)}${x.completed_at?' · '+recordTime(x.completed_at):''}</small>`)}<div class="family-progress">${progress(x.progress||0)}</div></article>`).join('');
+  return `<section class="card family-hero"><div><p class="family-kicker">家庭媒体库</p><h2>欢迎回来，${esc(me.username)}</h2><p>查找作品、提交求片，随时了解入库进展。</p></div><div class="family-hero-actions"><a class="family-primary" href="#search">查找作品</a>${btn('提交求片','request')}</div></section><div class="family-metrics">${[['已入库资源',d.library_total??'—'],['进行中的求片',(c.accepted||0)+(c.downloading||0)],['已完成求片',c.completed||0]].map(([label,value])=>`<article class="card family-metric"><span>${label}</span><strong>${esc(value)}</strong></article>`).join('')}</div><div class="family-dashboard">${card('最近入库',`<div class="family-panel-body" tabindex="0" aria-label="最近入库列表">${recent?`<div class="family-recent">${recent}</div>`:'<div class="empty">暂时没有新的入库作品。</div>'}</div>`)} ${card('我的求片',`<div class="family-panel-body" tabindex="0" aria-label="我的求片列表">${requests?`<div class="family-requests">${requests}</div>`:'<div class="empty">暂时没有求片记录。</div>'}</div>`,'<a href="#requests">查看全部 →</a>')}</div>`;
 }
 document.addEventListener('error',event=>{if(event.target instanceof HTMLImageElement&&event.target.closest('.media-thumbnail'))event.target.hidden=true},true);
 const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),
@@ -354,16 +366,18 @@ async function refreshOverviewFollow(){
   const generation=loading;
   followRefreshing=true;
   try{
-    const [data,connections]=await Promise.all([api('overview/subscriptions'),api('overview/connections')]);
+    const [data,connections,pipeline]=await Promise.all([api('overview/subscriptions'),api('overview/connections'),api('overview/task-pipeline').catch(()=>null)]);
     if(page!=='overview'||generation!==loading)return;
     const rows=overviewFollow(data.items);
     if(overviewModel&&$('#content').hasAttribute('data-react-overview')){
       overviewModel.subscriptions=rows;
       overviewModel.connections=overviewConnections(connections);
+      if(pipeline)Object.assign(overviewModel,pipelinePresentation(pipeline),{completed:pipeline.completed_today});
       window.JianweiUI.showOverview($('#content'),overviewModel);
     }else if($('#overview-follow-rows')){
       $('#overview-follow-rows').innerHTML=overviewFollowRows(rows);
       $('#overview-connection-rows').innerHTML=connectionRows(overviewConnections(connections));
+      if(pipeline&&$('#overview-pipeline'))$('#overview-pipeline').innerHTML=pipelineMarkup(pipeline);
     }
   }catch{ /* Preserve the last available overview if refreshing fails. */ }
   finally{followRefreshing=false;}
@@ -529,9 +543,10 @@ $('#editor').onsubmit=async e=>{
   try{
     const result=await callback(form);
     $('#dialog').close();
+    if(result?.sign_in_again){showLogin(result.message);return;}
     if(result?.family_password){
-      modal('已保存的家庭密码','<p>20 秒后隐藏。若在 Emby 原生界面改过密码，这里仍是 Lite 最后保存的版本。</p><p id="revealed-family-password"><code>'+esc(result.family_password)+'</code></p>');
-      const revealed=$('#revealed-family-password');setTimeout(()=>revealed.textContent='密码已隐藏',20000);
+      modal('已保存的家庭密码',`<p>${result.verified_current?'当前密码已验证，20 秒后自动隐藏。':'20 秒后隐藏。若在 Emby 原生界面改过密码，这里仍是 Lite 最后保存的版本。'}</p><p class="recovery-code" id="revealed-family-password"><code>${esc(result.family_password)}</code></p>`);
+      const revealed=$('#revealed-family-password');setTimeout(()=>{if(revealed.isConnected)revealed.textContent='密码已隐藏'},20000);
       return;
     }
     if(result?.recovery_code){
@@ -631,7 +646,7 @@ else if(view==='overview'){
     const model={
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
       memory:b.shared_ready?{used:mib(b.memory_current_bytes),total:mib(b.memory_limit_bytes),host:mib(b.host_available_bytes),cpu:b.cpus}:undefined,
-      pipeline:[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>[label,d.counts[key]||0]),
+      ...pipelinePresentation(d.pipeline||{stages:d.counts,completed_today:d.completed_today}),
       jobs:d.recent_jobs.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),label:x.awaiting_dispatch?'等待确认':stateNames[x.state]||x.state})),
       subscriptions:overviewFollow(d.subscriptions),
       connections:links,
@@ -642,12 +657,19 @@ else if(view==='overview'){
   html=`<section class="dashboard-banner"><div><small>媒体工作台</small><h2>媒体库与入库进度</h2><p>${d.system.paused?'自动调度已暂停，仍可手动处理。':'自动调度正在运行。'}<span>工作器 ${d.worker_seen?date(d.worker_seen*1000):'等待启动'}</span></p></div><div class="actions">${btn('创建求片','request')}${btn(d.system.paused?'恢复自动任务':'暂停自动任务','pause')}</div></section>`+
     `<div class="stats">${[['已入库资源',d.resources],['可用空间',d.free_gb+' GiB'],['今日完成',d.completed_today],['自动任务',d.system.paused?'已暂停':'运行中']].map(([k,v])=>`<div class="stat card"><span>${k}</span><strong>${esc(v)}</strong></div>`).join('')}</div>`+
     resourceCard(r.resource_budget||{})+`<div class="dashboard-grid">`+
-    card('任务流水线',`<ol class="pipeline">${[['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']].map(([label,key])=>`<li><span>${label}</span><strong>${d.counts[key]||0}</strong></li>`).join('')}</ol>`+
+    card('任务流水线',`<div id="overview-pipeline">${pipelineMarkup(d.pipeline||{stages:d.counts,completed_today:d.completed_today})}</div>`+
       table(['任务','状态','进度'],d.recent_jobs.map(x=>[mediaCell(x.identity,esc(x.title)),x.awaiting_dispatch?'等待确认':esc(stateNames[x.state]||x.state),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }
-else if(view==='requests'){const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);html=card('求片',table(['内容','提交者','状态','进度','操作'],items.map(x=>[mediaCell(x.payload.identity,esc(x.payload.title)),esc(x.requester),requestStatusCell(x),esc(x.progress??0)+'%',(me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+(x.can_retry?btn(x.state==='failed'?'立即重试':'立即复查','retry-job',x.job_id):'')+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')]))+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''))}
+else if(view==='requests'){
+  const d=await read(payload('lite/requests'));items=d.items;listPaging=paging(d);
+  html=card('求片',table(['内容','提交者','状态','完成时间','操作'],items.map(x=>[
+    mediaCell(x.payload.identity,mediaRecord(x.payload.title,mediaScope(x.payload.identity),mobileRecord(esc(requestStatus(x))+(x.completed_at?' · '+recordTime(x.completed_at):` · ${esc(x.progress??0)}%`)))),
+    esc(x.requester),requestStatusCell(x)+(x.status==='completed'?'':`<br><small>${esc(x.progress??0)}%</small>`),recordTime(x.completed_at),
+    (me.role==='admin'&&x.awaiting_dispatch?btn('选择来源并执行','request-execute',x.require_key):'')+btn('详情','detail',x.require_key)+(x.can_retry?btn(x.state==='failed'?'立即重试':'立即复查','retry-job',x.job_id):'')+more(['completed','failed','cancelled'].includes(x.status)?btn('归档','archive-request',x.require_key):['accepted','downloading'].includes(x.status)?btn('取消求片','cancel-request',x.require_key):'')
+  ]),{compact:true,mobileHidden:[1,2,3]})+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''));
+}
 else if(view==='search'){
   html=card('按片名搜索','<form id="title-discovery" class="title-discovery" role="search">'+
     field('q','片名',titleQuery,'search')+select('kind','类型',[['all','电影与剧集'],['movie','电影'],['tv','剧集']],'all')+
@@ -699,19 +721,19 @@ else if(view==='jobs'){
   const d=await read(payload('jobs'));items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的任务':'持久任务',selectionBar('batch-jobs','批量操作')+table(['选择','内容','状态 / 进度','最后更新','操作'],items.map(x=>[
     rowChoice(x.id,x.title),
-    mediaCell(x.identity,`<div class="record-content"><strong>${esc(x.title)}</strong><small>${esc([mediaScope(x.identity),jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.episode_file?`<small class="release-name">${x.state==='completed'?'已入库':'已选文件'} · ${esc(x.episode_file)}</small>`:x.release_title&&x.release_title!==x.title?`<small class="release-name">来源 · ${esc(x.release_title)}</small>`:''}</div>`),
+    mediaCell(x.identity,mediaRecord(x.title,mediaScope(x.identity),`<small class="desktop-detail">${esc([jobOrigin(x.policy),x.source_name].filter(Boolean).join(' · '))}</small>${x.episode_file?`<small class="release-name desktop-detail">${x.state==='completed'?'已入库':'已选文件'} · ${esc(x.episode_file)}</small>`:x.release_title&&x.release_title!==x.title?`<small class="release-name desktop-detail">来源 · ${esc(x.release_title)}</small>`:''}${mobileRecord(esc(jobStatus(x))+' · '+esc(x.progress)+'% · '+recordTime(x.updated_at))}`)),
     `<div class="record-status"><span>${esc(jobStatus(x))}</span><div class="job-progress">${progress(x.progress)}</div>${x.last_error?`<small class="job-error-inline" title="${esc(x.last_error)}">${esc(x.last_error)}</small>`:''}</div>`,
     esc(date(x.updated_at)),jobActions(archivedList?{...x,archived_at:true}:x)
-  ]))+listPaging.html,btn(archivedList?'返回任务':'查看归档','toggle-archive-list'));
+  ]),{compact:true,mobileHidden:[2,3]})+listPaging.html,btn(archivedList?'返回任务':'查看归档','toggle-archive-list'));
 }
 else if(view==='subscriptions'){
   const [d,storage]=await Promise.all([read(payload('subscriptions')),read('lite/storage-policy')]);items=d.items;listPaging=paging(d);
   html=card(archivedList?'已归档的追新':'追新订阅',selectionBar('batch-subscriptions','批量操作')+table(['选择','作品','检查方式','追新集','下载方式','状态','操作'],items.map(x=>[
-    rowChoice(x.id,x.title),mediaCell(x.identity,esc(x.title)),x.enabled?(x.policy.window?'按时间窗口':'自动追新'):'仅手动检查',`<span data-follow-id="${esc(x.id)}">${esc(followEpisode(x))}</span>`,
+    rowChoice(x.id,x.title),mediaCell(x.identity,mediaRecord(x.title,'',mobileRecord(`<span data-follow-id="${esc(x.id)}">${esc(followEpisode(x))}</span><br><span data-follow-status="${esc(x.id)}">${esc(followStatus(x))}</span>`))),x.enabled?(x.policy.window?'按时间窗口':'自动追新'):'仅手动检查',`<span data-follow-id="${esc(x.id)}">${esc(followEpisode(x))}</span>`,
     esc((x.policy.execution_mode?'':'沿用全局 · ')+(x.effective_execution_mode==='manual'?'找到后待确认':'自动下载'))+'<br><small>'+esc(x.policy.mode?storageModes[x.policy.mode]:'沿用全局 · '+storageLabel(storage))+'</small>',
     `<span data-follow-status="${esc(x.id)}">${esc(followStatus(x))}</span>`,
-    archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
-  ]))+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'));
+    archivedList?btn('恢复','restore-subscription',x.id):btn('立即追新','check-subscription',x.id)+btn('编辑','subscription',x.id)+more(btn('详情','subscription-detail',x.id)+btn(x.enabled?'关闭定时检查':'开启定时检查','toggle-subscription',x.id)+btn('归档','archive-subscription',x.id))
+  ]),{compact:true,mobileHidden:[2,3,4,5]})+listPaging.html,(archivedList?'':btn('新建追新','subscription')+btn('默认下载方式','subscription-rules'))+btn(archivedList?'返回追新':'查看归档','toggle-archive-list'));
 }
 else if(view==='shares'){items=(await read('feeds?kind=share')).items;html=card('分享即时入库',table(['名称','状态','错误'],items.map(x=>[esc(x.name),x.enabled?'持续检查':'仅本次',esc(x.last_error)])),btn('粘贴分享','share'))}
 else if(view==='feeds'){items=(await read('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
@@ -818,8 +840,9 @@ else if(view==='users'){
 }
 else if(view==='security'){
   const r=await read('lite/account-recovery');
-  html=card('恢复码',list([['当前账号',r.username],['状态',r.configured?'已设置':'尚未生成'],['更新时间',r.configured?date(r.updated_at):'—']])+'<p class="muted">恢复码可用于找回本账号密码，使用后自动轮换。查看或重新生成时需验证当前密码。</p>',(r.configured?btn('查看恢复码','recovery-view'):'')+btn(r.configured?'重新生成':'生成恢复码','recovery-rotate'));
+  html=card('恢复码',list([['当前账号',r.username],['状态',r.configured?'已设置':'尚未生成'],['更新时间',r.configured?date(r.updated_at):'—']])+'<p class="muted">可自行设定恢复码或由系统随机生成。查看或更新时需验证密码，使用后自动轮换。</p>',(r.configured?btn('查看恢复码','recovery-view'):'')+btn(r.configured?'重新生成':'生成恢复码','recovery-rotate')+btn('自设恢复码','recovery-custom'));
   if(me.role==='admin'){const d=await read('security');html+=card('独立管理员',`<p>当前账号：${esc(d.username)} · 动态验证码：${d.totp_enabled?'已启用':'未启用'}</p>`,btn('修改密码','password')+btn('设置动态验证码','totp'))}
+  else{const d=await read('lite/member-password');html=card('登录密码',list([['加密保存',d.saved?'已开启':'未开启']])+`<p class="muted">${d.shared?'Lite 与 Emby 共用此密码。':'此账号使用 Lite 独立密码。'}${d.saved?'本人验证当前密码后可查看。':'可选择加密保存，之后可在这里查看。'}</p>`,(d.saved?btn('查看密码','member-password-view'):'')+btn('修改密码','member-password-change',d.saved?'saved':'')+btn(d.saved?'停止保存':'保存当前密码','member-password-storage',d.saved?'remove':'keep'))+html;}
 }
 else if(view==='system'){
   const d=await read('system/status');
@@ -890,9 +913,19 @@ if(a==='detail'){
   if(!x)throw Error('这条求片记录已变化，请刷新列表');
   return modal('求片详情',`<h3 class="record-title">${esc(x.payload.title)}</h3>`+
     list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],...(me.role==='admin'?[['存储方式',storageModes[x.storage_mode]]]:[]),['状态',requestStatus(x)],
-      ...(x.next_review_at?[['预计复查（北京时间）',date(x.next_review_at)]]:[]),['最后更新',date(x.updated_at)]])+
+      ...(x.next_review_at?[['预计复查（北京时间）',date(x.next_review_at)]]:[]),...(x.completed_at?[['完成时间（北京时间）',date(x.completed_at)]]:[]),['最后更新',date(x.updated_at)]])+
     `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''),
     x.can_retry?()=>api('jobs/'+x.job_id+'/retry','POST',{}):undefined,{label:x.state==='failed'?'立即重试':'立即复查',pending:'正在提交原任务…'});
+}
+if(a==='subscription-detail'){
+  const x=windowItems.find(row=>row.id===id);
+  if(!x)throw Error('这条追新已变化，请刷新列表');
+  return modal('追新详情',`<h3 class="record-title">${esc(x.title)}</h3>`+list([['追新集',followEpisode(x)],['状态',followStatus(x)],
+    ['检查方式',x.enabled?(x.policy.window?'按时间窗口':'自动追新'):'仅手动检查'],['执行方式',(x.policy.execution_mode?'':'沿用全局 · ')+(x.effective_execution_mode==='manual'?'找到后待确认':'自动下载')],['存储方式',x.policy.mode?storageModes[x.policy.mode]:'沿用全局'],['上次检查',date(x.last_checked)]]));
+}
+if(a==='title-result-detail'){
+  const x=titleResults[Number(id)];if(!x)throw Error('检索结果已更新，请重新选择');
+  return modal('作品资料',`<h3 class="record-title">${esc(x.title)}</h3>`+list([['原名',x.original||'—'],['年份',x.year||'—'],['类型',x.media_type==='tv'?'剧集':'电影'],['馆藏',discoveryAvailability(x)]]));
 }
 if(a==='request'||a==='title-request'){
   lookupTarget='request';
@@ -1482,10 +1515,21 @@ if(a==='playback-region-update')return api('playback/regions/update','POST',{});
 if(a==='remove-line')return modal('移除这条播放线路','<p>使用这条地址的客户端需要切换到其他线路。</p>',()=>api('playback/lines/'+encodeURIComponent(id),'DELETE'));
 
 if(a==='user')return modal('家庭求片账号',(id?'<p>账号 '+esc(id)+'</p>':field('username','账号'))+field('password','新密码（至少12位）','','password',id?'留空保留原密码':'新账号必填')+field('enabled','启用账号',windowItems.find(x=>x.username===id)?.enabled??true,'checkbox'),f=>api('lite/users','PUT',{username:id||f.get('username'),password:f.get('password'),enabled:f.has('enabled')}));
-if(a==='recovery-view'||a==='recovery-rotate'){
+if(['recovery-view','recovery-rotate','recovery-custom'].includes(a)){
   const operation=a==='recovery-view'?'view':'rotate';
-  return modal(operation==='view'?'查看恢复码':'生成新的恢复码',field('password','当前账号密码','','password')+(me.role==='admin'?field('otp','动态验证码（已启用时）'):'')+(operation==='rotate'?'<p class="muted">生成成功后，之前的恢复码将失效。</p>':''),f=>api('lite/account-recovery/'+operation,'POST',Object.fromEntries(f.entries())));
+  const custom=a==='recovery-custom';
+  const rules='20–64 位，仅限英文字母、数字和 _ - .。大写、小写、数字、符号至少选用三类，且须与账号密码不同。';
+  return modal(operation==='view'?'查看恢复码':custom?'设定自己的恢复码':'生成新的恢复码',field('password','当前账号密码','','password')+(me.role==='admin'?field('otp','动态验证码（已启用时）'):'')+(custom?field('custom_code','自定义恢复码','','password',rules):'')+(operation==='rotate'?'<p class="muted">更新成功后，之前的恢复码将失效。</p>':''),f=>{
+    if(custom&&!f.get('custom_code'))throw Error('请输入自定义恢复码');
+    return api('lite/account-recovery/'+operation,'POST',Object.fromEntries(f.entries()));
+  });
 }
+if(a==='member-password-view')return modal('查看我的密码',field('password','当前账号密码','','password'),f=>api('lite/member-password/view','POST',{password:f.get('password')}));
+if(a==='member-password-storage')return modal(id==='remove'?'停止保存密码':'加密保存当前密码',field('password','当前账号密码','','password'),f=>api('lite/member-password/storage?save='+(id==='keep'),'POST',{password:f.get('password')}));
+if(a==='member-password-change')return modal('修改我的密码',field('password','当前账号密码','','password')+field('new_password','新密码（至少 12 位）','','password')+field('confirm_password','再次输入新密码','','password')+field('save_password','加密保存，方便本人以后查看',id==='saved','checkbox'),f=>{
+  if(f.get('new_password')!==f.get('confirm_password'))throw Error('两次输入的新密码不一致');
+  return api('lite/member-password','PUT',{password:f.get('password'),new_password:f.get('new_password'),save_password:f.has('save_password')});
+});
 if(a==='password')return modal('修改管理员密码',field('username','账号',me.username)+field('password','当前密码','','password')+field('new_password','新密码（至少12位）','','password')+field('otp','当前动态验证码（已启用时）'),f=>api('security/account','PUT',Object.fromEntries(f.entries())));
 if(a==='totp')return modal('准备动态验证码',field('password','当前密码','','password'),async f=>{const d=await api('security/totp/prepare','POST',{password:f.get('password')});setTimeout(()=>modal('绑定验证器',detail(d)+field('password','当前密码','','password')+field('otp','验证器中的验证码'),f=>api('security/totp/enable','POST',{password:f.get('password'),otp:f.get('otp')})),0)});
 if(a==='emby-users'){const d=await api('lite/emby/users');return modal('家庭 Emby 账号',embyUsers(d.items)+btn('创建 Emby 账号','emby-user','new'))}
@@ -1604,15 +1648,16 @@ $('#filter-drawer')?.addEventListener('click',()=>{
   });
 });
 let queuedTitle='';
+const discoveryAvailability=x=>x.available===true?'已入库':x.available===false?'可见库未入库':'馆藏暂未核对';
 function showTitleResults(){
   const out=$('#title-results');
   if(!out)return;
   out.innerHTML=titleResults.length?table(['作品','类型','馆藏','操作'],titleResults.map((x,i)=>[
-    mediaCell(x,'<strong>'+esc(x.title)+'</strong>'+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':'')+(x.year?'<br><small>'+esc(x.year)+'</small>':''),x.poster_path),
-    x.media_type==='tv'?'剧集':'电影',x.available===true?'已入库':x.available===false?'可见库未入库':'馆藏暂未核对',
-    x.available===true||!x.media_id?'':btn(me.role==='admin'?'提交入库任务':'填写求片','title-request',String(i))+
-      (me.role==='admin'?btn('查下载源','title-download-sources',String(i)):'')
-  ])):'<p class="muted">未找到匹配的作品。</p>';
+    mediaCell(x,mediaRecord(x.title,x.year?String(x.year):'',(x.original&&x.original!==x.title?`<small class="desktop-detail">${esc(x.original)}</small>`:'')+mobileRecord(esc([x.media_type==='tv'?'剧集':'电影',discoveryAvailability(x)].join(' · ')))),x.poster_path),
+    x.media_type==='tv'?'剧集':'电影',discoveryAvailability(x),
+    (x.available===true||!x.media_id?'':btn(me.role==='admin'?'提交入库任务':'填写求片','title-request',String(i))+
+      (me.role==='admin'?btn('查下载源','title-download-sources',String(i)):''))+btn('详情','title-result-detail',String(i))
+  ]),{compact:true,mobileHidden:[1,2]}):'<p class="muted">未找到匹配的作品。</p>';
 }
 async function findTitles(q,kind='all'){
   const node=$('#title-search-status'),out=$('#title-results');

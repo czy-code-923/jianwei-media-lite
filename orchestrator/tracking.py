@@ -27,7 +27,7 @@ def dispatch_one():
             stage = event['payload']['stage']
             status = stage if stage in ('completed', 'failed', 'cancelled') else 'downloading' if stage in ('downloading', 'importing') else 'accepted'
             from psycopg.types.json import Jsonb
-            c.execute('UPDATE requests SET status=%s,payload=payload||%s,revision=revision+1,updated_at=now() WHERE require_key=%s',
-                      (status, Jsonb({'tracking': event['payload']}), request['require_key']))
+            c.execute("UPDATE requests SET status=%s,payload=payload||%s,revision=revision+1,updated_at=now(),completed_at=CASE WHEN %s='completed' THEN coalesce(%s,now()) ELSE completed_at END WHERE require_key=%s",
+                      (status, Jsonb({'tracking': event['payload']}), status, event['created_at'], request['require_key']))
         c.execute('UPDATE outbox SET sent_at=now() WHERE id=%s', (event['id'],))
     return True

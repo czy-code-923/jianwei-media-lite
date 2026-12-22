@@ -100,7 +100,7 @@ type Connection = { id: string; name: string; status: string; normal?: boolean; 
 type Summary = {
   paused: boolean; worker: string; resources: number; free: number; completed: number; errors: number;
   memory?: { used: number; total: number; host: number; cpu: string };
-  pipeline: [string, number][]; jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
+  pipeline: [string, number][]; pipelineIdle: boolean; jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
 }
 
 function OverviewMedia({ title, thumbnail, detail }: { title: string; thumbnail?: string; detail?: string }) {
@@ -111,7 +111,7 @@ function OverviewMedia({ title, thumbnail, detail }: { title: string; thumbnail?
 }
 
 function Overview({ value }: { value: Summary }) {
-  const highest = Math.max(1, ...value.pipeline.map(([, n]) => n))
+  const highest = Math.max(1, ...value.pipeline.slice(0,-1).map(([, n]) => n))
   const metrics = [
     { Icon: Clapperboard, label: '已入库资源', count: value.resources, link: '#resources' },
     { Icon: HardDrive, label: '可用空间', count: `${value.free} GiB`, link: '#storage' },
@@ -128,9 +128,10 @@ function Overview({ value }: { value: Summary }) {
     </a>)}
     <section className="card overview-queue">
       <div className="card-header"><h2>任务流水线</h2><a href="#jobs">查看任务 <ArrowUpRight size={14}/></a></div>
+      <p className="pipeline-description">{value.pipelineIdle ? '当前没有待处理或执行中的任务。' : '各阶段显示当前任务数，今日完成按北京时间统计。'}</p>
       <div className="queue-scroll" tabIndex={0} aria-label="流水线各状态的任务量"><ol className="queue-chart">
-        {value.pipeline.map(([label, count]) => <li key={label}>
-          <strong>{count}</strong><svg className="chart-track" viewBox="0 0 24 80" aria-hidden="true"><rect x="0" y={80 - Math.max(4, count / highest * 80)} width="24" height="80" rx="4"/></svg><small>{label}</small>
+        {value.pipeline.map(([label, count], index) => <li key={label}>
+          <strong>{count}</strong>{index === value.pipeline.length-1 ? <span className="queue-complete-mark" aria-hidden="true">✓</span> : <svg className="chart-track" viewBox="0 0 24 80" aria-hidden="true"><rect x="0" y={80-count/highest*80} width="24" height={count/highest*80} rx="4"/></svg>}<small>{label}</small>
         </li>)}
       </ol></div>
     </section>

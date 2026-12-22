@@ -165,8 +165,9 @@ body:has(.modern-ui) { background: var(--page); }
 .overview-queue { grid-column: span 8; }
 .overview-capacity { grid-column: span 4; }
 .queue-scroll { overflow-x: auto; }
-.queue-chart { list-style: none; margin: 0; padding: 4px; display: grid; grid-template-columns: repeat(5, minmax(62px, 1fr)); gap: 9px; }
+.queue-chart { list-style: none; margin: 0; padding: 4px; display: grid; grid-template-columns: repeat(7, minmax(43px, 1fr)); gap: 7px; }
 .queue-chart li { display: grid; gap: 5px; justify-items: center; }
+.queue-complete-mark { color:var(--accent); background:var(--accent-bg); align-self:center; display:grid; place-items:center; width:28px; height:28px; border-radius:50%; }
 .chart-track { width: 24px; height: 80px; border-radius: 5px; background: var(--soft); fill: var(--accent); }
 .overview-capacity dl { margin-bottom: 0; }
 .overview-capacity dl > div { display: flex; justify-content: space-between; gap: 8px; margin: 7px 0; font-size: .82rem; }

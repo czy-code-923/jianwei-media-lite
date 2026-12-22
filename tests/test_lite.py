@@ -54,7 +54,7 @@ def test_household_discovery_review_and_private_overview(household,monkeypatch):
     record=member.get('/api/lite/requests').json()['items'][0]
     assert record['awaiting_dispatch'] and 'storage_mode' not in record and 'source_selection' not in record['payload']
     home=member.get('/api/lite/household').json()
-    assert set(home)=={'recent','requests','counts'} and len(home['requests'])==1
+    assert set(home)=={'recent','requests','counts','library_total'} and home['library_total'] is None and len(home['requests'])==1
     assert member.post('/api/search/execute',json={'result_id':str(uuid.uuid4())}).status_code==401
     execute=household.post('/api/lite/discovery/request',json=body())
     assert execute.status_code==200,execute.text
@@ -202,6 +202,41 @@ def test_overview_counts_unique_verified_live_media_versions(household):
     listing=household.get('/api/resources?status=imported').json()
     assert {r['id'] for r in listing['items']}=={str(first),str(replica)}
     assert all(row['imported'] for row in listing['items']) and str(pending) not in {row['id'] for row in listing['items']}
+
+
+def test_pipeline_includes_pending_and_today_without_counting_archived_or_duplicates(household):
+    from datetime import datetime, timedelta, timezone
+    counts={'blocked':False,'searching':False,'completed':False,'verifying':True}
+    with db.tx() as c:
+        for state,archived in counts.items():
+            c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,updated_at,archived_at) VALUES(%s,%s,'Fixture','{}','{}',%s,%s,%s)",
+                (uuid.uuid4(),state,state,datetime.now(timezone.utc),datetime.now(timezone.utc) if archived else None))
+        c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,updated_at) VALUES(%s,'old','Fixture','{}','{}','completed',%s)", (uuid.uuid4(),datetime.now(timezone.utc)-timedelta(days=2)))
+        c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,context) VALUES(%s,'duplicate','Fixture','{}','{}','searching','{\"duplicate_of\":\"parent\"}')",(uuid.uuid4(),))
+    result=household.get('/api/overview/task-pipeline').json()
+    assert result=={'stages':{'blocked':1,'searching':1},'completed_today':1}
+    assert household.get('/api/overview').json()['pipeline']==result
+
+
+def test_request_completion_uses_event_time_and_member_library_total(household,monkeypatch):
+    from orchestrator import discovery
+    member,_=member_client(household,'timeline')
+    created=member.post('/api/lite/requests',json=body()).json()
+    with db.tx() as c:
+        c.execute('UPDATE outbox SET sent_at=now()')
+        job=c.execute('SELECT * FROM jobs WHERE id=%s',(created['job_id'],)).fetchone()
+        workflow.emit(c,job,'completed',100,'done')
+        sent=c.execute("UPDATE outbox SET created_at=now()-interval '2 hours' WHERE sent_at IS NULL RETURNING created_at").fetchone()['created_at']
+    assert tracking.dispatch_one()
+    record=member.get('/api/lite/requests').json()['items'][0]
+    assert datetime.fromisoformat(record['completed_at'])==sent and record['progress']==100
+    class Native:
+        def api(self,_method,path,params):
+            assert path=='/Users/timeline/Items'
+            return httpx.Response(200,json={'Items':[],'TotalRecordCount':428})
+    monkeypatch.setattr(discovery,'native_lookup',lambda info:(Native(),'/Users/'+info['username']+'/Items'))
+    data=member.get('/api/lite/household').json()
+    assert data['library_total']==428 and not data['recent'] and data['requests'][0]['completed_at']==record['completed_at']
 
 def test_overview_follow_deduplicates_seasons_and_refreshes_only_mapped_episodes(household):
     from test_automation import resource
@@ -728,6 +763,38 @@ def test_account_recovery_is_self_only_and_password_protected(household):
     assert member.get('/api/lite/me').status_code==200
 
 
+def test_member_password_controls_and_custom_recovery(household):
+    member,previous=member_client(household,'self-service')
+    password={'password':'member-long-password'}
+    code='Local-Fixture-2026_AA'
+    assert not member.get('/api/lite/member-password').json()['saved']
+    assert member.post('/api/lite/member-password/view',json=password).status_code==404
+    assert member.post('/api/lite/member-password/storage',json=password).status_code==200
+    assert member.post('/api/lite/member-password/view',json=password).json()['family_password']==password['password']
+    assert member.post('/api/lite/account-recovery/rotate',json=password|{'custom_code':'short'}).status_code==400
+    response=member.post('/api/lite/account-recovery/rotate',json=password|{'custom_code':'PrivateTooLong1'*10})
+    assert response.status_code==422 and 'PrivateTooLong' not in response.text
+    assert member.post('/api/lite/account-recovery/rotate',json=password|{'custom_code':code}).json()['recovery_code']==code
+    assert member.post('/api/lite/account-recovery/view',json=password).json()['recovery_code']==code
+    assert member.put('/api/lite/member-password',json=password|{'new_password':code}).status_code==400
+    new_password='replacement-local-password'
+    update=member.put('/api/lite/member-password',json=password|{'new_password':new_password,'save_password':False})
+    assert update.status_code==200 and update.json()['sign_in_again']
+    assert member.get('/api/lite/me').status_code==401
+    assert member.post('/api/lite/login',json={'username':'self-service','password':new_password}).status_code==200
+    assert not member.get('/api/lite/member-password').json()['saved']
+    assert member.post('/api/lite/recover',json={'username':'self-service','recovery_code':previous,'new_password':'not-used-password'}).status_code==400
+    assert member.post('/api/lite/recover',json={'username':'self-service','recovery_code':code,'new_password':'recovered-password'}).json()['recovery_code']!=code
+
+
+def test_administrator_can_set_custom_recovery_code(household):
+    code='Admin-Fixture-2026_BB'
+    body={'password':'admin-test-long-password','custom_code':code}
+    assert household.post('/api/lite/account-recovery/rotate',json=body).json()['recovery_code']==code
+    result=household.post('/api/lite/recover',json={'username':'admin','recovery_code':code,'new_password':'new-admin-fixture-password'})
+    assert result.status_code==200 and result.json()['recovery_code']!=code
+
+
 def test_shared_emby_recovery_resets_native_password_and_rotates_key(household,monkeypatch):
     from orchestrator import household_access,lite_emby
     from test_sources_and_retention import source
@@ -754,7 +821,8 @@ def test_shared_emby_recovery_resets_native_password_and_rotates_key(household,m
     monkeypatch.setattr(lite_emby,'HouseholdEmby',Native)
     client=TestClient(app);client.headers['X-JW-Intent']='admin'
     assert client.post('/api/lite/login',json={'username':'shared','password':credentials['password']}).status_code==200
-    code=client.post('/api/lite/account-recovery/rotate',json=credentials).json()['recovery_code']
+    code='Shared-Fixture-2026_CC'
+    assert client.post('/api/lite/account-recovery/rotate',json=credentials|{'custom_code':code}).json()['recovery_code']==code
     assert client.post('/api/lite/account-recovery/view',json=credentials).json()['recovery_code']==code
     result=client.post('/api/lite/recover',json={'username':'shared','recovery_code':code,'new_password':'new-emby-password'})
     assert result.status_code==200 and result.json()['recovery_code']!=code

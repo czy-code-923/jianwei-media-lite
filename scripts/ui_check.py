@@ -28,8 +28,7 @@ with sync_playwright() as p:
             assert menu.get_attribute('aria-expanded')=='false'
         if width==360:
             assert page.locator('tbody .media-main-cell .media-cell').first.is_visible()
-            state=page.locator('tbody .cell-label').filter(has_text='状态').first
-            assert state.is_visible(), 'mobile metadata label must remain visible'
+            assert page.locator('tbody .mobile-record-detail').first.is_visible(), 'mobile status summary must remain visible'
             assert page.get_by_role('button',name='选择来源并执行',exact=True).first.evaluate(
                 "(el) => el.scrollWidth <= el.clientWidth")
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
