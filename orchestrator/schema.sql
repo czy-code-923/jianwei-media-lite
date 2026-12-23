@@ -163,6 +163,11 @@ CREATE TABLE IF NOT EXISTS remote_delete_receipts(
 CREATE TABLE IF NOT EXISTS disk_reservations(job_id uuid PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,bytes bigint NOT NULL,updated_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS source_search_cache(key text PRIMARY KEY,value text NOT NULL,expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS resource_deletions(id uuid PRIMARY KEY,resource_id uuid NOT NULL,secret text NOT NULL,state text NOT NULL DEFAULT 'pending',attempts integer NOT NULL DEFAULT 0,error text NOT NULL DEFAULT '',next_run timestamptz NOT NULL DEFAULT now(),lease_until timestamptz,updated_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE resource_deletions ADD COLUMN IF NOT EXISTS origin text NOT NULL DEFAULT 'manual';
+ALTER TABLE resource_deletions ADD COLUMN IF NOT EXISTS emby_item_id text NOT NULL DEFAULT '';
+ALTER TABLE resource_deletions ADD COLUMN IF NOT EXISTS emby_source_id text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS resource_deletions_iso ON resource_deletions(resource_id,state) WHERE origin='iso';
+CREATE INDEX IF NOT EXISTS resource_deletions_native ON resource_deletions(emby_item_id) WHERE state='completed' AND emby_item_id<>'';
 CREATE TABLE IF NOT EXISTS resource_suppressions(key text PRIMARY KEY,created_at timestamptz NOT NULL DEFAULT now());
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS archived_at timestamptz;
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS job_record_state text NOT NULL DEFAULT '';

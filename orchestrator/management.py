@@ -198,6 +198,8 @@ def install(app,admin):
     capacity.install(app,admin)
     from . import resource_delete
     resource_delete.install(app,admin)
+    from . import disc_policy
+    disc_policy.install(app,admin)
 
     @app.get('/api/cloud/browse',dependencies=[Depends(admin)])
     def browse(account:uuid.UUID,path:str='',page:int=1):

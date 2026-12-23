@@ -28,8 +28,11 @@ def enqueue(resource,conn=None,cooldown=300):
 
 
 def seed_missing():
-    """One startup DB-only catch-up for recent playback-detected missing items."""
+    """Catch up recent missing items and obsolete incomplete-search reviews."""
     with db.tx() as c:
+        c.execute("""UPDATE resource_repairs q SET state='queued',context='{}',next_run=now(),error='',attempts=0
+            FROM resources r WHERE r.id=q.resource_id AND r.retired_at IS NULL AND NOT r.available
+            AND r.missing_since IS NOT NULL AND q.state='review' AND q.error='115 搜索结果未完整核实，暂时保留 STRM'""")
         rows=c.execute("""SELECT id FROM resources WHERE NOT available AND missing_since>now()-interval '1 day'
           AND retired_at IS NULL AND emby_item_id<>'' AND connector_id IS NOT NULL
           AND NOT EXISTS(SELECT 1 FROM resource_repairs q WHERE q.resource_id=resources.id)
@@ -68,7 +71,7 @@ def locate_native(task,resource,account,*,foreground=False):
     if 'candidate' in ctx and time.time()-float(ctx.get('lookup_checked_at',0))>120:
         # Old queued repairs may carry a pre-delete location forever. A bounded
         # ID recheck replaces that checkpoint; errors still do not imply delete.
-        for key in ('candidate','target','refreshed','provider_deleted','lookup_complete'):
+        for key in ('candidate','target','refreshed','provider_deleted','stable_id_missing','lookup_complete'):
             ctx.pop(key,None)
         checkpoint(task)
     if 'candidate' not in ctx:
@@ -87,6 +90,7 @@ def locate_native(task,resource,account,*,foreground=False):
                 if error.status not in (70005,231011,50003,50015):raise
                 response={'data':[]}
             found=response.get('data');complete=True
+            if found==[]:checkpoint(task,stable_id_missing=True)
         if not fid.isdigit() or isinstance(found,list) and not found:
             # Provider-side indexed search, ONE page. It is not fs/search or a
             # directory traversal. Fuzzy server results are verified locally.
@@ -105,8 +109,8 @@ def locate_native(task,resource,account,*,foreground=False):
             info={'id':str(value.get('fid') or ''),'name':value.get('n',''),'size':value.get('s',-1),'sha1':value.get('sha',''),'is_dir':not bool(value.get('fid')),'cid':str(value.get('cid',''))}
             if matches(resource,info):valid.append(info)
         if len(valid)>1:raise UpstreamError('存在多个等价位置，请在资源详情选择目标，未猜测路径',permanent=True)
-        if not complete:
-            valid=[]
+        if not complete and valid and str(valid[0]['id'])!=fid:
+            raise UpstreamError('115 搜索结果不完整，找到的同文件位置需要人工确认',permanent=True)
         checkpoint(task,candidate=valid[0] if valid else None,lookup_complete=complete,lookup_checked_at=time.time())
     candidate=ctx['candidate']
     if not candidate:return None
@@ -175,13 +179,14 @@ def notify(path,kind):
         emby=Emby(accounts[0])
         emby.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':remote,'UpdateType':kind}]})
         with db.tx() as c:
-            rows=c.execute("SELECT id,emby_item_id,labels->>'mapping_parent_id' AS parent FROM resources WHERE labels->>'library_path'=%s AND retired_at IS NULL LIMIT 20",(str(path),)).fetchall()
+            rows=c.execute("SELECT id,emby_item_id,labels->>'mapping_parent_id' AS parent FROM resources WHERE labels->>'library_path'=%s AND (retired_at IS NULL OR %s) LIMIT 20",(str(path),kind=='Deleted')).fetchall()
         ids=[r['emby_item_id'] for r in rows if r['emby_item_id']]
         parents={r['parent'] for r in rows if r['parent']}
         if ids:
-            items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'Path,ParentId','Limit':20}).json().get('Items',[])
+            items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'Path,ParentId,MediaSources','Limit':20}).json().get('Items',[])
             for item in items:
-                if kind=='Deleted' and item.get('Type')=='Movie' and item.get('Path')==remote:
+                paths={item.get('Path'),*(source.get('Path') for source in item.get('MediaSources') or [])}
+                if kind=='Deleted' and item.get('Type')=='Movie' and remote in paths:
                     verify_movie_folder(emby,local,remote,item.get('ParentId'))
                 if item.get('Type')=='Episode' and item.get('Path')==remote and item.get('SeasonId'):
                     parent=str(item['SeasonId']);parents.add(parent)
@@ -441,8 +446,13 @@ def perform(task,resource,account):
         if listing is None:listing=refresh_parent(task,cloud,path)
         entries=listing.get('content',[])
         if type(listing.get('total')) is not int or listing['total']!=len(entries) or any(e.get('name')==posixpath.basename(path) for e in entries):raise UpstreamError('目录快照不完整或仍有同名项，保留待人工定位',permanent=True)
-        if native and ctx.get('lookup_complete') is False:
-            raise UpstreamError('115 搜索结果未完整核实，暂时保留 STRM',permanent=True)
+        # The provider's search can omit the total even with zero hits. Keep
+        # the move record, but stop exposing the old path once both checks
+        # prove it is gone. A later scan can restore the quarantined STRM.
+        if native and ctx.get('lookup_complete') is False and not ctx.get('stable_id_missing'):
+            try:cloud.stat(path)
+            except CloudObjectMissing:pass
+            else:raise Deferred('目录列表与文件状态尚未一致，稍后复查',retry_after=60)
         checkpoint(task,absence=True)
     with db.tx() as c:
         changed=c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s AND path=%s AND mapping_version=%s AND last_seen_at IS NOT DISTINCT FROM %s AND retired_at IS NULL RETURNING id",

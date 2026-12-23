@@ -205,10 +205,14 @@ def prepare(meta,identity,entry=None):
     directory.mkdir(parents=True,exist_ok=True)
     manifest=directory/'artwork.json';saved=json.loads(manifest.read_text()) if manifest.is_file() else {}
     roles={}
-    for role,key in [('poster','poster_path'),('backdrop','backdrop_path')]:
-        path=directory/(role+'.jpg');url=tmdb_image(meta.get(key)) or meta.get('_'+role+'_url','')
-        if url and fetch(url,path,replace=saved.get(role,{}).get('url')!=url):roles[role]={'source':meta.get('_provider',identity.get('source','tmdb')),'url':url}
+    provider=meta.get('_provider',identity.get('source','tmdb'))
     poster=directory/'poster.jpg'
+    backdrop=directory/'backdrop.jpg'
+    url=tmdb_image(meta.get('poster_path')) or meta.get('_poster_url','')
+    if url and fetch(url,poster,replace=saved.get('poster',{}).get('url')!=url):roles['poster']={'source':provider,'url':url}
+    if not poster.is_file() or db.setting('artwork_policy',{}).get('backdrop_mode')=='single':
+        url=tmdb_image(meta.get('backdrop_path')) or meta.get('_backdrop_url','')
+        if url and fetch(url,backdrop,replace=saved.get('backdrop',{}).get('url')!=url):roles['backdrop']={'source':provider,'url':url}
     if ensure_portrait(poster):roles.setdefault('poster',saved.get('poster',{}))['aspect_adjusted']=True
     season=int(identity.get('season') or 0);episode=int(identity.get('episode') or 0)
     season_meta=season_metadata(meta,season)
@@ -228,12 +232,12 @@ def prepare(meta,identity,entry=None):
                 source=directory/'backdrop.jpg' if (directory/'backdrop.jpg').exists() else directory/'poster.jpg'
                 landscape(source if source.exists() else None,still,meta.get('_title','媒体'),placeholder=not source.exists());roles['episode']={'source':'series_art_fallback' if source.exists() else 'placeholder','frame_attempt_at':int(time.time()) if entry else 0}
     improved=roles.get('episode',{}).get('source') in ('first_frame','tmdb_episode')
-    if not (directory/'backdrop.jpg').exists() or (improved and saved.get('backdrop',{}).get('source') in ('local_art_fallback','placeholder')):
-        source=still if still.exists() else directory/'poster.jpg'
-        landscape(source if source.exists() else None,directory/'backdrop.jpg',meta.get('_title','媒体'),placeholder=not source.exists());roles['backdrop']={'source':'local_art_fallback' if source.exists() else 'placeholder'}
-    if not (directory/'poster.jpg').exists():
-        source=directory/'backdrop.jpg'
-        with Image.open(source) as image:
+    if not poster.is_file():
+        if not backdrop.is_file() or improved and saved.get('backdrop',{}).get('source') in ('local_art_fallback','placeholder'):
+            source=still if still.is_file() else None
+            landscape(source,backdrop,meta.get('_title','媒体'),placeholder=source is None)
+            roles['backdrop']={'source':'local_art_fallback' if source else 'placeholder'}
+        with Image.open(backdrop) as image:
             image=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7');out=io.BytesIO();image.save(out,'JPEG',quality=87);atomic_write(directory/'poster.jpg',out.getvalue())
         roles['poster']={'source':'local_frame_or_placeholder'}
     if identity.get('media_type')=='tv' and identity.get('season') is not None and not season_path.exists():
@@ -243,6 +247,16 @@ def prepare(meta,identity,entry=None):
     if not current.exists():atomic_write(current,json.dumps(meta|{'_identity':identity},ensure_ascii=False).encode())
     atomic_write(manifest,json.dumps(saved|roles,ensure_ascii=False,indent=2).encode())
     return directory
+
+def presentation_roles(directory):
+    roles={'Primary':directory/'poster.jpg'}
+    manifest=directory/'artwork.json'
+    saved=json.loads(manifest.read_text(encoding='utf-8')) if manifest.is_file() else {}
+    fallback=saved.get('poster',{}).get('source')=='local_frame_or_placeholder'
+    if fallback or db.setting('artwork_policy',{}).get('backdrop_mode')=='single':
+        roles['Thumb']=directory/'backdrop.jpg'
+    return roles
+
 
 def sync_item(emby,item_id,roles,force=False):
     item=emby.api('GET','/Items',params={'Ids':str(item_id),'Fields':'ImageTags','Limit':1}).json().get('Items',[])
@@ -332,14 +346,15 @@ def tracking(emby,series_id,identity,files,meta,force=False):
     if not policy['media_artwork']:
         if identity.get('media_type') in ('movie','tv'):people.enqueue(series_id,meta)
         return {'ok':True,'directory':str(directory)}
-    sync_item(emby,series_id,{'Primary':directory/'poster.jpg','Backdrop':directory/'backdrop.jpg','Thumb':directory/'backdrop.jpg'},force)
+    roles=presentation_roles(directory)
+    sync_item(emby,series_id,roles,force)
     if identity.get('media_type')=='movie':
         # Multiple versions can be separate native items in the same folder.
         # Every mapped file needs its own Primary, not only find()[0].
         with db.tx() as c:
             ids=[row['emby_item_id'] for row in c.execute('SELECT DISTINCT emby_item_id FROM resources WHERE id=ANY(%s) AND emby_item_id<>\'\'',([uuid.UUID(str(f['id'])) for f in files],)).fetchall()]
         for item_id in ids:
-            if str(item_id)!=str(series_id):sync_item(emby,item_id,{'Primary':directory/'poster.jpg','Backdrop':directory/'backdrop.jpg','Thumb':directory/'backdrop.jpg'},force)
+            if str(item_id)!=str(series_id):sync_item(emby,item_id,roles,force)
     if identity.get('media_type')=='tv':
         seasons=emby.api('GET','/Shows/'+str(series_id)+'/Seasons').json().get('Items',[])
         for season in seasons:

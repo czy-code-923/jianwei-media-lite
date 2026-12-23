@@ -790,19 +790,22 @@ else if(view==='subscriptions'){
 else if(view==='shares'){items=(await read('feeds?kind=share')).items;html=card('分享即时入库',table(['名称','状态','错误'],items.map(x=>[esc(x.name),x.enabled?'持续检查':'仅本次',esc(x.last_error)])),btn('粘贴分享','share'))}
 else if(view==='feeds'){items=(await read('feeds?kind=rss')).items;html=card('RSS 白名单追新',table(['订阅','状态','上次成功','操作'],items.map(x=>[esc(x.name),x.enabled?'启用':'停用',date(x.last_success),btn('编辑','feed',x.id)+btn('立即检查','check-feed',x.id)])),btn('添加 RSS','feed'))}
 else if(view==='resources'){
-  const [d,b,removals,scan]=await Promise.all([read(payload('resources')),read('resources/automation'),read('resources/deletions/list'),read('resources/scan-settings')]);
+  const [d,b,removals,scan,iso]=await Promise.all([read(payload('resources')),read('resources/automation'),read('resources/deletions/list'),read('resources/scan-settings'),read('resources/iso-policy')]);
+  const discLabels={process:'尝试识别正片',keep:'保留原盘 · 跳过入库',delete:'自动删除网盘 ISO'};
+  const discSummary=`<p class="muted">${esc(discLabels[iso.mode])} · 网盘索引 ${iso.indexed.total} 项 · ${bytes(Number(iso.indexed.bytes))}${iso.mode==='delete'?` · 已完成 ${iso.queue.completed||0} · 排队 ${iso.queue.pending||0} · 待核对 ${iso.queue.failed||0}`:''}</p>`;
   items=d.items;listPaging=paging(d);html=scanSummary(scan)+card('资源与映射',selectionBar('resource-batch','批量处理')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>{
-    const disc=x.labels?.disc_image,canImport=x.available,recognized=x.labels?.recognition?.state;
-    const state=(x.imported??!!x.emby_item_id)?(disc?'原盘正片已入库':'已入库'):!x.available?'待修复':x.emby_item_id?'待核验':recognized==='manual'?(disc?'原盘待确认':'待确认'):disc?'原盘待处理':x.identity?.media_id?'身份已确认':'待识别';
+    const disc=x.labels?.disc_image,discHold=disc&&iso.mode!=='process',canImport=x.available&&!discHold,recognized=x.labels?.recognition?.state;
+    const state=discHold?(iso.mode==='delete'?'等待 ISO 删除':'保留 ISO · 跳过入库'):(x.imported??!!x.emby_item_id)?(disc?'原盘正片已入库':'已入库'):!x.available?'待修复':x.emby_item_id?'待核验':recognized==='manual'?(disc?'原盘待确认':'待确认'):disc?'原盘待处理':x.identity?.media_id?'身份已确认':'待识别';
     const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
     const subtitle=x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
     const detail=disc&&recognized==='manual'?x.labels?.recognition?.reason:subtitle;
     return [canImport?rowChoice(x.id,x.path.split('/').pop()):'',mediaCell(x.identity,resourceTitle(x.path)),bytes(x.size),state+(detail?'<br><small>'+esc(detail)+'</small>':''),
       btn('位置与详情','resource-detail',x.id)+(canImport?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
       more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id))];
-  }))+listPaging.html,btn('本地导入','import-local'))+
+  }))+listPaging.html,btn('本地导入','import-local')+btn('ISO 原盘处理','resource-iso-policy'))+
+    card('ISO 原盘处理',discSummary)+
     card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))+
-    card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error)])));
+    card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error||(x.origin==='iso'?'网盘 ISO 自动处理':''))])));
   if(n===loading)updateScanTimes(scan);
 }
 else if(view==='libraries'){
@@ -1286,6 +1289,14 @@ if(a==='share'){const d=await api('shares/accounts'),all=(await api('connectors'
 if(a==='feed'){const x=windowItems.find(x=>x.id===id)||{config:{},enabled:false};return modal('RSS 订阅',field('name','名称',x.name)+field('url','RSS 地址（编辑时留空保留）','','password')+field('enabled','启用',x.enabled,'checkbox')+field('config','白名单与存储规则',x.config,'textarea','rules 数组或已启用追新订阅控制接收范围；未匹配作品不会自动下载。'),f=>api('feeds/'+(id||uuid()),'PUT',{name:f.get('name'),url:f.get('url'),enabled:f.has('enabled'),config:JSON.parse(f.get('config')||'{}')}))}
 if(a==='check-feed')return api('feeds/'+id+'/check','POST',{});
 if(a==='organize')return api('resources/auto-organize','POST',{ids:[id],organize:true});
+if(a==='resource-iso-policy'){
+  const policy=await api('resources/iso-policy');
+  return modal('ISO 原盘处理',select('mode','处理方式',[
+    ['process','尝试识别正片并入库'],['keep','保留网盘原盘 · 跳过识别和入库'],['delete','自动删除已扫描的网盘 ISO']],policy.mode)+
+    `<p class="muted">当前索引 ${policy.indexed.total} 个网盘 ISO。自动删除逐个核对文件身份，遵守网盘限流，并在播放时等待。</p>`+
+    '<label class="check"><input type="checkbox" name="confirm"> 我确认自动删除现有和今后被扫描到的网盘 ISO 原文件</label>',
+    form=>api('resources/iso-policy','PUT',{mode:form.get('mode'),confirm:form.has('confirm')}));
+}
 if(a==='resource-detail'){
   const x=windowItems.find(row=>row.id===id), l=x.labels||{}, art=x.artwork||{};
   const subtitles=Object.values(l.subtitles||{}).map(entry=>(entry.source_path||'').split('/').pop()).filter(Boolean);

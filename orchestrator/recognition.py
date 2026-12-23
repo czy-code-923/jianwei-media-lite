@@ -17,6 +17,8 @@ def mark(resource,state,reason,**details):
 
 def identify(resource,options=None):
     options=options or {}
+    from .disc_policy import holds
+    if holds(resource):return {'state':'skipped','reason':'按网盘 ISO 策略暂停识别及入库'}
     from .library_routes import require_active
     require_active(resource)
     from . import title_identity
@@ -147,6 +149,8 @@ def alias_one():
 def queue_resource(rid,merge_only=False,automatic=False):
     with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
     if not resource:raise HTTPException(404,'资源不存在、不可用或已移除')
+    from .disc_policy import holds
+    if holds(resource):return {'ok':True,'skipped':True,'message':'按网盘 ISO 策略暂停识别及入库'}
     is_disc=Path(resource['path']).suffix.lower() in media.DISC_IMAGES
     from .library_routes import require_active
     require_active(resource)
@@ -297,7 +301,9 @@ def one(manual_only=False):
     keeper=threading.Thread(target=heartbeat,daemon=True);keeper.start();resource=None
     try:
         with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
+        from .disc_policy import holds
         if not resource:result={'state':'skipped','reason':'资源已移除'}
+        elif holds(resource):result={'state':'skipped','reason':'按网盘 ISO 策略暂停识别及入库'}
         else:
             options=batch.get('options') or {}
             if options.get('rescrape_mapped'):

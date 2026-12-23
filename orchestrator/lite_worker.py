@@ -29,6 +29,7 @@ def run(stop):
     from . import dianying, libraries, share_intake, share_mirrors, people
     from . import lite_storage, mirror_service, primary_lifecycle, path_repair, library_art
     from . import region_update, cloud_links, connector_health,queue_service
+    from . import disc_policy
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
     next_heartbeat=0
@@ -51,6 +52,7 @@ def run(stop):
         ('native-playback-hint', 90, cloud_links.prepare_one, True),
         ('feed', 30, lambda: feeds.one(manual_only=manual_only()), True),
         ('auto-import', 60, automation.one, False),
+        ('iso-policy', 15, disc_policy.one, False),
         ('request-inventory', 30, request_inventory.one, True),
         ('resource-delete', 15, resource_delete.one, True),
         ('deleted-library-folders', 30, libraries.refresh_deleted_directories, True),
@@ -78,6 +80,7 @@ def run(stop):
     ]
     try:
         share_intake.recover_manual_handoffs()
+        path_repair.seed_missing()
     except Exception as error:
         record_error('startup-recovery', error)
     while not stop.is_set():

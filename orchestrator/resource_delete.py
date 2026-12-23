@@ -5,7 +5,7 @@ from fastapi import Depends,HTTPException
 from pydantic import BaseModel
 from psycopg.types.json import Jsonb
 from . import db,config,media
-from .adapters import OpenList,UpstreamError
+from .adapters import CloudObjectMissing,Deferred,OpenList,UpstreamError
 from .security import seal,unseal,digest,local_path,cloud_path,redacted_error
 
 class Delete(BaseModel):
@@ -42,7 +42,7 @@ def install(app,admin):
         return {'ok':True,'id':str(token),'message':'删除已排队，后台逐项删除并保留处理结果'}
     @app.get('/api/resources/deletions/list',dependencies=[Depends(admin)])
     def status():
-        with db.tx() as c:return {'items':c.execute('SELECT id,resource_id,state,error,updated_at FROM resource_deletions ORDER BY updated_at DESC LIMIT 30').fetchall()}
+        with db.tx() as c:return {'items':c.execute('SELECT id,resource_id,state,origin,error,updated_at FROM resource_deletions ORDER BY updated_at DESC LIMIT 30').fetchall()}
 
 def absent(cloud,path):
     try:return cloud.stat(path)
@@ -64,9 +64,77 @@ def remove_exclusive_sidecars(mapping):
             local_path(image,[config.ROOT/'library']).unlink();removed.append(image.name)
     return removed
 
+def retire_iso(task, resource, account):
+    """Reserve this one verified file before an OpenList remove is issued."""
+    from .background_budget import playback_active
+
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(67922182)')
+        policy=c.execute("SELECT value FROM settings WHERE key='disc_policy'").fetchone()
+        if not policy or policy['value']['mode']!='delete' or db.system()['paused']:
+            raise Deferred('ISO 自动删除已暂停',retry_after=30)
+        if playback_active(c):raise Deferred('等待播放结束后处理网盘 ISO',retry_after=30)
+        live=c.execute('SELECT config,enabled FROM connectors WHERE id=%s FOR UPDATE',(account['id'],)).fetchone()
+        if not live or not live['enabled'] or live['config'].get('root')!=account['config'].get('root'):
+            raise UpstreamError('网盘挂载已变化，保留 ISO 待核对',permanent=True)
+        current=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(resource['id'],)).fetchone()
+        keys=('path','size','provider_hash','provider_file_id')
+        if (not current or str(current['connector_id'])!=resource['connector_id'] or
+                any(current[k]!=resource[k] for k in keys) or current['labels'].get('relocation') or
+                current['labels'].get('content_changed') or
+                current['retired_at'] and current['labels'].get('iso_deletion')!=str(task['id'])):
+            raise UpstreamError('源文件已发生变化，保留 ISO 待核对',permanent=True)
+        if not c.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,45)) AS acquired',(resource['id'],)).fetchone()['acquired']:
+            raise Deferred('源文件正在移动，ISO 暂缓删除',retry_after=30)
+        c.execute("""UPDATE resources SET available=false,retired_at=coalesce(retired_at,now()),mapping_version=mapping_version+1,
+            labels=labels||jsonb_build_object('iso_deletion',%s::text) WHERE id=%s""",(str(task['id']),resource['id']))
+        c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
+
+
+def remove_iso(task, resource, account):
+    from .path_repair import matches
+
+    cloud=OpenList(account)
+    path=cloud.path(resource['path'])
+    parent,name=path.rsplit('/',1)
+    if not name.lower().endswith('.iso') or not (resource['provider_hash'] or resource['provider_file_id']):
+        raise UpstreamError('只允许删除已核验指纹的网盘 ISO 文件',permanent=True)
+    info=absent(cloud,path)
+    if info is not None:
+        if not matches(resource,info):raise UpstreamError('网盘文件已替换，保留 ISO 待核对',permanent=True)
+        reserve=lambda:retire_iso(task,resource,account)
+        if account['config'].get('driver')=='115 Cloud':
+            from .reconcile import fingerprint
+            from .cloud_mirrors import file_info
+            file_id,sha=fingerprint(info)
+            if file_id.isdigit() and resource['provider_hash'] and sha==resource['provider_hash']:
+                from .feeds import Share115
+                provider=Share115(account)
+            else:
+                # A fresh native lookup verifies the mount path, full size
+                # and strong hash when OpenList omits the stable file ID.
+                provider,file_id=file_info(resource,account,persist_file_id=False,verify_root_path=True)
+            provider.request('POST','/rb/delete',data={'fid[0]':file_id},before_send=reserve)
+        else:
+            cloud.call('remove',{'dir':parent,'names':[name],'follow_seed':False},before_send=reserve)
+    try:listing=cloud.list(parent,refresh=True)
+    except CloudObjectMissing:listing={'total':0,'content':[]}
+    entries=listing.get('content') or []
+    if not isinstance(entries,list) or any(entry.get('name')==name for entry in entries):
+        raise Deferred('等待网盘更新 ISO 所在目录',retry_after=50)
+    if type(listing.get('total')) is not int or listing['total']!=len(entries):
+        # Large listings can be incomplete. A typed not-found from fs/get
+        # after the refresh still verifies the precise object path.
+        if absent(cloud,path) is not None:
+            raise Deferred('等待网盘确认该 ISO 已删除',retry_after=60)
+    if info is None:
+        retire_iso(task,resource,account)
+
+
 def perform(task):
     from .adapters import adapter
     plan=unseal(task['secret']);rows=plan['resources'];ids=[uuid.UUID(r['id']) for r in rows]
+    automatic=task.get('origin')=='iso'
     with db.tx() as c:
         if c.execute('SELECT 1 FROM playback_leases WHERE item_id=ANY(%s) AND expires_at>now() LIMIT 1',([r['emby_item_id'] for r in rows if r['emby_item_id']],)).fetchone():raise UpstreamError('仍有活动播放，等待播放结束后删除',retry_after=180)
         if any(not r['connector_id'] for r in rows) and c.execute("SELECT 1 FROM proxy_transfers WHERE expires_at>now() AND viewer LIKE 'emby:%%' LIMIT 1").fetchone():
@@ -80,7 +148,8 @@ def perform(task):
         elif resource['connector_id']:
             account=accounts.get(resource['connector_id'])
             if not account:raise UpstreamError('删除目标账号未启用，请先恢复连接')
-            cloud=OpenList(account);path=cloud_path(resource['path'],account['config']['root']);info=absent(cloud,path)
+            if automatic:remove_iso(task,resource,account)
+            cloud=OpenList(account);path=cloud_path(resource['path'],account['config']['root']);info=None if automatic else absent(cloud,path)
             if info:
                 if info.get('is_dir') or int(info.get('size',-1))!=resource['size']:raise UpstreamError('文件发生变化，已停止永久删除，请管理员核对',permanent=True)
                 from .path_repair import matches
@@ -137,7 +206,10 @@ def perform(task):
             directory=config.ROOT/'metadata'/digest(media.asset_key(resource['identity']))
             if directory.is_dir():shutil.rmtree(local_path(directory,[config.ROOT/'metadata'],exists=False))
     emby_rows=db.connectors('emby')
-    if emby_rows:
+    if emby_rows and automatic:
+        from .path_repair import notify
+        for mapping in removed_mappings:notify(Path(mapping),'Deleted')
+    elif emby_rows:
         emby=adapter(emby_rows[0]);changed=[str(Path('/media/jianwei')/Path(path).relative_to(config.ROOT/'library')) for path in sorted(removed_mappings|removed_directories)]
         if changed:emby.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':p,'UpdateType':'Deleted'} for p in changed]})
     with db.tx() as c:
@@ -155,9 +227,10 @@ def perform(task):
     with db.tx() as c:
         from .libraries import schedule_deleted_directories
         schedule_deleted_directories(c,removed_directories)
-        for resource in rows:
-            key=digest(str(resource['connector_id'])+'\0'+resource['path'])
-            c.execute('INSERT INTO resource_suppressions(key) VALUES(%s) ON CONFLICT DO NOTHING',(key,))
+        if not automatic:
+            for resource in rows:
+                key=digest(str(resource['connector_id'])+'\0'+resource['path'])
+                c.execute('INSERT INTO resource_suppressions(key) VALUES(%s) ON CONFLICT DO NOTHING',(key,))
         jids=[j['id'] for j in oldjobs]
         c.execute('DELETE FROM outbox WHERE job_id=ANY(%s)',(jids,));c.execute('DELETE FROM cleanup_receipts WHERE job_id=ANY(%s)',(jids,))
         c.execute('UPDATE requests SET job_id=NULL WHERE job_id=ANY(%s)',(jids,));c.execute('DELETE FROM feed_entries WHERE job_id=ANY(%s)',(jids,));c.execute('DELETE FROM jobs WHERE id=ANY(%s)',(jids,))
@@ -170,12 +243,21 @@ def perform(task):
 
 def one():
     with db.tx() as c:
-        task=c.execute("SELECT * FROM resource_deletions WHERE state='pending' AND next_run<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_run FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
+        task=c.execute("""SELECT * FROM resource_deletions WHERE state='pending' AND next_run<=now()
+            AND (lease_until IS NULL OR lease_until<now()) AND (origin<>'iso' OR EXISTS(SELECT 1 FROM settings
+                WHERE key='disc_policy' AND value->>'mode'='delete'))
+            ORDER BY (origin='iso'),next_run FOR UPDATE SKIP LOCKED LIMIT 1""").fetchone()
         if not task:return False
         c.execute("UPDATE resource_deletions SET lease_until=now()+interval '10 minutes' WHERE id=%s",(task['id'],))
     try:perform(task)
     except Exception as e:
-        with db.tx() as c:c.execute("UPDATE resource_deletions SET state=%s,error=%s,next_run=now()+interval '5 minutes',attempts=attempts+1 WHERE id=%s",('failed' if getattr(e,'permanent',False) else 'pending',redacted_error(e),task['id']))
+        delay=max(15,min(3600,getattr(e,'retry_after',0) or 300))
+        failed=getattr(e,'permanent',False)
+        with db.tx() as c:
+            c.execute("UPDATE resource_deletions SET state=%s,error=%s,next_run=now()+%s*interval '1 second',attempts=attempts+1 WHERE id=%s",('failed' if failed else 'pending',redacted_error(e),delay,task['id']))
+            if not failed and task['origin']=='iso':
+                # Yield to other eligible media after a provider-specific wait.
+                c.execute("UPDATE resource_deletions SET updated_at=now() WHERE id=%s",(task['id'],))
     finally:
         with db.tx() as c:c.execute('UPDATE resource_deletions SET lease_until=NULL WHERE id=%s',(task['id'],))
     return True

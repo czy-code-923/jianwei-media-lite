@@ -142,6 +142,66 @@ def incomplete_sources(data,requested=''):
     return items
 
 
+def remove_unavailable(data, requested=''):
+    """Omit dead Lite mappings while the native library processes file updates."""
+    items=set()
+    sources=set()
+
+    def collect(value):
+        if isinstance(value,list):
+            for row in value:collect(row)
+        elif isinstance(value,dict):
+            item=str(value.get('ItemId') or value.get('Id') or requested)
+            if item:items.add(item)
+            for source in value.get('MediaSources') or []:
+                if source.get('Id'):sources.add(str(source['Id']))
+                if source.get('ItemId'):items.add(str(source['ItemId']))
+            for key in ('Items','SearchHints','Recommendations'):collect(value.get(key))
+
+    collect(data)
+    if not items:return data
+    with db.tx() as c:
+        rows=c.execute("""WITH states AS (SELECT emby_item_id,emby_source_id,
+            (available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
+                AND labels->>'content_changed' IS DISTINCT FROM 'true'
+                AND labels->>'library_detached' IS DISTINCT FROM 'true'
+                AND (NOT labels?'disc_image' OR coalesce((SELECT value->>'mode' FROM settings WHERE key='disc_policy'),'process')='process')) AS playable
+            FROM resources WHERE emby_source_id<>'' AND (emby_item_id=ANY(%s) OR emby_source_id=ANY(%s))
+            UNION ALL SELECT emby_item_id,emby_source_id,false FROM resource_deletions
+              WHERE state='completed' AND emby_item_id<>'' AND emby_item_id=ANY(%s))
+            SELECT emby_item_id,emby_source_id,bool_or(playable) AS playable FROM states GROUP BY 1,2""",
+            (list(items),list(sources),list(items))).fetchall()
+    dead={(r['emby_item_id'],r['emby_source_id']) for r in rows if not r['playable']}
+    if not dead:return data
+    dead_items={item for item,_ in dead}-{r['emby_item_id'] for r in rows if r['playable']}
+    live_sources={r['emby_source_id'] for r in rows if r['playable']}
+    dead_sources={source for _,source in dead}-live_sources
+
+    def prune(value):
+        if isinstance(value,list):return [filtered for row in value if (filtered:=prune(row)) is not None]
+        if not isinstance(value,dict):return value
+        item=str(value.get('ItemId') or value.get('Id') or requested)
+        original=value.get('MediaSources') or []
+        if original:
+            filtered=[s for s in original if (str(s.get('ItemId') or item),str(s.get('Id'))) not in dead
+                      and str(s.get('Id')) not in dead_sources]
+            if len(filtered)!=len(original):
+                if not filtered and item in dead_items:return None
+                value['MediaSources']=filtered
+                if 'MediaSourceCount' in value:value['MediaSourceCount']=len(filtered)
+                if value.get('MediaStreams') and filtered:value['MediaStreams']=filtered[0].get('MediaStreams',[])
+        elif item in dead_items:return None
+        for key in ('Items','SearchHints','Recommendations'):
+            if isinstance(value.get(key),(dict,list)):
+                prior=value[key]
+                value[key]=prune(prior)
+                if isinstance(prior,list) and value.get('TotalRecordCount')==len(prior):
+                    value['TotalRecordCount']=len(value[key])
+        return value
+
+    return prune(data)
+
+
 def private_path(value):
     if not isinstance(value,str):return False
     try:url=urlsplit(value)

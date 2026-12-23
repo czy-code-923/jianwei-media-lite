@@ -238,6 +238,39 @@ def test_115_missing_file_number_requires_search_and_fresh_directory_before_hidi
     assert not row(rid)['available'] and not mapping.exists()
 
 
+@pytest.mark.parametrize('still_present',[True,False])
+def test_115_omitted_search_total_with_no_file_id_checks_exact_old_path(tmp_path,monkeypatch,still_present):
+    from orchestrator import feeds
+    rid,task,account,mapping=fixture(tmp_path)
+    calls=[]
+
+    class Native:
+        addition={'root_folder_id':'0'}
+        def __init__(self,*args):pass
+        def request(self,method,path,params):
+            calls.append(path)
+            return {'data':[]}
+
+    class Drive:
+        def __init__(self,*args):pass
+        def stat(self,path):
+            calls.append('stat')
+            if still_present:return {'size':100,'sha1':SHA}
+            raise CloudObjectMissing()
+
+    monkeypatch.setattr(feeds,'Share115',Native)
+    monkeypatch.setattr(repair,'OpenList',Drive)
+    monkeypatch.setattr(repair,'refresh_parent',lambda *_:{'total':1,'content':[{'name':'other-version.mkv'}]})
+    monkeypatch.setattr(repair,'notify',lambda *_:None)
+    if still_present:
+        with pytest.raises(Deferred):repair.perform(task,row(rid),account)
+        assert mapping.is_file() and row(rid)['available']
+    else:
+        assert repair.perform(task,row(rid),account)=='missing'
+        assert not mapping.exists() and not row(rid)['available']
+    assert calls==['/files/search','stat']
+
+
 def test_absent_file_is_reversibly_hidden_and_can_restore_same_strm(tmp_path,monkeypatch):
     rid,task,account,mapping=fixture(tmp_path);data=mapping.read_bytes();notified=[]
     missing_drive(monkeypatch)

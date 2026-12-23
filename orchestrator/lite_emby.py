@@ -148,12 +148,14 @@ def mapped_source(item_id,source_id,native_owner=''):
     with db.tx() as c:
         direct=c.execute("""SELECT connector_id,emby_item_id FROM resources WHERE emby_item_id=%s
           AND (%s='' OR emby_source_id=%s) AND available AND retired_at IS NULL
+          AND (NOT labels?'disc_image' OR coalesce((SELECT value->>'mode' FROM settings WHERE key='disc_policy'),'process')='process')
           AND (expires_at IS NULL OR expires_at>now()) ORDER BY connector_id NULLS LAST LIMIT 1""",
           (item_id,source_id,source_id)).fetchone()
         if direct and native_owner in ('',item_id) or not source_id:return direct
         alternatives=c.execute("""SELECT alt.emby_item_id,min(alt.connector_id::text)::uuid AS connector_id
           FROM resources alt WHERE alt.emby_source_id=%s AND alt.emby_item_id<>%s
           AND (%s='' OR alt.emby_item_id=%s) AND alt.verified_at IS NOT NULL AND alt.available AND alt.retired_at IS NULL
+          AND (NOT alt.labels?'disc_image' OR coalesce((SELECT value->>'mode' FROM settings WHERE key='disc_policy'),'process')='process')
           AND (alt.expires_at IS NULL OR alt.expires_at>now()) AND EXISTS(
             SELECT 1 FROM resources owner WHERE owner.emby_item_id=%s AND owner.verified_at IS NOT NULL
             AND owner.retired_at IS NULL AND owner.asset_key=alt.asset_key
@@ -623,6 +625,10 @@ def install(app, admin):
                 native_owner=str(selected[0].get('ItemId') or '') if selected else ''
                 mapped=await run_in_threadpool(mapped_source,item_id,source_id,native_owner if native_owner!=item_id else '')
                 if not mapped:
+                    projected=await run_in_threadpool(emby_streams.remove_unavailable,
+                        {'Id':item_id,'MediaSources':selected or item.get('MediaSources',[])})
+                    if projected is None or selected and not projected.get('MediaSources'):
+                        raise HTTPException(410,'这个版本已从网盘移除或暂不可用，请刷新后选择仍存在的版本')
                     raise HTTPException(409, '该资源尚无 Lite 映射，请完成入库后播放')
                 admit=None
                 if request.method=='GET':
@@ -709,6 +715,8 @@ def install(app, admin):
                         and (similar or emby_images.ITEM_READ.fullmatch(path) or emby_streams.MOVIE_RECOMMENDATIONS.fullmatch(path))):
                     if len(body)>=4*1024*1024:raise HTTPException(413,'媒体列表超出响应预算，请分页读取')
                     data=json.loads(body)
+                    data=await run_in_threadpool(emby_streams.remove_unavailable,data)
+                    if data is None:raise HTTPException(410,'此版本已从媒体库撤下，请刷新列表')
                     if not expose_people:
                         data=emby_images.cast_visibility(data)
                         if data is None:raise HTTPException(404,'演员资料已关闭')
@@ -741,6 +749,8 @@ def install(app, admin):
                 if playback_info and upstream.status_code == 200:
                     data = json.loads(body)
                     item=playback_info[1]
+                    data=await run_in_threadpool(emby_streams.remove_unavailable,data,item)
+                    if data is None:raise HTTPException(410,'此版本已从媒体库撤下，请刷新或选择其他版本')
                     sources=data.get('MediaSources') or []
                     incomplete=emby_streams.incomplete_sources(data,requested=item)
                     facts=await run_in_threadpool(emby_streams.source_facts,incomplete) if incomplete else {}

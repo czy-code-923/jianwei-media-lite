@@ -392,7 +392,6 @@ def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True, people_
         set_nfo_cast(root,meta)
     if not filename and covers:
         ET.SubElement(root,'thumb',aspect='poster').text='poster.jpg'
-        art=ET.SubElement(root,'fanart');ET.SubElement(art,'thumb').text='backdrop.jpg'
     provider_id=episode_meta.get('id') if filename else identity['media_id']
     if provider_id:
         ET.SubElement(root,'uniqueid',type='MusicBrainzReleaseGroup' if identity.get('source')=='musicbrainz' else identity.get('source','tmdb'),default='true').text=str(provider_id)
@@ -481,17 +480,16 @@ def _organize(job,files,meta):
             for key in ('episode_start','episode_end'):art_identity.pop(key,None)
             art_identity.update(season=ep[0],episode=ep[1])
         art=artwork.prepare(meta,art_identity,entry)
+        art_roles=artwork.presentation_roles(art) if covers else {}
         if covers and identity['media_type']=='movie':
             # Emby ignores folder-wide art for some multi-movie directories.
-            for role,suffix in [('poster','-poster.jpg'),('backdrop','-fanart.jpg'),('backdrop','-landscape.jpg')]:
-                if (art/(role+'.jpg')).is_file():artwork.link_image(art/(role+'.jpg'),target.with_name(target.stem+suffix))
+            for role,suffix in [('Primary','-poster.jpg'),('Thumb','-landscape.jpg')]:
+                if (image:=art_roles.get(role)) and image.is_file():artwork.link_image(image,target.with_name(target.stem+suffix))
         if covers and identity['media_type']=='tv':
             still=art/('S%02dE%04d.jpg'%ep)
             if still.is_file():artwork.link_image(still,target.with_name(target.stem+'-thumb.jpg'))
-        backdrop=art/'backdrop.jpg'
-        if covers and backdrop.is_file():
-            artwork.link_image(backdrop,base/'backdrop.jpg')
-            artwork.link_image(backdrop,base/'thumb.jpg')
+        if identity['media_type']!='movie' and (landscape:=art_roles.get('Thumb')) and landscape.is_file():
+            artwork.link_image(landscape,base/'thumb.jpg')
         paths.append(str(target))
         with db.tx() as c:
             c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(__import__('psycopg.types.json',fromlist=['Jsonb']).Jsonb({'library_path':str(target),'metadata_path':str(art),'category':libraries.classify(identity,meta)}),entry['id']))

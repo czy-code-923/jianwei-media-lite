@@ -362,6 +362,9 @@ def step(job):
         return
     identity=job['identity']
     ctx=job['context']
+    if any(f.get('connector_id') and str(f.get('path','')).lower().endswith('.iso') for f in ctx.get('files',[])):
+        from .disc_policy import mode as disc_mode
+        if disc_mode()!='process':raise UpstreamError('按网盘 ISO 策略停止此项识别及入库',permanent=True)
     if ctx.get('manual_attached') and not ctx.get('download_stopped'):
         stop_owned_download(job)
         ctx['download_stopped']=True

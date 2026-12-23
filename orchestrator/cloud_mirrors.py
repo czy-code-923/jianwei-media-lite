@@ -16,7 +16,7 @@ def checkpoint(task,ctx,**patch):
         ctx.update(patch);replicas.update(task,'cloud_copying',ctx,0)
 
 
-def file_info(source,account,verify_path=True,details=False,priority=False):
+def file_info(source,account,verify_path=True,details=False,priority=False, *, persist_file_id=True, verify_root_path=False):
     api=Share115(account,priority=True) if priority else Share115(account)
     if source['provider_file_id'].isdigit():values=api.request('GET','/files/get_info',params={'file_id':source['provider_file_id']}).get('data')
     else:values=api.request('GET','/files/search',params={'aid':1,'cid':api.addition.get('root_folder_id') or '0','format':'json','offset':0,'limit':20,'search_value':source.get('provider_hash') or posixpath.basename(source['path']),'type':4}).get('data')
@@ -56,11 +56,11 @@ def file_info(source,account,verify_path=True,details=False,priority=False):
     # A stable ID plus exact hash/size/name proves the source. A whole-account
     # mount has no narrower path boundary to traverse again. Restricted mounts
     # still verify the returned parent path before sharing any file.
-    if verify_path and not path_proven and str(api.addition.get('root_folder_id') or '0')!='0':
+    if verify_path and not path_proven and (verify_root_path or str(api.addition.get('root_folder_id') or '0')!='0'):
         listing=api.request('GET','/files',params={'aid':1,'cid':value['cid'],'offset':0,'limit':1,'format':'json'})
         from .path_repair import native_path
         if native_path(account,listing,value['n'],str(api.addition.get('root_folder_id') or '0'))!=source['path']:mismatch('来源文件已移动，等待原映射修复；未跨目录猜测')
-    if source.get('id') and not source['provider_file_id'].isdigit():
+    if persist_file_id and source.get('id') and not source['provider_file_id'].isdigit():
         with db.tx() as c:
             c.execute('UPDATE resources SET provider_file_id=%s WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s AND provider_file_id=%s',
                       (str(value['fid']),source['id'],source['path'],source['size'],source['provider_hash'],source['provider_file_id']))
