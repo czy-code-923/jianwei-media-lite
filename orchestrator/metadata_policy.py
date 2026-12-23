@@ -104,16 +104,6 @@ def match(parsed,source=''):
                 observations.append((query,items))
                 found=exact(items,parsed,source)
                 if found:break
-            if not found and source=='tmdb':
-                # Localized results may hide an international title below the
-                # first page. Ask once with the original release year and use
-                # the same exact-alias and season/year checks on the results.
-                year=parsed.get('year') if parsed['media_type']=='movie' or not parsed.get('season') else None
-                foreign=next((q for q in queries if re.search('['+title_identity.LATIN_CYRILLIC+']',q) and not re.search('['+title_identity.CJK+']',q)),None)
-                query=foreign or (queries[0] if queries and year else None)
-                if query:
-                    items=catalog.search(query,parsed['media_type'],source,language='en-US' if foreign else 'zh-CN',year=year)['items']
-                    found=exact(items,parsed,source)
             if not found and source in ('tmdb','tvdb') and parsed.get('file_title'):
                 # A provider may find a regional translation without listing it
                 # in aliases. Require the SAME canonical ID in an independent
@@ -126,6 +116,16 @@ def match(parsed,source=''):
                     if values is None:values=catalog.search(leaf,parsed['media_type'],source)['items'] if 2<=len(leaf)<=100 else []
                     strict=exact([v for v in values if int(v['id']) in other_ids],parsed|{'title':leaf},source)
                     if len(strict)==1:found=strict
+            if not found and source=='tmdb':
+                # Localized results may hide an international title below the
+                # first page. Ask once with the original release year and use
+                # the same exact-alias and season/year checks on the results.
+                year=parsed.get('year') if parsed['media_type']=='movie' or not parsed.get('season') else None
+                foreign=next((q for q in queries if re.search('['+title_identity.LATIN_CYRILLIC+']',q) and not re.search('['+title_identity.CJK+']',q)),None)
+                query=foreign or (queries[0] if queries and year else None)
+                if query:
+                    items=catalog.search(query,parsed['media_type'],source,language='en-US' if foreign else 'zh-CN',year=year)['items']
+                    found=exact(items,parsed,source)
             if len(found)>1:return None,'资料源 '+source+' 返回同名多部，请手动指定，未使用后续资料源猜测'
             if not found:continue
             if source in ('tmdb','tvdb'):return {'source':source,'media_id':int(found[0]['id'])},''

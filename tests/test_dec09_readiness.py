@@ -93,7 +93,7 @@ def test_unlisted_regional_alias_needs_independent_query_same_canonical_id(monke
     p={'title':'新猴王传奇 The New Legends of Monkey','file_title':'The New Legends of Monkey','media_type':'tv','year':2018,'season':1}
     monkeypatch.setattr(catalog,'search',lambda *a:{'items':[v]})
     ident,_=metadata_policy.match(p);assert ident['media_id']==71577
-    def conflict(query,*args):
+    def conflict(query,*args,**kwargs):
         if query=='新猴王传奇':return {'items':[v|{'id':99,'name':'新猴王传奇','original_name':'Other Movie'}]}
         return {'items':[v]}
     monkeypatch.setattr(catalog,'search',conflict)
