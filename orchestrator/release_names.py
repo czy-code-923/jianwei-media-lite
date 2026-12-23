@@ -6,10 +6,11 @@ SEP=r'[ ._\-]'
 TECH=r'(?:4320[pi]|2160[pi]|1440[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|[48]K|UHD|FHD|WEB[ ._-]?(?:DL|RIP)|Blu[ ._-]?Ray|BDRIP|BRRIP|HDTV|REMUX|DVDRIP|DVD|HEVC|AVC|AV1|H[ ._-]?26[45]|X26[45]|AAC|DDP?|DTS|TRUEHD|ATMOS|HDR10?\+?|DOVI|DOLBY[ ._-]?VISION|10[ ._-]?BIT|CHS|CHT|ENG|JPN|GB|BIG5|简繁(?:中字|内封)?|中文字幕|国语|粤语|中字)'
 GROUPS={'mteam','mteamtv','mweb','pterweb','pter','ourtv','ubweb','hdsweb','hdsky','hdarea','chdbits','chd','cmct','wiki','frds','beast','ttg','pthome','hhweb','hdchina','hares','framestor','ctrlhd','vcbstudio','leaguenf','byndr','pt','rss'}
 RELEASE_NOTE=re.compile(
-    r'(?i)(?:DIY[ ._-]*)?(?:[ ._,-]*(?:官译|内封|內封|内嵌|內嵌|外挂|外掛|特效|双语|雙語|'
+    r'(?i)(?:DIY[ ._-]*(?:LD[ ._-]*)?)?(?:[ ._,+|、/-]*(?:官译|内封|內封|内嵌|內嵌|外挂|外掛|'
+    r'[1-9]?特效|精[调調][轴軸]|双语|雙語|'
     r'中字|字幕|配音|音轨|音軌|国语|國語|粤语|粵語|日语|日語|简体|簡體|繁体|繁體|'
     r'简繁|簡繁|简中|簡中|繁中|双字|雙字|[中英日韩韓国國粤粵简簡繁双雙]))+'
-    r'|(?:HDR(?:10\+?)?\s*\+\s*)?杜比视界双版本|Netflix尝鲜版(?:\s*[,，]\s*CC即将发行蓝光)?'
+    r'|(?:HDR(?:10\+?)?\s*\+\s*)?杜比视界双版本|Netflix尝鲜版(?:\s*[,，]\s*CC即将发行蓝光)?|(?:Netflix|[网網]飞|網飛)版'
 )
 
 def normalize(text):

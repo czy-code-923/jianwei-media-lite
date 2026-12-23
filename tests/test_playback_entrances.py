@@ -51,6 +51,40 @@ def test_domain_audience_applies_to_every_suffix_and_hidden_entries_cannot_be_pr
     assert not entrances.audience({'mode':'admin','members':[]},'lite:bob')
 
 
+def test_rule_visibility_can_override_domain_per_address_and_restore_inheritance(monkeypatch):
+    routing={'domain':{'enabled':True,'playback':'main.example','playback_aliases':[{'host':'secondary.example','line':'home'}]},
+             'playback_lines':[{'key':'home','name':'家庭直连','enabled':True},{'key':'relay','name':'代理','enabled':True}]}
+    cfg={'domains':{'secondary.example':{'mode':'admin','members':[]}},'external':[],'lines':{}}
+    load_entries=entrances.entries
+    monkeypatch.setattr(entrances,'entries',lambda:load_entries(cfg,routing))
+    monkeypatch.setattr(entrances,'edit',lambda update:update(cfg))
+    monkeypatch.setattr(entrances.standalone,'member',lambda request:{'username':request.headers['x-user'],'owner_key':request.headers['x-user']})
+
+    def admin(request:Request):
+        if request.headers.get('x-role')!='admin':raise HTTPException(401)
+
+    app=FastAPI();entrances.install(app,admin)
+    with TestClient(app) as client:
+        path='/api/playback/entrances/line/secondary.example/home'
+        check='/playback-check/line:secondary.example:home'
+        admin_headers={'x-role':'admin'}
+        permission={'mode':'allow','members':['lite:alice']}
+        assert client.put(path,headers={'x-user':'Alice'},json=permission).status_code==401
+        assert client.put(path.replace('/home','/relay'),headers=admin_headers,json=permission).status_code==404
+        assert client.put(path,headers=admin_headers,json=permission).status_code==200
+        for user in ('Alice','Bob'):
+            headers={'x-user':user}
+            items=client.get('/api/lite/playback-entrances',headers=headers).json()['items']
+            local={x['id'] for x in items}
+            base={'host:main.example','line:main.example:home','line:main.example:relay'}
+            assert local==(base|{'line:secondary.example:home'} if user=='Alice' else base)
+            assert client.get(check,headers=headers).status_code==(200 if user=='Alice' else 404)
+        assert client.put(path,headers=admin_headers|{'content-type':'application/json'},content='null').status_code==200
+        assert client.get(check,headers={'x-user':'Alice'}).status_code==404
+        row=next(x for x in entrances.entries() if x['id']=='line:secondary.example:home')
+        assert row['inherits_visibility'] is True and not cfg['lines']
+
+
 def test_only_configured_origin_reads_public_route_status(monkeypatch):
     monkeypatch.setenv('JW_ORIGINS','https://console.example')
     monkeypatch.setattr(playback_lines,'match',lambda *args:({'key':'home','mode':'direct'},'route-status','/emby/line/home/'))

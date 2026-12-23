@@ -53,6 +53,13 @@ class Lanes:
     def __init__(self):
         self.pool=ThreadPoolExecutor(max_workers=queue_capacity.MAX_TOTAL,thread_name_prefix='intake')
         self.running={}
+        self.wake=threading.Event()
+
+    def completed(self,future):
+        # A successful claim can free a slot or make the next stage due now.
+        # Empty claims and errors leave the next check on the idle interval.
+        if not future.cancelled() and future.exception() is None and future.result():
+            self.wake.set()
 
     def tick(self,owner):
         from . import workflow,recognition,feeds
@@ -87,7 +94,8 @@ class Lanes:
                 name=key,slot
                 count=sum(kind==key for kind,_ in self.running)
                 if not ready[key] or slot>=limits[key] or count>=limits[key] or name in self.running:continue
-                self.running[name]=self.pool.submit(actions[key])
+                future=self.running[name]=self.pool.submit(actions[key])
+                future.add_done_callback(self.completed)
                 ready[key]-=1
         return {key:sum(1 for (kind,_),f in self.running.items() if kind==key and not f.done()) for key in actions}
 
@@ -97,13 +105,14 @@ def start(owner):
         lanes=Lanes();last=0
         try:
             while not stop.is_set():
+                lanes.wake.clear()
                 try:
                     active=lanes.tick(owner)
                     if time.monotonic()-last>=10:
                         db.save_setting('queue_activity',{'at':int(time.time()),'running':business_activity(),'threads':active,**lanes.capacity});last=time.monotonic()
                 except Exception as error:
                     report('queue-lanes',error)
-                stop.wait(2)
+                lanes.wake.wait(2)
         finally:lanes.pool.shutdown(wait=True)
     thread=threading.Thread(target=run,name='queue-dispatch',daemon=True);thread.start()
     return stop,thread

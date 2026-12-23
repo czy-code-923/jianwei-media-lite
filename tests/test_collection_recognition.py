@@ -11,6 +11,12 @@ from orchestrator import catalog,media,metadata_policy,naming,title_identity
     ('奈飞 网飞源 NF web 电影','Qin.Empire.II.2013.E21.NF.WEB-DL.1080p.mkv',['Qin Empire II'],2013,21),
     ('网飞中外剧集75部(NF web)','映画『覚悟はいいかそこの女子。』.2018.1080p.mkv',['覚悟はいいかそこの女子。'],2018,None),
     ('奈飞 网飞源 NF web 电影','永生守卫(特效中英双字幕).The.Old.Guard.2020.1080p.mkv',['永生守卫','The Old Guard'],2020,None),
+    ('奈飞 网飞源 NF web 电影','侍神令（网飞版）The.Yin.Yang.Master.2021.1080p.NF.WEB-DL.mkv',
+     ['侍神令','The Yin Yang Master'],2021,None),
+    ('奈飞 网飞源 NF web 电影','黄飞鸿之五：龙城歼霸 *Netflix尝鲜版，CC即将发行蓝光* [粤国双语] [DIY LD国语] [简繁字幕] Once Upon a Time in China V 1994 NF WEB-DL 1080p.mkv',
+     ['黄飞鸿之五:龙城歼霸','Once Upon a Time in China V'],1994,None),
+    ('奈飞 网飞源 NF web 电影','碟中谍8：最终清算[精调轴][粤语音轨+简体字幕][4特效字幕].Mission.Impossible.The.Final.Reckoning.2025.2160p.mkv',
+     ['碟中谍8:最终清算','Mission Impossible The Final Reckoning'],2025,None),
 ])
 def test_collection_label_and_release_notes_are_not_title_evidence(folder,name,titles,year,episode):
     path=f'/115-nz/Netflix 资源合集【21.91T】/{folder}/{name}'

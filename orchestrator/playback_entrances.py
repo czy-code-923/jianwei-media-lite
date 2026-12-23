@@ -93,8 +93,10 @@ def entries(cfg=None,routing=None):
             for label,title,path,kind in [(key,item['name'],'','domain')]+[
                     ('line:'+host+':'+line['key'],line['name'],'/emby/line/'+line['key'],'line')
                     for line in named if not item['line'] or line['key']==item['line']]:
+                override=cfg.get('lines',{}).get(label) if kind=='line' else None
                 records.append({'id':label,'name':title,'kind':kind,'url':origin+path,
-                    'probe':origin+default_probe(path),'audience_id':key,'visibility':setting})
+                    'probe':origin+default_probe(path),'visibility':setting if override is None else override,
+                    'audience_id':label if override is not None else key,'inherits_visibility':kind=='line' and override is None})
     for item in cfg.get('external',[]):
         origin,path=external_url(item['url'])
         probe=item.get('probe_path') or default_probe(path)
@@ -121,7 +123,7 @@ def edit(update):
     with db.tx() as conn:
         conn.execute('SELECT pg_advisory_xact_lock(67922221)')
         row=conn.execute("SELECT value FROM settings WHERE key='playback_entrances' FOR UPDATE").fetchone()
-        cfg={'external':[],'domains':{}}|(row['value'] if row else {})
+        cfg={'external':[],'domains':{},'lines':{}}|(row['value'] if row else {})
         update(cfg)
         conn.execute("""INSERT INTO settings(key,value) VALUES('playback_entrances',%s)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()""",(Jsonb(cfg),))
@@ -154,6 +156,18 @@ def install(app,admin):
         def update(cfg):cfg['domains'][host]=body.stored()
         edit(update)
         return {'ok':True,'message':'家庭可见范围已保存'}
+
+    @app.put('/api/playback/entrances/line/{host}/{line}',dependencies=[Depends(admin)])
+    def save_line(host:str,line:str,body:Visibility|None=None):
+        key=f'line:{host}:{line}'
+        valid={entry['id'] for entry in entries() if entry['kind']=='line'}
+        if key not in valid:raise HTTPException(404,'此规则线路未启用或已移除')
+        def update(cfg):
+            overrides={k:v for k,v in cfg['lines'].items() if k in valid and k!=key}
+            if body is not None:overrides[key]=body.stored()
+            cfg['lines']=overrides
+        edit(update)
+        return {'ok':True,'message':'此播放地址已恢复继承域名设置' if body is None else '此播放地址的可见范围已保存'}
 
     @app.put('/api/playback/entrances/external',dependencies=[Depends(admin)])
     def save_external(body:ExternalEntry):
