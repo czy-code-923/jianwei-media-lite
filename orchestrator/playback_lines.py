@@ -102,7 +102,8 @@ def install(app,admin):
         if accounts and line.enabled and line.regional:
             needed={'proxy'} if line.provinces==[] else {'direct','proxy'}
             if not needed<=capability:raise HTTPException(409,'地区线路所选网盘未覆盖规则需要的直链或代理方式')
-        return line.model_copy(update={'connector_id':None,'connector_ids':list(accounts)}).model_dump(mode='json')
+        return line.model_copy(update={'connector_id':accounts[0] if len(accounts)==1 else None,
+                                      'connector_ids':list(accounts)}).model_dump(mode='json')
 
     @app.put('/api/playback/default-line',dependencies=[Depends(admin)])
     def save_default(line:Line|None=None):
