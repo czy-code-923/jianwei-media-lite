@@ -480,7 +480,7 @@ def _organize(job,files,meta):
             for key in ('episode_start','episode_end'):art_identity.pop(key,None)
             art_identity.update(season=ep[0],episode=ep[1])
         art=artwork.prepare(meta,art_identity,entry)
-        art_roles=artwork.presentation_roles(art) if covers else {}
+        art_roles=artwork.presentation_roles(art,art_identity) if covers else {}
         if covers and identity['media_type']=='movie':
             # Emby ignores folder-wide art for some multi-movie directories.
             for role,suffix in [('Primary','-poster.jpg'),('Thumb','-landscape.jpg')]:
@@ -488,8 +488,6 @@ def _organize(job,files,meta):
         if covers and identity['media_type']=='tv':
             still=art/('S%02dE%04d.jpg'%ep)
             if still.is_file():artwork.link_image(still,target.with_name(target.stem+'-thumb.jpg'))
-        if identity['media_type']!='movie' and (landscape:=art_roles.get('Thumb')) and landscape.is_file():
-            artwork.link_image(landscape,base/'thumb.jpg')
         paths.append(str(target))
         with db.tx() as c:
             c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(__import__('psycopg.types.json',fromlist=['Jsonb']).Jsonb({'library_path':str(target),'metadata_path':str(art),'category':libraries.classify(identity,meta)}),entry['id']))

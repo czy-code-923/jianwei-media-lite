@@ -82,10 +82,11 @@ def test_iso_delete_stops_before_touching_replacement(monkeypatch):
 
     monkeypatch.setattr(resource_delete,'OpenList',Cloud)
     with pytest.raises(UpstreamError,match='已替换'):
-        resource_delete.remove_iso({}, {'path':'/drive/movie.iso','size':100,'provider_file_id':'12345','provider_hash':'a'*40}, {})
+        resource_delete.remove_iso({'id':uuid.uuid4()}, {'id':uuid.uuid4(),'path':'/drive/movie.iso','size':100,
+            'provider_file_id':'12345','provider_hash':'a'*40}, {})
 
 
-def test_poster_is_preferred_and_at_most_one_fallback_landscape(tmp_path,monkeypatch):
+def test_movie_has_one_poster_and_landscape_with_single_artwork_fallback(tmp_path,monkeypatch):
     from PIL import Image
     from orchestrator import automation
     monkeypatch.setattr(config,'ROOT',tmp_path)
@@ -102,8 +103,11 @@ def test_poster_is_preferred_and_at_most_one_fallback_landscape(tmp_path,monkeyp
     monkeypatch.setattr(artwork,'fetch',fetch)
     title={'source':'tmdb','media_type':'movie','media_id':22}
     poster=artwork.prepare({'poster_path':'/poster.jpg','backdrop_path':'/wide.jpg'},title)
-    assert downloads==['poster.jpg']
-    assert set(artwork.presentation_roles(poster))=={'Primary'}
+    assert downloads==['poster.jpg','wide.jpg']
+    assert {key:Path(path).name for key,path in artwork.presentation_roles(poster,title).items()}=={'Primary':'poster.jpg','Thumb':'backdrop.jpg'}
     fallback=artwork.prepare({'backdrop_path':'/wide.jpg'},title|{'media_id':23})
     assert downloads[-1]=='wide.jpg'
-    assert {key:Path(path).name for key,path in artwork.presentation_roles(fallback).items()}=={'Primary':'poster.jpg','Thumb':'backdrop.jpg'}
+    assert {key:Path(path).name for key,path in artwork.presentation_roles(fallback,title).items()}=={'Primary':'poster.jpg','Thumb':'backdrop.jpg'}
+    tv={'source':'tmdb','media_type':'tv','media_id':24}
+    series=artwork.prepare({'poster_path':'/poster.jpg','backdrop_path':'/unused.jpg'},tv)
+    assert 'unused.jpg' not in downloads and set(artwork.presentation_roles(series,tv))=={'Primary'}

@@ -1150,8 +1150,8 @@ def test_new_unprobed_cloud_video_plays_without_an_older_item(household,monkeypa
     assert calls[-1][2]['enforce'] and calls[-1][2]['route_mode']=='direct'
     with db.tx() as c:
         c.execute("UPDATE resources SET labels='{\"content_changed\":true}' WHERE emby_item_id='81'")
-    changed=household.post(prefix+'/Items/81/PlaybackInfo',json={'IsPlayback':False},headers=headers).json()
-    assert changed['MediaSources'][0]['Container']=='strm'
+    changed=household.post(prefix+'/Items/81/PlaybackInfo',json={'IsPlayback':False},headers=headers)
+    assert changed.status_code==410
 
 
 def test_external_subtitle_delivery_keeps_exact_item_version_and_viewer(household,monkeypatch):

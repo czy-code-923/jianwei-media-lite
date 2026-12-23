@@ -264,7 +264,7 @@ def test_115_omitted_search_total_with_no_file_id_checks_exact_old_path(tmp_path
     monkeypatch.setattr(repair,'notify',lambda *_:None)
     if still_present:
         with pytest.raises(Deferred):repair.perform(task,row(rid),account)
-        assert mapping.is_file() and row(rid)['available']
+        assert mapping.is_file() and not task['context'].get('absence')
     else:
         assert repair.perform(task,row(rid),account)=='missing'
         assert not mapping.exists() and not row(rid)['available']

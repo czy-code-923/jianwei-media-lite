@@ -88,10 +88,21 @@ def retire_iso(task, resource, account):
             raise Deferred('源文件正在移动，ISO 暂缓删除',retry_after=30)
         c.execute("""UPDATE resources SET available=false,retired_at=coalesce(retired_at,now()),mapping_version=mapping_version+1,
             labels=labels||jsonb_build_object('iso_deletion',%s::text) WHERE id=%s""",(str(task['id']),resource['id']))
-        c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
+
+
+def missing_iso(cloud, path):
+    parent,name=path.rsplit('/',1)
+    try:listing=cloud.list(parent,refresh=True)
+    except CloudObjectMissing:listing={'total':0,'content':[]}
+    entries=listing.get('content') or []
+    if not isinstance(entries,list) or any(entry.get('name')==name for entry in entries):return False
+    # A partial directory is not negative evidence. Confirm the exact path.
+    if type(listing.get('total')) is not int or listing['total']!=len(entries):return absent(cloud,path) is None
+    return True
 
 
 def remove_iso(task, resource, account):
+    from .disc_policy import mode
     from .path_repair import matches
 
     cloud=OpenList(account)
@@ -99,7 +110,19 @@ def remove_iso(task, resource, account):
     parent,name=path.rsplit('/',1)
     if not name.lower().endswith('.iso') or not (resource['provider_hash'] or resource['provider_file_id']):
         raise UpstreamError('只允许删除已核验指纹的网盘 ISO 文件',permanent=True)
+    with db.tx() as c:
+        current=c.execute("SELECT labels->>'iso_deletion' AS incident FROM resources WHERE id=%s",(resource['id'],)).fetchone()
+    reserved=current and current['incident']==str(task['id'])
+    if reserved and missing_iso(cloud,path):return True
     info=absent(cloud,path)
+    if reserved and mode()!='delete':
+        if not info or not matches(resource,info):raise Deferred('等待核对先前已发出的 ISO 删除请求',retry_after=60)
+        with db.tx() as c:
+            c.execute("""UPDATE resources SET retired_at=NULL,available=%s,labels=labels-'iso_deletion',
+                mapping_version=mapping_version+1 WHERE id=%s AND labels->>'iso_deletion'=%s AND path=%s""",
+                (resource['available'],resource['id'],str(task['id']),path))
+            c.execute("UPDATE resource_deletions SET state='cancelled',secret='',error='',updated_at=now() WHERE id=%s",(task['id'],))
+        return False
     if info is not None:
         if not matches(resource,info):raise UpstreamError('网盘文件已替换，保留 ISO 待核对',permanent=True)
         reserve=lambda:retire_iso(task,resource,account)
@@ -117,18 +140,10 @@ def remove_iso(task, resource, account):
             provider.request('POST','/rb/delete',data={'fid[0]':file_id},before_send=reserve)
         else:
             cloud.call('remove',{'dir':parent,'names':[name],'follow_seed':False},before_send=reserve)
-    try:listing=cloud.list(parent,refresh=True)
-    except CloudObjectMissing:listing={'total':0,'content':[]}
-    entries=listing.get('content') or []
-    if not isinstance(entries,list) or any(entry.get('name')==name for entry in entries):
-        raise Deferred('等待网盘更新 ISO 所在目录',retry_after=50)
-    if type(listing.get('total')) is not int or listing['total']!=len(entries):
-        # Large listings can be incomplete. A typed not-found from fs/get
-        # after the refresh still verifies the precise object path.
-        if absent(cloud,path) is not None:
-            raise Deferred('等待网盘确认该 ISO 已删除',retry_after=60)
+    if not missing_iso(cloud,path):raise Deferred('等待网盘确认该 ISO 已删除',retry_after=40)
     if info is None:
         retire_iso(task,resource,account)
+    return True
 
 
 def perform(task):
@@ -148,7 +163,7 @@ def perform(task):
         elif resource['connector_id']:
             account=accounts.get(resource['connector_id'])
             if not account:raise UpstreamError('删除目标账号未启用，请先恢复连接')
-            if automatic:remove_iso(task,resource,account)
+            if automatic and not remove_iso(task,resource,account):return
             cloud=OpenList(account);path=cloud_path(resource['path'],account['config']['root']);info=None if automatic else absent(cloud,path)
             if info:
                 if info.get('is_dir') or int(info.get('size',-1))!=resource['size']:raise UpstreamError('文件发生变化，已停止永久删除，请管理员核对',permanent=True)
@@ -245,7 +260,8 @@ def one():
     with db.tx() as c:
         task=c.execute("""SELECT * FROM resource_deletions WHERE state='pending' AND next_run<=now()
             AND (lease_until IS NULL OR lease_until<now()) AND (origin<>'iso' OR EXISTS(SELECT 1 FROM settings
-                WHERE key='disc_policy' AND value->>'mode'='delete'))
+                WHERE key='disc_policy' AND value->>'mode'='delete') OR EXISTS(SELECT 1 FROM resources r
+                    WHERE r.id=resource_deletions.resource_id AND r.labels->>'iso_deletion'=resource_deletions.id::text))
             ORDER BY (origin='iso'),next_run FOR UPDATE SKIP LOCKED LIMIT 1""").fetchone()
         if not task:return False
         c.execute("UPDATE resource_deletions SET lease_until=now()+interval '10 minutes' WHERE id=%s",(task['id'],))
