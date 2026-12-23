@@ -488,6 +488,8 @@ def _organize(job,files,meta):
         if covers and identity['media_type']=='tv':
             still=art/('S%02dE%04d.jpg'%ep)
             if still.is_file():artwork.link_image(still,target.with_name(target.stem+'-thumb.jpg'))
+            series_image=art_roles['Backdrop']
+            if series_image.is_file():artwork.link_image(series_image,base/'backdrop.jpg')
         paths.append(str(target))
         with db.tx() as c:
             c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(__import__('psycopg.types.json',fromlist=['Jsonb']).Jsonb({'library_path':str(target),'metadata_path':str(art),'category':libraries.classify(identity,meta)}),entry['id']))

@@ -197,6 +197,12 @@ def _decode_frame(entry,target):
         if os.getenv('JW_FRAME_DIAGNOSTICS')=='1':raise
         return False
 
+def series_backdrop(identity):
+    from .media import asset_key
+    series={key:value for key,value in identity.items() if key not in ('season','episode','season_start','season_end','episode_start','episode_end')}
+    return config.ROOT/'metadata'/digest(asset_key(series))/'backdrop.jpg'
+
+
 def prepare(meta,identity,entry=None):
     from .media import atomic_write,asset_key
     from .automation import settings
@@ -207,13 +213,15 @@ def prepare(meta,identity,entry=None):
     roles={}
     provider=meta.get('_provider',identity.get('source','tmdb'))
     movie=identity.get('media_type')=='movie'
+    television=identity.get('media_type')=='tv'
     poster=directory/'poster.jpg'
-    backdrop=directory/'backdrop.jpg'
+    backdrop=series_backdrop(identity) if television else directory/'backdrop.jpg'
     url=tmdb_image(meta.get('poster_path')) or meta.get('_poster_url','')
     if url and fetch(url,poster,replace=saved.get('poster',{}).get('url')!=url):roles['poster']={'source':provider,'url':url}
-    if movie or not poster.is_file():
+    if movie or television or not poster.is_file():
         url=tmdb_image(meta.get('backdrop_path')) or meta.get('_backdrop_url','')
-        if url and fetch(url,backdrop,replace=saved.get('backdrop',{}).get('url')!=url):roles['backdrop']={'source':provider,'url':url}
+        if url and (not television or not backdrop.is_file()):
+            if fetch(url,backdrop,replace=not television and saved.get('backdrop',{}).get('url')!=url):roles['backdrop']={'source':provider,'url':url}
     if ensure_portrait(poster):roles.setdefault('poster',saved.get('poster',{}))['aspect_adjusted']=True
     season=int(identity.get('season') or 0);episode=int(identity.get('episode') or 0)
     season_meta=season_metadata(meta,season)
@@ -230,18 +238,18 @@ def prepare(meta,identity,entry=None):
         elif not still.exists() or (entry and saved.get('episode',{}).get('source') in ('placeholder','series_art_fallback') and time.time()-saved.get('episode',{}).get('frame_attempt_at',0)>86400):
             if entry and db.setting('artwork_policy',{}).get('frame_fallback',True) and first_frame(entry,still):roles['episode']={'source':'first_frame','budget_bytes':24*1024**2}
             else:
-                source=directory/'backdrop.jpg' if (directory/'backdrop.jpg').exists() else directory/'poster.jpg'
+                source=backdrop if backdrop.is_file() else poster
                 landscape(source if source.exists() else None,still,meta.get('_title','媒体'),placeholder=not source.exists());roles['episode']={'source':'series_art_fallback' if source.exists() else 'placeholder','frame_attempt_at':int(time.time()) if entry else 0}
     improved=roles.get('episode',{}).get('source') in ('first_frame','tmdb_episode')
     if not poster.is_file():
-        if not backdrop.is_file() or improved and saved.get('backdrop',{}).get('source') in ('local_art_fallback','placeholder'):
+        if not backdrop.is_file() or not television and improved and saved.get('backdrop',{}).get('source') in ('local_art_fallback','placeholder'):
             source=still if still.is_file() else None
             landscape(source,backdrop,meta.get('_title','媒体'),placeholder=source is None)
             roles['backdrop']={'source':'local_art_fallback' if source else 'placeholder'}
         with Image.open(backdrop) as image:
             image=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7');out=io.BytesIO();image.save(out,'JPEG',quality=87);atomic_write(directory/'poster.jpg',out.getvalue())
         roles['poster']={'source':'local_frame_or_placeholder'}
-    if movie and not backdrop.is_file():
+    if (movie or television) and not backdrop.is_file():
         landscape(poster,backdrop,meta.get('_title','媒体'))
         roles['backdrop']={'source':'poster_fallback'}
     if identity.get('media_type')=='tv' and identity.get('season') is not None and not season_path.exists():
@@ -256,6 +264,8 @@ def presentation_roles(directory,identity):
     roles={'Primary':directory/'poster.jpg'}
     if identity.get('media_type')=='movie':
         roles['Thumb']=directory/'backdrop.jpg'
+    elif identity.get('media_type')=='tv':
+        roles['Backdrop']=series_backdrop(identity)
     return roles
 
 

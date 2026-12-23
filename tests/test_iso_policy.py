@@ -109,5 +109,11 @@ def test_movie_has_one_poster_and_landscape_with_single_artwork_fallback(tmp_pat
     assert downloads[-1]=='wide.jpg'
     assert {key:Path(path).name for key,path in artwork.presentation_roles(fallback,title).items()}=={'Primary':'poster.jpg','Thumb':'backdrop.jpg'}
     tv={'source':'tmdb','media_type':'tv','media_id':24}
-    series=artwork.prepare({'poster_path':'/poster.jpg','backdrop_path':'/unused.jpg'},tv)
-    assert 'unused.jpg' not in downloads and set(artwork.presentation_roles(series,tv))=={'Primary'}
+    tv_meta={'poster_path':'/poster.jpg','backdrop_path':'/show-wide.jpg',
+             '_season':{'season_number':1,'episodes':[{'episode_number':7,'still_path':'/episode-wide.jpg'}]}}
+    series=artwork.prepare(tv_meta,tv)
+    episode=artwork.prepare(tv_meta,tv|{'season':1,'episode':7})
+    assert set(artwork.presentation_roles(series,tv))=={'Primary','Backdrop'}
+    assert artwork.presentation_roles(series,tv)['Backdrop'].is_file()
+    assert downloads.count('show-wide.jpg')==1 and (episode/'S01E0007.jpg').is_file()
+    assert not (episode/'backdrop.jpg').is_file()
