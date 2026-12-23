@@ -616,6 +616,8 @@ def install(app, admin):
                 item_id = media[2] or media[4] or media[5]
                 if isinstance(item_response,BaseException):raise item_response
                 if item_response.status_code != 200:
+                    if item_response.status_code==404 and await run_in_threadpool(emby_streams.remove_unavailable,{'Id':item_id}) is None:
+                        raise HTTPException(410,'此版本已从媒体库撤下，请刷新或选择其他版本')
                     raise HTTPException(403, '无权访问此资源')
                 item = item_response.json()
                 source_id = emby_streams.query_source(request)
@@ -700,6 +702,9 @@ def install(app, admin):
                 if similar and not await run_in_threadpool(db.setting,'playback_similar_items',True):
                     return Response(b'{"Items":[],"TotalRecordCount":0,"StartIndex":0}',media_type='application/json',headers={'Cache-Control':'private, no-store'})
             async with client.stream(request.method, base + '/' + upstream_path, params=params, headers=headers, content=request_body) as upstream:
+                if playback_info and upstream.status_code in (404,500):
+                    if await run_in_threadpool(emby_streams.remove_unavailable,{'Id':playback_info[1]}) is None:
+                        raise HTTPException(410,'此版本已从媒体库撤下，请刷新或选择其他版本')
                 kind = upstream.headers.get('content-type', '')
                 if kind.startswith(('video/', 'audio/')) or 'application/octet-stream' in kind:
                     raise HTTPException(409, '媒体字节必须通过已授权的播放映射')

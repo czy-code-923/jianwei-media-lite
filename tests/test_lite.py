@@ -1119,11 +1119,14 @@ def test_new_unprobed_cloud_video_plays_without_an_older_item(household,monkeypa
     original={'Id':'new-source','Path':'http://lite:8080/media/internal/source/new?sig=private',
               'Container':'strm','Size':28,'MediaStreams':[]}
     real_client=httpx.AsyncClient
+    upstream_gone=False
     def native(req):
         path=req.url.path
         if path=='/Users/AuthenticateByName':return httpx.Response(200,json={'AccessToken':'cold-token','User':{'Id':'cold-user'}})
         if path=='/Users/cold-user':return httpx.Response(200,json={'Id':'cold-user','Policy':{}})
-        if path=='/Items/81/PlaybackInfo':return httpx.Response(200,json={'MediaSources':[original],'PlaySessionId':'play-first'})
+        if path=='/Items/81/PlaybackInfo':
+            if upstream_gone:return httpx.Response(500,text='Native item was removed')
+            return httpx.Response(200,json={'MediaSources':[original],'PlaySessionId':'play-first'})
         if path=='/Users/cold-user/Items/81':return httpx.Response(200,json={'Id':'81','Type':'Movie','MediaSources':[original]})
         raise AssertionError(path)
     monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
@@ -1152,6 +1155,9 @@ def test_new_unprobed_cloud_video_plays_without_an_older_item(household,monkeypa
         c.execute("UPDATE resources SET labels='{\"content_changed\":true}' WHERE emby_item_id='81'")
     changed=household.post(prefix+'/Items/81/PlaybackInfo',json={'IsPlayback':False},headers=headers)
     assert changed.status_code==410
+    upstream_gone=True
+    stale=household.post(prefix+'/Items/81/PlaybackInfo',json={'IsPlayback':True},headers=headers)
+    assert stale.status_code==410 and '媒体库撤下' in stale.json()['detail']
 
 
 def test_external_subtitle_delivery_keeps_exact_item_version_and_viewer(household,monkeypatch):
