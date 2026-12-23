@@ -8,7 +8,7 @@ from . import db,media,workflow,naming,catalog,libraries
 from .adapters import OpenList,Deferred,UpstreamError
 from .security import digest,redacted_error
 
-RECOGNITION_VERSION=12
+RECOGNITION_VERSION=13
 def mark(resource,state,reason,**details):
     result={'state':state,'reason':reason,**details}
     with db.tx() as c:
@@ -17,7 +17,6 @@ def mark(resource,state,reason,**details):
 
 def identify(resource,options=None):
     options=options or {}
-    if Path(resource['path']).suffix.lower() in media.DISC_IMAGES:return mark(resource,'manual',media.DISC_IMAGE_NOTE)
     from .library_routes import require_active
     require_active(resource)
     from . import title_identity
@@ -33,6 +32,23 @@ def identify(resource,options=None):
             changed=c.execute("UPDATE resources SET identity=%s,asset_key=%s,labels=labels||%s WHERE id=%s AND identity=%s AND path=%s AND size=%s AND emby_item_id='' RETURNING id",(Jsonb(identity),media.asset_key(identity),Jsonb({'title':meta['_title'],'recognition':{'state':'matched','reason':'音乐文件采用独立本地资料身份；不冒充MusicBrainz专辑','proposed_name':proposed}}),resource['id'],Jsonb(resource['identity']),resource['path'],resource['size'])).fetchone()
         return {'state':'matched','identity':identity,'proposed_name':proposed,'reason':'音乐文件与专属目录已确认'} if changed else {'state':'skipped','reason':'资源已变化'}
     parsed=naming.parse(resource['path'])
+    primary=naming.file_evidence(resource['path'])
+    from . import metadata_policy
+    def match_evidence(evidence):
+        source=options.get('source')
+        return metadata_policy.match(evidence,source) if source else metadata_policy.match(evidence)
+    matched=None;filename_match=False;file_reason=''
+    if primary and not options.get('identity'):
+        if primary.get('media_id'):
+            parsed=primary;filename_match=True
+        else:
+            # Avoid a second localized query for the common identical title.
+            evidence=primary|{'title':primary.get('file_evidence') or primary['title'],'file_title':''}
+            if (not primary.get('season') and primary.get('episode') and not parsed.get('manual_reason')
+                    and title_identity.key(primary['title'])==title_identity.key(parsed['title'])):
+                evidence['season']=parsed.get('season')
+            matched,file_reason=match_evidence(evidence)
+            if matched:parsed=evidence;filename_match=True
     if parsed.get('manual_reason') and options.get('identity') and options['identity'].get('season'):
         parsed=naming.parse('/'+Path(resource['path']).name)
     if parsed.get('manual_reason'):return mark(resource,'manual',parsed['manual_reason'])
@@ -47,9 +63,11 @@ def identify(resource,options=None):
         # Episode is always per-file, never stamp an entire batch as episode 1.
         identity.pop('episode',None)
     if not identity.get('media_id'):
-        from . import metadata_policy
         evidence=parsed|{'title':parsed.get('title_evidence') or parsed['title'],'file_title':parsed.get('file_evidence') or parsed.get('file_title')}
-        matched,reason=metadata_policy.match(evidence,options['source']) if options.get('source') else metadata_policy.match(evidence)
+        if not matched:
+            same=primary and title_identity.key(evidence['title'])==title_identity.key(primary.get('file_evidence') or primary['title'])
+            if same and file_reason:reason=file_reason
+            else:matched,reason=match_evidence(evidence)
         if not matched:return mark(resource,'manual',reason,parsed=parsed)
         identity.update(matched)
     try:meta=media.metadata(identity,parsed['title'])
@@ -61,7 +79,7 @@ def identify(resource,options=None):
         identity.pop('season')
         meta=media.metadata(identity,parsed['title'])
     leaf=parsed.get('file_evidence') or parsed.get('file_title')
-    if not options.get('identity') and not parsed.get('media_id') and leaf and leaf!=(parsed.get('title_evidence') or parsed['title']) and not title_identity.compatible(leaf,meta,identity):
+    if not options.get('identity') and not parsed.get('media_id') and leaf and (filename_match or leaf!=(parsed.get('title_evidence') or parsed['title'])) and not title_identity.compatible(leaf,meta,identity):
         return mark(resource,'manual','文件夹与文件名片名不一致，需人工选择，不自动格式化',parsed=parsed)
     if identity['media_type']=='tv':
         if parsed.get('episode') is None:return mark(resource,'manual','已识别剧名，但单个文件缺少明确集数；请手动指定季集',parsed=parsed)
@@ -129,7 +147,7 @@ def alias_one():
 def queue_resource(rid,merge_only=False,automatic=False):
     with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
     if not resource:raise HTTPException(404,'资源不存在、不可用或已移除')
-    if Path(resource['path']).suffix.lower() in media.DISC_IMAGES:raise HTTPException(409,media.DISC_IMAGE_NOTE)
+    is_disc=Path(resource['path']).suffix.lower() in media.DISC_IMAGES
     from .library_routes import require_active
     require_active(resource)
     if resource['labels'].get('content_changed'):raise HTTPException(409,'文件内容已变化，请先手动重新确认资料身份')
@@ -147,7 +165,14 @@ def queue_resource(rid,merge_only=False,automatic=False):
     if identity!=resource['identity']:
         with db.tx() as c:c.execute('UPDATE resources SET identity=%s WHERE id=%s',(Jsonb(identity),rid))
         resource['identity']=identity
-    other=None if local else equivalent(resource)
+    disc_view=None
+    if is_disc:
+        from . import disc
+        try:disc_view=disc.prepare(resource)
+        except disc.Review as error:
+            if automatic:return {'ok':True,'review':True,'message':str(error)}
+            raise HTTPException(409,str(error)) from None
+    other=None if local or is_disc else equivalent(resource)
     if other:
         from .reconcile import fingerprint
         account=next((x for x in db.connectors('openlist') if x['id']==resource['connector_id']),None)
@@ -176,6 +201,7 @@ def queue_resource(rid,merge_only=False,automatic=False):
     library=libraries.binding(identity,meta)
     entry=workflow.resource_entry(resource)
     entry['name']=naming.standard_name(meta,identity,entry['name']) or media.entry_name(entry['name'],identity,title)
+    if disc_view:entry['name']=str(Path(entry['name']).with_suffix('.'+disc_view['extension']))
     with db.tx() as c:
         policy={'mode':'local' if local else 'cloud_direct','organize_cloud':False,'upgrade':bool(resource['labels'].get('library_detached'))}
         job=workflow.create_job(title,identity,policy,resource_id=rid,conn=c)
@@ -210,7 +236,7 @@ def submit(body,automatic=False):
     if body.rescrape_mapped:options['rescrape_mapped']=True
     with db.tx() as c:
         needle='%'+body.q+'%'
-        rows=c.execute("""SELECT id FROM resources WHERE retired_at IS NULL AND available AND NOT coalesce((labels->>'disc_image')::boolean,false) AND ((%s AND emby_item_id<>'' AND verified_at IS NOT NULL) OR (NOT %s AND emby_item_id='')) AND (%s OR id=ANY(%s))
+        rows=c.execute("""SELECT id FROM resources WHERE retired_at IS NULL AND available AND ((%s AND emby_item_id<>'' AND verified_at IS NOT NULL) OR (NOT %s AND emby_item_id='')) AND (%s OR id=ANY(%s))
           AND (%s='' OR coalesce(identity->>'category',labels->>'category')=%s)
           AND (NOT %s OR path ILIKE %s OR identity::text ILIKE %s OR labels->>'title' ILIKE %s)
           ORDER BY updated_at,id LIMIT 1000""",(body.rescrape_mapped,body.rescrape_mapped,body.all_pending,body.ids,body.category,body.category,body.all_pending,needle,needle,needle)).fetchall()
@@ -287,7 +313,8 @@ def one(manual_only=False):
                 result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
                 if result['state']=='matched' and batch['organize']:
                     queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
-                    result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
+                    if queued.get('review'):result=mark(resource|{'identity':result.get('identity',resource['identity'])},'manual',queued['message'])
+                    else:result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
         if result['state']=='manual':
             from . import title_identity
             title_identity.notice(resource,result['reason'])

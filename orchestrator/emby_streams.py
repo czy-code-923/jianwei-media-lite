@@ -8,7 +8,7 @@ from . import db
 from .security import seal,unseal
 
 ITEM=r'[A-Za-z0-9_-]{1,100}'
-EXTENSIONS=('mkv','mp4','m4v','avi','mov','ts','m2ts','webm','mpg','mpeg','wmv','asf','flv','flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape')
+EXTENSIONS=('mkv','mp4','m4v','avi','mov','ts','m2ts','vob','webm','mpg','mpeg','wmv','asf','flv','flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape')
 AUDIO=frozenset(('flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape'))
 ORIGINAL=re.compile(r'(Videos?|Audio)/('+ITEM+r')/(?:stream|original)(?:\.('+'|'.join(EXTENSIONS)+r'))?|Items/('+ITEM+r')/Download|Audio/('+ITEM+r')/universal',re.I)
 SUBTITLE=re.compile(r'(?:Videos?|Items)/('+ITEM+r')/('+ITEM+r')/Subtitles/(\d{1,5})(?:/\d{1,19})?/Stream\.(srt|vtt|ass|ssa|sub|idx|sup|ttml|smi)',re.I)
@@ -66,7 +66,9 @@ def hide_chapters(value):
 
 def verified_probe(source,resource):
     """Keep bounded, portable track data from a successful native probe."""
-    if source.get('Size') and source['Size']!=resource['size']:
+    from .disc import projection
+    view=projection(resource)
+    if source.get('Size') and source['Size']!=(view['length'] if view else resource['size']):
         return {}
     streams=[]
     for row in (source.get('MediaStreams') or [])[:64]:

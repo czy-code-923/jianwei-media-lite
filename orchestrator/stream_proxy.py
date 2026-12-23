@@ -106,7 +106,7 @@ class RelayResponse(StreamingResponse):
 def try_transfer(body,ticket,lease,limit):
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922109)')
-        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path,r.verified_at,r.size,r.provider_hash FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
+        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path,r.verified_at,r.size,r.provider_hash,r.labels FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
         if not row or not row['enabled'] or not row['available'] or row['retired_at'] or not row['config'].get('stream_proxy_enabled',False) or row['config'].get('deleting') or row['mapping_version']!=ticket['mapping_version'] or row['expires_at'] and row['expires_at'].timestamp()<=time.time():raise HTTPException(409,'该副本或流式代理已停用，请重新请求播放')
         if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():raise HTTPException(403,'播放租约已失效')
         active=c.execute("""SELECT count(*) AS n,count(*) FILTER (WHERE connector_id=%s) AS account,
@@ -120,6 +120,7 @@ def try_transfer(body,ticket,lease,limit):
 
 
 def response(body,admit=None,alternate=False):
+    from . import disc
     try:ticket=unseal(body.ticket)
     except Exception:raise HTTPException(403,'代理凭证无效')
     if ticket.get('mode')!='proxy' or ticket.get('expires',0)<time.time() or any(ticket.get(k,'')!=getattr(body,k) for k in ('viewer','ua','ip')):raise HTTPException(403,'代理凭证过期或会话不匹配')
@@ -137,7 +138,8 @@ def response(body,admit=None,alternate=False):
         cfg=settings()
     client=None;upstream=None;capture=None
     closed=False;lock=threading.Lock();sent=0
-    key=playback_ranges.scope(row,ticket,body)
+    view=disc.projection(row)
+    key=None if view else playback_ranges.scope(row,ticket,body)
     capacity=cfg['range_cache_mib']*1024**2
     def cleanup():
         nonlocal closed
@@ -157,7 +159,7 @@ def response(body,admit=None,alternate=False):
         target=reference['url']
         native=bool(reference.get('native_relay'))
         endpoint(target,bool(reference.get('allow_private')) and not native,{reference['host']})
-        from urllib.parse import urlsplit
+        from urllib.parse import urljoin,urlsplit
         parsed=urlsplit(target)
         if (native and parsed.scheme!='https') or (not native and not parsed.path.startswith('/p/')):
             raise HTTPException(403,'代理路径无效')
@@ -170,6 +172,18 @@ def response(body,admit=None,alternate=False):
         if alternate or native:
             timeouts.update(connect=3,read=3.5 if alternate else 5,pool=1)
         upstream=client.send(request,stream=True)
+        if view:
+            for _ in range(3):
+                if upstream.status_code not in (301,302,303,307,308):break
+                location=upstream.headers.get('Location');upstream.close()
+                if not location:raise HTTPException(503,'ISO 原盘范围跳转不完整')
+                target=urljoin(target,location)
+                if urlsplit(target).scheme!='https':raise HTTPException(503,'ISO 原盘范围入口需要 HTTPS')
+                endpoint(target)
+                # Only OpenList receives its managed authorization header.
+                upstream=client.send(client.build_request(body.method,target,headers=headers),stream=True)
+            start,end=requested_span(headers['Range'],row['size'])
+            if not disc.exact_range(upstream,start,end,row['size']):raise HTTPException(503,'ISO 原盘上游未返回准确的字节范围')
         timeouts['read']=45
         if upstream.status_code not in (200,206,416):raise HTTPException(503,'网盘代理暂不可用，请稍后重试')
         if native and upstream.status_code in (200,206):
@@ -187,6 +201,24 @@ def response(body,admit=None,alternate=False):
             raise HTTPException(503,'上游未正确响应Range，已停止代理以避免整片误传')
 
     try:
+        spans=[];projected_headers=None;projected_status=200
+        if view:
+            length=view['length'];etag='"'+digest(ticket['resource']+':'+str(ticket['mapping_version']))+'"'
+            asked=body.range if not body.if_range or body.if_range==etag else ''
+            start,end=requested_span(asked,length)
+            projected_headers={'Content-Type':disc.FORMATS[view['extension']],'Accept-Ranges':'bytes','ETag':etag}
+            if start>end:
+                cleanup()
+                return Response(status_code=416,headers=projected_headers|{'Content-Range':f'bytes */{length}'})
+            if asked:
+                projected_status=206;projected_headers['Content-Range']=f'bytes {start}-{end}/{length}'
+            if body.method=='HEAD':
+                cleanup()
+                return Response(status_code=projected_status,headers=projected_headers|{'X-JW-Source-Length':str(end-start+1),'Cache-Control':'private, no-store'})
+            projected_headers['Content-Length']=str(end-start+1)
+            spans=disc.ranges(view,start,end)
+            if not spans:raise HTTPException(503,'ISO 正片分段未就绪')
+        elif row.get('labels',{}).get('disc_image'):raise HTTPException(409,'ISO 正片尚未核实')
         cached=playback_ranges.get(key,capacity) if key else None
         if cached:
             if admit:admit()
@@ -200,9 +232,10 @@ def response(body,admit=None,alternate=False):
                     yield data
             return RelayResponse(cached_chunks(),cleanup,status_code=206,headers=cached_headers|{'X-JW-Range-Cache':'hit'})
         headers={'User-Agent':body.ua,'Accept-Encoding':'identity'}
-        if body.range:headers['Range']=body.range
+        if view:headers['Range']=f'bytes={spans[0][0]}-{spans[0][1]}'
+        elif body.range:headers['Range']=body.range
         elif body.method=='HEAD':headers['Range']='bytes=0-0'
-        if body.if_range:headers['If-Range']=body.if_range
+        if body.if_range and not view:headers['If-Range']=body.if_range
         origin='openlist'
         try:
             open_origin(ticket,headers)
@@ -227,8 +260,9 @@ def response(body,admit=None,alternate=False):
         inferred=('video/x-matroska' if row['path'].casefold().endswith('.mkv') else mimetypes.guess_type(row['path'])[0])
         if inferred and inferred.startswith(('video/','audio/')) and response_headers.get('content-type','application/octet-stream')=='application/octet-stream':
             response_headers['content-type']=inferred
+        if projected_headers is not None:response_headers=projected_headers
         response_headers.update({'Cache-Control':'private, no-store','X-JW-Delivery':'cloud-proxy','X-Accel-Buffering':'no','X-JW-Relay-Origin':origin})
-        status=upstream.status_code
+        status=projected_status if view else upstream.status_code
         if body.method=='HEAD' or status==416:
             if 'content-length' in response_headers:response_headers['X-JW-Source-Length']=response_headers.pop('content-length')
             if body.method=='HEAD' and not body.range and status==206:
@@ -238,7 +272,7 @@ def response(body,admit=None,alternate=False):
                 response_headers.pop('content-range',None);status=200
             cleanup();return Response(status_code=status,headers=response_headers)
         if admit:admit()
-        if capacity and status==206 and 'content-encoding' not in upstream.headers:
+        if not view and capacity and status==206 and 'content-encoding' not in upstream.headers:
             captured=playback_ranges.capture_scope(row,ticket,body,response_headers)
             capture=playback_ranges.start_capture(captured,response_headers,capacity,cfg['range_cache_seconds'])
         def chunks():
@@ -249,7 +283,17 @@ def response(body,admit=None,alternate=False):
             # Flush the first upstream bytes immediately, even when an origin
             # has sent less than the usual 64 KiB transport read size.
             def origin_bytes():
-                try:yield from upstream.iter_raw()
+                try:
+                    if not view:yield from upstream.iter_raw();return
+                    for i,(start,end) in enumerate(spans):
+                        if i:
+                            upstream.close();client.close()
+                            open_origin(ticket,headers|{'Range':f'bytes={start}-{end}'})
+                        remaining=end-start+1
+                        for block in upstream.iter_raw():
+                            if len(block)>remaining:raise httpx.ReadError('ISO original range overflow')
+                            remaining-=len(block);yield block
+                        if remaining:raise httpx.ReadError('ISO original range too short')
                 except httpx.TransportError:
                     if ticket.get('recovery_scope'):remember_interruption(ticket)
                     raise
@@ -282,7 +326,7 @@ def response(body,admit=None,alternate=False):
         return RelayResponse(chunks(),finish,status_code=status,headers=response_headers)
     except Exception as error:
         cleanup()
-        if not isinstance(error,HTTPException) or error.status_code==503:
+        if not view and (not isinstance(error,HTTPException) or error.status_code==503):
             with db.tx() as c:
                 c.execute("UPDATE connectors SET failures=failures+1,circuit_until=now()+interval '120 seconds' WHERE id=%s",(ticket['connector'],))
                 c.execute('DELETE FROM link_cache WHERE connector_id=%s',(ticket['connector'],))

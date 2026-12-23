@@ -307,7 +307,8 @@ function renderQueue(queue){
     `<div class="queue-capacity"><section><h4>并发和队列</h4>${list([
       ['业务总并发',String(queue.configured_total??1)+' 设置 / '+(effective==null?'等待工作器上报':String(effective)+' 当前上限')],
       ['分项准入','任务 '+(queue.effective?.workflow_concurrency??'—')+' · 识别 '+(queue.effective?.recognition_concurrency??'—')+' · 转存 '+(queue.effective?.transfer_concurrency??'—')],
-      ['待处理','可检索 '+(queue.waiting?.ready||0)+' · 待复查 '+(queue.waiting?.deferred||0)+' · 待识别 '+(queue.waiting?.recognition_queued||0)]])}</section>`+
+      ['待处理','可检索 '+(queue.waiting?.ready||0)+' · 可入库 '+(queue.waiting?.intake_ready||0)+' · 待识别 '+(queue.waiting?.recognition_queued||0)+' · 待复查 '+(queue.waiting?.deferred||0)],
+      ['元数据配额等待','入库 '+(queue.waiting?.metadata_wait||0)+' · 识别 '+(queue.waiting?.recognition_metadata_wait||0)]])}</section>`+
     `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
       ['工作容器可用',mib(memory.worker_available_mib)]])}</section></div>`+
@@ -791,13 +792,14 @@ else if(view==='feeds'){items=(await read('feeds?kind=rss')).items;html=card('RS
 else if(view==='resources'){
   const [d,b,removals,scan]=await Promise.all([read(payload('resources')),read('resources/automation'),read('resources/deletions/list'),read('resources/scan-settings')]);
   items=d.items;listPaging=paging(d);html=scanSummary(scan)+card('资源与映射',selectionBar('resource-batch','批量处理')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>{
-    const disc=x.labels?.disc_image,canImport=x.available&&!disc,recognized=x.labels?.recognition?.state;
-    const state=(x.imported??!!x.emby_item_id)?'已入库':!x.available?'待修复':disc?'原盘待处理':x.emby_item_id?'待核验':recognized==='manual'?'待确认':x.identity?.media_id?'身份已确认':'待识别';
+    const disc=x.labels?.disc_image,canImport=x.available,recognized=x.labels?.recognition?.state;
+    const state=(x.imported??!!x.emby_item_id)?(disc?'原盘正片已入库':'已入库'):!x.available?'待修复':x.emby_item_id?'待核验':recognized==='manual'?(disc?'原盘待确认':'待确认'):disc?'原盘待处理':x.identity?.media_id?'身份已确认':'待识别';
     const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
     const subtitle=x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
-    return [canImport?rowChoice(x.id,x.path.split('/').pop()):'',mediaCell(x.identity,resourceTitle(x.path)),bytes(x.size),state+(subtitle?'<br><small>'+esc(subtitle)+'</small>':''),
+    const detail=disc&&recognized==='manual'?x.labels?.recognition?.reason:subtitle;
+    return [canImport?rowChoice(x.id,x.path.split('/').pop()):'',mediaCell(x.identity,resourceTitle(x.path)),bytes(x.size),state+(detail?'<br><small>'+esc(detail)+'</small>':''),
       btn('位置与详情','resource-detail',x.id)+(canImport?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
-      more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+(disc?'':btn('修复网盘路径','relocate',x.id)):'')+btn('删除','resource-delete',x.id))];
+      more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id))];
   }))+listPaging.html,btn('本地导入','import-local'))+
     card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))+
     card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error)])));

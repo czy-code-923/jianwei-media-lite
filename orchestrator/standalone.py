@@ -404,10 +404,12 @@ def install(app, admin):
 
     @app.put('/api/lite/storage',dependencies=[Depends(admin)])
     def storage_budget_save(body:StorageBudget):
+        from .lite_storage import wake_metadata_waits
+        previous=StorageBudget().model_dump()|db.setting('lite_storage',{})
         db.save_setting('lite_storage',body.model_dump())
-        from .lite_storage import _usage
-        _usage['at']=0
-        db.audit('storage_budget','SSD元数据与可再生图片缓存预算已保存；既有元数据不自动删除')
+        if body.metadata_budget_mib>previous['metadata_budget_mib']:
+            with db.tx() as c:wake_metadata_waits(c)
+        db.audit('storage_budget','SSD元数据与可再生图片缓存预算已保存')
         return {'ok':True}
 
     from . import lite_emby

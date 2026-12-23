@@ -1071,7 +1071,8 @@ def refresh_file_references(job):
         if entry.get('provider_hash') and entry['provider_hash']!=r['provider_hash']:
             raise Deferred('资源强散列已变更，未沿用旧校验凭证',retry_after=300)
         if entry['path']!=r['path']:
-            entry['path']=r['path'];entry['name']=Path(r['path']).name
+            entry['path']=r['path']
+            if not r['labels'].get('disc_image'):entry['name']=Path(r['path']).name
         if r['provider_hash']:entry['provider_hash']=r['provider_hash']
 
 def save_resource(job, connector_id, path, size, *, file_name=None):

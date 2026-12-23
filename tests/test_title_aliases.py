@@ -79,6 +79,27 @@ def test_sample_file_skips_without_matching_or_scraping(monkeypatch):
  assert recognition.identify(row(rid))['state']=='skipped' and not row(rid)['identity']
 
 
+def test_conflicting_folder_does_not_override_exact_title_and_season_in_file(monkeypatch):
+ rid=resource('/drive/不相干的目录/Season 02/Black.Mirror.2011.S01E03.mkv');seen=[]
+ def match(parsed,*_):
+  seen.append((parsed['title'],parsed['season'],parsed['episode']))
+  return {'source':'tmdb','media_id':42009},''
+ monkeypatch.setattr(metadata_policy,'match',match)
+ monkeypatch.setattr(media,'metadata',lambda *_:{'_title':'黑镜','_aliases':['Black Mirror'],
+     'first_air_date':'2011-12-04','_season':{'season_number':1,'episodes':[{'episode_number':3}]}})
+ result=recognition.identify(row(rid))
+ assert seen==[('Black Mirror',1,3)]
+ assert result['state']=='matched' and result['identity']['episode']==3 and result['identity']['season']==1
+
+
+def test_release_technical_labels_do_not_become_title_aliases():
+ from orchestrator import naming
+ result=naming.file_evidence('/drive/封神第二部：战火西岐 [85.83GB][UHD原盘][Creation of the Gods II Demon Force].iso')
+ assert result['title']=='封神第二部:战火西岐'
+ assert 'Creation of the Gods II Demon Force' in result['file_evidence']
+ assert '85' not in result['file_evidence'] and '原盘' not in result['file_evidence']
+
+
 def test_bilingual_without_parent_searches_using_bounded_component_queries(monkeypatch):
  source('tmdb');queries=[]
  def search(query,*a):

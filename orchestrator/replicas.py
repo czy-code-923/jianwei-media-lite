@@ -400,7 +400,7 @@ def plan_job(job):
     for target in job['policy'].get('secondary_accounts',[]):
         if not target.get('account_id'):continue
         for entry in job['context'].get('files',[]):
-            if entry.get('id') and entry.get('connector_id') and entry['connector_id']!=target['account_id']:
+            if entry.get('id') and entry.get('connector_id') and entry['connector_id']!=target['account_id'] and not str(entry.get('path','')).lower().endswith('.iso'):
                 enqueue(uuid.UUID(entry['id']),uuid.UUID(target['account_id']),int(target.get('retention_days',0)))
 
 

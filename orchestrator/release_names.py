@@ -6,7 +6,9 @@ SEP=r'[ ._\-]'
 TECH=r'(?:4320[pi]|2160[pi]|1440[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|[48]K|UHD|FHD|WEB[ ._-]?(?:DL|RIP)|Blu[ ._-]?Ray|BDRIP|BRRIP|HDTV|REMUX|DVDRIP|DVD|HEVC|AVC|AV1|H[ ._-]?26[45]|X26[45]|AAC|DDP?|DTS|TRUEHD|ATMOS|HDR10?\+?|DOVI|DOLBY[ ._-]?VISION|10[ ._-]?BIT|CHS|CHT|ENG|JPN|GB|BIG5|简繁(?:中字|内封)?|中文字幕|国语|粤语|中字)'
 GROUPS={'mteam','mteamtv','mweb','pterweb','pter','ourtv','ubweb','hdsweb','hdsky','hdarea','chdbits','chd','cmct','wiki','frds','beast','ttg','pthome','hhweb','hdchina','hares','framestor','ctrlhd','vcbstudio','leaguenf','byndr','pt','rss'}
 
-def normalize(text):return unicodedata.normalize('NFKC',str(text)).replace('–','-').replace('—','-').replace('～','~')[:4096]
+def normalize(text):
+    value=unicodedata.normalize('NFKC',str(text))[:4096]
+    return ''.join(c for c in value if unicodedata.category(c)!='Cf').replace('–','-').replace('—','-').replace('～','~')
 
 
 def years(text):
@@ -80,6 +82,7 @@ def scope(text):
 def titles(text,strip_year=True,keep_translations=False):
     """Keep bracketed Chinese names; remove technical/group wrappers, not keywords."""
     text=normalize(text)
+    text=re.sub(r'(?i)[\[【(（]\s*(?:(?:\d+(?:[.,]\d+)?\s*(?:TiB|GiB|MiB|TB|GB|MB))|(?:UHD\s*)?(?:蓝光|原盘|流媒体)(?:版)?|(?:类型|评分|片长|豆瓣|IMDb)\s*[:：]?.{0,65})\s*[\]】)）]',' ',text)
     text=re.sub(r'(?i)[\[【](?:1080[pi]|2160[pi]|720[pi]|[48]K)(?:重编码|重編碼|重压|重壓|中字|字幕|简繁|簡繁|内封|內封|內嵌|内嵌)+[\]】]','',text)
     text=re.sub(r'(?i)[\[{](?:tmdb|tvdb)(?:id)?[=:-]\d+[\]}]','',text)
     # Only a trailing extension is removed; release dots remain word separators.

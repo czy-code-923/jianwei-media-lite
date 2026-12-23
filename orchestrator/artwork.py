@@ -9,11 +9,27 @@ from .security import digest,endpoint,local_path
 Image.MAX_IMAGE_PIXELS=24000000
 HOSTS={'image.tmdb.org','lain.bgm.tv','covers.openlibrary.org','static.tvmaze.com','artworks.thetvdb.com','assets.fanart.tv','coverartarchive.org','archive.org'}
 
+def link_image(source,target):
+    """Keep native image filenames without storing duplicate image bytes."""
+    from .media import atomic_write
+    roots=[config.ROOT/'metadata',config.ROOT/'library']
+    source=local_path(source,[config.ROOT]);target=local_path(target,[config.ROOT],exists=False)
+    if not all(any(path.is_relative_to(root) for root in roots) for path in (source,target)):
+        atomic_write(target,source.read_bytes());return
+    if target.exists() and source.samefile(target):return
+    target.parent.mkdir(parents=True,exist_ok=True)
+    temp=target.with_name('.'+uuid.uuid4().hex+'.image-link')
+    try:
+        try:os.link(source,temp)
+        except OSError:atomic_write(target,source.read_bytes());return
+        os.replace(temp,target)
+    finally:temp.unlink(missing_ok=True)
+
 def jpeg(raw):
     with Image.open(io.BytesIO(raw)) as image:
         if image.width*image.height>24000000:raise ValueError('image dimensions exceed budget')
-        image.load();image=ImageOps.exif_transpose(image).convert('RGB');image.thumbnail((1920,1920))
-        out=io.BytesIO();image.save(out,'JPEG',quality=87);return out.getvalue()
+        image.load();image=ImageOps.exif_transpose(image).convert('RGB');image.thumbnail((1280,1120))
+        out=io.BytesIO();image.save(out,'JPEG',quality=84,optimize=True);return out.getvalue()
 
 def ensure_portrait(path):
     from .media import atomic_write
@@ -25,6 +41,7 @@ def ensure_portrait(path):
 
 def fetch(url,path,replace=False):
     from .media import atomic_write
+    from .adapters import Deferred
     if path.is_file() and not replace:
         try:
             with Image.open(path) as image:image.verify()
@@ -34,10 +51,13 @@ def fetch(url,path,replace=False):
     if cache.is_file():
         try:
             with Image.open(cache) as image:image.verify()
-            atomic_write(path,cache.read_bytes());return True
-        except Exception:pass
+            link_image(cache,path);return True
+        except Deferred:raise
+        except (OSError,ValueError):pass
     failure=cache.with_suffix('.retry.json')
-    if failure.is_file() and json.loads(failure.read_text()).get('after',0)>time.time():return False
+    try:
+        if failure.is_file() and json.loads(failure.read_text()).get('after',0)>time.time():return False
+    except (OSError,ValueError):pass
     try:
         for hop in range(4):
             endpoint(url,hosts=HOSTS)
@@ -50,9 +70,11 @@ def fetch(url,path,replace=False):
                     for part in response.iter_bytes():
                         raw.extend(part)
                         if len(raw)>8*1024**2:raise ValueError('image exceeds budget')
-                    content=jpeg(raw);atomic_write(cache,content);atomic_write(path,content);failure.unlink(missing_ok=True);return True
+                    content=jpeg(raw);atomic_write(path,content);link_image(path,cache);failure.unlink(missing_ok=True);return True
+    except Deferred:raise
     except Exception as error:
-        atomic_write(failure,json.dumps({'after':int(time.time())+21600,'error':type(error).__name__}).encode())
+        try:atomic_write(failure,json.dumps({'after':int(time.time())+1800,'error':type(error).__name__}).encode())
+        except Deferred:pass
     return False
 
 def tmdb_image(value,width='w1280'):
@@ -194,7 +216,7 @@ def prepare(meta,identity,entry=None):
     if identity.get('media_type')=='tv' and identity.get('season') is not None:
         url=tmdb_image(season_meta.get('poster_path'),'w780') or season_meta.get('_poster_url','')
         if url and fetch(url,season_path,replace=saved.get('season',{}).get('url')!=url):roles['season']={'source':meta.get('_provider',identity.get('source','tmdb')),'url':url}
-        elif not season_path.exists() and (directory/'poster.jpg').exists():shutil.copyfile(directory/'poster.jpg',season_path);roles['season']={'source':'series_poster_fallback'}
+        elif not season_path.exists() and (directory/'poster.jpg').exists():link_image(directory/'poster.jpg',season_path);roles['season']={'source':'series_poster_fallback'}
     still=directory/('S%02dE%04d.jpg'%(season,episode))
     if episode:
         data=next((x for x in season_meta.get('episodes',[]) if int(x.get('episode_number',0))==episode),{})
@@ -215,7 +237,7 @@ def prepare(meta,identity,entry=None):
             image=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7');out=io.BytesIO();image.save(out,'JPEG',quality=87);atomic_write(directory/'poster.jpg',out.getvalue())
         roles['poster']={'source':'local_frame_or_placeholder'}
     if identity.get('media_type')=='tv' and identity.get('season') is not None and not season_path.exists():
-        atomic_write(season_path,(directory/'poster.jpg').read_bytes())
+        link_image(directory/'poster.jpg',season_path)
     if ensure_portrait(season_path):roles.setdefault('season',saved.get('season',{}))['aspect_adjusted']=True
     current=directory/'metadata.json'
     if not current.exists():atomic_write(current,json.dumps(meta|{'_identity':identity},ensure_ascii=False).encode())
@@ -238,12 +260,12 @@ def sync_item(emby,item_id,roles,force=False):
         if native.startswith('/media/jianwei/'):
             owned=local_path(config.ROOT/'library'/native.removeprefix('/media/jianwei/'),[config.ROOT/'library'],exists=False)
             if owned.suffix.lower() not in ('.jpg','.jpeg','.png','.webp'):raise ValueError('invalid owned artwork path')
-        if exists and (owned is None or owned.is_file()) and (not force or known.get(role)==sha and known.get(role+':tag')==tag):continue
+        if exists and image and (owned is None or owned.is_file()) and (not force or known.get(role)==sha and known.get(role+':tag')==tag):continue
         if owned:
             # Emby reads the SSD mount. Lite repairs a missing sidecar at the
             # existing path before asking Emby to refresh its image tag.
             from .media import atomic_write
-            atomic_write(owned,content);known[role]=sha;changed+=1;refresh=True
+            link_image(path,owned);known[role]=sha;changed+=1;refresh=True
             db.save_setting('artwork_sync:'+str(item_id),known);continue
         from .adapters import UpstreamError
         for trial in range(2):
@@ -261,7 +283,22 @@ def sync_item(emby,item_id,roles,force=False):
         if current:
             for role in roles:known[role+':tag']=(current[0].get('BackdropImageTags') or [''])[0] if role=='Backdrop' else current[0].get('ImageTags',{}).get(role,'')
             db.save_setting('artwork_sync:'+str(item_id),known)
+    if 'Backdrop' in roles and known.get('Backdrop'):
+        from .adapters import UpstreamError
+        try:trim_backdrops(emby,item_id,infos)
+        except UpstreamError:pass  # The verified primary artwork takes precedence over extra-image cleanup.
     return changed
+
+
+def trim_backdrops(emby,item_id,infos):
+    """Keep the verified first backdrop; leave local and unrelated art alone."""
+    pictures={x.get('ImageIndex',0):x for x in infos if x.get('ImageType')=='Backdrop'}
+    first=pictures.get(0,{})
+    if not first.get('Path') or not first.get('Width') or not first.get('Height'):return 0
+    extras=[index for index,row in pictures.items() if isinstance(index,int) and index>0
+            and (row.get('Path') or '').startswith('/config/metadata/') and row['Path']!=first['Path']]
+    for index in sorted(extras,reverse=True)[:4]:emby.api('DELETE',f'/Items/{item_id}/Images/Backdrop/{index}')
+    return min(4,len(extras))
 
 def sync_missing_overview(emby,item_id,overview):
     """Fill empty season text without replacing existing or manually locked text."""
@@ -313,7 +350,7 @@ def tracking(emby,series_id,identity,files,meta,force=False):
             if not poster.is_file():
                 season_identity={k:v for k,v in identity.items() if k not in ('episode','episode_start','episode_end')}|{'season':n}
                 poster=prepare(meta,season_identity)/poster.name
-            sync_item(emby,season['Id'],{'Primary':poster,'Backdrop':directory/'backdrop.jpg','Thumb':directory/'backdrop.jpg'},force)
+            sync_item(emby,season['Id'],{'Primary':poster},force)
             require_primary(emby,season['Id'],portrait=False)
             if policy['rich_metadata']:sync_missing_overview(emby,season['Id'],season_meta.get('overview') or meta.get('overview',''))
         for entry in files:
@@ -321,7 +358,7 @@ def tracking(emby,series_id,identity,files,meta,force=False):
             if not resource or not resource['emby_item_id']:continue
             ident=resource['identity'];folder=prepare(meta,ident,entry)
             still=folder/('S%02dE%04d.jpg'%(int(ident.get('season') or 1),int(ident.get('episode') or 0)))
-            sync_item(emby,resource['emby_item_id'],{'Primary':still,'Thumb':still,'Backdrop':still},force)
+            sync_item(emby,resource['emby_item_id'],{'Primary':still},force)
     if identity.get('media_type') in ('movie','tv'):
         require_primary(emby,series_id)
         people.enqueue(series_id,meta)

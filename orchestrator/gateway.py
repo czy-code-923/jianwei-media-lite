@@ -141,6 +141,7 @@ def new_ready_mapping(item_id,media_source_id,known):
         return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
 def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy='',_repair_attempted=False):
+    from . import disc
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
     policy_settings=db.setting('gateway_policy',{})
@@ -165,7 +166,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     prepare_after_link=False
     if enforce and method!='HEAD' and connector_id is None and route_mode!='proxy':
         from . import dynamic_mirrors,replicas
-        eligible=[r for r in rows if r['config'].get('redirect_compatible') and drive_capabilities.mode(r['config']) in ('direct','auto')]
+        eligible=[r for r in rows if not r['labels'].get('disc_image') and r['config'].get('redirect_compatible') and drive_capabilities.mode(r['config']) in ('direct','auto')]
         # A background reader can yield through reserve()'s existing foreground
         # demand protocol. Do not spend the whole copy wait before asking that
         # reader to close, leaving no budget to sign the available origin URL.
@@ -198,6 +199,8 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         policy=drive_capabilities.mode(row['config'])
         direct=route_mode!='proxy' and policy in ('direct','auto') and row['config'].get('redirect_compatible',False) and not only_proxy(row['config']) and row['health'].get('direct_backoff_until',0)<=time.time()
         proxy=delivery and not redirect_only and policy in ('proxy','auto') and row['config'].get('stream_proxy_enabled',False)
+        if row['labels'].get('disc_image'):
+            direct=False;proxy=proxy and disc.projection(row) is not None
         if not direct and not proxy:continue
         available.append((row,direct,proxy))
     loads={}
@@ -239,6 +242,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         alternate=any(other['connector_id']!=r['connector_id'] and same_playback_file(r,other)
                       for _,other,_ in candidates[index+1:immediate_count])
         if method=='HEAD' and r['size']>0 and (mode=='redirect' or r['verified_at']):
+            if view:=disc.projection(r):return {'mode':'metadata','size':view['length'],'content_type':disc.FORMATS[view['extension']]}
             return {'mode':'metadata','size':r['size'],'content_type':mimetypes.guess_type(r['path'])[0] or 'application/octet-stream'}
         wait_background=index>=immediate_count or immediate_count==1
         admitted=reserve(r['connector_id'],item_id,viewer,r['emby_source_id'],r['id'],wait_background=wait_background) if enforce else True
@@ -268,7 +272,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 priority=enforce or warming
                 from . import cloud_links
                 target=None
-                if connector['config'].get('native_id_links') and r.get('provider_hash'):
+                if not r['labels'].get('disc_image') and connector['config'].get('native_id_links') and r.get('provider_hash'):
                     stale=False
                     try:
                         # Let the only usable direct source finish its anonymous
@@ -400,6 +404,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         if method=='GET' and pending_native_copy([r['id'] for r in rows]):headers['X-JW-Replica-Pending']='1'
         raise HTTPException(429,'共享槽位繁忙，后台已收到让出请求，请重试或选择健康副本',headers=headers)
     if rows and not candidates:
+        if any(row['labels'].get('disc_image') for row in rows):raise HTTPException(409,'ISO 正片需要已启用的流式代理和代理或自动线路')
         raise HTTPException(409,'当前没有可用302副本；全局仅302策略已关闭VPS视频代理' if redirect_only else '当前副本没有已验证302能力，且未开启流式代理；请配置代理或使用兼容副本/本地留存')
     raise HTTPException(404,'没有已验证可用于 302 的健康副本')
 
@@ -459,14 +464,16 @@ class MediaInfo(BaseModel):
 
 @app.post('/internal/media-info')
 def media_info(body:MediaInfo,x_jw_resolver:str=Header(default='')):
+    from . import disc
     secret=shared_secret()
     if len(secret)<32 or not hmac.compare_digest(secret,x_jw_resolver):
         raise HTTPException(403,'内部网关验证失败')
     with db.tx() as c:
-        rows=c.execute("SELECT emby_item_id,emby_source_id,size,path,labels,(available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())) AS available FROM resources WHERE emby_item_id=ANY(%s) AND verified_at IS NOT NULL ORDER BY coalesce((labels->>'primary_source')::boolean,false),mapping_version",(body.ids,)).fetchall()
+        rows=c.execute("SELECT emby_item_id,emby_source_id,size,path,labels,provider_hash,(available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())) AS available FROM resources WHERE emby_item_id=ANY(%s) AND verified_at IS NOT NULL ORDER BY coalesce((labels->>'primary_source')::boolean,false),mapping_version",(body.ids,)).fetchall()
     items={}
     for r in rows:
         entry={'size':r['size'],'extension':r['path'].rsplit('.',1)[-1].lower(),'labels':r['labels'],'available':r['available']}
+        if view:=disc.projection(r):entry.update(size=view['length'],extension=view['extension'])
         old=items.setdefault(r['emby_item_id'],{'sources':{}})
         usable=old.get('available',False) or entry['available']
         old.update(entry);old['available']=usable
@@ -477,15 +484,17 @@ def media_info(body:MediaInfo,x_jw_resolver:str=Header(default='')):
 
 @app.api_route('/internal/source/{rid}',methods=['GET','HEAD'])
 def source(rid:uuid.UUID,request:Request,sig:str=''):
+    from . import disc
     secret=shared_secret()
     expected=hmac.new(secret.encode(),str(rid).encode(),hashlib.sha256).hexdigest()
     if len(secret)<32 or not hmac.compare_digest(expected,sig):
         raise HTTPException(403,'无效源引用')
     with db.tx() as c:
-        row=c.execute("SELECT emby_item_id,emby_source_id,size,path,connector_id FROM resources WHERE available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now()) AND (id=%s OR labels->>'strm_anchor'=%s OR labels->>'replica_of'=%s) ORDER BY (id=%s) DESC LIMIT 1",(rid,str(rid),str(rid),rid)).fetchone()
+        row=c.execute("SELECT emby_item_id,emby_source_id,size,path,connector_id,labels,provider_hash FROM resources WHERE available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now()) AND (id=%s OR labels->>'strm_anchor'=%s OR labels->>'replica_of'=%s) ORDER BY (id=%s) DESC LIMIT 1",(rid,str(rid),str(rid),rid)).fetchone()
     if not row or not row['emby_item_id']:
         raise HTTPException(503,'资源尚未映射')
     if request.method=='HEAD' and row['size']>0:
+        if view:=disc.projection(row):return Response(headers={'Content-Length':str(view['length']),'Content-Type':disc.FORMATS[view['extension']],'Accept-Ranges':'bytes','Cache-Control':'no-store'})
         return Response(headers={'Content-Length':str(row['size']),'Content-Type':mimetypes.guess_type(row['path'])[0] or 'application/octet-stream','Accept-Ranges':'bytes','Cache-Control':'no-store'})
     from .probe_guard import resolving
     ua=request.headers.get('user-agent','');ip=request.client.host

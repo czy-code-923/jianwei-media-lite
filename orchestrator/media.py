@@ -14,9 +14,9 @@ from .security import digest, local_path, safe_name
 from .records import tracked
 
 AUDIO={'.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
-VIDEO = AUDIO | {'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov'}
+VIDEO = AUDIO | {'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.vob'}
 DISC_IMAGES = {'.iso'}
-DISC_IMAGE_NOTE = '已发现 ISO 原盘。请将正片提取为逐集或单片视频后再入库，此文件保留在网盘。'
+DISC_IMAGE_NOTE = '已发现 ISO 原盘，将自动识别作品并核对原盘中的正片。原盘保留在网盘。'
 
 def valid_identity(identity):
     if identity.get('source') in ('musicbrainz','local_music'):
@@ -159,9 +159,10 @@ def native_labels(labels,item):
 def atomic_write(path, data):
     if not path.is_symlink() and path.is_file() and path.stat().st_size==len(data) and len(data)<=8*1024**2 and path.read_bytes()==data:return
     if any(path.absolute().is_relative_to((config.ROOT/folder).absolute()) for folder in ('metadata','library')):
-        from .lite_storage import admit
-        delta=max(0,len(data)-(path.stat().st_size if path.is_file() else 0))
-        if delta and not admit(delta):raise Deferred('SSD元数据预算或磁盘保底不足，请调整存储预算后继续',retry_after=600)
+        from .lite_storage import admit,BUDGET_WAIT
+        previous=path.stat() if path.is_file() else None
+        delta=max(0,len(data)-(previous.st_size if previous and previous.st_nlink==1 else 0))
+        if delta and not admit(delta):raise Deferred(BUDGET_WAIT,retry_after=600)
     path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
     with temp.open('wb') as f:
@@ -483,26 +484,29 @@ def _organize(job,files,meta):
         if covers and identity['media_type']=='movie':
             # Emby ignores folder-wide art for some multi-movie directories.
             for role,suffix in [('poster','-poster.jpg'),('backdrop','-fanart.jpg'),('backdrop','-landscape.jpg')]:
-                if (art/(role+'.jpg')).is_file():atomic_write(target.with_name(target.stem+suffix),(art/(role+'.jpg')).read_bytes())
+                if (art/(role+'.jpg')).is_file():artwork.link_image(art/(role+'.jpg'),target.with_name(target.stem+suffix))
         if covers and identity['media_type']=='tv':
             still=art/('S%02dE%04d.jpg'%ep)
-            if still.is_file():atomic_write(target.with_name(target.stem+'-thumb.jpg'),still.read_bytes())
+            if still.is_file():artwork.link_image(still,target.with_name(target.stem+'-thumb.jpg'))
         backdrop=art/'backdrop.jpg'
-        if covers and backdrop.is_file():atomic_write(base/'backdrop.jpg',backdrop.read_bytes());atomic_write(base/'thumb.jpg',backdrop.read_bytes())
+        if covers and backdrop.is_file():
+            artwork.link_image(backdrop,base/'backdrop.jpg')
+            artwork.link_image(backdrop,base/'thumb.jpg')
         paths.append(str(target))
         with db.tx() as c:
             c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(__import__('psycopg.types.json',fromlist=['Jsonb']).Jsonb({'library_path':str(target),'metadata_path':str(art),'category':libraries.classify(identity,meta)}),entry['id']))
     atomic_write(base/('album.nfo' if identity['media_type']=='music' else 'movie.nfo' if identity['media_type']=='movie' else 'tvshow.nfo'),nfo(meta,identity,size=sum(int(f['size']) for f in files) if identity['media_type']=='movie' else 0,rich=rich,covers=covers,people_enabled=people_enabled))
     poster=config.ROOT/'metadata'/digest(asset_key(identity))/'poster.jpg'
+    if not poster.is_file() and paths:poster=art/'poster.jpg'
     if covers and poster.is_file():
-        atomic_write(base/'poster.jpg',poster.read_bytes())
+        artwork.link_image(poster,base/'poster.jpg')
     for season in ([meta['_season']] if meta.get('_season') else meta.get('_seasons',[])):
         number=int(season.get('season_number',0));saved=config.ROOT/'metadata'/digest(asset_key(identity))/('season%02d-poster.jpg'%number)
         if covers and saved.is_file():
-            atomic_write(base/('season%02d-poster.jpg'%number),saved.read_bytes())
+            artwork.link_image(saved,base/('season%02d-poster.jpg'%number))
             season_folder=base/('Season %02d'%number)
             if season_folder.is_dir():
-                atomic_write(season_folder/'poster.jpg',saved.read_bytes())
+                artwork.link_image(saved,season_folder/'poster.jpg')
                 detail=ET.Element('season');ET.SubElement(detail,'title').text=season.get('name') or '第'+str(number)+'季';ET.SubElement(detail,'seasonnumber').text=str(number)
                 if rich:ET.SubElement(detail,'plot').text=season.get('overview') or meta.get('overview','')
                 ET.SubElement(detail,'thumb',aspect='poster').text='poster.jpg'

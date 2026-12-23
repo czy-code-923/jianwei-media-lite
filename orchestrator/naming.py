@@ -40,6 +40,19 @@ def title_evidence(value):
     candidates=titles(value,keep_translations=True)
     return ' | '.join(candidates) if candidates else clean_title(value)
 
+def file_evidence(path):
+    """Folder context may complete an opaque filename, but cannot veto an exact filename match."""
+    path=PurePosixPath(path.replace('\\','/'))
+    leaf=parse('/cloud/'+path.name)
+    if leaf.get('manual_reason') or NUMBERED_EPISODE.fullmatch(path.stem):return None
+    if not leaf.get('file_title'):return None
+    categories={name:key for key,name,_ in libraries.CATALOG}
+    category=next((categories[x] for x in reversed(path.parts[:-1]) if x in categories),'')
+    leaf['category']=category
+    if not any(leaf.get(k) for k in ('episode','media_id','year')) and category in {key for key,_,kind in libraries.CATALOG if kind=='tvshows'}:
+        return None  # no episode evidence, use the full-path fallback or ask for a season/episode
+    return leaf
+
 def parse(path):
     path=unicodedata.normalize('NFKC',path)
     parts=list(PurePosixPath(path.replace('\\','/')).parts);filename=parts[-1];stem=PurePosixPath(filename).stem

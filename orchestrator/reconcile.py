@@ -35,12 +35,12 @@ def observed(c,row,path,entry):
             db.audit('resource_moved','已按供应商编号或强散列恢复移动文件映射，原生媒体 ID 保留',prior['id'],conn=c)
     disc=PurePosixPath(path).suffix.lower() in media.DISC_IMAGES
     labels=media.quality(path)
-    if disc:labels.update(disc_image=True,recognition={'state':'manual','reason':media.DISC_IMAGE_NOTE})
+    if disc:labels.update(disc_image=True)
     if prior:
         if prior['size']!=size or sha and prior['provider_hash'] and sha!=prior['provider_hash']:
             # A replaced path is new content, never an already verified movie.
             # Do not rewrite/delete the remote file or silently retain old art.
-            c.execute("UPDATE resources SET verified_at=NULL,emby_item_id='',emby_source_id='',mapping_version=mapping_version+1,labels=(labels-'automation_snapshot')||%s WHERE id=%s",(Jsonb({'content_changed':True,'previous_emby_item_id':prior['emby_item_id'],'recognition':{'state':'manual','reason':'同路径文件大小或强散列已变化，旧播放映射已隔离；请核实身份后重新入库'}}),prior['id']))
+            c.execute("UPDATE resources SET verified_at=NULL,emby_item_id='',emby_source_id='',mapping_version=mapping_version+1,labels=(labels-'automation_snapshot'-'disc_stream')||%s WHERE id=%s",(Jsonb({'content_changed':True,'previous_emby_item_id':prior['emby_item_id'],'recognition':{'state':'manual','reason':'同路径文件大小或强散列已变化，旧播放映射已隔离；请核实身份后重新入库'}}),prior['id']))
             c.execute('DELETE FROM link_cache WHERE connector_id=%s',(row['id'],))
             db.audit('resource_content_changed','同路径文件内容变化，保留原文件并隔离旧播放映射，需重新核实',prior['id'],conn=c)
         c.execute("""UPDATE resources SET size=%s,available=(retired_at IS NULL),missing_since=NULL,last_seen_at=now(),
@@ -59,6 +59,7 @@ def observed(c,row,path,entry):
         return
     from .indexer import infer_identity
     ident=None if disc else infer_identity(path)
+    if disc:labels['recognition']={'state':'pending','reason':media.DISC_IMAGE_NOTE}
     key=media.asset_key(ident) if ident else 'unmatched:'+__import__('hashlib').sha256(path.encode()).hexdigest()
     c.execute('INSERT INTO resources(id,asset_key,connector_id,path,size,identity,labels,provider_file_id,provider_hash,last_seen_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING',
               (uuid.uuid4(),key,row['id'],path,size,Jsonb(ident or {}),Jsonb(labels),fid,sha))

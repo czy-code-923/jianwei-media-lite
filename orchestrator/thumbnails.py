@@ -2,6 +2,7 @@
 import io
 import json
 import re
+from pathlib import Path
 from threading import BoundedSemaphore
 
 import httpx
@@ -28,15 +29,15 @@ def metadata_folders(identity):
         if path not in visited:
             visited.add(path)
             yield path
-    if base['media_type']=='tv' and identity.get('season'):
+    if base['media_type']=='tv':
         with db.tx() as c:
-            mapped=c.execute("""SELECT identity FROM resources WHERE available AND retired_at IS NULL
+            mapped=c.execute("""SELECT identity,labels->>'metadata_path' art FROM resources WHERE available AND retired_at IS NULL
                 AND identity->>'source'=%s AND identity->>'media_type'='tv' AND identity->>'media_id'=%s
-                AND identity->>'season'=%s AND verified_at IS NOT NULL ORDER BY verified_at DESC LIMIT 1""",
-                (base['source'],str(base['media_id']),str(identity['season']))).fetchone()
-        if mapped:
-            path=config.ROOT/'metadata'/digest(media.asset_key(mapped['identity']))
-            if path not in visited:yield path
+                AND verified_at IS NOT NULL ORDER BY (identity->>'season'=%s) DESC NULLS LAST,verified_at DESC LIMIT 3""",
+                (base['source'],str(base['media_id']),str(identity.get('season') or 1))).fetchall()
+        for row in mapped:
+            path=Path(row['art']) if row['art'] else config.ROOT/'metadata'/digest(media.asset_key(row['identity']))
+            if path not in visited:visited.add(path);yield path
 
 
 def shrink(source):

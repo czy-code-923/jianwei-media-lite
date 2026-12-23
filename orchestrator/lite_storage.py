@@ -1,30 +1,52 @@
 """Bounded metadata growth; canonical metadata is never evicted automatically."""
 import shutil
+import threading
 import time
 from . import config, db
 
 _usage = {'at': 0, 'size': 0, 'root': ''}
+_lock = threading.RLock()
+BUDGET_WAIT = 'SSD元数据预算或磁盘保底不足，请调整存储预算后继续'
 
 
 def sizes():
-    if _usage['root'] != str(config.ROOT) or time.monotonic() - _usage['at'] > 60:
-        total = 0
-        for folder in ('metadata', 'library'):
-            for p in (config.ROOT / folder).rglob('*'):
-                if p.is_file() and not p.is_symlink() and p.suffix.lower() not in {'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}:
-                    total += p.stat().st_size
-        _usage.update(at=time.monotonic(), size=total, root=str(config.ROOT))
-    return _usage['size']
+    with _lock:
+        if _usage['root'] != str(config.ROOT) or time.monotonic() - _usage['at'] > 60:
+            total = 0
+            linked=set()
+            from .media import VIDEO, DISC_IMAGES
+            for folder in ('metadata', 'library'):
+                for p in (config.ROOT / folder).rglob('*'):
+                    if p.suffix.lower() in VIDEO|DISC_IMAGES or p.is_symlink():continue
+                    try:
+                        if not p.is_file():continue
+                        info=p.stat()
+                    except FileNotFoundError:continue
+                    if info.st_nlink>1:
+                        key=(info.st_dev,info.st_ino)
+                        if key in linked:continue
+                        linked.add(key)
+                    total += info.st_size
+            _usage.update(at=time.monotonic(), size=total, root=str(config.ROOT))
+        return _usage['size']
 
 
 def admit(amount):
     cfg = db.setting('lite_storage', {})
     budget = max(64, min(8192, int(cfg.get('metadata_budget_mib', 1536)))) * 1024**2
     floor = max(5, float((config.DEFAULT_POLICY | db.setting('policy', {}))['min_free_gb'])) * 1024**3
-    if sizes() + amount > budget or shutil.disk_usage(config.ROOT).free - amount < floor:
-        return False
-    _usage['size'] += amount
-    return True
+    with _lock:
+        if sizes() + amount > budget or shutil.disk_usage(config.ROOT).free - amount < floor:
+            return False
+        _usage['size'] += amount
+        return True
+
+
+def wake_metadata_waits(c):
+    global _usage
+    c.execute("UPDATE jobs SET next_run=least(next_run,now()) WHERE state IN ('importing','verifying') AND archived_at IS NULL AND NOT cancel_requested AND (lease_until IS NULL OR lease_until<now()) AND last_error=%s",(BUDGET_WAIT,))
+    c.execute("UPDATE resource_automation SET next_run=least(next_run,now()) WHERE state IN ('queued','running') AND (lease_until IS NULL OR lease_until<now()) AND last_error=%s",(BUDGET_WAIT,))
+    _usage['at']=0
 
 
 def maintain():
@@ -33,12 +55,16 @@ def maintain():
     folder = config.ROOT / 'metadata/_images'
     files = sorted((p for p in folder.glob('*.jpg') if p.is_file() and not p.is_symlink()), key=lambda p: p.stat().st_mtime)
     total = sum(p.stat().st_size for p in files)
+    freed=0
     for p in files:
         if total <= cap:
             break
-        total -= p.stat().st_size
-        p.unlink()
+        try:
+            info=p.stat();p.unlink();total-=info.st_size
+            if info.st_nlink==1:freed+=info.st_size
+        except FileNotFoundError:continue
     with db.tx() as c:
+        if freed>=1024**2:wake_metadata_waits(c)
         c.execute('DELETE FROM lite_sessions WHERE expires_at<now()')
         c.execute('DELETE FROM lite_emby_member_sessions WHERE expires_at<now()')
         c.execute("DELETE FROM audit WHERE created_at<now()-interval '30 days'")

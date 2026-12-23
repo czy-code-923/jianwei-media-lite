@@ -30,6 +30,13 @@ Prowlarr: https://github.com/Prowlarr/Prowlarr (GPL-3.0)
 Jackett: https://github.com/Jackett/Jackett (GPL-2.0)
 Provider capabilities and account permissions belong to each upstream service.
 
+ISO9660/UDF metadata reading uses unmodified PyCdlib 1.23.0, Chris Lalancette,
+LGPL-2.1-only. Source and distribution https://pypi.org/project/pycdlib/1.23.0/.
+License text: LICENSES/PyCdlib-LGPL-2.1.txt.
+Pure UDF volumes use the system libudfread already installed with FFmpeg.
+Copyright VLC authors and VideoLAN, LGPL-2.1-or-later.
+Source: https://code.videolan.org/videolan/libudfread.
+
 Traditional/simplified title comparison uses opencc-python-reimplemented 0.1.7
 Copyright (C) Yichen Huang, Apache License 2.0.
 https://github.com/yichen0831/opencc-python

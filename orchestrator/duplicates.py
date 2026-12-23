@@ -7,7 +7,7 @@ def before_import(job):
     if len(files)!=1 or job['context'].get('organized'):return False
     with db.tx() as c:
         r=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(files[0]['id'],)).fetchone()
-        if not r or not r['provider_hash'] or r['emby_item_id'] and r['verified_at']:return False
+        if not r or r['labels'].get('disc_image') or not r['provider_hash'] or r['emby_item_id'] and r['verified_at']:return False
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,57))',(r['asset_key']+':'+r['provider_hash']+':'+str(r['size']),))
         twins=c.execute("SELECT id,emby_item_id,verified_at,identity FROM resources WHERE id<>%s AND asset_key=%s AND provider_hash=%s AND size=%s AND available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())",(r['id'],r['asset_key'],r['provider_hash'],r['size'])).fetchall()
         twins=[t for t in twins if t['identity'].get('library_id')==r['identity'].get('library_id')]
