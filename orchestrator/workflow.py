@@ -1048,7 +1048,11 @@ def coverage(files, identity, expected):
     return bool(expected) and set(expected).issubset({ep[1] if identity.get('season') else ep[0]*100000+ep[1] for f in files if (ep:=media.episode_number(f['name'])) and (not identity.get('season') or ep[0]==int(identity['season']))})
 
 def resource_entry(r):
-    return {'id':str(r['id']),'connector_id':str(r['connector_id']) if r['connector_id'] else None,'path':r['path'],'size':r['size'],'name':Path(r['path']).name,'provider_hash':r.get('provider_hash','')}
+    name=Path(r['path']).name
+    if (r.get('labels') or {}).get('disc_image'):
+        from .disc import projection
+        if view:=projection(r):name=str(Path(name).with_suffix('.'+view['extension']))
+    return {'id':str(r['id']),'connector_id':str(r['connector_id']) if r['connector_id'] else None,'path':r['path'],'size':r['size'],'name':name,'provider_hash':r.get('provider_hash','')}
 
 def refresh_file_references(job):
     """Follow a verified relocation by resource UUID, never by guessed filename.

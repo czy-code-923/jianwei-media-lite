@@ -109,6 +109,14 @@ def test_proxy_translates_a_seek_across_two_original_extents(monkeypatch):
     assert seen==['bytes=5-7','bytes=14-18']
 
 
+def test_rescraping_disc_keeps_the_playable_filename_and_original_size():
+    from orchestrator import workflow
+    row={'id':'capture','connector_id':'cloud','path':'/movies/Test.iso','size':30,'provider_hash':'x',
+         'labels':{'disc_image':True,'disc_stream':{'length':20,'extension':'m2ts','extents':[[4,20]],'original_size':30,'hash':'x'}}}
+    entry=workflow.resource_entry(row)
+    assert (entry['name'],entry['path'],entry['size'])==('Test.m2ts','/movies/Test.iso',30)
+
+
 def test_artwork_links_are_counted_once_and_replace_without_mutating_original(tmp_path,monkeypatch):
     from orchestrator import artwork,config,lite_storage,media,db
     monkeypatch.setattr(config,'ROOT',tmp_path)

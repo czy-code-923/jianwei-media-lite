@@ -165,13 +165,13 @@ def queue_resource(rid,merge_only=False,automatic=False):
     if identity!=resource['identity']:
         with db.tx() as c:c.execute('UPDATE resources SET identity=%s WHERE id=%s',(Jsonb(identity),rid))
         resource['identity']=identity
-    disc_view=None
     if is_disc:
         from . import disc
         try:disc_view=disc.prepare(resource)
         except disc.Review as error:
             if automatic:return {'ok':True,'review':True,'message':str(error)}
             raise HTTPException(409,str(error)) from None
+        resource['labels']=resource['labels']|{'disc_image':True,'disc_stream':disc_view}
     other=None if local or is_disc else equivalent(resource)
     if other:
         from .reconcile import fingerprint
@@ -201,7 +201,6 @@ def queue_resource(rid,merge_only=False,automatic=False):
     library=libraries.binding(identity,meta)
     entry=workflow.resource_entry(resource)
     entry['name']=naming.standard_name(meta,identity,entry['name']) or media.entry_name(entry['name'],identity,title)
-    if disc_view:entry['name']=str(Path(entry['name']).with_suffix('.'+disc_view['extension']))
     with db.tx() as c:
         policy={'mode':'local' if local else 'cloud_direct','organize_cloud':False,'upgrade':bool(resource['labels'].get('library_detached'))}
         job=workflow.create_job(title,identity,policy,resource_id=rid,conn=c)
