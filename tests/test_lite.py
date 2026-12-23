@@ -518,6 +518,19 @@ def test_lookup_uses_configured_canonical_source_and_media_identity_survives_lig
     assert not any(tag in nfo for tag in (b'<plot',b'<actor',b'<thumb',b'<fanart'))
 
 
+def test_household_video_lookup_can_resolve_auxiliary_results(household,monkeypatch):
+    from orchestrator import catalog
+    client,_=member_client(household,'metadata-viewer')
+    monkeypatch.setattr(catalog,'search',lambda q,kind,source:{'source':source,'items':[{'id':12,'name':'Example','canonical':False}]})
+    monkeypatch.setattr(catalog,'resolve_aux',lambda source,mid,kind:{'source':'tmdb','items':[{'id':42,'metadata_links':{source:str(mid)}}]})
+    configs=client.get('/api/lite/metadata-sources').json()['items']
+    assert {x['id'] for x in configs}=={'tmdb','tvdb','bangumi','tvmaze'}
+    assert client.get('/api/lite/metadata-search?q=Example&source=bangumi&kind=tv').json()['items'][0]['canonical'] is False
+    assert client.get('/api/lite/metadata-search?q=Example&source=tvmaze&kind=movie').status_code==400
+    result=client.post('/api/lite/metadata-resolve',json={'source':'bangumi','kind':'tv','media_id':12})
+    assert result.json()['items']==[{'id':42,'metadata_links':{'bangumi':'12'}}]
+
+
 def test_manual_local_import_preserves_policy_and_is_idempotent_while_paused(household):
     source=config.ROOT/'downloads'/'sample.mp4'
     source.write_bytes(b'fixture')
@@ -887,12 +900,14 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
             return httpx.Response(200, json={'AccessToken': 'good', 'User': {'Id': 'u1'}})
         if req.url.path in ('/Items/item/Images/Primary','/Items/item/Images/Primary/0') and req.url.params.get('tag')=='native-tag':
             return httpx.Response(200,headers={'Content-Type':'image/jpeg'},content=b'image-fixture')
+        if req.url.path=='/Items/item/Images/Thumb' and req.url.params.get('tag')=='native-horizontal':
+            return httpx.Response(200,headers={'Content-Type':'image/jpeg'},content=b'landscape-fixture')
         if revoked or req.headers.get('x-emby-token') != 'good':
             return httpx.Response(401)
         if req.url.path == '/Users/u1':
             return httpx.Response(200, json={'Id': 'u1', 'Policy': {}})
         if req.url.path=='/Users/u1/Items':
-            return httpx.Response(200,json={'Items':[{'Id':'item','ImageTags':{'Primary':'native-tag'}}]})
+            return httpx.Response(200,json={'Items':[{'Id':'item','Type':'Movie','ImageTags':{'Primary':'native-tag','Thumb':'native-horizontal'}}]})
         if req.url.path in [*similar_paths,'/Movies/Recommendations']:
             assert req.url.params.get_list('UserId')==['u1']
             items={'Items':[{'Id':'item','Type':'Movie','ImageTags':{'Primary':'native-tag'}}]}
@@ -925,8 +940,12 @@ def test_standalone_playback_auth_and_version_membership(household, monkeypatch)
     assert household.get(app_path+'/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
     assert household.get('/emby/Users/Me', headers={'X-Emby-Token': 'good'}).json()['Id'] == 'u1'
     assert household.get('/emby/Users/Me?api_key=bad', headers={'X-Emby-Token': 'good'}).status_code == 401
-    tags=household.get(app_path+'/Users/u1/Items',headers={'X-Emby-Token':'good'}).json()['Items'][0]['ImageTags']
+    movie=household.get(app_path+'/Users/u1/Items',headers={'X-Emby-Token':'good'}).json()['Items'][0]
+    tags=movie['ImageTags']
     grant={'tag':tags['Primary']}
+    landscape={'tag':movie['BackdropImageTags'][0]}
+    assert household.get(app_path+'/Items/item/Images/Backdrop/0',params=landscape).content==b'landscape-fixture'
+    assert household.get(app_path+'/Items/other/Images/Backdrop/0',params=landscape).status_code==401
     assert household.get(app_path+'/Items/item/Images/Primary',params=grant).content==b'image-fixture'
     assert household.get(app_path+'/Items/other/Images/Primary',params=grant).status_code==401
     assert household.get(app_path+'/Items/item/Images/Backdrop',params=grant).status_code==401

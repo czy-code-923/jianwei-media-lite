@@ -91,7 +91,7 @@ def match(parsed,source=''):
     from . import title_identity
     available={x['id']:x for x in catalog.available()};errors=[]
     for source in ([source] if source else order()):
-        if not available[source]['configured'] or not supports(parsed['media_type'],source):continue
+        if not available[source]['configured'] or not (supports(parsed['media_type'],source) or source=='bangumi' and parsed['media_type']=='movie'):continue
         try:
             found=[];observations=[]
             queries=list(dict.fromkeys([*title_identity.queries(parsed['title']),*title_identity.queries(parsed.get('file_title') or parsed['title'])]))[:6]

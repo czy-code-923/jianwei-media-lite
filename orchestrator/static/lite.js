@@ -112,6 +112,13 @@ function refreshFields(){
   }
   if(form.elements.show_household_password)form.elements.password.type=form.elements.show_household_password.checked?'text':'password';
 }
+function refreshMetadataSource(form){
+  const menu=form?.elements?.lookup_source;
+  if(!menu)return;
+  const value=menu.value;
+  menu.replaceChildren(...metadataOptions(form.elements.kind.value).map(([id,name])=>new Option(name,id)));
+  menu.value=[...menu.options].some(option=>option.value===value)?value:'auto';
+}
 function resourceCard(b){
   const active=b.shared_ready;
   const used=Math.round(Number(b.memory_current_bytes)/1048576), limit=Math.round(Number(b.memory_limit_bytes)/1048576);
@@ -142,6 +149,7 @@ function browserCard(browser) {
     '<p class="notice">当前版本尚未导入浏览器离线镜像。按安装说明导入后即可开启。</p>'), button);
 }
 let connectorDraft=null, lookupTarget='request';
+let lookupReturn=null,lookupSources=[];
 let me, page='overview', pageNo=1, windowItems=[], callback, loading=0, windowConnectors=[], searchItems=[], metadataItems=[], driveSchemas={}, authSchema=null,gatewayRows=[],statePage='';
 let sessionRevision=0, sessionProbe=null;
 const pagedViews=new Set(['jobs','requests','resources','audit','subscriptions']);
@@ -574,8 +582,8 @@ function showLogin(message=''){
   $('#login').hidden=false;
 }
 function modal(title,html,fn,options={}){const save=$('#save');$('#dialog-title').textContent=title;$('#fields').innerHTML=html;compactActions($('#fields'));$('#form-error').textContent='';save.hidden=!fn;save.textContent=options.label||'保存';save.dataset.pending=options.pending||'正在保存，请稍候…';callback=fn;refreshFields();if(!$('#dialog').open)$('#dialog').showModal();const body=$('#dialog .dialog-body');if(body)body.scrollTop=0}
-$('#cancel').onclick=()=>$('#dialog').close();
-$('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault()});
+$('#cancel').onclick=()=>{lookupReturn=null;$('#dialog').close()};
+$('#dialog').addEventListener('cancel',event=>{if($('#save').disabled)event.preventDefault();else lookupReturn=null});
 $('#dialog').addEventListener('close',()=>{if(!$('#dialog').open){$('#revealed-family-password')?.remove();$('#revealed-recovery-code')?.remove()}});
 $('#editor').onsubmit=async e=>{
   e.preventDefault();
@@ -605,11 +613,26 @@ $('#editor').onsubmit=async e=>{
   }catch(err){$('#form-error').textContent=err.message}
   finally{if(save.textContent==='处理中…')save.textContent=label;save.disabled=$('#cancel').disabled=false;status.hidden=true;$('#fields').inert=false;$('#editor').removeAttribute('aria-busy')}
 };
-const identityFields=(x={},seasonRange=false)=>field('title','作品名',x.title||'')+select('source','资料源',[['tmdb','TMDB'],['tvdb','TVDB']],x.source||'tmdb')+field('media_id','资料编号',x.media_id||'','number','请先在资料源确认，未知作品不按片名盲猜。')+field('year','年份（电影建议填写）',x.year||'','number')+select('media_type','类型',[['movie','电影'],['tv','剧集']],x.media_type||'movie')+'<div data-episode-fields>'+
+const metadataNames={tmdb:'TMDB',tvdb:'TheTVDB',bangumi:'Bangumi',tvmaze:'TVmaze'};
+const metadataOptions=kind=>[['auto','按优先级自动选择'],...lookupSources.filter(row=>kind==='all'||row.kinds.includes(kind)).map(row=>[row.id,row.canonical?row.name:row.name+' · 辅助资料'])];
+function showMetadataMatches(d,kind){
+  metadataItems=d.items.map(x=>({title:x.title||x.name,original:x.original_title||x.original_name,source:x.source||d.source,
+    media_id:x.id,media_type:kind,poster_path:x.poster_path,metadata_links:x.metadata_links,canonical:x.canonical!==false,
+    year:Number(String(x.release_date||x.first_air_date||x.year||'').slice(0,4))||undefined}));
+  return modal('确认作品身份',(d.message?`<p class="muted">${esc(d.message)}</p>`:'')+table(['作品','年份','资料源','操作'],metadataItems.map((x,i)=>[
+    mediaCell(x,esc(x.title)+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':''),x.poster_path),esc(x.year||'—'),
+    esc(metadataNames[x.source]||x.source),btn(x.canonical?'使用这部作品':'核对影视身份',x.canonical?'metadata-use':'metadata-resolve',String(i))]))+
+    btn('重新查找','metadata-lookup')+(lookupReturn?btn('返回编辑','metadata-return'):''));
+}
+const metadataLinks=x=>`<input type="hidden" name="metadata_links" value="${esc(JSON.stringify(x.metadata_links||{}))}" data-identity="${esc(`${x.source||'tmdb'}:${x.media_id||''}:${x.media_type||'movie'}`)}"><p class="muted" data-metadata-links ${Object.keys(x.metadata_links||{}).length?'':'hidden'}>${esc(Object.keys(x.metadata_links||{}).map(k=>metadataNames[k]||k).join('、'))}</p>`;
+const identityFields=(x={},seasonRange=false)=>field('title','作品名',x.title||'')+select('source','影视身份来源',[['tmdb','TMDB'],['tvdb','TheTVDB']],x.source||'tmdb')+field('media_id','影视编号',x.media_id||'','number','可按片名查找并带入编号，也可直接填写已确认的编号。')+metadataLinks(x)+field('year','年份（电影建议填写）',x.year||'','number')+select('media_type','类型',[['movie','电影'],['tv','剧集']],x.media_type||'movie')+'<div data-episode-fields>'+
   (seasonRange?field('season','季数（可选）',x.season||'','text','留空查全部季，填 1 查第 1 季，填 1-3 查第 1 至 3 季。填写集数时请先选一个具体的季。'):field('season','季数（电影留空）',x.season||'','number'))+
   field('episode','单集（整季留空）',x.episode||'','number')+field('episode_start','合集起始集（可选）',x.episode_start||'','number')+field('episode_end','合集结束集（可选）',x.episode_end||'','number')+'</div>';
 function identity(f,seasonRange=false){
-  const x={source:f.get('source'),media_id:Number(f.get('media_id')),media_type:f.get('media_type')};
+  const x={source:f.get('source'),media_id:Number(f.get('media_id')),media_type:f.get('media_type')||'tv'};
+  const field=$('#editor [name=metadata_links]');
+  const links=field?.dataset.identity===`${x.source}:${x.media_id}:${x.media_type}`?JSON.parse(f.get('metadata_links')||'{}'):{};
+  if(Object.keys(links).length)x.metadata_links=links;
   for(const k of x.media_type==='tv'?['season','episode','episode_start','episode_end','year']:['year']){
     const value=f.get(k)?.trim();if(value)x[k]=seasonRange&&k==='season'?value:Number(value);
   }
@@ -644,6 +667,8 @@ function showPage(result,view,keepMarkup=false){
   }
   if(view==='resources')updateScanTimes();
   if(view==='search'){
+    const source=$('#title-discovery [name=lookup_source]');
+    if(source)source.value=titleSource;
     if(queuedTitle){
       const q=queuedTitle;queuedTitle='';$('#title-discovery [name=q]').value=q;
       void findTitles(q);
@@ -723,8 +748,9 @@ else if(view==='requests'){
   ]),{compact:true,mobileHidden:[1,2,3]})+listPaging.html,btn('提交求片','request')+(me.role==='admin'?btn('求片规则','request-rules'):''));
 }
 else if(view==='search'){
+  try{lookupSources=(await read('lite/metadata-sources')).items.filter(row=>row.configured)}catch{}
   html=card('按片名搜索','<form id="title-discovery" class="title-discovery" role="search">'+
-    field('q','片名',titleQuery,'search')+select('kind','类型',[['all','电影与剧集'],['movie','电影'],['tv','剧集']],'all')+
+    field('q','片名',titleQuery,'search')+select('kind','类型',[['all','电影与剧集'],['movie','电影'],['tv','剧集']],titleKind)+select('lookup_source','查找资料源',metadataOptions(titleKind),titleSource)+
     '<button class="primary">搜索</button></form><div id="title-search-status" role="status"></div><div id="title-results"></div>',
     me.role==='admin'?btn('按编号检索下载源','resource-search'):'');
 }
@@ -1007,17 +1033,47 @@ if(a==='request'||a==='title-request'){
 }
 if(a==='search-by-name'){lookupTarget='resource-search-picked';lookupQuery='';return action('metadata-lookup')}
 if(a==='metadata-lookup'){
-  const target=lookupTarget, tvOnly=target==='subscription-new';
+  const target=lookupTarget, tvOnly=target==='subscription-new'||target==='subscription-edit';
   const q=$('#editor [name=title]')?.value||lookupQuery;
-  return modal('按作品名查找',field('q','作品名',q)+select('kind','类型',tvOnly?[['tv','剧集']]:[['movie','电影'],['tv','剧集']],tvOnly?'tv':$('#editor [name=media_type]')?.value||'movie')+
-    select('lookup_source','资料源',[['auto','按优先级自动选择'],['tmdb','TMDB'],['tvdb','TheTVDB']],'auto'),async f=>{
+  const kind=tvOnly?'tv':$('#editor [name=media_type]')?.value||'movie';
+  if($('#dialog').open&&$('#editor [name=media_id]'))lookupReturn={nodes:[...$('#fields').childNodes],title:$('#dialog-title').textContent,
+    submit:callback,label:$('#save').textContent,pending:$('#save').dataset.pending};
+  const d=await api('lite/metadata-sources');
+  lookupSources=d.items.filter(row=>row.configured);
+  return modal('按作品名查找',field('q','作品名',q)+select('kind','类型',tvOnly?[['tv','剧集']]:[['movie','电影'],['tv','剧集']],kind)+
+    select('lookup_source','查找资料源',metadataOptions(kind),'auto')+(lookupReturn?btn('返回编辑','metadata-return'):''),async f=>{
       const q=f.get('q').trim(),kind=f.get('kind'),source=f.get('lookup_source');
       const d=await api('lite/metadata-search?'+new URLSearchParams({q,kind,source}));
       lookupQuery=q;
-      metadataItems=d.items.map(x=>({title:x.title||x.name,original:x.original_title||x.original_name,source:x.source||d.source,media_id:x.id,media_type:kind,poster_path:x.poster_path,year:Number(String(x.release_date||x.first_air_date||x.year||'').slice(0,4))||undefined}));
-      setTimeout(()=>modal('确认作品身份',table(['作品','年份','资料源','操作'],metadataItems.map((x,i)=>[mediaCell(x,esc(x.title)+(x.original&&x.original!==x.title?'<br><small>'+esc(x.original)+'</small>':''),x.poster_path),esc(x.year),esc(x.source.toUpperCase()),btn('使用这部作品',target,String(i))]))+btn('重新查找','metadata-lookup')),0);
+      setTimeout(()=>showMetadataMatches(d,kind),0);
       return {silent:true};
     },{label:'查找作品',pending:'正在查询资料源，请稍候。'});
+}
+if(a==='metadata-resolve'||a==='title-metadata-resolve'){
+  const x=(a==='title-metadata-resolve'?titleResults:metadataItems)[Number(id)];
+  if(!x)throw Error('资料结果已更新，请重新查找');
+  if(a==='title-metadata-resolve'){lookupReturn=null;lookupTarget='title-resolved-request';lookupQuery=x.title;}
+  const d=await api('lite/metadata-resolve','POST',{source:x.source,kind:x.media_type,media_id:Number(x.media_id)});
+  return showMetadataMatches(d,x.media_type);
+}
+if(a==='metadata-return'||a==='metadata-use'){
+  const picked=a==='metadata-use'?metadataItems[Number(id)]:null;
+  if(a==='metadata-use'&&!picked)throw Error('资料结果已更新，请重新查找');
+  if(!lookupReturn){
+    if(!picked)return;
+    if(lookupTarget==='title-resolved-request'){titleResults.push(picked);return action('title-request',String(titleResults.length-1));}
+    return action(lookupTarget,id);
+  }
+  const previous=lookupReturn;lookupReturn=null;
+  modal(previous.title,'',previous.submit,previous);$('#fields').replaceChildren(...previous.nodes);
+  if(picked){
+    const f=$('#editor').elements;
+    for(const k of ['title','source','media_id','media_type','year'])if(f[k]&&picked[k]!=null)f[k].value=picked[k];
+    const links=picked.metadata_links||{};
+    f.metadata_links.value=JSON.stringify(links);f.metadata_links.dataset.identity=`${picked.source}:${picked.media_id}:${picked.media_type}`;
+    const note=$('#fields [data-metadata-links]');note.hidden=!Object.keys(links).length;note.textContent=Object.keys(links).map(k=>metadataNames[k]||k).join('、');
+  }
+  refreshFields();return;
 }
 
 if(a==='archive-request')return api('lite/requests/'+id+'/archive','POST',{});
@@ -1233,9 +1289,9 @@ if(a==='subscription'||a==='subscription-new'){
   const d=x.policy, y=x.identity, sid=x.id||uuid();
   const windowRule=d.window||{};
   const [rows,storage]=await Promise.all([downloadSources(),api('lite/storage-policy')]);
-  lookupTarget='subscription-new';lookupQuery=x.title||'';
-  return modal(x.id?'编辑追新':'新建追新',(!x.id?btn('按剧名查找','metadata-lookup'):'')+
-    box('剧集资料',field('title','剧名',x.title)+pair(select('source','资料来源',[['tmdb','TMDB'],['tvdb','TVDB']],y.source),field('media_id','资料编号',y.media_id,'number'))+
+  lookupTarget=x.id?'subscription-edit':'subscription-new';lookupQuery=x.title||'';
+  return modal(x.id?'编辑追新':'新建追新',btn('按剧名查找','metadata-lookup')+
+    box('剧集资料',field('title','剧名',x.title)+pair(select('source','影视身份来源',[['tmdb','TMDB'],['tvdb','TheTVDB']],y.source),field('media_id','影视编号',y.media_id,'number'))+metadataLinks(y)+
     pair(field('season','季数（留空表示全部季）',y.season,'number'),field('start_episode','从第几集开始',d.start_episode||1,'number')))+
     box('检查和入库',select('subscription_mode','追新范围',[['episodes','逐集追更'],['collection','指定已确定的合集']],d.subscription_mode||'episodes')+
     '<div data-collection-fields>'+pair(field('episode_start','合集从第几集开始',y.episode_start,'number'),field('episode_end','合集截至第几集',y.episode_end,'number'))+'</div>'+
@@ -1251,7 +1307,7 @@ if(a==='subscription'||a==='subscription-new'){
     '<p class="muted">目标集全部入库后结束本轮。到时限后暂停新检索，已开始的转存可继续。不限时模式不会在未完成时重开一轮。查询仍遵守来源间隔、网盘限流和播放优先。</p></div>')+
     box('下载来源',pair(select('quality','首选画质',[['','沿用追新默认画质'],...automaticQualityOptions],d.quality==='any'?'highest':d.quality||''),field('api_hours','资料刷新（小时）',d.api_interval_seconds?d.api_interval_seconds/3600:'','number','留空使用自动化页面的默认间隔'))+sourceSelection(d,rows))+storageChoice(storage,d.mode),
     f=>{
-      const info={source:f.get('source'),media_type:'tv',media_id:Number(f.get('media_id'))};
+      const info={...identity(f),media_type:'tv'};
       const season=Number(f.get('season')),first=Number(f.get('start_episode')),interval=Math.round(Number(f.get('check_hours'))*3600);
       if(!f.get('title').trim()||!Number.isInteger(info.media_id)||info.media_id<1)throw Error('请输入剧名与有效资料编号');
       if(!Number.isInteger(first)||first<1||first>10000||interval<600||interval>604800)throw Error('起始集为 1–10000，检查间隔为 10 分钟至 7 天');
@@ -1312,7 +1368,8 @@ if(a==='resource-match'||a==='rescrape'){
     if(!f.has('confirm'))throw Error('请确认刷新范围');
     return api('metadata/rescrape','POST',{title:name,identity:x.identity,force:true});
   });
-  return modal('为文件指定资料',identityFields({...x.identity,title:name}),f=>api('resources/'+id+'/match','POST',{identity:identity(f)}));
+  lookupTarget='resource-match';lookupQuery=name;
+  return modal('为文件指定资料',btn('按片名查找','metadata-lookup')+identityFields({...x.identity,title:name}),f=>api('resources/'+id+'/match','POST',{identity:identity(f)}));
 }
 if(a==='resource-scan'){
   const d=await api('resources/scan-settings'),rows=d.items.filter(x=>x.effective.enabled);
@@ -1341,10 +1398,11 @@ if(a==='resource-scan-limit'){
 if(a==='resource-batch'){
   const ids=[...selectedRows.keys()];
   const query=$('#query').value.trim();
+  const providers=(await api('lite/metadata-sources')).items.filter(row=>row.configured);
   return modal('批量处理资源',`<p>已勾选 ${ids.length} 项。识别仅处理待入库的资源，重刮仅处理所选已入库资源。</p>`+
     select('resource_action','操作',[['organize','识别与入库'],['rescrape','刷新已入库资料']],'organize')+
     field('all_pending','处理所有符合当前关键字的待处理项',!ids.length,'checkbox')+field('organize','识别通过后自动入库',true,'checkbox')+
-    select('source','匹配资料源',[['','按现有优先级'],['tmdb','只用 TMDB'],['tvdb','只用 TheTVDB'],['tvmaze','TVmaze 辅助确认'],['bangumi','Bangumi 辅助确认']],'')+
+    select('source','匹配资料源',[['','按现有优先级'],...providers.map(row=>[row.id,row.name+(row.canonical?'':' · 辅助确认')])],'')+
     field('confirm','确认提交此批次',false,'checkbox'),f=>{
       if(!f.has('confirm')||(!f.has('all_pending')&&!ids.length))throw Error('请选择处理范围并确认');
       const all_pending=f.has('all_pending');
@@ -1383,7 +1441,7 @@ if(a==='resource-delete'){
   return modal('永久删除媒体资源',`<p class="notice">确认后会排队删除实际文件及其独占映射和资料，正在播放时等待结束。操作不可撤销。</p><p>${esc(name)}</p>`+
     field('name','输入完整文件名确认')+field('all_copies','同时删除同版本的所有副本',false,'checkbox'),f=>api('resources/'+id+'/delete','POST',{confirm_name:f.get('name'),all_copies:f.has('all_copies')}));
 }
-if(a==='import-local')return modal('导入本地媒体',field('path','应用 downloads 目录内的绝对文件路径')+identityFields(),f=>api('resources/import-local','POST',{path:f.get('path'),title:f.get('title'),identity:identity(f)}));
+if(a==='import-local'){lookupTarget='import-local';lookupQuery='';return modal('导入本地媒体',btn('按片名查找','metadata-lookup')+field('path','应用 downloads 目录内的绝对文件路径')+identityFields(),f=>api('resources/import-local','POST',{path:f.get('path'),title:f.get('title'),identity:identity(f)}));}
 if(a==='provision'){
   const d=await api('libraries');
   return modal('创建媒体库组',select('scope','建立范围',[['full','完整分类 · 16 个'],...(d.complete_catalog?[]:[['basic','快速开始 · 6 个基础库']])],'full')+
@@ -1735,7 +1793,7 @@ $('#state').onchange=resetPage;
 $('#refresh').onclick=load;
 $('.filters').onsubmit=event=>{event.preventDefault();resetPage()};
 window.onhashchange=()=>{archivedList=false;$('#query').value='';pageNo=1;selectedRows.clear();void load({navigate:true})};
-let queuedTitle='';
+let queuedTitle='',titleSource='auto',titleKind='all';
 const discoveryAvailability=x=>x.available===true?'已入库':x.available===false?'可见库未入库':'馆藏暂未核对';
 function showTitleResults(){
   const out=$('#title-results');
@@ -1743,18 +1801,18 @@ function showTitleResults(){
   out.innerHTML=titleResults.length?table(['作品','类型','馆藏','操作'],titleResults.map((x,i)=>[
     mediaCell(x,mediaRecord(x.title,x.year?String(x.year):'',(x.original&&x.original!==x.title?`<small class="desktop-detail">${esc(x.original)}</small>`:'')+mobileRecord(esc([x.media_type==='tv'?'剧集':'电影',discoveryAvailability(x)].join(' · ')))),x.poster_path),
     x.media_type==='tv'?'剧集':'电影',discoveryAvailability(x),
-    (x.available===true||!x.media_id?'':btn(me.role==='admin'?'提交入库任务':'填写求片','title-request',String(i))+
+    (x.canonical===false?btn('核对影视身份','title-metadata-resolve',String(i)):x.available===true||!x.media_id?'':btn(me.role==='admin'?'提交入库任务':'填写求片','title-request',String(i))+
       (me.role==='admin'?btn('查下载源','title-download-sources',String(i)):''))+btn('详情','title-result-detail',String(i))
   ]),{compact:true,mobileHidden:[1,2]}):'<p class="muted">未找到匹配的作品。</p>';
 }
-async function findTitles(q,kind='all'){
+async function findTitles(q,kind='all',source='auto'){
   const node=$('#title-search-status'),out=$('#title-results');
   if(!node||!out||!q)return;
-  titleQuery=q;titleResults=[];
+  titleQuery=q;titleKind=kind;titleSource=source;titleResults=[];
   node.textContent='正在查询媒体库与资料源…';out.replaceChildren();
   try{
-    const d=await api('lite/discovery?'+new URLSearchParams({q,kind}));
-    if(node!==$('#title-search-status')||q!==titleQuery)return;
+    const d=await api('lite/discovery?'+new URLSearchParams({q,kind,source}));
+    if(node!==$('#title-search-status')||q!==titleQuery||kind!==titleKind||source!==titleSource)return;
     titleResults=d.items;
     node.textContent=d.catalog_partial?'部分资料源暂时不可用，已显示查到的结果。':'';
     showTitleResults();
@@ -1764,7 +1822,10 @@ $('#content').addEventListener('submit',event=>{
   if(event.target.id!=='title-discovery')return;
   event.preventDefault();
   const f=new FormData(event.target);
-  void findTitles(f.get('q').trim(),f.get('kind'));
+  void findTitles(f.get('q').trim(),f.get('kind'),f.get('lookup_source'));
+});
+document.addEventListener('change',event=>{
+  if(event.target.name==='kind')refreshMetadataSource(event.target.form);
 });
 $('#global-search')?.addEventListener('submit',event=>{
   event.preventDefault();

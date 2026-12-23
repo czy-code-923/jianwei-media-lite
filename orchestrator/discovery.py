@@ -64,30 +64,40 @@ def recent(viewer):
             'season':item.get('ParentIndexNumber'),'episode':item.get('IndexNumber'),'year':item.get('ProductionYear'),'identity':identity})
     return result
 
-def titles(query,kind,viewer):
+def titles(query,kind,viewer,source='auto'):
     if kind not in ('all',*KINDS) or not 2<=len(query)<=100:raise HTTPException(400,'请输入 2–100 字的片名并选择类型')
     kinds=list(KINDS) if kind=='all' else [kind]
     client,path=native_lookup(viewer)
     parameters={'IncludeItemTypes':','.join(KINDS[k] for k in kinds),'Recursive':'true',
                 'Fields':'ProviderIds,OriginalTitle','EnableUserData':'false','EnableImages':'false','Limit':24}
-    owned=[];external={};catalog_partial=False
+    owned=[];external={};auxiliary=[];catalog_partial=False
     library_checked=client is not None
     if client:
         try:owned=client.api('GET',path,params=parameters|{'SearchTerm':query}).json().get('Items',[])
         except UpstreamError:library_checked=False
     for media_type in kinds:
-        try:matches=catalog.canonical_search(query,media_type)['items']
-        except (UpstreamError,HTTPException):
+        try:
+            matches=(catalog.canonical_search(query,media_type) if source=='auto' else catalog.selection_search(query,media_type,source))['items']
+        except HTTPException:
+            if source!='auto' and kind!='all':raise
+            catalog_partial=True
+            continue
+        except UpstreamError:
             catalog_partial=True
             continue
         for item in matches[:14]:
-            source=item.get('source')
+            result_source=item.get('source')
             value=str(item.get('id',''))
             title=item.get('title') or item.get('name')
-            if source not in ('tmdb','tvdb') or not title or not value.isascii() or not value.isdigit() or not 0<int(value)<=2147483647:continue
-            external.setdefault((source,media_type,int(value)),{'title':title,'original':item.get('original_title') or item.get('original_name'),
+            if not title or not value.isascii() or not value.isdigit() or not 0<int(value)<=2147483647:continue
+            if result_source in ('bangumi','tvmaze'):
+                auxiliary.append({'title':title,'source':result_source,'media_id':int(value),'media_type':media_type,
+                    'year':year(item.get('first_air_date')),'canonical':False,'available':None})
+                continue
+            if result_source not in ('tmdb','tvdb'):continue
+            external.setdefault((result_source,media_type,int(value)),{'title':title,'original':item.get('original_title') or item.get('original_name'),
                 'year':year(item.get('release_date') or item.get('first_air_date') or item.get('year')),
-                'source':source,'media_type':media_type,'media_id':int(value),'poster_path':item.get('poster_path') if source=='tmdb' else None})
+                'source':result_source,'media_type':media_type,'media_id':int(value),'poster_path':item.get('poster_path') if result_source=='tmdb' else None})
     # Translated titles can differ from Emby's display name. Verify candidates
     # using provider identity in the same authorized native library scope.
     ids=set().union(*(provider_ids(item) for item in owned))
@@ -109,4 +119,5 @@ def titles(query,kind,viewer):
                        'source':key[0] if key else None,'media_id':key[2] if key else None,'media_type':media_type,'available':True,
                        'poster_path':external.get(key,{}).get('poster_path')})
     result.extend(item|{'available':False if library_checked else None} for key,item in external.items() if key not in identities_seen)
+    result.extend(auxiliary)
     return {'items':result[:48],'catalog_partial':catalog_partial,'library_checked':library_checked}

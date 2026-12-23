@@ -531,6 +531,13 @@ def install(app, admin):
         if public_image:
             params=[(k,str(min(int(v),1920 if k.lower()!='quality' else 90))) for k,v in params
                     if k.lower() in ('width','height','maxwidth','maxheight','quality') and re.fullmatch(r'[1-9]\d{0,4}',v)]
+        aliased_thumb=bool(image and image[2].lower()=='backdrop' and int(image[3] or 0)==0
+                           and native_tag and native_tag.startswith(emby_images.THUMB_ALIAS))
+        if aliased_thumb and token:
+            secret=await run_in_threadpool(gateway.shared_secret)
+            image_secret=secret+':cast-off' if secret and not expose_people else secret
+            aliased_thumb=bool(await run_in_threadpool(emby_images.claim,image_secret,row['id'],image,tag))
+        if aliased_thumb:native_tag=native_tag.removeprefix(emby_images.THUMB_ALIAS)
         if native_tag is not None:params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',native_tag)]
         pool=getattr(request.app.state,'emby_transport',None)
         async with httpx.AsyncClient(timeout=20,follow_redirects=False,trust_env=False,transport=EmbyTransport(pool) if pool else None) as client:
@@ -701,6 +708,7 @@ def install(app, admin):
                 upstream_path,params=emby_streams.personal_read(path,params,user['Id'])
                 if similar and not await run_in_threadpool(db.setting,'playback_similar_items',True):
                     return Response(b'{"Items":[],"TotalRecordCount":0,"StartIndex":0}',media_type='application/json',headers={'Cache-Control':'private, no-store'})
+            if aliased_thumb:upstream_path=f'Items/{image[1]}/Images/Thumb'
             async with client.stream(request.method, base + '/' + upstream_path, params=params, headers=headers, content=request_body) as upstream:
                 if playback_info and upstream.status_code in (404,500):
                     if await run_in_threadpool(emby_streams.remove_unavailable,{'Id':playback_info[1]}) is None:

@@ -29,7 +29,7 @@ def run(stop):
     from . import dianying, libraries, share_intake, share_mirrors, people
     from . import lite_storage, mirror_service, primary_lifecycle, path_repair, library_art
     from . import region_update, cloud_links, connector_health,queue_service
-    from . import disc_policy
+    from . import disc_policy,poster_repair
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
     next_heartbeat=0
@@ -69,6 +69,7 @@ def run(stop):
         ('library', 300, libraries.sync_one, False),
         ('chapter-policy', 3600, libraries.disable_chapter_task, False),
         ('library-covers', 12, library_art.one, True),
+        ('poster-repair', 60, poster_repair.one, False),
         ('region-data', 240, region_update.one, False),
         ('connection-latency', 20, connector_health.one, True),
         ('share-probe', 60, share_mirrors.probe_one, False),

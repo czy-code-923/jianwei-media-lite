@@ -80,6 +80,30 @@ def fetch(url,path,replace=False):
 def tmdb_image(value,width='w1280'):
     return 'https://image.tmdb.org/t/p/'+width+value if isinstance(value,str) and re.fullmatch(r'/[A-Za-z0-9_-]+\.(jpg|png)',value) else ''
 
+def valid_shape(path,portrait):
+    try:
+        with Image.open(path) as image:
+            matches=image.height>image.width if portrait else image.width>image.height
+            image.verify()
+        return matches
+    except (OSError,ValueError):return False
+
+
+def fetch_portrait(url,path,replace=False):
+    """Check the downloaded image before replacing an existing portrait."""
+    return fetch_shaped(url,path,portrait=True,replace=replace)
+
+
+def fetch_shaped(url,path,*,portrait,replace=False):
+    if not replace and valid_shape(path,portrait):return True
+    candidate=path.with_name('.'+path.stem+'-'+uuid.uuid4().hex+'.jpg')
+    try:
+        if not fetch(url,candidate,replace=True) or not valid_shape(candidate,portrait):return False
+        link_image(candidate,path)
+        return True
+    finally:candidate.unlink(missing_ok=True)
+
+
 def season_metadata(meta,number):
     current=meta.get('_season') or {}
     if str(current.get('season_number'))==str(number):return current
@@ -216,19 +240,24 @@ def prepare(meta,identity,entry=None):
     television=identity.get('media_type')=='tv'
     poster=directory/'poster.jpg'
     backdrop=series_backdrop(identity) if television else directory/'backdrop.jpg'
-    url=tmdb_image(meta.get('poster_path')) or meta.get('_poster_url','')
-    if url and fetch(url,poster,replace=saved.get('poster',{}).get('url')!=url):roles['poster']={'source':provider,'url':url}
+    poster_saved=saved.get('poster',{})
+    for url in dict.fromkeys((tmdb_image(meta.get('poster_path'),'w780'),meta.get('_poster_url',''))):
+        if not url:continue
+        old_url=poster_saved.get('url','')
+        same_tmdb=old_url.startswith('https://image.tmdb.org/t/p/') and url.startswith('https://image.tmdb.org/t/p/') and old_url.rsplit('/',1)[-1]==url.rsplit('/',1)[-1]
+        if fetch_portrait(url,poster,replace=bool(poster_saved.get('aspect_adjusted')) or not (old_url==url or same_tmdb)):
+            roles['poster']={'source':provider,'url':url};break
     if movie or television or not poster.is_file():
         url=tmdb_image(meta.get('backdrop_path')) or meta.get('_backdrop_url','')
         if url and (not television or not backdrop.is_file()):
-            if fetch(url,backdrop,replace=not television and saved.get('backdrop',{}).get('url')!=url):roles['backdrop']={'source':provider,'url':url}
+            if fetch_shaped(url,backdrop,portrait=False,replace=not television and saved.get('backdrop',{}).get('url')!=url):roles['backdrop']={'source':provider,'url':url}
     if ensure_portrait(poster):roles.setdefault('poster',saved.get('poster',{}))['aspect_adjusted']=True
     season=int(identity.get('season') or 0);episode=int(identity.get('episode') or 0)
     season_meta=season_metadata(meta,season)
     season_path=directory/('season%02d-poster.jpg'%season)
     if identity.get('media_type')=='tv' and identity.get('season') is not None:
         url=tmdb_image(season_meta.get('poster_path'),'w780') or season_meta.get('_poster_url','')
-        if url and fetch(url,season_path,replace=saved.get('season',{}).get('url')!=url):roles['season']={'source':meta.get('_provider',identity.get('source','tmdb')),'url':url}
+        if url and fetch_portrait(url,season_path,replace=saved.get('season',{}).get('url')!=url or bool(saved.get('season',{}).get('aspect_adjusted'))):roles['season']={'source':meta.get('_provider',identity.get('source','tmdb')),'url':url}
         elif not season_path.exists() and (directory/'poster.jpg').exists():link_image(directory/'poster.jpg',season_path);roles['season']={'source':'series_poster_fallback'}
     still=directory/('S%02dE%04d.jpg'%(season,episode))
     if episode:
@@ -349,6 +378,16 @@ def require_primary(emby,item_id,portrait=True):
     try:
         with Image.open(io.BytesIO(response.content)) as actual:actual.verify()
     except Exception:raise Deferred('封面读取尚未通过，保留入库任务并稍后重试',retry_after=60) from None
+
+
+def require_landscape(emby,item_id,role='Thumb'):
+    from .adapters import Deferred
+    response=emby.api('GET',f'/Items/{item_id}/Images/{role}',params={'MaxWidth':160,'Quality':70})
+    try:
+        with Image.open(io.BytesIO(response.content)) as image:
+            if image.width<=image.height:raise ValueError('Expected landscape')
+            image.verify()
+    except (OSError,ValueError):raise Deferred('横版封面读取尚未通过，稍后重试',retry_after=60) from None
 
 def tracking(emby,series_id,identity,files,meta,force=False):
     from . import automation,people

@@ -19,6 +19,11 @@ DISC_IMAGES = {'.iso'}
 DISC_IMAGE_NOTE = '已发现 ISO 原盘，将自动识别作品并核对原盘中的正片。原盘保留在网盘。'
 
 def valid_identity(identity):
+    links=identity.get('metadata_links',{})
+    if not isinstance(links,dict) or any(key not in ('bangumi','tvmaze','openlibrary')
+            or key=='tvmaze' and identity.get('media_type') not in ('tv','series')
+            or key in ('bangumi','tvmaze') and not re.fullmatch(r'[1-9][0-9]{0,9}',str(value))
+            or key=='openlibrary' and not re.fullmatch(r'OL\d{1,12}W',str(value)) for key,value in links.items()):return False
     if identity.get('source') in ('musicbrainz','local_music'):
         try:uuid.UUID(str(identity.get('media_id','')));return identity.get('media_type')=='music'
         except ValueError:return False

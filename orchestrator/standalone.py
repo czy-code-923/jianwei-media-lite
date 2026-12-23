@@ -112,6 +112,7 @@ class Require(BaseModel):
     episode_start: int | None = Field(default=None, ge=1, le=10000)
     episode_end: int | None = Field(default=None, ge=1, le=10000)
     year: int | None = Field(default=None, ge=1888, le=2200)
+    metadata_links: dict[str,str] | None = Field(default=None,max_length=2)
     idempotency_key: uuid.UUID
     storage_mode: str | None = Field(default=None,pattern=r'^(local|cloud_direct|upload_then_delete)$')
     source_mode: str | None = Field(default=None,pattern=r'^(auto|prefer|only)$')
@@ -120,6 +121,9 @@ class Require(BaseModel):
 
 def create_request(body, username, allow_source_override=False, dispatch_mode=None):
     ident = body.model_dump(exclude={'title','idempotency_key','storage_mode','source_mode','site_ids'}, exclude_none=True)
+    if any(source not in ('bangumi','tvmaze') or not str(mid).isascii() or not str(mid).isdigit() or not 0<int(mid)<=2147483647
+           or source=='tvmaze' and body.media_type!='tv' for source,mid in (body.metadata_links or {}).items()):
+        raise HTTPException(400,'请使用适合当前媒体类型的辅助资料编号')
     try:
         ident=media.season_scope(ident)
     except ValueError as error:
@@ -334,8 +338,26 @@ def install(app, admin):
         info=me(request)
         rate('metadata-search:'+info['username'],30)
         if kind not in ('movie','tv') or not 1<=len(q.strip())<=100:raise HTTPException(400,'请输入作品名和正确类型')
-        from .catalog import canonical_search
-        return canonical_search(q.strip(),kind,source)
+        from .catalog import selection_search
+        return selection_search(q.strip(),kind,source)
+
+    @app.get('/api/lite/metadata-sources')
+    def metadata_sources(request:Request):
+        me(request)
+        from .catalog import selection_sources
+        return {'items':selection_sources()}
+
+    class AuxiliarySelection(BaseModel):
+        source:str=Field(pattern=r'^(bangumi|tvmaze)$')
+        media_id:int=Field(gt=0,le=2147483647)
+        kind:str=Field(pattern=r'^(movie|tv)$')
+
+    @app.post('/api/lite/metadata-resolve')
+    def metadata_resolve(body:AuxiliarySelection,request:Request):
+        info=me(request);rate('metadata-search:'+info['username'],30)
+        if body.source=='tvmaze' and body.kind!='tv':raise HTTPException(400,'TVmaze 仅支持剧集')
+        from .catalog import resolve_aux
+        return resolve_aux(body.source,body.media_id,body.kind)
 
     @app.get('/api/lite/thumbnail/{source}/{kind}/{mid}')
     def thumbnail(request:Request,source:str,kind:str,mid:int,season:int=0,episode:int=0,
@@ -358,11 +380,12 @@ def install(app, admin):
         return Response(data,media_type='image/jpeg',headers={'Cache-Control':'private, max-age=1800'})
 
     @app.get('/api/lite/discovery')
-    def discover(request:Request,q:str='',kind:str='all'):
+    def discover(request:Request,q:str='',kind:str='all',source:str='auto'):
         from .discovery import titles
         info=me(request)
         rate('title-discovery:'+info.get('owner_key',info['username']),30)
-        return titles(q.strip(),kind,info)
+        if source not in ('auto','tmdb','tvdb','bangumi','tvmaze'):raise HTTPException(400,'请选择支持影视的资料源')
+        return titles(q.strip(),kind,info,source=source) if source!='auto' else titles(q.strip(),kind,info)
 
     @app.post('/api/lite/discovery/request')
     def discover_request(body:Require,request:Request):

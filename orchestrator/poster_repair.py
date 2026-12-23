@@ -1,0 +1,153 @@
+"""Repair provider-backed movie portraits that previously fell back to placeholders."""
+import hashlib
+import json
+import time
+import uuid
+from pathlib import Path
+
+from . import artwork, background_budget, config, db, media
+from .adapters import Emby, UpstreamError, Deferred
+from .security import digest, local_path
+
+
+def fingerprint(path):
+    if not path.is_file():return ''
+    with path.open('rb') as image:return hashlib.file_digest(image,'sha256').hexdigest()
+
+
+def repair_movie(resource):
+    identity=resource['identity']
+    if identity.get('media_type')!='movie' or not media.valid_identity(identity):return False
+    directory=config.ROOT/'metadata'/digest(media.asset_key(identity))
+    manifest=directory/'artwork.json';metadata=directory/'metadata.json';poster=directory/'poster.jpg'
+    if not manifest.is_file() or not metadata.is_file() or not poster.is_file():return False
+    with media.metadata_guard(identity):
+        saved=json.loads(manifest.read_text());old=saved.get('poster',{})
+        if old.get('source')!='local_frame_or_placeholder' and not old.get('aspect_adjusted'):return False
+        data=json.loads(metadata.read_text())
+        if str(data.get('id'))!=str(identity['media_id']):return False
+        urls=[url for url in dict.fromkeys((artwork.tmdb_image(data.get('poster_path'),'w780'),data.get('_poster_url',''))) if url]
+        if not urls:return False
+        rows=db.connectors('emby')
+        if not rows:return False
+        emby=Emby(rows[0]);root=config.ROOT/'library'
+        old_hash=fingerprint(poster)
+        candidate=directory/('.poster-repair-'+uuid.uuid4().hex+'.jpg')
+        try:
+            for url in urls:
+                if artwork.fetch(url,candidate,replace=True) and artwork.valid_shape(candidate,True):break
+            else:return False
+            new_hash=fingerprint(candidate)
+            with db.tx() as c:
+                resources=c.execute("""SELECT * FROM resources WHERE asset_key=%s AND available AND retired_at IS NULL
+                   AND verified_at IS NOT NULL AND emby_item_id<>'' ORDER BY id""",(resource['asset_key'],)).fetchall()
+            prepared=[]
+            for row in resources:
+                if background_budget.playback_active():raise Deferred('播放优先，暂缓封面修复',retry_after=60)
+                mapping=row['labels'].get('library_path')
+                if not mapping:continue
+                target=local_path(mapping,[root])
+                if target.suffix.lower() not in media.VIDEO|{'.strm'}:continue
+                item_id=str(row['emby_item_id'])
+                items=emby.api('GET','/Items',params={'Ids':item_id,'Fields':'ProviderIds,ImageTags','Limit':1}).json().get('Items',[])
+                if len(items)!=1 or not same_movie(items[0],identity):continue
+                infos=emby.api('GET',f'/Items/{item_id}/Images').json()
+                native=next((img for img in infos if img.get('ImageType')=='Primary'),{})
+                native_path=str(native.get('Path',''))
+                if not native_path.startswith('/media/jianwei/'):continue
+                owned=local_path(root/native_path.removeprefix('/media/jianwei/'),[root],exists=False)
+                if not owned.is_relative_to(target.parent) or fingerprint(owned) not in (old_hash,new_hash):continue
+                # Keep custom image files intact. Replace only the fallback shared
+                # by the current managed item and its own portrait filenames.
+                prepared.append((row,target,owned,item_id))
+            if not prepared:return False
+            changed=False
+            for row,target,owned,item_id in prepared:
+                if background_budget.playback_active():raise Deferred('播放优先，暂缓封面修复',retry_after=60)
+                with db.tx() as c:
+                    fresh=c.execute('SELECT asset_key,emby_item_id,retired_at FROM resources WHERE id=%s',(row['id'],)).fetchone()
+                if not fresh or fresh['retired_at'] or fresh['asset_key']!=resource['asset_key'] or str(fresh['emby_item_id'])!=item_id:continue
+                for path in {owned,target.with_name(target.stem+'-poster.jpg'),target.parent/'poster.jpg'}:
+                    if fingerprint(path) in (old_hash,new_hash):artwork.link_image(candidate,path)
+                artwork.sync_item(emby,item_id,{'Primary':candidate},force=True)
+                artwork.require_primary(emby,item_id,portrait=True)
+                changed=True
+            if not changed:return False
+            artwork.link_image(candidate,poster)
+            saved['poster']={'source':data.get('_provider',identity['source']),'url':url}
+            media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False,indent=2).encode())
+            db.audit('poster_repair','已用真实资料源竖版封面替换旧备用图',resource['id'])
+            return True
+        finally:candidate.unlink(missing_ok=True)
+
+
+def same_movie(item,identity):
+    return (item.get('Type') in (None,'Movie')
+            and any(key.casefold()==identity['source'] and str(value)==str(identity['media_id'])
+                    for key,value in (item.get('ProviderIds') or {}).items()))
+
+
+def repair_landscape(resource,emby,item):
+    """Restore a missing movie Thumb while keeping its verified artwork roles."""
+    identity=resource['identity']
+    if not same_movie(item,identity) or background_budget.playback_active():return False
+    if item.get('ImageTags',{}).get('Thumb'):
+        try:
+            artwork.require_landscape(emby,str(item['Id']))
+            return False
+        except UpstreamError as error:
+            if error.status!=404:raise
+        except Deferred:pass
+    directory=config.ROOT/'metadata'/digest(media.asset_key(identity))
+    mapping=resource['labels'].get('library_path')
+    if not mapping or not (directory/'metadata.json').is_file():return False
+    root=config.ROOT/'library';target=local_path(mapping,[root]);sidecar=target.with_name(target.stem+'-landscape.jpg')
+    with media.metadata_guard(identity):
+        data=json.loads((directory/'metadata.json').read_text())
+        if str(data.get('id'))!=str(identity['media_id']):return False
+        image=directory/'backdrop.jpg'
+        if not artwork.valid_shape(image,False):
+            url=artwork.tmdb_image(data.get('backdrop_path')) or data.get('_backdrop_url','')
+            if not (url and artwork.fetch_shaped(url,image,portrait=False,replace=True)):
+                poster=directory/'poster.jpg'
+                if not artwork.valid_shape(poster,True):return False
+                artwork.landscape(poster,image,data.get('_title','媒体'))
+        if background_budget.playback_active():raise Deferred('播放优先，暂缓封面修复',retry_after=60)
+        # Keep a custom, valid sidecar when present. Use the native metadata
+        # upload only when the sidecar is not yet visible to Emby.
+        if not artwork.valid_shape(sidecar,False):artwork.link_image(image,sidecar)
+        artwork.sync_item(emby,str(item['Id']),{'Thumb':sidecar},force=True)
+        artwork.require_landscape(emby,str(item['Id']))
+        db.audit('poster_repair','已补齐电影横版封面',resource['id'])
+        return True
+
+
+def one():
+    from .automation import settings
+    if not settings()['media_artwork'] or background_budget.busy(memory_floor_mib=64,reclaim_clean_cache=True):return False
+    state=db.setting('poster_repair_scan',{})
+    if state.get('resume_after',0)>time.time():return False
+    with db.tx() as c:
+        rows=c.execute("""SELECT DISTINCT ON (asset_key) * FROM resources WHERE available AND retired_at IS NULL
+           AND verified_at IS NOT NULL AND emby_item_id<>'' AND identity->>'media_type'='movie'
+           AND asset_key>%s ORDER BY asset_key,id LIMIT 24""",(state.get('cursor',''),)).fetchall()
+    accounts=db.connectors('emby')
+    if not accounts:return False
+    emby=Emby(accounts[0]);native={}
+    if rows:
+        ids=list(dict.fromkeys(str(row['emby_item_id']) for row in rows))
+        items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'ProviderIds,ImageTags','Limit':len(ids)}).json().get('Items',[])
+        native={str(item['Id']):item for item in items}
+    for row in rows:
+        if background_budget.playback_active():return False
+        try:
+            changed=repair_movie(row)
+            item=native.get(str(row['emby_item_id']))
+            if item and not (item.get('ImageTags') or {}).get('Thumb'):
+                changed=repair_landscape(row,emby,item) or changed
+        except Deferred:return False
+        except (OSError,ValueError,UpstreamError):changed=False
+        db.save_setting('poster_repair_scan',{'cursor':row['asset_key']})
+        if changed:return True
+    if len(rows)<24:db.save_setting('poster_repair_scan',{'cursor':'','resume_after':int(time.time())+21600})
+    return False
