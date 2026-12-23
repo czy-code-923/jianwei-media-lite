@@ -141,7 +141,7 @@ def test_manual_subdirectory_stays_in_scope(household,monkeypatch):
 
 
 def test_media_scan_revisits_bound_dirs_and_exposes_disc_image(household,monkeypatch):
-    from orchestrator import automation,indexer,scan_schedule
+    from orchestrator import automation,indexer,metadata_policy,recognition,scan_schedule
     from test_sources_and_retention import source
     cid=source('openlist',root='/drive')
     target='/drive/见微媒体库/欧美剧'
@@ -169,7 +169,12 @@ def test_media_scan_revisits_bound_dirs_and_exposes_disc_image(household,monkeyp
     assert item['labels']['disc_image'] and not item['imported'] and item['identity']=={}
     assert household.post('/api/resources/'+item['id']+'/organize',json={}).status_code==409
     db.save_setting('automation',{'auto_import':True})
-    assert not automation.one()
+    assert automation.one()
+    monkeypatch.setattr(metadata_policy,'match',lambda *_:(None,'测试原盘片名需确认'))
+    assert recognition.one()
+    result=household.get('/api/resources?q=Show.iso').json()['items'][0]
+    assert not result['imported'] and result['labels']['recognition']['state']=='manual'
+    with db.tx() as c:assert c.execute('SELECT count(*) AS n FROM jobs').fetchone()['n']==0
 
 
 def test_stale_dian_card_never_resolves_another_record():
