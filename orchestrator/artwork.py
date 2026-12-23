@@ -80,6 +80,11 @@ def fetch(url,path,replace=False):
 def tmdb_image(value,width='w1280'):
     return 'https://image.tmdb.org/t/p/'+width+value if isinstance(value,str) and re.fullmatch(r'/[A-Za-z0-9_-]+\.(jpg|png)',value) else ''
 
+
+def landscape_urls(meta):
+    path=meta.get('backdrop_path')
+    return tuple(dict.fromkeys(url for url in (tmdb_image(path,'w780'),tmdb_image(path),meta.get('_backdrop_url')) if url))
+
 def valid_shape(path,portrait):
     try:
         with Image.open(path) as image:
@@ -248,9 +253,14 @@ def prepare(meta,identity,entry=None):
         if fetch_portrait(url,poster,replace=bool(poster_saved.get('aspect_adjusted')) or not (old_url==url or same_tmdb)):
             roles['poster']={'source':provider,'url':url};break
     if movie or television or not poster.is_file():
-        url=tmdb_image(meta.get('backdrop_path')) or meta.get('_backdrop_url','')
-        if url and (not television or not backdrop.is_file()):
-            if fetch_shaped(url,backdrop,portrait=False,replace=not television and saved.get('backdrop',{}).get('url')!=url):roles['backdrop']={'source':provider,'url':url}
+        if not television or not valid_shape(backdrop,False):
+            urls=landscape_urls(meta)
+            old_url=saved.get('backdrop',{}).get('url')
+            if old_url in urls and valid_shape(backdrop,False):roles['backdrop']=saved['backdrop']
+            else:
+                for url in urls:
+                    if fetch_shaped(url,backdrop,portrait=False,replace=True):
+                        roles['backdrop']={'source':provider,'url':url};break
     if ensure_portrait(poster):roles.setdefault('poster',saved.get('poster',{}))['aspect_adjusted']=True
     season=int(identity.get('season') or 0);episode=int(identity.get('episode') or 0)
     season_meta=season_metadata(meta,season)

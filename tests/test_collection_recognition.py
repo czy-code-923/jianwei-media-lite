@@ -35,6 +35,32 @@ def test_language_variants_require_all_title_parts():
     assert naming.parse('/drive/Alien NF.mkv')['title']=='Alien NF'
 
 
+def test_auxiliary_resolution_tries_the_next_provider_after_unrelated_first_hit(monkeypatch):
+    from orchestrator import db,providers
+
+    class Provider:
+        def __init__(self,_account):pass
+        def metadata(self,identity):return {'title':'原名','_aliases':['Local Title'],'first_air_date':'2025-01-12'}
+
+    monkeypatch.setattr(db,'connectors',lambda *args:[{'kind':'bangumi' if args else 'tmdb'},{'kind':'tvdb'}])
+    monkeypatch.setattr(metadata_policy,'order',lambda:['tmdb','tvdb'])
+    monkeypatch.setitem(providers.REGISTRY,'bangumi',Provider)
+    seen=[]
+
+    def search(query,kind,source):
+        seen.append(source)
+        return {'items':[{'id':15,'name':'Unrelated Work','first_air_date':'2025-01-12'}] if source=='tmdb' else [
+            {'id':42,'name':'Local Title','first_air_date':'2025-01-12'},{'id':78,'name':'Local Title','first_air_date':'2015-01-12'}]}
+
+    monkeypatch.setattr(catalog,'search',search)
+    selected=catalog.resolve_aux('bangumi',12,'tv')
+    assert seen==['tmdb','tvdb']
+    assert [(x['source'],x['id'],x['metadata_links']) for x in selected['items']]==[('tvdb',42,{'bangumi':'12'})]
+    seen.clear()
+    assert catalog.resolve_aux('bangumi',12,'tv',canonical_source='tmdb')['items']==[]
+    assert set(seen)=={'tmdb'}
+
+
 @pytest.mark.parametrize('ambiguous',[False,True])
 def test_year_filtered_english_search_keeps_exact_match_and_tie_guard(monkeypatch,ambiguous):
     monkeypatch.setattr(catalog,'available',lambda:[{'id':'tmdb','configured':True}])

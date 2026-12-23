@@ -40,14 +40,18 @@ def search(q,kind='tv',source='tmdb',*,language='zh-CN',year=None):
     with db.tx() as c:c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+interval '6 hours') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(result)))
     return result
 
-def canonical_search(q,kind='tv',source='auto'):
+def canonical_sources():
     from .metadata_policy import order
-    from .adapters import UpstreamError, Deferred
     configured={row['kind'] for row in db.connectors()}
-    candidates=[item for item in order() if item in ('tmdb','tvdb') and item in configured]
+    return [item for item in order() if item in ('tmdb','tvdb') and item in configured]
+
+
+def canonical_search(q,kind='tv',source='auto'):
+    from .adapters import UpstreamError, Deferred
     if source!='auto':
         if source not in ('tmdb','tvdb'):raise HTTPException(400,'请选择 TMDB、TVDB 或自动选择')
         return search(q,kind,source)
+    candidates=canonical_sources()
     if not candidates:raise HTTPException(409,'请先配置 TMDB 或 TheTVDB 影视资料源')
     last_error=None;has_response=False
     for item in candidates:
@@ -86,23 +90,33 @@ def selection_search(q,kind='tv',source='auto'):
     return {'items':[],'source':'auto'}
 
 
-def resolve_aux(source,mid,kind='tv'):
-    if source not in providers.REGISTRY:raise HTTPException(400,'请先选择辅助资料条目')
+def resolve_aux(source,mid,kind='tv',canonical_source=None):
+    from .adapters import Deferred,UpstreamError
+    if source not in ('bangumi','tvmaze') or source=='tvmaze' and kind!='tv':raise HTTPException(400,'辅助资料源不支持此类型')
     rows=db.connectors(source)
     if not rows:raise HTTPException(409,'辅助资料源尚未启用')
+    available=canonical_sources()
+    if canonical_source:
+        available=[x for x in available if x==canonical_source]
+    if not available:raise HTTPException(409,'请先启用对应的 TMDB 或 TheTVDB 影视资料源')
     data=providers.REGISTRY[source](rows[0]).metadata({'media_id':mid})
     from . import title_identity
-    names=list(dict.fromkeys(name for name in (data.get('title'),*data.get('_aliases',[])) if name))[:3]
-    candidates=[];resolved_source='auto'
+    names=list(dict.fromkeys(name for name in (data.get('title'),*data.get('_aliases',[])) if name and 2<=len(name)<=100))[:3]
+    from_year=str(data.get('first_air_date') or '')[:4]
+    answered=False;last_error=None;rate_wait=None
     for title in names:
-        result=canonical_search(title,kind)
-        resolved_source=result['source']
-        for item in result['items']:
-            titles=[item.get(k) for k in ('title','name','original_title','original_name') if item.get(k)]
-            if not any(title_identity.matches_names(name,titles,None) for name in names):continue
-            a=str(data.get('first_air_date',''))[:4];b=str(item.get('release_date') or item.get('first_air_date') or '')[:4]
-            if kind=='movie' and a.isdigit() and b.isdigit() and abs(int(a)-int(b))>1:continue
-            candidates.append(item|{'canonical':True,'metadata_links':{source:str(mid)}})
-        if candidates:break
-    return {'source':resolved_source,'items':candidates,
-            'message':'请选择已核对的影视身份；辅助编号用于补充资料。' if candidates else '尚未核对到对应的影视身份，请换资料源或按其他片名查找。'}
+        for provider in available:
+            try:result=search(title,kind,provider)
+            except Deferred as error:rate_wait=error;continue
+            except UpstreamError as error:last_error=error;continue
+            answered=True;candidates={}
+            for item in result['items']:
+                titles=[item.get(k) for k in ('title','name','original_title','original_name') if item.get(k)]
+                if not any(title_identity.matches_names(name,titles) for name in names):continue
+                year=str(item.get('release_date') or item.get('first_air_date') or '')[:4]
+                if from_year.isdigit() and year.isdigit() and abs(int(from_year)-int(year))>1:continue
+                candidates[item['id']]=item|{'source':provider,'canonical':True,'metadata_links':{source:str(mid)}}
+            if candidates:return {'source':provider,'items':list(candidates.values()),'message':'请选择已核对的影视身份；辅助编号用于补充资料。'}
+    if rate_wait:raise rate_wait
+    if not answered and last_error:raise last_error
+    return {'source':'auto','items':[],'message':'尚未核对到对应的影视身份，请换资料源或按其他片名查找。'}

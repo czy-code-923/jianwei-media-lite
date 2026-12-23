@@ -351,13 +351,14 @@ def install(app, admin):
         source:str=Field(pattern=r'^(bangumi|tvmaze)$')
         media_id:int=Field(gt=0,le=2147483647)
         kind:str=Field(pattern=r'^(movie|tv)$')
+        canonical_source:str|None=Field(default=None,pattern=r'^(tmdb|tvdb)$')
 
     @app.post('/api/lite/metadata-resolve')
     def metadata_resolve(body:AuxiliarySelection,request:Request):
         info=me(request);rate('metadata-search:'+info['username'],30)
         if body.source=='tvmaze' and body.kind!='tv':raise HTTPException(400,'TVmaze 仅支持剧集')
         from .catalog import resolve_aux
-        return resolve_aux(body.source,body.media_id,body.kind)
+        return resolve_aux(body.source,body.media_id,body.kind,**({'canonical_source':body.canonical_source} if body.canonical_source else {}))
 
     @app.get('/api/lite/thumbnail/{source}/{kind}/{mid}')
     def thumbnail(request:Request,source:str,kind:str,mid:int,season:int=0,episode:int=0,

@@ -117,3 +117,28 @@ def test_movie_has_one_poster_and_landscape_with_single_artwork_fallback(tmp_pat
     assert artwork.presentation_roles(series,tv)['Backdrop'].is_file()
     assert downloads.count('show-wide.jpg')==1 and (episode/'S01E0007.jpg').is_file()
     assert not (episode/'backdrop.jpg').is_file()
+
+
+def test_movie_landscape_replaces_placeholder_and_uses_next_provider_image(tmp_path,monkeypatch):
+    import json
+    from PIL import Image
+    from orchestrator import automation
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    monkeypatch.setattr(automation,'settings',lambda:{'media_artwork':True})
+    identity={'source':'tmdb','media_type':'movie','media_id':25}
+    downloaded=[]
+
+    def fetch(url,path,replace=False):
+        downloaded.append(url)
+        size=(128,72) if url=='https://static.tvmaze.com/wide.jpg' else (72,108)
+        Image.new('RGB',size,(90,75,65)).save(path,'JPEG')
+        return True
+
+    monkeypatch.setattr(artwork,'fetch',fetch)
+    directory=artwork.prepare({'poster_path':'/poster.jpg'},identity)
+    manifest=directory/'artwork.json'
+    assert json.loads(manifest.read_text())['backdrop']['source']=='poster_fallback'
+    artwork.prepare({'poster_path':'/poster.jpg','backdrop_path':'/wide.jpg','_backdrop_url':'https://static.tvmaze.com/wide.jpg'},identity)
+    assert downloaded[-3:]==['https://image.tmdb.org/t/p/w780/wide.jpg','https://image.tmdb.org/t/p/w1280/wide.jpg','https://static.tvmaze.com/wide.jpg']
+    assert json.loads(manifest.read_text())['backdrop']['url']==downloaded[-1]
+    with Image.open(directory/'backdrop.jpg') as image:assert image.size==(128,72)

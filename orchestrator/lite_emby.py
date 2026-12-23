@@ -578,8 +578,13 @@ def install(app, admin):
                         raise HTTPException(403,'此账号没有该媒体库的观看权限')
                 if image:
                     allowed=await client.get(base+'/Users/'+user['Id']+'/Items/'+image[1],headers=headers)
-                    if allowed.status_code!=200 or (not expose_people and allowed.json().get('Type')=='Person'):
+                    allowed_item=allowed.json() if allowed.status_code==200 else {}
+                    if not allowed_item or (not expose_people and allowed_item.get('Type')=='Person'):
                         raise HTTPException(404,'此媒体图片不可用')
+                    if (image[2].lower()=='backdrop' and int(image[3] or 0)==0 and allowed_item.get('Type')=='Movie'
+                            and not allowed_item.get('BackdropImageTags') and allowed_item.get('ImageTags',{}).get('Thumb')):
+                        aliased_thumb=True
+                        params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',allowed_item['ImageTags']['Thumb'])]
                 if not session['device_key']:
                     session['device_key']=hashlib.sha256(token.encode()).hexdigest()
             elif login:

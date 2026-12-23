@@ -63,8 +63,11 @@ def identify(resource,options=None):
                 evidence['season']=parsed.get('season')
             matched,file_reason=match_evidence(evidence)
             if matched:parsed=evidence;filename_match=True
-    if parsed.get('manual_reason') and options.get('identity') and options['identity'].get('season'):
+    selected=options.get('identity') or {}
+    if parsed.get('manual_reason') and (selected.get('season') or selected.get('media_type')=='movie'):
         parsed=naming.parse('/'+Path(resource['path']).name)
+        if selected.get('media_type')=='movie' and parsed.get('episode'):
+            return mark(resource,'manual','文件名含有剧集编号，不能批量绑定为电影；请单独核实')
     if parsed.get('manual_reason'):return mark(resource,'manual',parsed['manual_reason'])
     identity={k:parsed[k] for k in ('source','media_id','media_type') if parsed.get(k) is not None}
     identity.setdefault('source','tmdb')
@@ -251,6 +254,7 @@ class AutoOrganize(BaseModel):
     source:str=Field(default='',max_length=30)
     identity:dict=Field(default_factory=dict)
     rescrape_mapped:bool=False
+    refresh_identity:dict=Field(default_factory=dict)
 
 def submit(body,automatic=False):
     from . import providers
@@ -259,8 +263,12 @@ def submit(body,automatic=False):
         if not media.valid_identity(body.identity) or body.identity.get('media_type') not in ('tv','movie'):raise HTTPException(400,'批量绑定需有效TMDB/TVDB作品身份')
         if any(k not in ('source','media_id','media_type','season','category','metadata_links') for k in body.identity):raise HTTPException(400,'批量仅绑定作品与季数；每个文件的集数独立识别')
     if body.rescrape_mapped and (body.all_pending or not body.ids or body.identity or body.source):raise HTTPException(400,'重刮资料仅接受明确选择的资源，不重新匹配身份')
+    if body.refresh_identity and (not body.rescrape_mapped or len(body.ids)!=1 or not media.valid_identity(body.refresh_identity)):
+        raise HTTPException(400,'只能为明确选择的一项已入库资源刷新资料')
     options={'source':body.source,'identity':body.identity,'automatic':automatic}
-    if body.rescrape_mapped:options['rescrape_mapped']=True
+    if body.rescrape_mapped:
+        options['rescrape_mapped']=True
+        if body.refresh_identity:options['refresh_identity']=body.refresh_identity
     with db.tx() as c:
         needle='%'+body.q+'%'
         rows=c.execute("""SELECT id FROM resources WHERE retired_at IS NULL AND available AND ((%s AND emby_item_id<>'' AND verified_at IS NOT NULL) OR (NOT %s AND emby_item_id='')) AND (%s OR id=ANY(%s))
@@ -336,7 +344,11 @@ def one(manual_only=False):
                 else:
                     from .api import Rescrape,rescrape_selected
                     title=resource['labels'].get('title') or Path(resource['path']).stem
-                    rescrape_selected(Rescrape(title=title,identity=resource['identity']),rid)
+                    identity=resource['identity'];requested=options.get('refresh_identity')
+                    if requested:
+                        if media.asset_key(requested)!=media.asset_key(identity):raise HTTPException(409,'资源身份或季集已变化，请刷新列表后重试')
+                        identity=identity|{'metadata_links':identity.get('metadata_links',{})|requested.get('metadata_links',{})}
+                    rescrape_selected(Rescrape(title=title,identity=identity),rid)
                     result={'state':'completed','reason':'已刷新所选资源的元数据和封面'}
             else:
                 result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)

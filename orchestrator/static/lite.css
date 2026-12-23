@@ -244,6 +244,11 @@ progress::-webkit-progress-value { background: linear-gradient(90deg,#5e69df,#88
 @media (max-width: 1150px) { .dashboard-grid { grid-template-columns: minmax(0,1fr); } }
 .field-box legend { padding-inline: 5px; font-weight: 700; }
 .field-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 9px; }
+.metadata-picker { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; }
+.metadata-picker button { min-height:38px; white-space:nowrap; }
+.manual-identity { border-top:1px solid var(--line); padding:8px 0 0; min-width:0; }
+.manual-identity summary { cursor:pointer; color:var(--muted); font-size:.83rem; }
+.manual-identity .field-pair { margin-top:8px; }
 [data-connector-credentials], [data-episode-fields], [data-source-choices] { display: grid; gap: 8px; }
 label.settings-toggle { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; }
 .settings-toggle input { flex: 0 0 auto; }

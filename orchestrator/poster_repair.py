@@ -9,6 +9,7 @@ from . import artwork, background_budget, config, db, media
 from .adapters import Emby, UpstreamError, Deferred
 from .security import digest, local_path
 
+FALLBACK_LANDSCAPES={None,'placeholder','poster_fallback','local_art_fallback'}
 
 def fingerprint(path):
     if not path.is_file():return ''
@@ -88,38 +89,58 @@ def same_movie(item,identity):
 
 
 def repair_landscape(resource,emby,item):
-    """Restore a missing movie Thumb while keeping its verified artwork roles."""
+    """Upgrade managed movie placeholders and restore a missing Thumb."""
     identity=resource['identity']
     if not same_movie(item,identity) or background_budget.playback_active():return False
-    if item.get('ImageTags',{}).get('Thumb'):
-        try:
-            artwork.require_landscape(emby,str(item['Id']))
-            return False
-        except UpstreamError as error:
-            if error.status!=404:raise
-        except Deferred:pass
     directory=config.ROOT/'metadata'/digest(media.asset_key(identity))
-    mapping=resource['labels'].get('library_path')
-    if not mapping or not (directory/'metadata.json').is_file():return False
-    root=config.ROOT/'library';target=local_path(mapping,[root]);sidecar=target.with_name(target.stem+'-landscape.jpg')
+    metadata=directory/'metadata.json';manifest=directory/'artwork.json'
+    if not metadata.is_file():return False
     with media.metadata_guard(identity):
-        data=json.loads((directory/'metadata.json').read_text())
+        data=json.loads(metadata.read_text());saved=json.loads(manifest.read_text()) if manifest.is_file() else {}
         if str(data.get('id'))!=str(identity['media_id']):return False
         image=directory/'backdrop.jpg'
-        if not artwork.valid_shape(image,False):
-            url=artwork.tmdb_image(data.get('backdrop_path')) or data.get('_backdrop_url','')
-            if not (url and artwork.fetch_shaped(url,image,portrait=False,replace=True)):
+        urls=artwork.landscape_urls(data);old_hash=fingerprint(image)
+        upgrade=bool(urls and saved.get('backdrop',{}).get('source') in FALLBACK_LANDSCAPES)
+        if not upgrade and item.get('ImageTags',{}).get('Thumb'):return False
+        candidate=directory/('.landscape-repair-'+uuid.uuid4().hex+'.jpg')
+        try:
+            url=next((url for url in urls if (upgrade or not artwork.valid_shape(image,False))
+                      and artwork.fetch_shaped(url,candidate,portrait=False,replace=True)),None)
+            if not url and item.get('ImageTags',{}).get('Thumb'):return False
+            if not url and not artwork.valid_shape(image,False):
                 poster=directory/'poster.jpg'
                 if not artwork.valid_shape(poster,True):return False
-                artwork.landscape(poster,image,data.get('_title','媒体'))
-        if background_budget.playback_active():raise Deferred('播放优先，暂缓封面修复',retry_after=60)
-        # Keep a custom, valid sidecar when present. Use the native metadata
-        # upload only when the sidecar is not yet visible to Emby.
-        if not artwork.valid_shape(sidecar,False):artwork.link_image(image,sidecar)
-        artwork.sync_item(emby,str(item['Id']),{'Thumb':sidecar},force=True)
-        artwork.require_landscape(emby,str(item['Id']))
-        db.audit('poster_repair','已补齐电影横版封面',resource['id'])
-        return True
+                artwork.landscape(poster,candidate,data.get('_title','媒体'))
+            replacement=candidate if candidate.is_file() else image
+            new_hash=fingerprint(replacement)
+            with db.tx() as conn:
+                rows=conn.execute("""SELECT DISTINCT ON (emby_item_id) id,emby_item_id,labels FROM resources
+                    WHERE asset_key=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>''
+                    ORDER BY emby_item_id,id""",(resource['asset_key'],)).fetchall()
+            root=config.ROOT/'library';checked=0;changed=False
+            for row in rows:
+                if background_budget.playback_active():raise Deferred('播放优先，暂缓封面修复',retry_after=60)
+                mapping=row['labels'].get('library_path')
+                if not mapping:continue
+                target=local_path(mapping,[root]);sidecar=target.with_name(target.stem+'-landscape.jpg')
+                native_id=str(row['emby_item_id'])
+                matches=([item] if native_id==str(item['Id']) else
+                         emby.api('GET','/Items',params={'Ids':native_id,'Fields':'ProviderIds,ImageTags','Limit':1}).json().get('Items',[]))
+                if len(matches)!=1 or not same_movie(matches[0],identity):continue
+                sidecar_hash=fingerprint(sidecar)
+                if sidecar_hash not in ('',old_hash,new_hash) and artwork.valid_shape(sidecar,False):continue
+                if sidecar_hash!=new_hash:artwork.link_image(replacement,sidecar);changed=True
+                changed=bool(artwork.sync_item(emby,native_id,{'Thumb':sidecar},force=True)) or changed
+                artwork.require_landscape(emby,native_id)
+                checked+=1
+            if not checked:return False
+            if url or replacement==candidate:
+                artwork.link_image(replacement,image)
+                saved['backdrop']={'source':data.get('_provider',identity['source']),'url':url} if url else {'source':'poster_fallback'}
+                media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False,indent=2).encode())
+            if changed:db.audit('poster_repair','已核验并补齐电影横版封面',resource['id'])
+            return changed
+        finally:candidate.unlink(missing_ok=True)
 
 
 def one():
@@ -143,7 +164,7 @@ def one():
         try:
             changed=repair_movie(row)
             item=native.get(str(row['emby_item_id']))
-            if item and not (item.get('ImageTags') or {}).get('Thumb'):
+            if item:
                 changed=repair_landscape(row,emby,item) or changed
         except Deferred:return False
         except (OSError,ValueError,UpstreamError):changed=False
