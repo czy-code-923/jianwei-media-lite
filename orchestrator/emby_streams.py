@@ -87,30 +87,44 @@ def verified_probe(source,resource):
 def stored_tracks(item,sources):
     if not item or not sources:
         return {}
-    return stored_tracks_for_items({item:set(sources)}).get(item,{})
+    return {source:facts['tracks'] for source,facts in source_facts({item:set(sources)}).get(item,{}).items()
+            if facts.get('tracks')}
 
 
-def stored_tracks_for_items(items):
+def source_facts(items):
+    """Use only exact, available mappings for cold STRM sources and recorded tracks."""
     if not items:return {}
     sources={source for values in items.values() for source in values}
     if not sources:return {}
+    from .disc import projection
     with db.tx() as c:
-        rows=c.execute("""SELECT emby_item_id,emby_source_id,labels->'playback_tracks' AS probe
+        rows=c.execute("""SELECT emby_item_id,emby_source_id,path,size,provider_hash,connector_id,
+            jsonb_build_object('disc_stream',labels->'disc_stream') AS labels,
+            CASE WHEN labels#>>'{playback_tracks,source}'=emby_source_id
+                AND labels#>>'{playback_tracks,bytes}'=size::text
+                AND labels#>>'{playback_tracks,hash}'=coalesce(provider_hash,'')
+                THEN labels#>'{playback_tracks,streams}' END AS tracks
           FROM resources WHERE emby_item_id=ANY(%s) AND emby_source_id=ANY(%s)
             AND available AND verified_at IS NOT NULL AND retired_at IS NULL
-            AND (expires_at IS NULL OR expires_at>now()) AND labels?'playback_tracks'
-            AND labels#>>'{playback_tracks,source}'=emby_source_id
-            AND labels#>>'{playback_tracks,bytes}'=size::text
-            AND labels#>>'{playback_tracks,hash}'=coalesce(provider_hash,'')
+            AND (expires_at IS NULL OR expires_at>now())
+            AND labels->>'content_changed' IS DISTINCT FROM 'true'
+            AND labels->>'library_detached' IS DISTINCT FROM 'true'
           ORDER BY updated_at""",(list(items),list(sources))).fetchall()
     result={}
     for row in rows:
         item,source=row['emby_item_id'],row['emby_source_id']
-        if source in items.get(item,()):result.setdefault(item,{})[source]=row['probe']['streams']
+        if source not in items.get(item,()):continue
+        facts=result.setdefault(item,{}).setdefault(source,{})
+        if row['tracks']:facts['tracks']=row['tracks']
+        if row['connector_id']:
+            view=projection(row)
+            ext=view['extension'] if view else row['path'].rsplit('.',1)[-1].lower()
+            if ext in EXTENSIONS:
+                facts.update(container=ext,size=view['length'] if view else row['size'])
     return result
 
 
-def missing_tracks(data,requested=''):
+def incomplete_sources(data,requested=''):
     items={}
     def walk(value):
         if isinstance(value,list):
@@ -119,8 +133,10 @@ def missing_tracks(data,requested=''):
             item=str(value.get('Id') or requested)
             if item:
                 for s in value.get('MediaSources') or []:
-                    audio=value.get('Type')=='Audio' or str(s.get('Container','')).lower() in AUDIO
-                    if s.get('Id') and not has_primary_track(s.get('MediaStreams'),audio=audio):items.setdefault(item,set()).add(s['Id'])
+                    container=str(s.get('Container') or '').lower()
+                    audio=value.get('Type')=='Audio' or container in AUDIO
+                    if s.get('Id') and (container in ('','strm') or not has_primary_track(s.get('MediaStreams'),audio=audio)):
+                        items.setdefault(item,set()).add(s['Id'])
             for key in ('Items','SearchHints','Recommendations'):walk(value.get(key))
     walk(data)
     return items
@@ -246,7 +262,7 @@ def personal_read(path,params,user_id):
     return path,params
 
 
-def project(data,request,prefix,token,requested='',playback=False,tracks=None,tracks_by_item=None):
+def project(data,request,prefix,token,requested='',playback=False,facts_by_item=None):
     """Keep native IDs and media metadata, replacing internal stream addresses."""
     def walk(value):
         if isinstance(value,list):
@@ -254,11 +270,14 @@ def project(data,request,prefix,token,requested='',playback=False,tracks=None,tr
             return
         if not isinstance(value,dict):return
         item=str(value.get('Id') or requested)
-        known=(tracks_by_item or {}).get(item,tracks or {})
+        known=(facts_by_item or {}).get(item,{})
         sources=value.get('MediaSources') or []
         for source in sources:
             managed=private_path(source.get('Path')) or private_path(value.get('Path'))
             if not managed and not playback:continue
+            facts=known.get(source.get('Id'),{})
+            if facts.get('container') and str(source.get('Container') or '').lower() in ('','strm'):
+                source.update(Container=facts['container'],Size=facts['size'])
             audio=value.get('Type')=='Audio' or str(source.get('Container','')).lower() in AUDIO
             public,direct=playback_url(request,prefix,item,source,token,audio=audio)
             for key in ('ProbePath','ProbeProtocol','EncoderPath','TranscodingUrl','TranscodingContainer','TranscodingSubProtocol'):
@@ -267,8 +286,8 @@ def project(data,request,prefix,token,requested='',playback=False,tracks=None,tr
             if public:
                 source.update(Path=public,DirectStreamUrl=direct,Protocol='Http',IsRemote=True,
                               SupportsDirectPlay=True,SupportsDirectStream=True)
-                if source.get('Id') in known and not has_primary_track(source.get('MediaStreams'),audio=audio):
-                    merged,_=complete_tracks(source.get('MediaStreams'),known[source['Id']],audio=audio)
+                if facts.get('tracks') and not has_primary_track(source.get('MediaStreams'),audio=audio):
+                    merged,_=complete_tracks(source.get('MediaStreams'),facts['tracks'],audio=audio)
                     source['MediaStreams']=merged
                     if len(sources)==1:value['MediaStreams']=[dict(track) for track in merged]
                     audio_indexes=[track['Index'] for track in merged if track.get('Type')=='Audio']

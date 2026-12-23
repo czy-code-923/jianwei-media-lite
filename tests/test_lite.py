@@ -1105,6 +1105,55 @@ def test_named_playback_advertises_authorized_original_and_never_the_private_str
     assert household.head(media['Path']).status_code==401
 
 
+def test_new_unprobed_cloud_video_plays_without_an_older_item(household,monkeypatch):
+    from orchestrator import lite_emby,gateway
+    from test_sources_and_retention import source
+
+    source('emby',url='http://emby:8096')
+    cloud=source('openlist',root='/drive')
+    db.save_setting('playback_lines',[{'key':'first','enabled':True,'mode':'direct'}])
+    db.save_setting('playback_startup',{'warm_links':True})
+    with db.tx() as c:
+        c.execute("""INSERT INTO resources(id,path,connector_id,size,asset_key,emby_item_id,emby_source_id,verified_at)
+            VALUES(%s,'/drive/new.mp4',%s,2048,'new','81','new-source',now())""",(uuid.uuid4(),cloud))
+    original={'Id':'new-source','Path':'http://lite:8080/media/internal/source/new?sig=private',
+              'Container':'strm','Size':28,'MediaStreams':[]}
+    real_client=httpx.AsyncClient
+    def native(req):
+        path=req.url.path
+        if path=='/Users/AuthenticateByName':return httpx.Response(200,json={'AccessToken':'cold-token','User':{'Id':'cold-user'}})
+        if path=='/Users/cold-user':return httpx.Response(200,json={'Id':'cold-user','Policy':{}})
+        if path=='/Items/81/PlaybackInfo':return httpx.Response(200,json={'MediaSources':[original],'PlaySessionId':'play-first'})
+        if path=='/Users/cold-user/Items/81':return httpx.Response(200,json={'Id':'81','Type':'Movie','MediaSources':[original]})
+        raise AssertionError(path)
+    monkeypatch.setattr(lite_emby.httpx,'AsyncClient',lambda **kw:real_client(transport=httpx.MockTransport(native)))
+    calls=[]
+    def choose(item,ua,ip,*args,**kwargs):
+        calls.append((item,ua,kwargs))
+        return {'mode':'redirect','url':'https://media.example/new.mp4'}
+    monkeypatch.setattr(gateway,'choose',choose)
+
+    prefix='/emby/line/first'
+    response=household.post(prefix+'/Users/AuthenticateByName',json={'Username':'cold','Pw':'cold'})
+    assert response.status_code==200
+    agent='Yamby/2.1.0.11 ExoPlayer/2.19.1'
+    headers={'X-Emby-Token':response.json()['AccessToken'],'User-Agent':agent}
+    result=household.post(prefix+'/Items/81/PlaybackInfo',json={'IsPlayback':True,'MediaSourceId':'new-source'},headers=headers)
+    assert result.status_code==200 and result.json()['PlaySessionId']=='play-first'
+    assert 'sig=private' not in result.text
+    advertised=result.json()['MediaSources'][0]
+    assert advertised['Container']=='mp4' and advertised['Size']==2048 and advertised['MediaStreams']==[]
+    assert advertised['SupportsDirectPlay'] and not advertised['SupportsTranscoding']
+    assert calls[0][0:2]==('81',agent) and calls[0][2]['warming'] and not calls[0][2]['enforce']
+    assert all(call[0]=='81' for call in calls)
+    assert household.get(advertised['Path'],headers={'User-Agent':agent},follow_redirects=False).status_code==302
+    assert calls[-1][2]['enforce'] and calls[-1][2]['route_mode']=='direct'
+    with db.tx() as c:
+        c.execute("UPDATE resources SET labels='{\"content_changed\":true}' WHERE emby_item_id='81'")
+    changed=household.post(prefix+'/Items/81/PlaybackInfo',json={'IsPlayback':False},headers=headers).json()
+    assert changed['MediaSources'][0]['Container']=='strm'
+
+
 def test_external_subtitle_delivery_keeps_exact_item_version_and_viewer(household,monkeypatch):
     from orchestrator import lite_emby
     from test_sources_and_retention import source

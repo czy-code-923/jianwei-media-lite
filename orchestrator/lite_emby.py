@@ -50,6 +50,13 @@ def known_media_agent(entry):
         return next(iter(engines)) if len(engines)==1 else None
 
 
+def playback_media_agent(entry, agent):
+    # A first play can already identify its engine. Do not guess from the
+    # application name or metadata agents such as Dart and OkHttp.
+    if agent and len(agent)<=512 and re.search(r'\b(?:ExoPlayer|LibVLC|mpv)/[0-9]',agent,re.I):return agent
+    return known_media_agent(entry)
+
+
 class EmbyTransport(httpx.AsyncBaseTransport):
     """Reuse upstream connections while keeping a separate cookie jar per call."""
     def __init__(self, pool):self.pool=pool
@@ -673,7 +680,7 @@ def install(app, admin):
             warm_task=None
             requested=None
             playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
-            if playback_info and user and (media_ua:=known_media_agent(media_entry)):
+            if playback_info and user and (media_ua:=playback_media_agent(media_entry,request.headers.get('user-agent',''))):
                 requested=playback_intent(request,params,request_body)
                 if requested is not None:
                     startup=await run_in_threadpool(db.setting,'playback_startup',{})
@@ -711,8 +718,8 @@ def install(app, admin):
                         image_secret=await run_in_threadpool(emby_images.user_secret,image_secret,user['Id'])
                         emby_images.image_tags(data,image_secret,row['id'],hashlib.sha256(token.encode()).hexdigest())
                     item=data.get('Id') if isinstance(data,dict) else None
-                    missing=emby_streams.missing_tracks(data)
-                    tracks=await run_in_threadpool(emby_streams.stored_tracks_for_items,missing) if missing else {}
+                    incomplete=emby_streams.incomplete_sources(data)
+                    facts=await run_in_threadpool(emby_streams.source_facts,incomplete) if incomplete else {}
                     background=None
                     detail=emby_streams.ITEM_DETAILS.fullmatch(path)
                     if detail and str(item)==detail[1] and data.get('Type') in ('Movie','Episode','Video','Audio'):
@@ -723,7 +730,7 @@ def install(app, admin):
                             if startup.get('warm_links',True) and startup.get('warm_on_details',True):
                                 background=BackgroundTask(warm_playback,str(item),versions[0]['Id'],viewer,
                                     media_ua,request.client.host,line,startup.get('warm_seconds',8),detail=True)
-                    data=emby_streams.project(data,request,stream_prefix,token,tracks_by_item=tracks)
+                    data=emby_streams.project(data,request,stream_prefix,token,facts_by_item=facts)
                     return Response(json.dumps(data,ensure_ascii=False).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)
                 if path_lower == 'sessions/logout' and request.method == 'POST' and upstream.status_code < 300:
@@ -735,15 +742,15 @@ def install(app, admin):
                     data = json.loads(body)
                     item=playback_info[1]
                     sources=data.get('MediaSources') or []
-                    missing={s['Id'] for s in sources if s.get('Id') and not emby_streams.has_primary_track(s.get('MediaStreams'),audio=str(s.get('Container','')).lower() in emby_streams.AUDIO)}
-                    tracks=await run_in_threadpool(emby_streams.stored_tracks,item,missing) if missing else {}
+                    incomplete=emby_streams.incomplete_sources(data,requested=item)
+                    facts=await run_in_threadpool(emby_streams.source_facts,incomplete) if incomplete else {}
                     background=None
                     if requested is not None:
                         available=[s['Id'] for s in sources if s.get('Id') and (not requested or s['Id']==requested)]
                         if warm_task or len(available)==1:
                             background=BackgroundTask(finish_playback_info_warm,warm_task,run_in_threadpool,item,
                                                       available[0] if len(available)==1 else '',*warm_args)
-                    data=emby_streams.project(data,request,stream_prefix,token,requested=item,playback=True,tracks=tracks)
+                    data=emby_streams.project(data,request,stream_prefix,token,requested=item,playback=True,facts_by_item=facts)
                     return Response(json.dumps(data).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)
                 if path.lower().startswith('sessions/playing') and upstream.status_code < 300 and user:
