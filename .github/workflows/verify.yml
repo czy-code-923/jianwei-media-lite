@@ -24,7 +24,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with: {python-version: '3.13'}
       - name: Install the native UDF reader for disc regression tests
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libudfread0
+        run: |
+          sudo apt-get update -qq
+          package=$(apt-cache search --names-only '^libudfread[0-9]+$' | awk 'NR==1 {print $1}')
+          test -n "$package"
+          sudo apt-get install -y -qq "$package"
       - run: pip install '.[test]'
       - run: python -m pytest -q --junitxml=results.xml tests
       - run: node --check orchestrator/static/lite.js
