@@ -28,8 +28,15 @@ def link_image(source,target):
 def jpeg(raw):
     with Image.open(io.BytesIO(raw)) as image:
         if image.width*image.height>24000000:raise ValueError('image dimensions exceed budget')
-        image.load();image=ImageOps.exif_transpose(image).convert('RGB');image.thumbnail((1280,1120))
-        out=io.BytesIO();image.save(out,'JPEG',quality=84,optimize=True);return out.getvalue()
+        image.load();image=ImageOps.exif_transpose(image).convert('RGB')
+        portrait=image.height>image.width
+        image.thumbnail((720,1080) if portrait else (960,640),Image.Resampling.LANCZOS)
+        # Keep detail in poster lettering and artwork at normal client sizes.
+        # Highly detailed photos can use additional bytes up to this soft target.
+        for quality in (82,76,70,64):
+            out=io.BytesIO();image.save(out,'JPEG',quality=quality,optimize=True,progressive=True)
+            if out.tell()<=96*1024:break
+        return out.getvalue()
 
 def ensure_portrait(path):
     from .media import atomic_write
@@ -131,7 +138,7 @@ def landscape(source,target,title='',placeholder=False):
         small=ImageFont.truetype(font_path,22) if Path(font_path).is_file() else ImageFont.load_default(size=18)
         draw.text((570 if source else 100,270),title[:18],fill='#394b67',font=font)
         draw.text((570 if source else 100,350),'见微 · 暂无横版资料图',fill='#687b97',font=small)
-    out=io.BytesIO();canvas.save(out,'JPEG',quality=87);atomic_write(target,out.getvalue())
+    out=io.BytesIO();canvas.save(out,'JPEG',quality=87);atomic_write(target,jpeg(out.getvalue()))
 
 def first_frame(entry,target):
     from .background_budget import busy,playback_active

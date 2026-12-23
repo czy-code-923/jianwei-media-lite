@@ -249,7 +249,10 @@ def snapshot_metadata(directory):
     if poster.exists():
         poster=local_path(poster,[config.ROOT/'metadata'])
         if poster.stat().st_size>8*1024*1024:raise UpstreamError('海报快照超出容量限制',permanent=True)
-        atomic_write(directory/'history'/(version+'.jpg'),poster.read_bytes())
+        # The poster is replaced atomically, so the historical hardlink remains
+        # a separate immutable version without duplicating identical bytes.
+        from .artwork import link_image
+        link_image(poster,directory/'history'/(version+'.jpg'))
     # JSON written last is the commit marker for this bounded snapshot.
     atomic_write(directory/'history'/(version+'.json'),current.read_bytes())
     return version+'.json'
@@ -296,7 +299,7 @@ def _metadata(identity, title, force=False):
                 english=TMDB(rows[0]).get(kind+'/'+str(identity['media_id']),language='en-US')
                 cached['_aliases']=list(dict.fromkeys(x for x in (english.get('title'),english.get('name'),english.get('original_title'),english.get('original_name')) if x))
                 dirty=True
-        if dirty:atomic_write(current,json.dumps(cached,ensure_ascii=False,indent=2).encode())
+        if dirty:atomic_write(current,json.dumps(cached,ensure_ascii=False,separators=(',',':')).encode())
         return cached
     source=identity.get('source','tmdb')
     rows=db.connectors(source)
@@ -323,7 +326,7 @@ def _metadata(identity, title, force=False):
     data['_title']=data.get('title') or data.get('name') or title
     if current.exists():
         snapshot_metadata(directory)
-    atomic_write(current,json.dumps(data,ensure_ascii=False,indent=2).encode())
+    atomic_write(current,json.dumps(data,ensure_ascii=False,separators=(',',':')).encode())
     from . import artwork
     artwork.prepare(data,identity)
 

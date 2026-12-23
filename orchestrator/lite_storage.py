@@ -4,15 +4,15 @@ import threading
 import time
 from . import config, db
 
-_usage = {'at': 0, 'size': 0, 'root': ''}
+_usage = {'at': 0, 'size': 0, 'root': '', 'report': {}}
 _lock = threading.RLock()
 BUDGET_WAIT = 'SSD元数据预算或磁盘保底不足，请调整存储预算后继续'
 
 
-def sizes():
+def inventory():
     with _lock:
         if _usage['root'] != str(config.ROOT) or time.monotonic() - _usage['at'] > 60:
-            total = 0
+            total=allocated=logical=count=unique=0
             linked=set()
             from .media import VIDEO, DISC_IMAGES
             for folder in ('metadata', 'library'):
@@ -22,18 +22,27 @@ def sizes():
                         if not p.is_file():continue
                         info=p.stat()
                     except FileNotFoundError:continue
+                    logical+=info.st_size;count+=1
                     if info.st_nlink>1:
                         key=(info.st_dev,info.st_ino)
                         if key in linked:continue
                         linked.add(key)
                     total += info.st_size
-            _usage.update(at=time.monotonic(), size=total, root=str(config.ROOT))
+                    allocated+=getattr(info,'st_blocks',(info.st_size+511)//512)*512;unique+=1
+            report={'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':False}
+            _usage.update(at=time.monotonic(), size=total, root=str(config.ROOT),report=report)
+        return dict(_usage['report'])
+
+
+def sizes():
+    with _lock:
+        inventory()
         return _usage['size']
 
 
 def admit(amount):
     cfg = db.setting('lite_storage', {})
-    budget = max(64, min(8192, int(cfg.get('metadata_budget_mib', 1536)))) * 1024**2
+    budget = max(64, min(16384, int(cfg.get('metadata_budget_mib', 1536)))) * 1024**2
     floor = max(5, float((config.DEFAULT_POLICY | db.setting('policy', {}))['min_free_gb'])) * 1024**3
     with _lock:
         if sizes() + amount > budget or shutil.disk_usage(config.ROOT).free - amount < floor:
@@ -53,15 +62,23 @@ def maintain():
     cfg = db.setting('lite_storage', {})
     cap = max(16, min(1024, int(cfg.get('image_cache_mib', 128)))) * 1024**2
     folder = config.ROOT / 'metadata/_images'
-    files = sorted((p for p in folder.glob('*.jpg') if p.is_file() and not p.is_symlink()), key=lambda p: p.stat().st_mtime)
-    total = sum(p.stat().st_size for p in files)
+    files=[]
+    for p in folder.glob('*.jpg'):
+        if p.is_symlink():continue
+        try:info=p.stat()
+        except FileNotFoundError:continue
+        # A cache name hardlinked to a live poster or still takes no extra blocks.
+        if info.st_nlink==1:files.append((info.st_mtime,p,info.st_size))
+    files.sort()
+    total=sum(size for _,_,size in files)
     freed=0
-    for p in files:
+    for _,p,size in files:
         if total <= cap:
             break
         try:
-            info=p.stat();p.unlink();total-=info.st_size
-            if info.st_nlink==1:freed+=info.st_size
+            info=p.stat()
+            if info.st_nlink!=1:continue
+            p.unlink();total-=size;freed+=info.st_size
         except FileNotFoundError:continue
     with db.tx() as c:
         if freed>=1024**2:wake_metadata_waits(c)

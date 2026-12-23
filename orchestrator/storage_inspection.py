@@ -11,8 +11,9 @@ from . import db,config
 from .adapters import OpenList,Deferred
 from .security import local_path
 
-def usage(folder):
-    allocated=logical=count=0
+def usage(folder,seen=None,limit=10000):
+    allocated=logical=count=unique=0
+    if seen is None:seen=set()
     for root,dirs,files in os.walk(folder,followlinks=False):
         dirs[:]=[d for d in dirs if not (Path(root)/d).is_symlink()]
         for name in files:
@@ -20,9 +21,13 @@ def usage(folder):
             if p.is_symlink():continue
             try:s=p.stat()
             except FileNotFoundError:continue
-            allocated+=getattr(s,'st_blocks',(s.st_size+511)//512)*512;logical+=s.st_size;count+=1
-            if count>=10000:return {'allocated':allocated,'logical':logical,'files':count,'bounded':True}
-    return {'allocated':allocated,'logical':logical,'files':count,'bounded':False}
+            logical+=s.st_size;count+=1
+            key=(s.st_dev,s.st_ino)
+            if s.st_nlink==1 or key not in seen:
+                allocated+=getattr(s,'st_blocks',(s.st_size+511)//512)*512;unique+=1
+                if s.st_nlink>1:seen.add(key)
+            if limit and count>=limit:return {'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':True}
+    return {'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':False}
 
 def inventory():
     with db.tx() as c:
@@ -38,7 +43,8 @@ def inventory():
     for t in tasks:
         p=config.ROOT/'staging'/'replicas'/str(t['id'])/'payload.part'
         if p.is_file() and not p.is_symlink():replicas.append({'id':str(t['id']),'bytes':p.stat().st_size,'complete':p.stat().st_size==t['size'],'media_id':t['emby_item_id'],'reason':'失败副本断点；可在重新核实主盘文件后丢弃暂存，保留原下载源'})
-    return {'areas':{name:usage(config.ROOT/name) for name in ['downloads','staging','metadata']},'downloads':groups,'failed_replicas':replicas,'policy':config.DEFAULT_POLICY|db.setting('policy',{})}
+    from .lite_storage import inventory as metadata_inventory
+    return {'areas':{name:usage(config.ROOT/name) for name in ['downloads','staging']}|{'metadata':metadata_inventory()},'downloads':groups,'failed_replicas':replicas,'policy':config.DEFAULT_POLICY|db.setting('policy',{})}
 
 def discard_failed(task_id):
     with db.tx() as c:

@@ -51,7 +51,7 @@ def test_backup_mac_detects_corruption(tmp_path):
 
 def test_backup_and_restore_keep_deduplicated_artwork_paths(tmp_path):
     runtime = tmp_path / 'runtime'
-    source = runtime / 'data/cache/old.jpg'
+    source = runtime / 'data/metadata/_images/old.jpg'
     main = runtime / 'data/library/film/poster.jpg'
     alias = runtime / 'data/metadata/title/poster.jpg'
     for file in (source, main, alias):
@@ -65,7 +65,7 @@ def test_backup_and_restore_keep_deduplicated_artwork_paths(tmp_path):
     with tarfile.open(archive, 'w:gz') as tar:
         tar.add(runtime / 'data', arcname='data', filter=manager.backup_filter(runtime, {'.mp4'}))
     with tarfile.open(archive) as tar:
-        assert 'data/cache/old.jpg' not in tar.getnames()
+        assert 'data/metadata/_images/old.jpg' not in tar.getnames()
         assert 'data/library/film/a.mp4' not in tar.getnames()
         assert tar.getmember('data/library/film/poster.jpg').isfile()
         assert tar.getmember('data/metadata/title/poster.jpg').linkname == 'data/library/film/poster.jpg'

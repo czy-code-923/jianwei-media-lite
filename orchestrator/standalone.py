@@ -98,7 +98,7 @@ class Recover(BaseModel):
 
 
 class StorageBudget(BaseModel):
-    metadata_budget_mib:int=Field(default=1536,ge=64,le=8192)
+    metadata_budget_mib:int=Field(default=1536,ge=64,le=16384)
     image_cache_mib:int=Field(default=128,ge=16,le=1024)
 
 

@@ -18,6 +18,7 @@ import socket
 import shutil
 import socketserver
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -90,7 +91,7 @@ def backup_filter(runtime, payload):
 
     def keep(info):
         path = PurePosixPath(info.name)
-        if path.suffix.lower() in payload or any(p in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for p in path.parts):
+        if path.suffix.lower() in payload or any(p in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for p in path.parts) or path.parts[:3]==('data','metadata','_images'):
             return None
         if info.isdir():
             return info
@@ -229,6 +230,32 @@ def publish_browser_switch(enabled):
     write(path, 'on\n' if enabled else 'off\n', 0o644)
 
 
+def trim_emby_image_cache(runtime,cap=192*1024**2):
+    """Cap only regenerable resized images, leaving native metadata intact."""
+    folder=runtime/'emby/cache/images/resized-images'
+    if not folder.is_dir() or folder.resolve()!=folder.absolute():return 0
+    files=[];total=0;now=time.time()
+    for parent,dirs,names in os.walk(folder,followlinks=False):
+        dirs[:]=[d for d in dirs if not (Path(parent)/d).is_symlink()]
+        for name in names:
+            path=Path(parent)/name
+            try:info=path.lstat()
+            except FileNotFoundError:continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:continue
+            size=info.st_blocks*512;total+=size
+            if now-info.st_mtime>3600:files.append((info.st_mtime,path,info))
+    freed=0
+    for _,path,old in sorted(files):
+        if total<=cap:break
+        try:
+            current=path.lstat()
+            if (current.st_ino,current.st_size,current.st_mtime_ns)!=(old.st_ino,old.st_size,old.st_mtime_ns) or current.st_nlink!=1:continue
+            path.unlink()
+        except FileNotFoundError:continue
+        size=old.st_blocks*512;total-=size;freed+=size
+    return freed
+
+
 def publish_budget(manager,stop):
     parent=manager.env().get('JW_CGROUP_PARENT','')
     if not re.fullmatch(r'jianwei(?:-[a-z0-9]+)*\.slice',parent):return
@@ -236,6 +263,7 @@ def publish_budget(manager,stop):
     root=Path('/sys/fs/cgroup')/group.lstrip('/')
     if not group or not (root/'memory.max').exists():return
     previous_cpu=None
+    next_cache_trim=0
     while not stop.is_set():
         try:
             maximum=(root/'memory.max').read_text().strip()
@@ -259,6 +287,9 @@ def publish_budget(manager,stop):
             path=Path('/run/jianwei-lite-budget/resources.json')
             write(path,json.dumps(state),0o640)
             os.chown(path,0,10004)
+            if time.monotonic()>=next_cache_trim and not host_busy:
+                next_cache_trim=time.monotonic()+3600
+                trim_emby_image_cache(manager.runtime)
         except (OSError,ValueError,StopIteration):pass
         stop.wait(2)
 
@@ -568,12 +599,20 @@ WantedBy=multi-user.target
         # before stopping anything; video payload and regenerable caches are excluded.
         payload={'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
         estimated=32*1024**2
+        artwork_inodes=set()
         for name in ('data','emby','qbittorrent','caddy'):
             for root,dirs,files in os.walk(self.runtime/name,followlinks=False):
-                dirs[:]=[d for d in dirs if d not in ('downloads','staging','cache','logs','transcoding-temp') and not (Path(root)/d).is_symlink()]
+                dirs[:]=[d for d in dirs if d not in ('downloads','staging','cache','logs','transcoding-temp') and not (Path(root)/d).is_symlink()
+                         and Path(root)/d!=self.runtime/'data/metadata/_images']
                 for file in files:
                     p=Path(root)/file
-                    if not p.is_symlink() and p.is_file() and p.suffix.lower() not in payload:estimated+=p.stat().st_size+1024
+                    if p.is_symlink() or not p.is_file() or p.suffix.lower() in payload:continue
+                    info=p.stat();estimated+=1024
+                    if info.st_nlink>1 and backup_artwork(p.relative_to(self.runtime).as_posix()):
+                        key=info.st_dev,info.st_ino
+                        if key in artwork_inodes:continue
+                        artwork_inodes.add(key)
+                    estimated+=info.st_size
         native=self.compose('exec','-T','database','psql','-U','jianwei','-d','jianwei','-Atc',"SELECT pg_database_size('jianwei')",capture_output=True,text=True).stdout.strip()
         estimated+=int(native)
         if shutil.disk_usage(self.runtime).free<int(estimated*2.2)+5*1024**3:
