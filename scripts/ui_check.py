@@ -47,6 +47,8 @@ with sync_playwright() as p:
         page.screenshot(path=f'/tmp/lite-requests-{width}.png',full_page=True)
     page.get_by_role('button',name='提交求片',exact=True).click()
     page.locator('#editor [name=title]').fill('界面测试电影')
+    assert page.get_by_label('查找资料源').is_visible()
+    page.locator('#editor .manual-identity summary').click()
     page.locator('#editor [name=media_id]').fill('456')
     page.locator('#save').click()
     page.locator('#dialog').wait_for(state='hidden')
