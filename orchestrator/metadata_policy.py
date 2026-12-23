@@ -1,4 +1,5 @@
 """Ordered registry discovery; auxiliary IDs must resolve a canonical identity."""
+import re
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
 from . import db,providers,catalog,media
@@ -28,6 +29,9 @@ def exact(values,parsed,source):
     matches=[]
     years=parsed.get('year_candidates') or [parsed.get('year')]
     names_for=lambda v:[v.get(k,'') for k in ('title','name','original_title','original_name')]
+    year_for=lambda v:str(v.get('first_air_date') or v.get('release_date') or '')[:4]
+    values_in_year=[v for v in values if any(y and str(y)==year_for(v) for y in years)]
+    year_anchored={v['id'] for v in values_in_year} if len(values_in_year)<=3 else set()
     exact_count=sum(title_identity.matches_names(parsed['title'],names_for(v),parsed.get('year')) for v in values)
     title_parts={title_identity.key(x) for x in title_identity.parts(parsed['title'],parsed.get('year'))}
     anchored={v['id'] for v in values if {title_identity.key(x) for x in names_for(v) if x}&title_parts}
@@ -39,7 +43,7 @@ def exact(values,parsed,source):
         names=names_for(value)
         hit=title_identity.matches_names(parsed['title'],names,parsed.get('year'))
         metadata=None
-        if source in ('tmdb','tvdb') and (not hit and (len(values)<=3 or (len(title_parts)>1 and 0<len(anchored)<=3 and value['id'] in anchored)) or hit and season_year_check and exact_count<=3):
+        if source in ('tmdb','tvdb') and (not hit and (len(values)<=3 or value['id'] in year_anchored or (len(title_parts)>1 and 0<len(anchored)<=3 and value['id'] in anchored)) or hit and season_year_check and exact_count<=3):
             try:
                 metadata=media.metadata({'source':source,'media_id':int(value['id']),'media_type':parsed['media_type'],**({'season':parsed['season']} if parsed.get('season') is not None else {})},parsed['title'])
             except UpstreamError as error:
@@ -94,22 +98,32 @@ def match(parsed,source=''):
         if not available[source]['configured'] or not (supports(parsed['media_type'],source) or source=='bangumi' and parsed['media_type']=='movie'):continue
         try:
             found=[];observations=[]
-            queries=list(dict.fromkeys([*title_identity.queries(parsed['title']),*title_identity.queries(parsed.get('file_title') or parsed['title'])]))[:6]
+            queries=[q for q in dict.fromkeys([*title_identity.queries(parsed['title']),*title_identity.queries(parsed.get('file_title') or parsed['title'])]) if 2<=len(q)<=100][:6]
             for query in queries:
                 items=catalog.search(query,parsed['media_type'],source)['items']
                 observations.append((query,items))
                 found=exact(items,parsed,source)
                 if found:break
+            if not found and source=='tmdb':
+                # Localized results may hide an international title below the
+                # first page. Ask once with the original release year and use
+                # the same exact-alias and season/year checks on the results.
+                year=parsed.get('year') if parsed['media_type']=='movie' or not parsed.get('season') else None
+                foreign=next((q for q in queries if re.search('['+title_identity.LATIN_CYRILLIC+']',q) and not re.search('['+title_identity.CJK+']',q)),None)
+                query=foreign or (queries[0] if queries and year else None)
+                if query:
+                    items=catalog.search(query,parsed['media_type'],source,language='en-US' if foreign else 'zh-CN',year=year)['items']
+                    found=exact(items,parsed,source)
             if not found and source in ('tmdb','tvdb') and parsed.get('file_title'):
                 # A provider may find a regional translation without listing it
                 # in aliases. Require the SAME canonical ID in an independent
                 # folder-title query and an exact filename-title query.
                 leaf=parsed['file_title'];leaf_key=title_identity.key(leaf)
-                alternatives=[v for q,items in observations if leaf_key not in title_identity.key(q) for v in items]
+                alternatives=[v for q,items in observations if leaf_key and leaf_key not in title_identity.key(q) for v in items]
                 other_ids={int(v['id']) for v in alternatives}
                 if other_ids:
                     values=next((items for q,items in observations if title_identity.key(q)==leaf_key),None)
-                    if values is None:values=catalog.search(leaf,parsed['media_type'],source)['items']
+                    if values is None:values=catalog.search(leaf,parsed['media_type'],source)['items'] if 2<=len(leaf)<=100 else []
                     strict=exact([v for v in values if int(v['id']) in other_ids],parsed|{'title':leaf},source)
                     if len(strict)==1:found=strict
             if len(found)>1:return None,'资料源 '+source+' 返回同名多部，请手动指定，未使用后续资料源猜测'

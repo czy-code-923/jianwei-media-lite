@@ -53,9 +53,18 @@ def file_evidence(path):
         return None  # no episode evidence, use the full-path fallback or ask for a season/episode
     return leaf
 
+
+def collection_folder(value):
+    return bool(re.fullmatch(
+        r'(?i)(?:Netflix|奈飞|网飞|NF)(?:[\s(]+(?:Netflix|奈飞|网飞|网飞源|NF|WEB(?:[- .]?DL)?)[\s)]*)*'
+        r'\s*(?:资源合集|网飞源|[中外港台日韩欧美]*剧集\s*\d+\s*部|电影|影视合集)'
+        r'(?:\s*\(NF\s+WEB\))?(?:\s+中文字幕)?(?:\s*[【\[]?\d+(?:\.\d+)?\s*(?:Ti?B?|Gi?B?)[】\]]?)?',value))
+
+
 def parse(path):
     path=unicodedata.normalize('NFKC',path)
     parts=list(PurePosixPath(path.replace('\\','/')).parts);filename=parts[-1];stem=PurePosixPath(filename).stem
+    parts=[part for part in parts[:-1] if not collection_folder(part)]+[filename]
     if re.search(r'\d{8,}|\d{4}-\d{2}-\d{2}',PROVIDER_TAG.sub('',stem)):return {'manual_reason':'文件名包含采集时间戳或随机编号，需手动指定资料'}
     season_values=[];season_ranges=[]
     for component in parts:

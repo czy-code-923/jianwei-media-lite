@@ -14,12 +14,13 @@ def available():
              'configured':any(x['kind']==kind and x['enabled'] for x in rows) or kind=='musicbrainz',
              'hint':'可直接入库与追新' if kind in ('tmdb','tvdb') else '音乐专辑资料' if kind=='musicbrainz' else '辅助资料：选择后匹配影视身份，不能拿辅助编号冒充TMDB/TVDB'} for kind,data in providers.CATALOG.items()]
 
-def search(q,kind='tv',source='tmdb'):
+def search(q,kind='tv',source='tmdb',*,language='zh-CN',year=None):
     if not 2<=len(q)<=100 or kind not in ('tv','movie','animation','anime','documentary','variety','music','book','novel'):raise HTTPException(400,'请输入片名并选择类型')
     if kind in ('book','novel') and source=='tmdb':source='openlibrary'
     if kind=='music' and source=='tmdb':source='musicbrainz'
     if source not in providers.CATALOG:raise HTTPException(400,'资料源不在当前目录中')
-    key=digest('metadata-search:'+source+':'+kind+':'+normalized(q))
+    variant=f':{language}:{year or ""}' if language!='zh-CN' or year else ''
+    key=digest('metadata-search:'+source+':'+kind+':'+normalized(q)+variant)
     with db.tx() as c:cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',(key,)).fetchone()
     if cached:return unseal(cached['value'])
     rows=db.connectors(source)
@@ -32,7 +33,8 @@ def search(q,kind='tv',source='tmdb'):
     elif source=='tvdb':items=media.TVDB(rows[0]).search(q,kind)
     else:
         search_kind='movie' if kind=='movie' else 'tv'
-        data=media.TMDB(rows[0]).get('search/'+search_kind,query=q,include_adult='false')
+        date_filter={('primary_release_year' if kind=='movie' else 'first_air_date_year'):year} if year else {}
+        data=media.TMDB(rows[0]).get('search/'+search_kind,language=language,query=q,include_adult='false',**date_filter)
         items=[{k:x.get(k) for k in ('id','name','title','original_name','original_title','overview','poster_path','first_air_date','release_date','genre_ids')}|{'source':'tmdb','canonical':True} for x in data.get('results',[])[:20]]
     result={'items':items,'source':source}
     with db.tx() as c:c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+interval '6 hours') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(result)))

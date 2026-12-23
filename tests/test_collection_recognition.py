@@ -1,0 +1,50 @@
+import pytest
+
+from orchestrator import catalog,media,metadata_policy,naming,title_identity
+
+
+@pytest.mark.parametrize('folder,name,titles,year,episode',[
+    ('网飞中外剧集75部(NF web) 中文字幕  2.9T','Twinkle Twinkle Lucky Star NF WEB-DL 1080p.mkv',
+     ['Twinkle Twinkle Lucky Star'],None,None),
+    ('奈飞 网飞源 NF web 电影','黄飞鸿之王者之风【DIY国语 简体中字】Once.Upon.a.Time.in.China.IV.1993.1080p.mkv',
+     ['黄飞鸿之王者之风','Once Upon a Time in China IV'],1993,None),
+    ('奈飞 网飞源 NF web 电影','Qin.Empire.II.2013.E21.NF.WEB-DL.1080p.mkv',['Qin Empire II'],2013,21),
+    ('网飞中外剧集75部(NF web)','映画『覚悟はいいかそこの女子。』.2018.1080p.mkv',['覚悟はいいかそこの女子。'],2018,None),
+    ('奈飞 网飞源 NF web 电影','永生守卫(特效中英双字幕).The.Old.Guard.2020.1080p.mkv',['永生守卫','The Old Guard'],2020,None),
+])
+def test_collection_label_and_release_notes_are_not_title_evidence(folder,name,titles,year,episode):
+    path=f'/115-nz/Netflix 资源合集【21.91T】/{folder}/{name}'
+    parsed=naming.parse(path)
+    assert title_identity.parts(parsed['title_evidence'])==titles
+    assert title_identity.parts(parsed['file_evidence'])==titles
+    assert (parsed['year'],parsed['episode'])==(year,episode)
+
+
+def test_language_variants_require_all_title_parts():
+    assert title_identity.matches_names('终极对弈 승부',['终极对弈','승부'])
+    assert title_identity.matches_names('极寒潜袭 Кракен',['极寒潜袭','Кракен'])
+    assert not title_identity.matches_names('极寒潜袭 Мороз',['极寒潜袭','Кракен'])
+    assert not title_identity.matches_names('我们能成英雄 We Are Heroes',['我们能成英雄','We Can Be Heroes'])
+    assert not naming.collection_folder('网飞之夜')
+    assert naming.parse('/drive/Alien NF.mkv')['title']=='Alien NF'
+
+
+@pytest.mark.parametrize('ambiguous',[False,True])
+def test_year_filtered_english_search_keeps_exact_match_and_tie_guard(monkeypatch,ambiguous):
+    monkeypatch.setattr(catalog,'available',lambda:[{'id':'tmdb','configured':True}])
+    monkeypatch.setattr(metadata_policy,'order',lambda:['tmdb'])
+    monkeypatch.setattr(media,'metadata',lambda *_:{'_title':'Different Movie'})
+    monkeypatch.setattr(title_identity,'alternative_aliases',lambda *_:None)
+    calls=[]
+
+    def search(query,kind,source,**kwargs):
+        calls.append((query,kind,source,kwargs))
+        if not kwargs:return {'items':[{'id':8,'title':'Dragon Gate','release_date':'2010-09-01'}]}
+        works=[{'id':31,'title':'Dragon Fight','release_date':'1989-09-01'}]
+        if ambiguous:works.append({'id':32,'title':'Dragon Fight','release_date':'1989-02-01'})
+        return {'items':works}
+
+    monkeypatch.setattr(catalog,'search',search)
+    result,reason=metadata_policy.match({'title':'Dragon Fight','media_type':'movie','year':1989})
+    assert calls==[('Dragon Fight','movie','tmdb',{}),('Dragon Fight','movie','tmdb',{'language':'en-US','year':1989})]
+    assert (result is None and '同名多部' in reason) if ambiguous else result=={'source':'tmdb','media_id':31}

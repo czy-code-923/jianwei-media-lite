@@ -5,6 +5,12 @@ CN='零一二三四五六七八九十百千两'
 SEP=r'[ ._\-]'
 TECH=r'(?:4320[pi]|2160[pi]|1440[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|[48]K|UHD|FHD|WEB[ ._-]?(?:DL|RIP)|Blu[ ._-]?Ray|BDRIP|BRRIP|HDTV|REMUX|DVDRIP|DVD|HEVC|AVC|AV1|H[ ._-]?26[45]|X26[45]|AAC|DDP?|DTS|TRUEHD|ATMOS|HDR10?\+?|DOVI|DOLBY[ ._-]?VISION|10[ ._-]?BIT|CHS|CHT|ENG|JPN|GB|BIG5|简繁(?:中字|内封)?|中文字幕|国语|粤语|中字)'
 GROUPS={'mteam','mteamtv','mweb','pterweb','pter','ourtv','ubweb','hdsweb','hdsky','hdarea','chdbits','chd','cmct','wiki','frds','beast','ttg','pthome','hhweb','hdchina','hares','framestor','ctrlhd','vcbstudio','leaguenf','byndr','pt','rss'}
+RELEASE_NOTE=re.compile(
+    r'(?i)(?:DIY[ ._-]*)?(?:[ ._,-]*(?:官译|内封|內封|内嵌|內嵌|外挂|外掛|特效|双语|雙語|'
+    r'中字|字幕|配音|音轨|音軌|国语|國語|粤语|粵語|日语|日語|简体|簡體|繁体|繁體|'
+    r'简繁|簡繁|简中|簡中|繁中|双字|雙字|[中英日韩韓国國粤粵简簡繁双雙]))+'
+    r'|(?:HDR(?:10\+?)?\s*\+\s*)?杜比视界双版本|Netflix尝鲜版(?:\s*[,，]\s*CC即将发行蓝光)?'
+)
 
 def normalize(text):
     value=unicodedata.normalize('NFKC',str(text))[:4096]
@@ -82,6 +88,13 @@ def scope(text):
 def titles(text,strip_year=True,keep_translations=False):
     """Keep bracketed Chinese names; remove technical/group wrappers, not keywords."""
     text=normalize(text)
+    text=re.sub(r'^映画\s*(?=[『「])','',text)
+    text=re.sub(r'[\[【(\*]([^\]】)\*]{1,64})[\]】)\*]',
+                lambda m:' ' if RELEASE_NOTE.fullmatch(m[1].strip()) else m[0],text)
+    text=re.sub(r'(^|[ ._-])(?:内封|內封|内嵌|內嵌)(?:简繁|簡繁|简中|簡中|繁中|中字|字幕)(?=$|[ ._-])',' ',text)
+    # A source code immediately before a WEB release marker is a service tag.
+    # Preserve the same letters when they occur within the actual work title.
+    text=re.sub(r'(?i)[ ._-](?:NF|AMZN|DSNP|HMAX|ATVP|iT)(?=[ ._-]+(?:(?:2160|1080|720)p[ ._-]+)?WEB[ ._-]?(?:DL|RIP|(?:2160|1080|720)p)\b)',' ',text)
     text=re.sub(r'(?i)[\[【(（]\s*(?:(?:\d+(?:[.,]\d+)?\s*(?:TiB|GiB|MiB|TB|GB|MB))|(?:UHD\s*)?(?:蓝光|原盘|流媒体)(?:版)?|(?:类型|评分|片长|豆瓣|IMDb)\s*[:：]?.{0,65})\s*[\]】)）]',' ',text)
     text=re.sub(r'(?i)[\[【](?:1080[pi]|2160[pi]|720[pi]|[48]K)(?:重编码|重編碼|重压|重壓|中字|字幕|简繁|簡繁|内封|內封|內嵌|内嵌)+[\]】]','',text)
     text=re.sub(r'(?i)[\[{](?:tmdb|tvdb)(?:id)?[=:-]\d+[\]}]','',text)

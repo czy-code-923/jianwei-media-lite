@@ -254,3 +254,17 @@ def test_later_copy_automatically_inherits_only_unambiguous_content_identity(mon
         row=c.execute('SELECT identity FROM resources WHERE id=%s',(later,)).fetchone();assert row['identity']==IDENT
         c.execute("UPDATE resources SET labels='{}',identity=%s WHERE id=%s",(Jsonb(IDENT|{'media_id':999}),later))
     calls.clear();assert recognition.alias_one() and not calls
+
+
+def test_automatic_recognition_reuses_verified_bytes_even_for_opaque_names(monkeypatch):
+    account=uuid.UUID(source('openlist'))
+    sha='a'*40
+    resource('/drive/Film.mkv',IDENT,account,sha,mapped=True)
+    later=resource('/drive/recording_1703343830000.mkv',account=account,sha=sha)
+    wrong_size=resource('/drive/recording_1703343830001.mkv',account=account,sha=sha,size=101)
+    other_library=resource('/drive/recording_1703343830002.mkv',account=account,sha=sha,identity={'library_id':'private'})
+    monkeypatch.setattr(media,'metadata',lambda *_:pytest.fail('exact equivalent needs no metadata search'))
+    assert recognition.identify(row(later))['identity']==IDENT
+    assert row(later)['labels']['recognition']['merge_only']
+    assert recognition.identify(row(wrong_size))['state']=='manual'
+    assert recognition.identify(row(other_library))['state']=='manual'

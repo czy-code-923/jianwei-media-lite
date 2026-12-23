@@ -7,6 +7,10 @@ from . import db,config,media
 from .security import digest
 
 CJK=r'\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af'
+HAN_KANA=r'\u3400-\u9fff\u3040-\u30ff'
+HANGUL=r'\uac00-\ud7af'
+LATIN_CYRILLIC=r'A-Za-z\u00c0-\u024f\u0400-\u052f'
+SCRIPT_SEPARATORS=r'[ ._·()-]*'
 CONFLICT='文件夹与文件名片名不一致，需人工选择，不自动格式化'
 NUMBERED_TITLE=re.compile(r'^([一二三四五六七八九])(?=\s*[号番][\u3400-\u9fff])')
 
@@ -39,11 +43,9 @@ def parts(value,year=None):
         # Explicit release-language suffixes; do not remove an arbitrary word
         # such as "English" from the actual title Johnny English.
         text=re.sub(r'(?i)[ ._-]+(?:Hindi|Tamil|Telugu|Mandarin|Cantonese|Dual[ ._-]*Audio|Multi[ ._-]*Audio)$','',text)
-        if re.search('['+CJK+']',text) and re.search('[A-Za-z]',text):
-            split=re.sub(r'(['+CJK+r'][0-9]*)[ ._·()-]*(?=[A-Za-z])',r'\1\0',text)
-            split=re.sub(r'([A-Za-z][0-9]*)[ ._·()-]*(?=['+CJK+'])',r'\1\0',split)
-            chunks=split.split('\0')
-        else:chunks=[text]
+        for a,b in ((CJK,LATIN_CYRILLIC),(LATIN_CYRILLIC,CJK),(HAN_KANA,HANGUL),(HANGUL,HAN_KANA)):
+            text=re.sub(r'(['+a+r'][0-9]*)'+SCRIPT_SEPARATORS+r'(?=['+b+'])',r'\1\0',text)
+        chunks=text.split('\0')
         result.extend(x.strip(' -()（）') for x in chunks if key(x))
     return list(dict.fromkeys(result))
 
@@ -63,7 +65,7 @@ def matches_names(value,aliases,year=None):
 
 def queries(value):
     chunks=parts(value)
-    preferred=sorted(chunks,key=lambda x:not bool(re.search('['+CJK+']',x))) if len(chunks)>1 else [value]
+    preferred=sorted(chunks,key=lambda x:not bool(re.search('['+CJK+']',x))) or [value]
     variants=[numbered_title(x) for x in preferred if numbered_title(x)!=x]
     return list(dict.fromkeys([*preferred,*variants,value]))[:4]
 

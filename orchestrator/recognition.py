@@ -1,5 +1,5 @@
 """Persistent, bounded cloud recognition; uncertain filenames remain manual."""
-import json,time,uuid
+import json,re,time,uuid
 from pathlib import Path
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
@@ -8,7 +8,7 @@ from . import db,media,workflow,naming,catalog,libraries
 from .adapters import OpenList,Deferred,UpstreamError
 from .security import digest,redacted_error
 
-RECOGNITION_VERSION=13
+RECOGNITION_VERSION=14
 def mark(resource,state,reason,**details):
     result={'state':state,'reason':reason,**details}
     with db.tx() as c:
@@ -33,6 +33,18 @@ def identify(resource,options=None):
         with db.tx() as c:
             changed=c.execute("UPDATE resources SET identity=%s,asset_key=%s,labels=labels||%s WHERE id=%s AND identity=%s AND path=%s AND size=%s AND emby_item_id='' RETURNING id",(Jsonb(identity),media.asset_key(identity),Jsonb({'title':meta['_title'],'recognition':{'state':'matched','reason':'音乐文件采用独立本地资料身份；不冒充MusicBrainz专辑','proposed_name':proposed}}),resource['id'],Jsonb(resource['identity']),resource['path'],resource['size'])).fetchone()
         return {'state':'matched','identity':identity,'proposed_name':proposed,'reason':'音乐文件与专属目录已确认'} if changed else {'state':'skipped','reason':'资源已变化'}
+    if (not options.get('identity') and not options.get('source') and resource.get('connector_id')
+            and re.fullmatch(r'(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})',resource.get('provider_hash',''))):
+        from . import library_routes
+        known=verified_copy(resource)
+        if known:
+            identity=library_routes.identity(resource,known['identity'])
+            reason='网盘内容校验值与文件大小均相同，已关联唯一核验的媒体版本'
+            with db.tx() as c:
+                changed=c.execute("""UPDATE resources SET identity=%s,asset_key=%s,labels=(labels-'recognition_notice')||%s,updated_at=now()
+                  WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s AND identity=%s AND available AND retired_at IS NULL AND emby_item_id='' RETURNING id""",
+                  (Jsonb(identity),known['asset_key'],Jsonb({'recognition':{'state':'matched','reason':reason,'merge_only':True}}),resource['id'],resource['path'],resource['size'],resource['provider_hash'],Jsonb(resource['identity']))).fetchone()
+            return {'state':'matched','identity':identity,'reason':reason} if changed else {'state':'skipped','reason':'识别期间资源已变化'}
     parsed=naming.parse(resource['path'])
     primary=naming.file_evidence(resource['path'])
     from . import metadata_policy
@@ -118,6 +130,22 @@ def equivalent(resource):
     rows=[r for r in rows if r['identity'].get('library_id')==resource['identity'].get('library_id')]
     return rows[0] if rows and len({(x['emby_item_id'],x['emby_source_id']) for x in rows})==1 else None
 
+def verified_copy(resource,conn=None):
+    """Only the exact file and one existing Emby version in the same library."""
+    if conn is None:
+        with db.tx() as c:return verified_copy(resource,c)
+    copies=conn.execute("""SELECT identity,asset_key,emby_item_id,emby_source_id FROM resources WHERE id<>%s
+      AND provider_hash=%s AND size=%s AND connector_id IS NOT NULL AND available AND retired_at IS NULL AND verified_at IS NOT NULL
+      AND emby_item_id<>'' AND (expires_at IS NULL OR expires_at>now()) LIMIT 101""",
+      (resource['id'],resource['provider_hash'],resource['size'])).fetchall()
+    if len(copies)>100:return None
+    from . import library_routes
+    effective=library_routes.identity(resource,resource['identity'])
+    copies=[x for x in copies if x['identity'].get('library_id')==effective.get('library_id')]
+    if len({(x['asset_key'],x['emby_item_id'],x['emby_source_id']) for x in copies})==1:return copies[0]
+    return None
+
+
 def alias_one():
     """Automatically attach a later copy only when its content proves equivalence."""
     with db.tx() as c:
@@ -130,13 +158,8 @@ def alias_one():
           ORDER BY r.updated_at LIMIT 1""").fetchone()
         if not row:return False
         c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({'alias_retry_at':int(time.time())+3600}),row['id']))
-        copies=c.execute("SELECT identity,asset_key,emby_item_id,emby_source_id FROM resources WHERE id<>%s AND provider_hash=%s AND size=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'' AND (expires_at IS NULL OR expires_at>now())",(row['id'],row['provider_hash'],row['size'])).fetchall()
-        from . import library_routes
-        effective=library_routes.identity(row,row['identity'])
-        copies=[x for x in copies if x['identity'].get('library_id')==effective.get('library_id')]
-        identities={(x['asset_key'],x['emby_item_id'],x['emby_source_id']) for x in copies}
-        if len(identities)!=1:return True
-        canonical=copies[0]
+        canonical=verified_copy(row,c)
+        if not canonical:return True
         if row['identity'].get('media_id') and media.asset_key(row['identity'])!=canonical['asset_key']:return True
         changed=c.execute('UPDATE resources SET identity=%s,asset_key=%s WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s AND identity=%s AND emby_item_id=\'\' RETURNING id',(Jsonb(canonical['identity']),canonical['asset_key'],row['id'],row['path'],row['size'],row['provider_hash'],Jsonb(row['identity']))).fetchone()
     if not changed:return True
@@ -149,6 +172,7 @@ def alias_one():
 def queue_resource(rid,merge_only=False,automatic=False):
     with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
     if not resource:raise HTTPException(404,'资源不存在、不可用或已移除')
+    merge_only=merge_only or resource['labels'].get('recognition',{}).get('merge_only',False)
     from .disc_policy import holds
     if holds(resource):return {'ok':True,'skipped':True,'message':'按网盘 ISO 策略暂停识别及入库'}
     is_disc=Path(resource['path']).suffix.lower() in media.DISC_IMAGES
