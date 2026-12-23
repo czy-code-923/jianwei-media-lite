@@ -14,10 +14,17 @@ class Line(BaseModel):
     name:str=Field(min_length=1,max_length=60)
     mode:Literal['direct','proxy','auto']='auto'
     connector_id:UUID|None=None
+    connector_ids:list[UUID]=Field(default_factory=list,max_length=100)
     enabled:bool=True
     regional:bool=False
     regional_direct_only:bool=False
     provinces:list[str]|None=Field(default=None,max_length=31)
+
+
+def allowed_accounts(line):
+    value=line or {}
+    return tuple(dict.fromkeys(UUID(str(key)) for key in (value.get('connector_ids') or
+        ([value['connector_id']] if value.get('connector_id') else []))))
 
 
 def routing_settings():
@@ -81,14 +88,21 @@ def install(app,admin):
             from .playback_regions import PROVINCES
             if not line.regional or set(line.provinces)-set(PROVINCES):raise HTTPException(400,'请选择有效的线路省份')
             line.provinces=[x for x in PROVINCES if x in line.provinces]
-        if line.connector_id is not None:
-            row=next((x for x in db.connectors('openlist',enabled=False) if x['id']==line.connector_id),None)
+        accounts=allowed_accounts(line.model_dump())
+        rows={x['id']:x for x in db.connectors('openlist',enabled=False)} if accounts else {}
+        capability=set()
+        for account in accounts:
+            row=rows.get(account)
             if not row or row['config'].get('playback_helper_for'):
                 raise HTTPException(400,'请选择存在的网盘主连接')
             allowed=mode(row['config'])
-            if line.enabled and (not row['enabled'] or allowed=='off' or line.mode!='auto' and allowed not in (line.mode,'auto') or line.regional and allowed!='auto'):
+            if line.enabled and (not row['enabled'] or allowed=='off' or line.mode!='auto' and allowed not in (line.mode,'auto')):
                 raise HTTPException(409,'指定网盘没有启用这种传输方式，请先检查网盘播放设置')
-        return line.model_dump(mode='json')
+            capability.update(('direct','proxy') if allowed=='auto' else (allowed,))
+        if accounts and line.enabled and line.regional:
+            needed={'proxy'} if line.provinces==[] else {'direct','proxy'}
+            if not needed<=capability:raise HTTPException(409,'地区线路所选网盘未覆盖规则需要的直链或代理方式')
+        return line.model_copy(update={'connector_id':None,'connector_ids':list(accounts)}).model_dump(mode='json')
 
     @app.put('/api/playback/default-line',dependencies=[Depends(admin)])
     def save_default(line:Line|None=None):

@@ -131,8 +131,13 @@ def install(app, admin):
         if not route:
             global_policy=await run_in_threadpool(policy)
             if global_policy['enabled'] and global_policy['apply_to_default']:source='global'
+        from os import getenv
+        origin=request.headers.get('origin','')
+        headers={'Cache-Control':'private, no-store','Vary':'Origin'}
+        if origin and origin in getenv('JW_ORIGINS','').split(','):
+            headers['Access-Control-Allow-Origin']=origin
         return JSONResponse({'province':province,'regional_mode':decision,'line':route['key'] if route else '',
                 'region_policy':source,
                 'address_family':f'IPv{address.version}' if address else '',
                 'dataset':VERSION,'description':{'direct':'仅302直链','proxy':'仅服务器代理','auto':'302优先，允许已启用的代理兜底'}[decision]},
-                headers={'Cache-Control':'private, no-store'})
+                headers=headers)

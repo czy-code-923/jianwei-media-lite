@@ -130,30 +130,35 @@ def same_playback_file(a,b):
                 and a['emby_source_id']==b['emby_source_id'])
 
 
-def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None,local_proxy=''):
+def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None,local_proxy='',*,connector_ids=()):
     from .play_deadline import budget,SlowResolution
     try:
-        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay,local_proxy=local_proxy if route_mode=='direct' else '')
+        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay,local_proxy=local_proxy if route_mode=='direct' else '',connector_ids=connector_ids)
     except SlowResolution:raise HTTPException(503,'网盘直链签发暂慢，请稍后重试；没有回退到VPS视频代理',headers={'Retry-After':'2'}) from None
 
 def new_ready_mapping(item_id,media_source_id,known):
     with db.tx() as c:
         return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
-def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy='',_repair_attempted=False):
+def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy='',_repair_attempted=False,*,connector_ids=()):
     from . import disc
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
     policy_settings=db.setting('gateway_policy',{})
     redirect_only=bool(policy_settings.get('redirect_only')) or route_mode=='direct'
     viewer=viewer or digest(ip+'\0'+ua)
+    allowed=[connector_id] if connector_id is not None else list(connector_ids) or None
     with db.tx() as c:
-        rows=c.execute("SELECT r.*,c.config,c.secret,c.health,c.failures,c.enabled,c.circuit_until FROM resources r JOIN connectors c ON c.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND c.enabled AND (c.circuit_until IS NULL OR c.circuit_until<now()) ORDER BY c.failures,r.mapping_version DESC LIMIT 20",(source_item_id or item_id,media_source_id,media_source_id)).fetchall()
-    if connector_id is not None:rows=[r for r in rows if r['connector_id']==connector_id]
+        rows=c.execute("""SELECT r.*,c.config,c.secret,c.health,c.failures,c.enabled,c.circuit_until
+            FROM resources r JOIN connectors c ON c.id=r.connector_id WHERE r.emby_item_id=%s
+            AND (%s='' OR r.emby_source_id=%s) AND (%s::uuid[] IS NULL OR r.connector_id=ANY(%s::uuid[]))
+            AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now())
+            AND c.enabled AND (c.circuit_until IS NULL OR c.circuit_until<now())
+            ORDER BY c.failures,r.mapping_version DESC LIMIT 20""",(source_item_id or item_id,media_source_id,media_source_id,allowed,allowed)).fetchall()
     if not media_source_id and any(r['labels'].get('primary_source') for r in rows):
         rows=[r for r in rows if r['labels'].get('primary_source')]
     recovery_scope=''
-    if open_relay and enforce and method=='GET' and connector_id is None and viewer and route_mode!='direct':
+    if open_relay and enforce and method=='GET' and (not allowed or len(allowed)>1) and viewer and route_mode!='direct':
         recovery_scope=stream_proxy.recovery_scope(viewer,item_id,media_source_id)
         interrupted=stream_proxy.interrupted_origins(recovery_scope,source_item_id or item_id,media_source_id)
         if interrupted:
@@ -164,7 +169,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         from . import primary_lifecycle
         primary_lifecycle.touch(rows)
     prepare_after_link=False
-    if enforce and method!='HEAD' and connector_id is None and route_mode!='proxy':
+    if enforce and method!='HEAD' and not allowed and route_mode!='proxy':
         from . import dynamic_mirrors,replicas
         eligible=[r for r in rows if not r['labels'].get('disc_image') and r['config'].get('redirect_compatible') and drive_capabilities.mode(r['config']) in ('direct','auto')]
         # A background reader can yield through reserve()'s existing foreground
@@ -249,7 +254,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         if not admitted:
             capacity=True
             if admitted is None and index<immediate_count:candidates.append((score,r,mode))
-            if connector_id is None and route_mode!='proxy':
+            if not allowed and route_mode!='proxy':
                 # Re-check after the serialized admission decision. Concurrent
                 # requests can all have observed an empty pool before reserve().
                 from . import dynamic_mirrors
@@ -384,7 +389,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     # A copy can commit between the last 200ms wait observation and this
     # terminal capacity response. Re-read local mappings once in the SAME
     # deadline. Cached, byte-proven replica links need no second cloud call.
-    if (capacity or slow) and enforce and method=='GET' and connector_id is None and not (_mapping_refreshed or relay_failed or short_link_failed):
+    if (capacity or slow) and enforce and method=='GET' and not allowed and not (_mapping_refreshed or relay_failed or short_link_failed):
         from .play_deadline import remaining,SlowResolution
         try:left=remaining()
         except SlowResolution:left=0
@@ -392,9 +397,10 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
             return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted)
     if enforce and method=='GET' and not warming and not _repair_attempted and (missing or not rows):
         from . import path_repair
-        if path_repair.playback_repair(source_item_id or item_id,media_source_id,connector_id):
+        constraint={'connector_ids':connector_ids} if connector_ids else {}
+        if path_repair.playback_repair(source_item_id or item_id,media_source_id,connector_id,**constraint):
             return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,
-                           route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=True)
+                           route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=True,connector_ids=connector_ids)
     if relay_failed:raise HTTPException(503,'原视频取流暂不可用，已尝试同文件的已验证副本',headers={'Retry-After':'2'})
     if slow:raise HTTPException(503,'网盘直链签发暂慢，已保留授权；稍后重试或选择健康等价副本',headers={'Retry-After':'2'})
     if missing:raise HTTPException(409,'网盘原路径不可用，已排队核对移动或删除，请稍后重试播放')

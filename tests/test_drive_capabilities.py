@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from uuid import UUID
 import httpx,pytest
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
@@ -81,6 +82,25 @@ def test_auto_fallback_keeps_one_start_and_one_viewer_lease(monkeypatch):
         c.execute("UPDATE connectors SET config=config||'{\"delivery_mode\":\"off\"}' WHERE id=%s",(cid,))
     with pytest.raises(Exception) as e:gateway.choose('native','Player','ip','b'*64,delivery=True)
     assert e.value.status_code==409
+
+
+def test_playback_account_allowlist_filters_before_ranking(monkeypatch):
+    high,first,second=[UUID(source('openlist')) for _ in range(3)]
+    settings={'root':'/drive','delivery_mode':'direct','redirect_compatible':True}
+    for cid,weight in ((high,100),(first,10),(second,1)):
+        with db.tx() as c:c.execute('UPDATE connectors SET config=%s WHERE id=%s',(Jsonb(settings|{'weight':weight}),cid))
+        resource('/drive/film.mkv',{'source':'tmdb','media_id':123,'media_type':'movie'},cid,sha='a'*40,mapped=True)
+    calls=[]
+    class Cloud:
+        def __init__(self,row):self.id=row['id']
+        def link(self,path,ua,priority=False):
+            calls.append(self.id)
+            if self.id==first:raise adapters.DirectFileDenied('provider refused')
+            return adapters.VerifiedMediaURL('https://media.example/'+str(self.id),100,ua)
+    monkeypatch.setattr(gateway,'OpenList',Cloud)
+    result=gateway.choose('native','Player','ip','e'*64,media_source_id='version',delivery=True,
+                          route_mode='direct',connector_ids=(first,second))
+    assert result['url'].endswith(str(second)) and calls==[first,second]
 
 def test_diagnostics_resolve_paths_and_keep_each_kind_receipt(monkeypatch):
     cid=source('openlist');paths=[]

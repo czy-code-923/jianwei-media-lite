@@ -70,11 +70,11 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
     if not _playback_warming.acquire(blocking=False):
         return
     try:
-        from . import local_signing,playback_regions,play_deadline
+        from . import local_signing,playback_regions,play_deadline,playback_lines
         mapped=mapped_source(item,source)
         if not mapped or not mapped['connector_id']:
             return
-        connector=(line or {}).get('connector_id')
+        connectors=playback_lines.allowed_accounts(line)
         mode=playback_regions.mode_for((line or {}).get('mode','auto'),line,ip)
         proxy=local_signing.route_for(line,mode,ip)
         if detail:
@@ -89,7 +89,8 @@ def warm_playback(item,source,viewer,ua,ip,line,seconds, *, detail=False):
             if mode=='auto':mode='direct'
         with play_deadline.budget(seconds):
             gateway.choose(item,ua,ip,viewer,enforce=False,media_source_id=source,delivery=True,
-                           connector_id=uuid.UUID(connector) if connector else None,route_mode=mode,
+                           connector_id=connectors[0] if len(connectors)==1 else None,route_mode=mode,
+                           **({'connector_ids':connectors} if len(connectors)>1 else {}),
                            source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item else '',warming=True,
                            **({'local_proxy':proxy} if proxy else {}))
     except (HTTPException,Deferred):
@@ -644,9 +645,10 @@ def install(app, admin):
                     from functools import partial
                     admit=partial(active_device,row['id'],user,session,item_id)
                     await run_in_threadpool(admit,check=True)
-                connector_id=line.get('connector_id') if line else None
+                from .playback_lines import allowed_accounts
+                connectors=allowed_accounts(line)
                 if mapped['connector_id'] is None:
-                    if line and (connector_id or line['mode']=='direct'):raise HTTPException(409,'此线路不提供本地文件传输')
+                    if line and (connectors or line['mode']=='direct'):raise HTTPException(409,'此线路不提供本地文件传输')
                     original_path=('Audio' if path_lower.startswith('audio/') else 'Videos')+'/'+item_id+'/stream'
                     local_params=[(k,v) for k,v in params if k.lower()!='static']+[('Static','true')]
                     return await local_response(row,base,original_path,local_params,headers,request,viewer,admit)
@@ -664,7 +666,8 @@ def install(app, admin):
                     result = await run_in_threadpool(gateway.choose, item_id, media_ua, request.client.host,
                         viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                         source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
-                        connector_id=uuid.UUID(connector_id) if connector_id else None,route_mode=route_mode,open_relay=open_relay,
+                        connector_id=connectors[0] if len(connectors)==1 else None,route_mode=route_mode,open_relay=open_relay,
+                        **({'connector_ids':connectors} if len(connectors)>1 else {}),
                         **({'local_proxy':proxy} if proxy else {}))
                 phase_header=''.join(f', {key};dur={value:.1f}' for key,value in phases.items())
                 if result['mode'] == 'proxy':

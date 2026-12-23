@@ -421,3 +421,9 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
   #content .media-table-compact td.desktop-data,#title-results .media-table-compact td.desktop-data,.media-table-compact .desktop-detail { display:none; }
   .family-dashboard > .card { height:clamp(225px,30vh,300px); }
 }
+.playback-address-row{display:grid;gap:6px;min-width:0;padding-block:4px}
+.playback-address-row+.playback-address-row{margin-top:6px;border-top:1px solid var(--line)}
+.playback-address-row .playback-url{overflow-wrap:anywhere;white-space:normal}
+.playback-address-row .row-actions{justify-content:flex-start}
+.playback-check-link{display:inline-flex;align-items:center;justify-content:center;padding:7px 10px;border:1px solid var(--line);border-radius:8px;text-decoration:none;white-space:nowrap;color:inherit}
+.playback-check-link:focus-visible{outline:2px solid currentColor;outline-offset:2px}

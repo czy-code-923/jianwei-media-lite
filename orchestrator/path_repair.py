@@ -272,7 +272,7 @@ def rebind(task,resource,account,path,info):
     task['context']['applied']=True
 
 
-def playback_repair(item_id,source_id,connector_id=None):
+def playback_repair(item_id,source_id,connector_id=None,*,connector_ids=()):
     """Try one missing source while the same authenticated play request waits."""
     from .play_deadline import budget,remaining,SlowResolution
     from .mirror_runtime import urgent
@@ -282,16 +282,17 @@ def playback_repair(item_id,source_id,connector_id=None):
         return False
     if seconds<1.5:return False
     with db.tx() as c:
+        allowed=[connector_id] if connector_id is not None else list(connector_ids) or None
         resource=c.execute("""SELECT r.* FROM resources r JOIN connectors a ON a.id=r.connector_id
           WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s)
-          AND (%s::uuid IS NULL OR r.connector_id=%s::uuid)
+          AND (%s::uuid[] IS NULL OR r.connector_id=ANY(%s::uuid[]))
           AND NOT r.available AND r.missing_since IS NOT NULL AND r.retired_at IS NULL
           AND (r.expires_at IS NULL OR r.expires_at>now()) AND (r.provider_hash<>'' OR r.provider_file_id<>'')
           AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false'
           AND (a.circuit_until IS NULL OR a.circuit_until<=now())
           AND (r.labels->>'content_changed') IS DISTINCT FROM 'true'
           ORDER BY (r.labels->>'primary_source'='true') DESC NULLS LAST,r.missing_since DESC LIMIT 1""",
-          (item_id,source_id,source_id,connector_id,connector_id)).fetchone()
+          (item_id,source_id,source_id,allowed,allowed)).fetchone()
         if not resource:return False
         enqueue(resource,c)
         task=c.execute("""UPDATE resource_repairs SET lease_until=now()+interval '3 minutes'
