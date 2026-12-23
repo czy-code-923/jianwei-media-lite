@@ -57,7 +57,8 @@ def refresh_import_root(emby,library,native_paths,*,register_new=False):
         last=c.execute('SELECT value FROM settings WHERE key=%s',(key,)).fetchone()
         if last and time.time()-last['value']<900:
             raise Deferred('目标媒体库正在等待已发出的目录复核',retry_after=120)
-        folders=emby.api('GET','/Items',params={'ParentId':library['id'],'Recursive':'true','IncludeItemTypes':'Folder','Fields':'Path','Limit':20}).json().get('Items',[])
+        folders=emby.api('GET','/Items',params={'ParentId':library['id'],'Recursive':'true',
+            'IncludeItemTypes':'Folder','Path':roots[0],'Fields':'Path','Limit':2}).json().get('Items',[])
         matches=[item for item in folders if item.get('Type')=='Folder' and item.get('Path')==roots[0] and re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(item.get('Id','')))]
         if len(matches)!=1:raise Deferred('Emby 尚未确认独立媒体库目录，暂不刷新其他库',retry_after=120)
         emby.api('POST','/Items/'+str(matches[0]['Id'])+'/Refresh',params={
@@ -829,7 +830,9 @@ def step(job):
                 ctx.setdefault('paths_notified_at',int(time.time()))
                 transition(job,'importing',job['progress'],ctx,8)
                 return
-            if library and time.time()-ctx.get('paths_notified_at',0)>=90:
+            # Emby's file notifications are debounced. Once that first window
+            # elapses, look up the exact physical folder without paging its children.
+            if library and time.time()-ctx.get('paths_notified_at',0)>=60:
                 refresh_import_root(emby,library,native_paths,register_new=True)
             raise Deferred('Emby 正在识别本次新增文件',retry_after=30)
         if identity['media_type']=='tv':

@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import hmac
 import http.server
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,9 @@ import urllib.request
 SOURCE = Path(__file__).resolve().parents[1]
 PROJECT = 'jianwei-lite'
 REPO = 'czy-code-923/jianwei-media-lite'
+BACKUP_SCOPES = ('database', 'core', 'full')
+BACKUP_INSTANCE_FILES = ('Caddyfile', 'domain.json', 'instance.env', 'version.json',
+                         'image-resolution.json', 'backup-policy.json')
 
 
 def run(args, **kwargs):
@@ -492,7 +496,7 @@ class Manager:
             if systemd:self.services()
             return {'ok':True,'version':manifest['version'],'resumed_existing_data':True}
         if previous:
-            self.backup()
+            self.backup(for_upgrade=True)
         target = self.root / 'releases' / manifest['version']
         if target.exists():
             raise ValueError('该版本目录已存在；不覆盖已安装源码')
@@ -592,7 +596,7 @@ WantedBy=multi-user.target
             except OSError:time.sleep(.2)
         raise RuntimeError('本机控制服务未就绪，请查看journalctl -u jianwei-lite-control.service')
 
-    def backup(self):
+    def backup(self, *, for_upgrade=False):
         dest = self.runtime / 'backups'
         dest.mkdir(exist_ok=True, mode=0o700)
         # Data includes encrypted provider credentials. The backup is private (0600),
@@ -601,12 +605,28 @@ WantedBy=multi-user.target
         key = self.runtime / 'backup.key'
         if not key.exists():
             write(key, secrets.token_hex(32))
-        include_artwork=self.backup_policy()['include_artwork']
+        policy = self.backup_policy()
+        database_only = policy['scope'] == 'database'
+        include_artwork = policy['include_artwork']
+        directories = () if database_only else ('data', 'emby', 'qbittorrent', 'caddy')
+        files = list(BACKUP_INSTANCE_FILES)
+        required_local = []
+        if database_only:
+            files.append('data/master.key')
+            if not (self.runtime / 'data/master.key').is_file():
+                raise ValueError('实例解密密钥尚未生成，原备份未改动')
+            library = self.runtime / 'data/library'
+            if library.is_dir() and next(library.rglob('*.strm'), None):
+                required_local.append('data/library')
+            if (self.runtime / 'emby/data/library.db').is_file():
+                required_local.append('emby/data/library.db')
+        else:
+            files.append('downloader-password.txt')
         # Only the database dump and encrypted output need additional disk space.
         payload={'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.vob','.iso','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
         estimated=32*1024**2
         artwork_inodes=set()
-        for name in ('data','emby','qbittorrent','caddy'):
+        for name in directories:
             for root,dirs,files in os.walk(self.runtime/name,followlinks=False):
                 dirs[:]=[d for d in dirs if not (Path(root)/d).is_symlink()
                          and not backup_excludes((Path(root)/d).relative_to(self.runtime),payload,include_artwork)]
@@ -623,8 +643,10 @@ WantedBy=multi-user.target
         estimated+=int(native)
         if shutil.disk_usage(self.runtime).free<int(estimated*1.10)+int(native)+5*1024**3:
             raise ValueError('备份暂存与保留一份旧备份所需空间不足，原备份未改动')
-        running = self.compose('ps', '--services', '--status', 'running', capture_output=True, text=True).stdout.split()
-        paused = [x for x in running if x != 'database']
+        paused = []
+        if for_upgrade or not database_only:
+            running = self.compose('ps', '--services', '--status', 'running', capture_output=True, text=True).stdout.split()
+            paused = [x for x in running if x != 'database']
         if paused:
             self.compose('stop', *paused)
         try:
@@ -636,10 +658,15 @@ WantedBy=multi-user.target
                     with process.stdin as encrypted_input:
                         with gzip.GzipFile(fileobj=encrypted_input,mode='wb',compresslevel=1) as compressed, tarfile.open(fileobj=compressed,mode='w|') as tar:
                             tar.add(dump,arcname='database.dump')
+                            manifest = json.dumps({'scope':policy['scope'], 'required_local':required_local}).encode()
+                            member = tarfile.TarInfo('backup-scope.json')
+                            member.mode = 0o600
+                            member.size = len(manifest)
+                            tar.addfile(member, io.BytesIO(manifest))
                             keep=backup_filter(self.runtime,payload,include_artwork)
-                            for name in ('data','emby','qbittorrent','caddy','Caddyfile','domain.json','instance.env','version.json','image-resolution.json','downloader-password.txt','backup-policy.json'):
+                            for name in (*directories, *files):
                                 p=self.runtime/name
-                                if p.exists():tar.add(p,arcname=name,filter=keep)
+                                if p.exists():tar.add(p,arcname=name,filter=keep,recursive=name in directories)
                     if process.wait():raise RuntimeError('加密备份写入失败，原备份保留')
             part.chmod(0o600)
             tag = backup_mac(part, key.read_bytes())
@@ -648,21 +675,29 @@ WantedBy=multi-user.target
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(part, dest / 'latest.jwbackup')
-            write(dest/'latest.json',json.dumps({'include_artwork':include_artwork,'bytes':(dest/'latest.jwbackup').stat().st_size,'created_at':int(time.time())}))
+            write(dest/'latest.json',json.dumps(policy|{'bytes':(dest/'latest.jwbackup').stat().st_size,'created_at':int(time.time())}))
         finally:
             part.unlink(missing_ok=True)
             if paused:
                 self.compose('up', '-d', *paused)
-        return {'ok':True,'path':str(dest/'latest.jwbackup'),'retention':1,'include_artwork':include_artwork,'encryption':'AES-256-CBC + encrypt-then-HMAC-SHA256','key':str(key)}
+        return {'ok':True,'path':str(dest/'latest.jwbackup'),'retention':1,
+                **policy,'encryption':'AES-256-CBC + encrypt-then-HMAC-SHA256','key':str(key)}
 
     def backup_policy(self):
         path=self.runtime/'backup-policy.json'
-        return {'include_artwork':not path.is_file() or json.loads(path.read_text()).get('include_artwork') is not False}
+        stored = json.loads(path.read_text()) if path.is_file() else {}
+        scope = stored.get('scope')
+        if scope not in BACKUP_SCOPES:
+            scope = 'core' if stored.get('include_artwork') is False else 'full'
+        return {'scope':scope,'include_artwork':scope == 'full'}
 
-    def set_backup_policy(self,include_artwork):
-        if type(include_artwork) is not bool:raise ValueError('请选择是否在备份中包含封面、剧照与横图')
-        write(self.runtime/'backup-policy.json',json.dumps({'include_artwork':include_artwork}))
-        return {'ok':True,'include_artwork':include_artwork,'message':'已保存下一次备份的范围'}
+    def set_backup_policy(self,include_artwork=None,*,scope=None):
+        if scope is None and type(include_artwork) is bool:
+            scope = 'full' if include_artwork else 'core'
+        if scope not in BACKUP_SCOPES:
+            raise ValueError('请选择有效的备份范围')
+        write(self.runtime/'backup-policy.json',json.dumps({'scope':scope,'include_artwork':scope == 'full'}))
+        return {'ok':True,**self.backup_policy(),'message':'已保存下一次备份的范围'}
 
     def restore(self, archive, restart=True, restore_env=False, target_release=None):
         archive = child(self.runtime / 'backups', Path(archive))
@@ -692,6 +727,18 @@ WantedBy=multi-user.target
             saved=json.loads((temp/'version.json').read_text())['version']
             if saved!=expected:
                 raise ValueError('备份版本与目标代码不一致；请使用匹配版本的备份，当前服务未改动')
+            manifest = temp / 'backup-scope.json'
+            scope = json.loads(manifest.read_text()) if manifest.is_file() else {}
+            database_only = scope.get('scope') == 'database'
+            if database_only:
+                existing_key = self.runtime / 'data/master.key'
+                if not existing_key.is_file() or not (temp/'data/master.key').is_file() or not hmac.compare_digest(
+                        existing_key.read_bytes(), (temp/'data/master.key').read_bytes()):
+                    raise ValueError('仅数据库备份需要同一实例的数据盘和解密密钥，当前服务未改动')
+                required = scope.get('required_local', [])
+                if ('data/library' in required and not next((self.runtime/'data/library').rglob('*.strm'), None)
+                        or 'emby/data/library.db' in required and not (self.runtime/'emby/data/library.db').is_file()):
+                    raise ValueError('仅数据库备份需要原 STRM 和 Emby 数据盘，当前服务未改动')
             running=self.compose('ps','--services','--status','running',capture_output=True,text=True).stdout.split()
             paused=[x for x in running if x!='database']
             if paused:self.compose('stop',*paused)
@@ -701,7 +748,7 @@ WantedBy=multi-user.target
                 self.publish_browser()
             with (temp / 'database.dump').open('rb') as f:
                 self.compose('exec', '-T', 'database', 'pg_restore', '--single-transaction', '--exit-on-error', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
-            for name in ('data', 'emby', 'qbittorrent', 'caddy'):
+            for name in (() if database_only else ('data', 'emby', 'qbittorrent', 'caddy')):
                 if (temp / name).exists():
                     if name == 'data':
                         restore_backup_data(temp / name, self.runtime / name)
@@ -1035,7 +1082,7 @@ WantedBy=multi-user.target
         if action == 'backup':
             return self.backup()
         if action == 'backup_policy':
-            return self.set_backup_policy(body.get('include_artwork'))
+            return self.set_backup_policy(body.get('include_artwork'),scope=body.get('scope'))
         if action == 'domain_apply':
             return self.domain(body.get('domain', '').lower().strip(), body.get('email', ''),
                                body.get('playback', '').lower().strip(), body.get('mode', 'managed'),body.get('playback_aliases'),body.get('cert_method',''))

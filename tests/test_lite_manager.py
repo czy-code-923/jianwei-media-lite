@@ -6,6 +6,8 @@ from pathlib import Path
 import tarfile
 import pytest
 import subprocess
+import shutil
+from types import SimpleNamespace
 
 pytest.importorskip('fcntl')
 spec=importlib.util.spec_from_file_location('lite_manager',Path(__file__).parents[1]/'scripts/manager.py')
@@ -98,6 +100,54 @@ def test_compact_backup_keeps_core_library_sidecars_and_omits_art(tmp_path):
     with tarfile.open(archive) as tar:
         assert all(name in tar.getnames() for name in files[:4])
         assert all(name not in tar.getnames() for name in files[4:])
+
+
+@pytest.mark.skipif(not shutil.which('openssl'), reason='encrypted backup uses OpenSSL')
+def test_database_backup_excludes_media_files_and_requires_original_disk(tmp_path,monkeypatch):
+    m=manager.Manager(tmp_path/'instance')
+    m.runtime.mkdir(parents=True)
+    (m.root/'current').mkdir()
+    (m.root/'current/VERSION').write_text('0.1.69')
+    fixtures={'data/master.key':'key', 'data/library/title/title.strm':'STRM',
+              'data/library/title/title.nfo':'NFO', 'data/library/title/title.srt':'subtitle',
+              'data/metadata/title/metadata.json':'metadata','data/library/title/poster.jpg':'poster',
+              'emby/data/library.db':'native state','qbittorrent/BT_backup/item.torrent':'torrent',
+              'instance.env':'fixture=1', 'version.json':'{"version":"0.1.69"}'}
+    for name,value in fixtures.items():
+        path=m.runtime/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(value)
+    monkeypatch.setattr(manager.shutil,'disk_usage',lambda _:SimpleNamespace(free=20*2**30))
+    assert m.set_backup_policy(False)['scope']=='core'
+    assert m.set_backup_policy(scope='database')['scope']=='database'
+    calls=[]
+    def compose(*args,**kwargs):
+        calls.append(args)
+        if 'psql' in args:return subprocess.CompletedProcess(args,0,stdout='8192')
+        if 'pg_dump' in args:kwargs['stdout'].write(b'postgres fixture')
+        elif 'pg_restore' in args:assert kwargs['stdin'].read()==b'postgres fixture'
+        return subprocess.CompletedProcess(args,0,stdout='database\nlite')
+    monkeypatch.setattr(m,'compose',compose)
+    result=m.backup()
+    assert result['scope']=='database' and not any(call[0] in ('stop','up','ps') for call in calls)
+    archive=Path(result['path'])
+    encrypted=tmp_path/'encrypted'
+    encrypted.write_bytes(archive.read_bytes()[:-32])
+    output=subprocess.check_output(['openssl','enc','-d','-aes-256-cbc','-pbkdf2','-iter','250000',
+        '-pass','file:'+result['key'],'-in',str(encrypted)])
+    with tarfile.open(fileobj=io.BytesIO(output)) as tar:
+        assert set(tar.getnames())=={'database.dump','backup-scope.json','data/master.key',
+            'instance.env','version.json','backup-policy.json'}
+        assert json.load(tar.extractfile('backup-scope.json'))['scope']=='database'
+    native=m.runtime/'emby/data/library.db'
+    native.unlink()
+    with pytest.raises(ValueError,match='Emby 数据盘'):
+        m.restore(archive,restart=False)
+    assert not any(call[0]=='stop' for call in calls)
+    native.write_text('updated watch state')
+    assert m.restore(archive,restart=False)['ok']
+    assert native.read_text()=='updated watch state'
+    assert (m.runtime/'data/library/title/title.srt').read_text()=='subtitle'
 
 
 def test_backup_archive_rejects_artwork_link_outside_allowed_paths(tmp_path):

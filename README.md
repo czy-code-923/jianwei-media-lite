@@ -134,7 +134,13 @@ sudo sh /opt/jianwei-lite/current/uninstall.sh --root /opt/jianwei-lite
 
 恢复前会核对已认证备份的版本与目标源码；不匹配时在停止服务之前拒绝操作。只保留一份备份意味着后续手工备份或下一次升级会替换早期快照；若上一版已没有匹配快照，手动回滚会明确拒绝，不能把新数据库强行交给旧代码。
 
-备份只保留一份 `runtime/backups/latest.jwbackup`，AES-256-CBC 加密并用独立派生密钥做 encrypt-then-HMAC；认证通过后才解密。`runtime/backup.key` **不在备份内**，必须另行安全保存。备份包含数据库、加密授权、master.key、SSD元数据、STRM及Emby必要配置，排除下载视频、暂存、日志和再生缓存。创建备份和恢复时暂时停止本项目相关应用以保持一致性，不意味着视频内容已备份。
+备份只保留一份 `runtime/backups/latest.jwbackup`，认证通过后才解密。`runtime/backup.key` **不在备份内**，须另行安全保存。后台「版本与数据 → 备份设置」支持三个范围。
+
+- 仅数据库保存 Lite 数据库、`data/master.key` 和少量实例恢复配置。适合同一实例、原数据盘还在时回滚。数据库备份可以在线创建。
+- 核心资料还保存 STRM、NFO、字幕、资料文本和 Emby 原生数据，省略海报、剧照和横图。
+- 完整备份同时保留海报、剧照和横图。下载视频、暂存、日志和可再生缓存均不进入备份。
+
+恢复仅数据库备份须保留原实例的数据盘和解密密钥。换盘后需要保有该盘或使用包含相关文件的备份，以恢复本地 STRM、手工字幕、封面及 Emby 原生观看记录。核心资料、完整备份和恢复期间会暂停本项目相关应用。
 
 管理员忘记密码：
 
@@ -162,7 +168,7 @@ sudo python3 /opt/jianwei-lite/current/scripts/manager.py resources --root /opt/
 
 降低限额前会检查现有工作集；不满足安全余量时拒绝降低。这个限额只作用于Lite，不会调整其它项目。你的2核2G主机还需给系统、Docker和已有服务保留空间；不把未测量的其它服务视为零开销。
 
-应用元数据（不含视频）默认预算1536MiB、可再生图片缓存128MiB、审计30天、已投递本地事件7天；Docker日志每服务最多2×3MiB；只保留一份备份。Emby自己的元数据与缓存、OS、镜像及回滚镜像均须计入磁盘和内存，不被这些应用预算覆盖。低配全组件同时峰值、真实媒体下载、全部网盘和客户端播放仍以验收报告的实际覆盖为准。
+应用元数据默认按磁盘余量增长（空间保底 5 GiB，可手动设上限），可再生图片缓存 128 MiB，审计 30 天，已投递本地事件 7 天。Docker 日志每服务最多 2×3 MiB。Emby 自身元数据与缓存、操作系统、运行及回滚镜像均须计入整机预算。低配全组件同时峰值、真实媒体下载、全部网盘和客户端播放仍以验收报告的实际覆盖为准。
 
 页面布局参考 [Tabler](https://github.com/tabler/tabler) 的分组导航、表单和表格，以及 [shadcn/ui Dashboard](https://github.com/shadcn-ui/ui/blob/main/apps/v4/app/%28app%29/examples/dashboard/page.tsx) 的响应式工作区。前端使用本地 CSS 和 JavaScript，离线安装无需 UI 框架或 CDN。
 

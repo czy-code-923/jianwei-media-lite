@@ -214,6 +214,9 @@ const field=(name,label,value='',type='text',help='')=>{
   return `<label>${text}${input}${help?`<small class="field-help">${esc(help)}</small>`:''}</label>`;
 };
 const select=(name,label,options,value)=>`<label>${esc(label)}<select name="${esc(name)}">${options.map(([v,t])=>`<option value="${esc(v)}" ${String(v)===String(value)?'selected':''}>${esc(t)}</option>`).join('')}</select></label>`;
+const backupModes={database:'仅数据库',core:'精简 · 核心资料',full:'完整 · 包含封面'};
+const backupScope=(policy)=>policy?.scope||(policy?.include_artwork===false?'core':'full');
+const backupMode=(policy)=>backupModes[backupScope(policy)]||backupModes.full;
 function provinceChoices(options,selected){
   const current=new Set(selected);
   return '<div class="province-choices">'+options.map(name=>
@@ -960,7 +963,7 @@ else if(view==='gateway'){
       btn('编辑规则','playback-line',line.key)+btn('移除','remove-line',line.key));
   });
   const externalCards=entries.items.filter(entry=>entry.kind==='external').map(entry=>playbackGroup(entry.name,'',
-    playbackAddress(entry,{admin:true}),btn('编辑','playback-external',entry.id)+btn('移除','playback-external-remove',entry.id)));
+    playbackAddress(entry,{admin:true,manage:audienceButton(entry)}),btn('编辑线路','playback-external',entry.id)+btn('移除','playback-external-remove',entry.id)));
   html=card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)],['详情页类似作品',toggleLabel(startup.similar_items_enabled)]]),
     btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+routeCheck(address.get('host:'+host))+btn('设置类似作品','playback-similar-items'))+
     card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],
@@ -1013,7 +1016,7 @@ else if(view==='system'){
     btn('配置域名 / TLS','domain')+(d.domain?.enabled?btn('验证 HTTPS','domain-test'):'')+(d.domain?.enabled&&d.domain.mode!=='external' ? btn('刷新续期检查','certificate-renew')+btn('关闭公网入口','domain-disable') : '')+
     (certs.length&&d.domain?.mode!=='external' ? btn('删除证书','certificate-delete') : '')+(d.dns_certificate?.available?btn('Cloudflare DNS 验证','cloudflare-certificate'):''))+
     card('版本与数据','<dl class="settings-list"><dt>已安装版本</dt><dd>'+esc(d.version?.version)+'</dd><dt>加密备份</dt><dd>'+
-      (d.backup_exists?'已有可用记录'+(d.backup_last?.bytes?' · '+bytes(d.backup_last.bytes):''):'尚未创建')+'</dd><dt>下次备份范围</dt><dd>'+(d.backup_policy?.include_artwork===false?'精简 · 核心资料':'完整 · 包含图片')+'</dd></dl><p class="muted">升级使用同版本校验清单与离线安装包。只保留一份加密备份。</p>',btn('检查新版本','check-update')+btn('备份设置','backup-policy')+btn('备份','backup'))
+      (d.backup_exists?'已有可用记录'+(d.backup_last?.bytes?' · '+bytes(d.backup_last.bytes):''):'尚未创建')+'</dd><dt>下次备份范围</dt><dd>'+backupMode(d.backup_policy)+'</dd></dl><p class="muted">升级使用同版本校验清单与离线安装包。只保留一份加密备份。</p>',btn('检查新版本','check-update')+btn('备份设置','backup-policy')+btn('备份','backup'))
 }
 else if(view==='audit'){const d=await read(payload('audit'));items=d.items;listPaging=paging(d);html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)]))+listPaging.html)}
 if(n===loading){
@@ -1652,8 +1655,9 @@ if(a==='playback-visibility'||a==='playback-external'){
   if(id&&!row)throw Error('此播放地址已移除，请刷新列表。');
   if(a==='playback-visibility'){
     const named=row.kind==='line';
-    const endpoint=named?'line/'+id.split(':').slice(1).map(encodeURIComponent).join('/'):'domain/'+encodeURIComponent(id.slice(5));
-    return modal(named?'设置此规则地址的可见范围':'设置此域名的可见范围',
+    const external=row.kind==='external';
+    const endpoint=external?'external/'+encodeURIComponent(id.slice(9))+'/visibility':named?'line/'+id.split(':').slice(1).map(encodeURIComponent).join('/'):'domain/'+encodeURIComponent(id.slice(5));
+    return modal(external?'设置外部反代的可见范围':named?'设置此规则地址的可见范围':'设置此域名的可见范围',
       `<p class="playback-url">${esc(row.url)}</p>`+visibilityFields(row.visibility,members,named?Boolean(row.inherits_visibility):null),
       f=>api('playback/entrances/'+endpoint,'PUT',f.get('visibility_mode')==='inherit'?null:readVisibility(f)));
   }
@@ -1862,9 +1866,10 @@ if(a==='browser-on'||a==='browser-off'){
 }
 if(a==='backup-policy'){
   const d=await api('system/status');
-  return modal('备份设置',field('include_artwork','备份中保留封面、横图和剧照',d.backup_policy?.include_artwork!==false,'checkbox')+
-    '<p class="muted">关闭后仍备份数据库、账号、观看记录、STRM、NFO、字幕和资料文本。在空磁盘恢复后需重新刮削图片，本机现有封面和播放保持可用。设置从下次备份起生效。</p>',
-    f=>api('system/action','POST',{action:'backup_policy',body:{include_artwork:f.has('include_artwork')}}));
+  return modal('备份设置',select('scope','备份范围',Object.entries(backupModes),backupScope(d.backup_policy))+
+    '<p class="muted">仅数据库适合同一数据盘恢复。只备份 Lite 数据库、实例解密密钥和少量恢复配置，可在播放期间创建。STRM、NFO、字幕、资料文本、封面和 Emby 原生观看记录保留在当前数据盘。换盘恢复这些内容需使用核心资料或完整备份。</p>'+
+    '<p class="muted">核心资料省略封面，完整备份同时保留封面和原生资料。选择从下一次备份开始生效。</p>',
+    f=>api('system/action','POST',{action:'backup_policy',body:{scope:f.get('scope')}}));
 }
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }

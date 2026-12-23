@@ -127,10 +127,15 @@ def test_incremental_import_refresh_uses_only_own_physical_root_and_has_cooldown
  calls=[]
  def api(method,path,**kwargs):
   calls.append((method,path,kwargs['params']))
-  return SimpleNamespace(json=lambda:{'Items':[{'Id':'elsewhere','Type':'Folder','Path':'/other'}, {'Id':'physical','Type':'Folder','Path':root}]})
+  items=[{'Id':'folder'+str(i),'Type':'Folder','Path':root+'/Title'+str(i)} for i in range(50)]
+  items.append({'Id':'physical','Type':'Folder','Path':root})
+  params=kwargs['params']
+  return SimpleNamespace(json=lambda:{'Items':[item for item in items if not params.get('Path')
+                           or item['Path']==params['Path']][:params.get('Limit',20)]})
  emby=SimpleNamespace(api=api);library={'id':'virtual','paths':[root]}
  refresh_import_root(emby,library,paths)
  assert [(method,path) for method,path,_ in calls]==[('GET','/Items'),('POST','/Items/physical/Refresh')]
+ assert calls[0][2]['Path']==root and calls[0][2]['Limit']==2
  assert calls[1][2]['ReplaceAllMetadata']=='false'
  with pytest.raises(Deferred,match='已发出'):refresh_import_root(emby,library,paths)
  assert len(calls)==2

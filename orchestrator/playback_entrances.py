@@ -193,6 +193,15 @@ def install(app,admin):
         edit(update)
         return {'ok':True,'message':'已移除后台展示的外部线路'}
 
+    @app.put('/api/playback/entrances/external/{uid}/visibility',dependencies=[Depends(admin)])
+    def save_external_visibility(uid:UUID,body:Visibility):
+        def update(cfg):
+            row=next((item for item in cfg['external'] if item['id']=='external:'+str(uid)),None)
+            if not row:raise HTTPException(404,'这条外部线路已移除')
+            row['visibility']=body.stored()
+        edit(update)
+        return {'ok':True,'message':'家庭可见范围已保存'}
+
     @app.get('/playback-check/{entry_id}')
     def check(request:Request,entry_id:str):
         is_admin,key=permitted(request,admin)
