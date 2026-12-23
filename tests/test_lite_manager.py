@@ -49,6 +49,56 @@ def test_backup_mac_detects_corruption(tmp_path):
     assert manager.backup_mac(path,b'key')!=tag
 
 
+def test_backup_and_restore_keep_deduplicated_artwork_paths(tmp_path):
+    runtime = tmp_path / 'runtime'
+    source = runtime / 'data/cache/old.jpg'
+    main = runtime / 'data/library/film/poster.jpg'
+    alias = runtime / 'data/metadata/title/poster.jpg'
+    for file in (source, main, alias):
+        file.parent.mkdir(parents=True)
+    source.write_bytes(b'unchanged artwork')
+    main.hardlink_to(source)
+    alias.hardlink_to(source)
+    discarded = main.with_name('a.mp4')
+    discarded.hardlink_to(source)
+    archive = tmp_path / 'backup.tgz'
+    with tarfile.open(archive, 'w:gz') as tar:
+        tar.add(runtime / 'data', arcname='data', filter=manager.backup_filter(runtime, {'.mp4'}))
+    with tarfile.open(archive) as tar:
+        assert 'data/cache/old.jpg' not in tar.getnames()
+        assert 'data/library/film/a.mp4' not in tar.getnames()
+        assert tar.getmember('data/library/film/poster.jpg').isfile()
+        assert tar.getmember('data/metadata/title/poster.jpg').linkname == 'data/library/film/poster.jpg'
+    with pytest.raises(ValueError):
+        manager.unpack(archive, tmp_path / 'install')
+    unpacked = tmp_path / 'snapshot'
+    manager.unpack(archive, unpacked, backup=True)
+    stale_alias = tmp_path / 'stale.jpg'
+    main.unlink()
+    alias.unlink()
+    main.write_bytes(b'stale movie poster')
+    alias.hardlink_to(main)
+    stale_alias.hardlink_to(main)
+    manager.restore_backup_data(unpacked / 'data', runtime / 'data')
+    assert main.read_bytes() == alias.read_bytes() == b'unchanged artwork'
+    assert stale_alias.read_bytes() == b'stale movie poster'
+    assert main.samefile(alias) and not stale_alias.samefile(main)
+
+
+def test_backup_archive_rejects_artwork_link_outside_allowed_paths(tmp_path):
+    archive = tmp_path / 'backup.tgz'
+    with tarfile.open(archive, 'w:gz') as tar:
+        item = tarfile.TarInfo('instance.env')
+        item.size = 4
+        tar.addfile(item, io.BytesIO(b'data'))
+        item = tarfile.TarInfo('data/metadata/poster.jpg')
+        item.type = tarfile.LNKTYPE
+        item.linkname = 'instance.env'
+        tar.addfile(item)
+    with pytest.raises(ValueError):
+        manager.unpack(archive, tmp_path / 'target', backup=True)
+
+
 def test_root_rejects_symlink_and_filesystem_root(tmp_path):
     with pytest.raises(ValueError):manager.Manager('/')
     (tmp_path/'link').symlink_to(tmp_path)

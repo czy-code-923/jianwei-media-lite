@@ -11,7 +11,7 @@ import hmac
 import http.server
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import socket
@@ -57,15 +57,89 @@ def child(root, path):
     return path
 
 
-def unpack(archive, target):
+def backup_artwork(name):
+    path = PurePosixPath(name)
+    return (name == path.as_posix() and len(path.parts) >= 3 and '..' not in path.parts
+            and path.parts[:2] in (('data', 'metadata'), ('data', 'library'))
+            and path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'))
+
+
+def unpack(archive, target, *, backup=False):
     target.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive, 'r:*') as tar:
+        artwork = set()
+        seen = set()
         for member in tar.getmembers():
             p = target / member.name
             child(target, p)
-            if not member.isfile() and not member.isdir():
+            if p in seen:
+                raise ValueError('存档包含重复路径')
+            seen.add(p)
+            if member.isfile() and backup and backup_artwork(member.name):
+                artwork.add(member.name)
+            if not member.isfile() and not member.isdir() and not (
+                backup and member.islnk() and backup_artwork(member.name) and member.linkname in artwork
+            ):
                 raise ValueError('发布包不允许符号链接、硬链接或设备')
         tar.extractall(target, filter='data')
+
+
+def backup_filter(runtime, payload):
+    artwork = set()
+    replacements = {}
+
+    def keep(info):
+        path = PurePosixPath(info.name)
+        if path.suffix.lower() in payload or any(p in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for p in path.parts):
+            return None
+        if info.isdir():
+            return info
+        if info.isfile():
+            if backup_artwork(info.name):
+                artwork.add(info.name)
+            return info
+        if not (info.islnk() and backup_artwork(info.name)):
+            return None
+        info.linkname = replacements.get(info.linkname, info.linkname)
+        if info.linkname in artwork:
+            return info
+        # If the first inode path was excluded, make this retained path
+        # canonical so subsequent aliases also refer to a retained entry.
+        local = child(runtime, runtime / info.name)
+        replacements[info.linkname] = info.name
+        info.type = tarfile.REGTYPE
+        info.size = local.stat().st_size
+        info.linkname = ''
+        artwork.add(info.name)
+        return info
+
+    return keep
+
+
+def restore_backup_data(source, destination):
+    artwork = {}
+
+    def copy_file(src, dest):
+        original = Path(src)
+        if not backup_artwork('data/' + original.relative_to(source).as_posix()):
+            return shutil.copy2(src, dest)
+        info = original.stat()
+        key = (info.st_dev, info.st_ino)
+        target = Path(dest)
+        temporary = target.with_name('.jw-restore-' + secrets.token_hex(8))
+        try:
+            if info.st_nlink > 1 and key in artwork:
+                os.link(artwork[key], temporary)
+            else:
+                shutil.copy2(src, temporary)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        if info.st_nlink > 1:
+            artwork[key] = target
+        return dest
+
+    shutil.copytree(source, destination, dirs_exist_ok=True, copy_function=copy_file)
 
 
 def backup_mac(path, key, limit=None):
@@ -516,16 +590,11 @@ WantedBy=multi-user.target
                 plain = Path(temp) / 'snapshot.tar.gz'
                 with tarfile.open(plain, 'w:gz') as tar:
                     tar.add(dump, arcname='database.dump')
+                    keep = backup_filter(self.runtime, payload)
                     for name in ('data', 'emby', 'qbittorrent', 'caddy', 'Caddyfile', 'domain.json', 'instance.env', 'version.json', 'image-resolution.json', 'downloader-password.txt'):
                         p = self.runtime / name
-                        if not p.exists():
-                            continue
-                        def keep(info):
-                            parts = Path(info.name).parts
-                            if Path(info.name).suffix.lower() in payload or info.issym() or info.islnk() or any(x in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for x in parts):
-                                return None
-                            return info
-                        tar.add(p, arcname=name, filter=keep)
+                        if p.exists():
+                            tar.add(p, arcname=name, filter=keep)
                 run(['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '250000', '-salt', '-pass', 'file:' + str(key), '-in', plain, '-out', part])
             part.chmod(0o600)
             tag = backup_mac(part, key.read_bytes())
@@ -561,7 +630,7 @@ WantedBy=multi-user.target
                     target.write(chunk);remaining-=len(chunk)
             plain = temp / 'snapshot.tar.gz'
             run(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '250000', '-pass', 'file:' + str(self.runtime / 'backup.key'), '-in', encrypted, '-out', plain])
-            unpack(plain, temp / 'snapshot')
+            unpack(plain, temp / 'snapshot', backup=True)
             temp = temp / 'snapshot'
             release=child(self.root/'releases',Path(target_release)) if target_release else self.root/'current'
             expected=(release/'VERSION').read_text().strip()
@@ -579,7 +648,10 @@ WantedBy=multi-user.target
                 self.compose('exec', '-T', 'database', 'pg_restore', '--single-transaction', '--exit-on-error', '--clean', '--if-exists', '-U', 'jianwei', '-d', 'jianwei', stdin=f)
             for name in ('data', 'emby', 'qbittorrent', 'caddy'):
                 if (temp / name).exists():
-                    shutil.copytree(temp / name, self.runtime / name, dirs_exist_ok=True)
+                    if name == 'data':
+                        restore_backup_data(temp / name, self.runtime / name)
+                    else:
+                        shutil.copytree(temp / name, self.runtime / name, dirs_exist_ok=True)
                     for p in (self.runtime/name).rglob('*'):
                         if not p.is_symlink():os.chown(p,10004,10004)
             for name in ('Caddyfile','domain.json','image-resolution.json','downloader-password.txt'):
