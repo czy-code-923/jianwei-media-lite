@@ -609,9 +609,9 @@ WantedBy=multi-user.target
                     if p.is_symlink() or not p.is_file() or p.suffix.lower() in payload:continue
                     info=p.stat();estimated+=1024
                     if info.st_nlink>1 and backup_artwork(p.relative_to(self.runtime).as_posix()):
-                        key=info.st_dev,info.st_ino
-                        if key in artwork_inodes:continue
-                        artwork_inodes.add(key)
+                        inode=info.st_dev,info.st_ino
+                        if inode in artwork_inodes:continue
+                        artwork_inodes.add(inode)
                     estimated+=info.st_size
         native=self.compose('exec','-T','database','psql','-U','jianwei','-d','jianwei','-Atc',"SELECT pg_database_size('jianwei')",capture_output=True,text=True).stdout.strip()
         estimated+=int(native)

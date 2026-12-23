@@ -461,9 +461,17 @@ else:raise RuntimeError('disk guard failed')
         assert 'DISK_BACKPRESSURE_OK' in manager.compose('exec','-T','lite','python','-c',check,capture_output=True,text=True).stdout
         REPORT['checks']['disk_preflight_30g']=True
         PHASE='backup_restore_upgrade_rollback'
+        artwork_cache=manager.runtime/'data/metadata/_images/backup-fixture.jpg'
+        artwork_primary=manager.runtime/'data/metadata/backup-fixture/poster.jpg'
+        artwork_alias=manager.runtime/'data/library/backup-fixture/poster.jpg'
+        for path in (artwork_cache,artwork_primary,artwork_alias):path.parent.mkdir(parents=True,exist_ok=True)
+        artwork_cache.write_bytes(b'isolated artwork hardlink fixture')
+        os.link(artwork_cache,artwork_primary);os.link(artwork_cache,artwork_alias)
         manager.backup()
         assert not (manager.runtime/'backups/latest.jwbackup').read_bytes().startswith(b'\x1f\x8b')
         manager.restore(manager.runtime/'backups/latest.jwbackup')
+        assert artwork_primary.read_bytes()==b'isolated artwork hardlink fixture' and artwork_primary.samefile(artwork_alias)
+        for path in (artwork_primary,artwork_alias,artwork_cache):path.unlink(missing_ok=True)
         assert len(api('lite/requests',cookie=member)[0]['items'])==1
         REPORT['checks']['encrypted_backup_restore']=True
         good=variant(NEXT_VERSION)
