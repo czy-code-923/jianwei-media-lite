@@ -77,8 +77,9 @@ def alternative_aliases(meta,identity):
     rows=db.connectors('tmdb')
     if not rows:return
     kind='movie' if identity['media_type']=='movie' else 'tv'
-    data=media.TMDB(rows[0]).get(kind+'/'+str(identity['media_id'])+'/alternative_titles')
-    translations=media.TMDB(rows[0]).get(kind+'/'+str(identity['media_id'])+'/translations')
+    merged=media.TMDB(rows[0]).get(kind+'/'+str(identity['media_id']),append_to_response='alternative_titles,translations')
+    data=merged.get('alternative_titles') or {}
+    translations=merged.get('translations') or {}
     values=data.get('titles') if kind=='movie' else data.get('results')
     if not isinstance(values,list):return
     aliases=list(dict.fromkeys(x.get('title') for x in values[:500] if isinstance(x,dict) and isinstance(x.get('title'),str) and 0<len(x['title'])<=200))

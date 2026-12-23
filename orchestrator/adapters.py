@@ -1,6 +1,7 @@
 """上游适配器：能力来自接口契约，连接成功不等于真实传输已验收。"""
 import io
 import json
+import math
 import posixpath
 import re
 import time
@@ -137,6 +138,9 @@ def _account_slot(row, scope='api',waiter=None):
     from .scan_schedule import page_active,page_wait
     lease = uuid.uuid4()
     cfg = row['config']
+    metadata_or_local=(scope=='api' and (row.get('kind') in ('tmdb','tvdb','bangumi','tvmaze','openlibrary','musicbrainz')
+        or row.get('kind')=='emby' and cfg.get('allow_private') and urlsplit(cfg.get('url','')).hostname in
+        ('emby','emby-cloud-emby-1','127.0.0.1','localhost')))
     from .play_deadline import remaining,SlowResolution
     link_deadline=time.monotonic()+min(12,remaining() or 12) if scope=='link' else None
     urgent_deadline=time.monotonic()+6 if scope!='link' and urgent.get() else None
@@ -156,9 +160,10 @@ def _account_slot(row, scope='api',waiter=None):
                             and not live['config'].get('deleting') and not live['config'].get('deleted'))
             if not live or not (live['enabled'] or checking_setup):
                 raise UpstreamError('账号未启用', permanent=True)
-            flags = c.execute('SELECT extract(epoch FROM (%s-now())) AS delay, now()<%s AS open', (live['next_allowed'], live['circuit_until'])).fetchone()
-            if flags['open']:
-                raise Deferred('账号正在熔断，等待恢复或重新测试', retry_after=120)
+            flags = c.execute('SELECT extract(epoch FROM (%s-now())) AS delay, extract(epoch FROM (%s-now())) AS cooldown',
+                              (live['next_allowed'],live['circuit_until'])).fetchone()
+            if flags['cooldown'] is not None and flags['cooldown']>0:
+                raise Deferred('账号正在熔断，等待恢复或重新测试',retry_after=min(120,max(2,math.ceil(flags['cooldown']))))
             if scope!='link' and c.execute('SELECT 1 FROM playback_demands WHERE connector_id=%s AND expires_at>now() LIMIT 1',(row['id'],)).fetchone():
                 raise Deferred('前台播放正在申请槽位，后台请求稍后继续',retry_after=2 if urgent.get() else 10)
             if scope!='link' and c.execute('SELECT 1 FROM account_waiters WHERE connector_id=%s AND expires_at>now() LIMIT 1',(row['id'],)).fetchone():
@@ -183,7 +188,7 @@ def _account_slot(row, scope='api',waiter=None):
                 limit=int(cfg.get('transfer_concurrency',1)) if scope=='upload' else int(cfg.get('concurrency',1))
                 if active >= limit:
                     from .mirror_runtime import active as copying
-                    if scope!='link' and not urgent.get() and page_deadline is None:raise Deferred('账号并发已满', retry_after=3 if copying.get() else 20)
+                    if scope!='link' and not urgent.get() and page_deadline is None:raise Deferred('账号并发已满', retry_after=3 if copying.get() or metadata_or_local else 20)
                     # A short background request already in flight cannot be
                     # interrupted. Keep our foreground waiter and briefly wait
                     # for it; never exceed the API concurrency or play deadline.
@@ -206,7 +211,8 @@ def _account_slot(row, scope='api',waiter=None):
         # A playback-pressure native copy must not sleep thirty seconds after
         # losing a few short pacing races. Retry locally after two seconds;
         # actual provider calls still require the same account lease/spacing.
-        raise Deferred('账号并发已满，等待后仍繁忙' if scope=='link' else '账号限速队列繁忙',retry_after=2 if scope=='link' or urgent.get() else 30)
+        retry=2 if scope=='link' or urgent.get() else 5 if metadata_or_local else 30
+        raise Deferred('账号并发已满，等待后仍繁忙' if scope=='link' else '账号限速队列繁忙',retry_after=retry)
     started = time.monotonic()
     stopped=threading.Event()
     def heartbeat():

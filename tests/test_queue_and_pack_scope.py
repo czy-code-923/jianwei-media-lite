@@ -93,6 +93,19 @@ def test_parallel_workflow_claims_have_distinct_persistent_leases():
     assert workflow.claim('extra') is None
 
 
+def test_workflow_stage_caps_leave_other_async_tasks_runnable():
+    stages=['searching','searching','verifying','verifying','importing','scraping']
+    jobs=[workflow.create_job(f'phase-{i}',IDENT|{'media_id':i+100}) for i in range(len(stages))]
+    with db.tx() as c:
+        for job,state in zip(jobs,stages):c.execute('UPDATE jobs SET state=%s WHERE id=%s',(state,job['id']))
+    caps={'search_concurrency':1,'verify_concurrency':1,'import_concurrency':1}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        claims=list(pool.map(lambda i:workflow.claim(f'stage-{i}',stage_limits=caps),range(6)))
+    states=[row['state'] for row in claims if row]
+    assert len(states)==3 and 'searching' in states and 'verifying' in states and set(states)&{'importing','scraping'}
+    assert workflow.claim('extra',stage_limits=caps) is None
+
+
 def test_ready_workflow_uses_all_slots_when_other_queues_are_empty(monkeypatch):
     cfg=queue_capacity.PRESETS['fast']
     release=threading.Event()

@@ -10,10 +10,13 @@ DEFAULTS={'auto_import':False,'scan_enabled':True,'window_enabled':True,'scan_wi
 def settings():return DEFAULTS|{'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1,'max_downloads':int(db.setting('policy',{}).get('max_active',2))}|db.setting('automation',{})
 
 class Settings(BaseModel):
-    background_concurrency:int=Field(default=1,ge=1,le=4)
-    workflow_concurrency:int=Field(default=1,ge=1,le=4)
-    recognition_concurrency:int=Field(default=1,ge=1,le=3)
-    transfer_concurrency:int=Field(default=1,ge=1,le=2)
+    background_concurrency:int=Field(default=1,ge=1,le=8)
+    workflow_concurrency:int=Field(default=1,ge=1,le=8)
+    recognition_concurrency:int=Field(default=1,ge=1,le=6)
+    transfer_concurrency:int=Field(default=1,ge=1,le=4)
+    search_concurrency:int|None=Field(default=None,ge=1,le=8)
+    verify_concurrency:int|None=Field(default=None,ge=1,le=8)
+    import_concurrency:int|None=Field(default=None,ge=1,le=8)
     auto_import:bool=False
     scan_enabled:bool=True
     window_enabled:bool=True
@@ -62,7 +65,8 @@ def one():
           ORDER BY (labels?'disc_image'),updated_at LIMIT 100""",(disc_mode()=='process',recognition.RECOGNITION_VERSION)).fetchall()
     db.save_setting('automation_last_submit',int(time.time()))
     if not rows:return False
-    lanes=max(1,min(3,int(cfg.get('recognition_concurrency',1))));submitted=False
+    from .queue_capacity import configured
+    lanes=configured(cfg)['recognition_concurrency'];submitted=False
     for index in range(lanes):
         part=rows[index::lanes]
         if not part:continue

@@ -147,15 +147,15 @@ def test_incomplete_same_title_record_does_not_override_explicit_animated_season
 def test_alternative_alias_request_is_bounded_and_cached(monkeypatch):
  source('tmdb');calls=[]
  monkeypatch.setattr(media.TMDB,'__init__',lambda self,*a:None)
- def get(self,path):
-  calls.append(path)
-  return {'titles':[{'title':'Mu Zhong Wu Ren'}]} if path.endswith('alternative_titles') else {'translations':[{'data':{'title':'目中無人'}}]}
+ def get(self,path,**params):
+  calls.append((path,params))
+  return {'alternative_titles':{'titles':[{'title':'Mu Zhong Wu Ren'}]},'translations':{'translations':[{'data':{'title':'目中無人'}}]}}
  monkeypatch.setattr(media.TMDB,'get',get)
  meta={'_title':'目中无人','_aliases':['Eye for an Eye'],'release_date':'2022-09-10'}
  identity={'source':'tmdb','media_id':983311,'media_type':'movie'}
  assert titles.compatible('Mu Zhong Wu Ren',meta,identity)
  assert titles.compatible('Other alias',meta,identity) is False
- assert calls==['movie/983311/alternative_titles','movie/983311/translations']
+ assert calls==[('movie/983311',{'append_to_response':'alternative_titles,translations'})]
 
 
 def test_manual_notice_is_once_per_unchanged_resource_and_reason():
@@ -169,14 +169,14 @@ def test_manual_notice_is_once_per_unchanged_resource_and_reason():
 def test_localized_provider_titles_can_resolve_regional_translation(monkeypatch):
  source('tmdb');calls=[]
  monkeypatch.setattr(media.TMDB,'__init__',lambda self,*a:None)
- def get(self,path):
-  calls.append(path)
-  return {'titles':[]} if path.endswith('alternative_titles') else {'translations':[{'iso_639_1':'zh','iso_3166_1':'TW','data':{'title':'神鬼對決'}}]}
+ def get(self,path,**params):
+  calls.append((path,params))
+  return {'alternative_titles':{'titles':[]},'translations':{'translations':[{'iso_639_1':'zh','iso_3166_1':'TW','data':{'title':'神鬼對決'}}]}}
  monkeypatch.setattr(media.TMDB,'get',get)
  meta={'_title':'网军部队','_aliases':['Troll Factory'],'release_date':'2024-03-27'}
  identity={'source':'tmdb','media_id':1007127,'media_type':'movie'}
  assert titles.compatible('神鬼对决 Troll Factory',meta,identity)
  assert not titles.compatible('神鬼对决 Avatar',meta,identity)
- assert len(calls)==2
+ assert len(calls)==1
 
 

@@ -8,6 +8,10 @@ PRESETS={'quiet':{'label':'节制','background_concurrency':1,'workflow_concurre
          'fast':{'label':'批量整理','background_concurrency':4,'workflow_concurrency':4,'recognition_concurrency':2,'transfer_concurrency':2}}
 CGROUP=Path('/sys/fs/cgroup')
 MIB=1024**2
+MAX_TOTAL=8
+LANE_LIMITS={'workflow_concurrency':8,'recognition_concurrency':6,'transfer_concurrency':4}
+STAGES={'search_concurrency':('searching',),'verify_concurrency':('verifying',),
+        'import_concurrency':('importing','scraping')}
 
 def host():
     try:
@@ -16,7 +20,11 @@ def host():
     except (OSError,ValueError,KeyError):return {'cpu_threads':1,'memory_total_mib':0,'memory_available_mib':0}
 
 def configured(cfg):
-    return {k:max(1,min(cap,int(cfg.get(k,1)))) for k,cap in [('workflow_concurrency',4),('recognition_concurrency',3),('transfer_concurrency',2)]}
+    return {k:max(1,min(cap,int(cfg.get(k,1)))) for k,cap in LANE_LIMITS.items()}
+
+
+def stage_limits(cfg,workflow_limit):
+    return {key:min(workflow_limit,int(cfg[key])) if cfg.get(key) is not None else workflow_limit for key in STAGES}
 
 def worker_memory():
     result={}
@@ -38,7 +46,7 @@ def worker_memory():
 
 def decision(cfg):
     values=configured(cfg);info=host();memory=worker_memory();reasons=[]
-    requested=max(1,min(4,int(cfg.get('background_concurrency',1))))
+    requested=max(1,min(MAX_TOTAL,int(cfg.get('background_concurrency',1))))
     shared=resource_budget.snapshot()
     available=info.get('memory_available_mib',0)
     # Keep headroom for the host and other services. Budget extra admissions
@@ -62,7 +70,8 @@ def decision(cfg):
         total=1;reasons.append('Lite 工作容器出现持续内存回收等待')
     budget={'host_available_mib':available,'shared_available_mib':shared_free,'worker_available_mib':worker_free,
             'shared_limit_mib':round(shared['memory_limit_bytes']/MIB) if shared.get('memory_limit_bytes') else None}
-    return {'configured':values,'effective':{k:min(value,total) for k,value in values.items()},
+    effective={k:min(value,total) for k,value in values.items()}
+    return {'configured':values,'effective':effective,'stage_limits':stage_limits(cfg,effective['workflow_concurrency']),
             'configured_total':requested,'effective_total':total,'reasons':reasons,'worker_memory':memory,'memory_budget':budget}
 
 def limits(cfg):return decision(cfg)['effective']
@@ -80,18 +89,25 @@ def snapshot(cfg):
         from .lite_storage import BUDGET_WAIT
         waiting=c.execute("""SELECT count(*) FILTER(WHERE state='searching' AND next_run<=now() AND coalesce(context->>'dispatch_hold','false')<>'true') AS ready,
             count(*) FILTER(WHERE state IN ('verifying','importing') AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS intake_ready,
+            count(*) FILTER(WHERE state='verifying' AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS verify_ready,
+            count(*) FILTER(WHERE state IN ('importing','scraping') AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS import_ready,
+            count(*) FILTER(WHERE state='importing' AND next_run>now() AND last_error LIKE 'Emby 正在识别%%') AS emby_wait,
+            count(*) FILTER(WHERE next_run>now() AND (last_error LIKE '账号限速%%' OR last_error LIKE '账号并发%%' OR last_error LIKE '账号正在熔断%%')) AS account_wait,
             count(*) FILTER(WHERE state NOT IN ('completed','failed','cancelled') AND next_run>now()) AS deferred,
             count(*) FILTER(WHERE state='blocked' AND context->>'dispatch_hold'='true') AS held,
             count(*) FILTER(WHERE state IN ('verifying','importing') AND last_error=%s) AS metadata_wait
             FROM jobs WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true'""",(BUDGET_WAIT,)).fetchone()
         batches=c.execute("""SELECT coalesce(sum(greatest(0,jsonb_array_length(ids)-cursor)),0) AS queued,
-             coalesce(sum(greatest(0,jsonb_array_length(ids)-cursor)) FILTER(WHERE last_error=%s),0) AS metadata_wait
+             coalesce(sum(greatest(0,jsonb_array_length(ids)-cursor)) FILTER(WHERE last_error=%s),0) AS metadata_wait,
+             coalesce(sum(greatest(0,jsonb_array_length(ids)-cursor)) FILTER(WHERE next_run>now() AND
+             (last_error LIKE '账号限速%%' OR last_error LIKE '账号并发%%' OR last_error LIKE '账号正在熔断%%')),0) AS account_wait
              FROM resource_automation WHERE state IN ('queued','running')""",(BUDGET_WAIT,)).fetchone()
         waiting['recognition_queued']=batches['queued'];waiting['recognition_metadata_wait']=batches['metadata_wait']
+        waiting['recognition_provider_wait']=batches['account_wait']
     from .queue_service import stage_activity
     return {'host':info,'recommended':recommendation,'presets':PRESETS,'configured':configured(cfg),'waiting':waiting,
             'effective':activity.get('effective',{}),'activity':activity,'heartbeat_age_seconds':age,'stale':age>=30,
             'configured_total':int(cfg.get('background_concurrency',1)),'effective_total':activity.get('effective_total'),
-            'stages':stage_activity(),
+            'stages':stage_activity(),'stage_limits':activity.get('stage_limits',{}),
             'reasons':activity.get('reasons',[]),'worker_memory':activity.get('worker_memory',{}),'memory_budget':activity.get('memory_budget',{}),
             'note':'宿主机余量、Lite 共享预算和工作容器余量共同决定可接任务数。限额变化只影响后续准入，网盘限流和播放优先独立生效。'}

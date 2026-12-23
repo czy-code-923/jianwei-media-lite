@@ -1,5 +1,20 @@
 from orchestrator import queue_capacity,db
 
+
+def test_higher_configurable_lane_and_stage_limits_keep_memory_backpressure(monkeypatch):
+    cfg={'background_concurrency':8,'workflow_concurrency':8,'recognition_concurrency':6,
+         'transfer_concurrency':4,'search_concurrency':2,'verify_concurrency':5,'import_concurrency':4}
+    monkeypatch.setattr(queue_capacity,'host',lambda:{'memory_available_mib':1800})
+    monkeypatch.setattr(queue_capacity,'worker_memory',lambda:{})
+    monkeypatch.setattr(queue_capacity.background_budget,'busy',lambda **kwargs:False)
+    monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{'shared_available_bytes':1024*queue_capacity.MIB})
+    result=queue_capacity.decision(cfg)
+    assert result['effective_total']==8 and result['effective']['recognition_concurrency']==6
+    assert result['stage_limits']=={'search_concurrency':2,'verify_concurrency':5,'import_concurrency':4}
+    monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{'shared_available_bytes':150*queue_capacity.MIB})
+    result=queue_capacity.decision(cfg)
+    assert result['effective_total']==2 and set(result['stage_limits'].values())=={2}
+
 def memory(tmp_path,monkeypatch,current=768,reclaim=280,slab=40,stall=0):
     for name,value in {'memory.max':str(768*1048576),'memory.current':str(current*1048576),
                        'memory.stat':f'anon {400*1048576}\ninactive_file {reclaim*1048576}\nslab_reclaimable {slab*1048576}\n',

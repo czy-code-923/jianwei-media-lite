@@ -23,6 +23,8 @@ def stage_activity():
         return c.execute("""SELECT count(*) FILTER (WHERE state='searching') AS searching,
             count(*) FILTER (WHERE state='verifying')+(SELECT count(*) FROM resource_automation
                 WHERE state='running' AND lease_until>now()) AS recognition,
+            (SELECT count(*) FROM resource_automation WHERE state='running' AND lease_until>now()) AS identifying,
+            count(*) FILTER (WHERE state='verifying') AS verifying,
             count(*) FILTER (WHERE state IN ('importing','scraping')) AS importing,
             count(*) FILTER (WHERE state='downloading') AS downloading,
             count(*) FILTER (WHERE state='uploading')+(SELECT count(*) FROM feed_entries WHERE lease_until>now()) AS transfer,
@@ -49,7 +51,7 @@ def ready_lanes(manual_only):
 
 class Lanes:
     def __init__(self):
-        self.pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix='intake')
+        self.pool=ThreadPoolExecutor(max_workers=queue_capacity.MAX_TOTAL,thread_name_prefix='intake')
         self.running={}
 
     def tick(self,owner):
@@ -57,8 +59,10 @@ class Lanes:
         cfg=automation.settings();self.capacity=queue_capacity.decision(cfg);limits=self.capacity['effective']
         self.effective=limits
         manual=db.system()['paused'] or not automation.in_window(cfg)
+        stages={key:value for key,value in self.capacity.get('stage_limits',{}).items() if cfg.get(key) is not None}
+        admission={'stage_limits':stages} if stages else {}
         def job():
-            return workflow.work_once(owner,manual_only=manual,foreground_only=True) or workflow.work_once(owner,manual_only=manual)
+            return workflow.work_once(owner,manual_only=manual,foreground_only=True,**admission) or workflow.work_once(owner,manual_only=manual,**admission)
         def transfer():
             return feeds.transfer_one(manual_only=manual,foreground_only=True) or feeds.transfer_one(manual_only=manual)
         actions={'workflow_concurrency':job,

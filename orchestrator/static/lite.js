@@ -331,18 +331,20 @@ setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
 let queueRefreshing=false;
 function renderQueue(queue){
-  const n=queue.stages||{};
-  const stages=[['检索',n.searching],['识别 / 核验',n.recognition],['刮削 / 入库',n.importing],
-    ['下载检查',n.downloading],['转存 / 上传',n.transfer],['网盘扫描',n.scanning]];
+  const n=queue.stages||{},w=queue.waiting||{},s=queue.stage_limits||{};
+  const stages=[['检索',n.searching,w.ready,s.search_concurrency],['识别',n.identifying??n.recognition,w.recognition_queued,queue.effective?.recognition_concurrency],
+    ['检验文件',n.verifying,w.verify_ready,s.verify_concurrency],['刮削 / 入库',n.importing,w.import_ready,s.import_concurrency],
+    ['下载检查',n.downloading],['转存 / 上传',n.transfer,null,queue.effective?.transfer_concurrency],['网盘扫描',n.scanning]];
   const effective=queue.stale?null:queue.effective_total;
   const throttled=effective!=null&&effective<queue.configured_total;
   const memory=queue.memory_budget||{};
   const mib=value=>value==null?'—':`${Number(value)} MiB`;
-  return `<div class="stats queue-stats">${stages.map(([label,count])=>`<div class="queue-stat${count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong></div>`).join('')}</div>`+
+  return `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>`<div class="queue-stat${count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong>${pending!=null||limit!=null?`<small>${pending!=null?'待处理 '+Number(pending):''}${pending!=null&&limit!=null?' · ':''}${limit!=null?'准入 '+Number(limit):''}</small>`:''}</div>`).join('')}</div>`+
     `<div class="queue-capacity"><section><h4>并发和队列</h4>${list([
       ['业务总并发',String(queue.configured_total??1)+' 设置 / '+(effective==null?'等待工作器上报':String(effective)+' 当前上限')],
       ['分项准入','任务 '+(queue.effective?.workflow_concurrency??'—')+' · 识别 '+(queue.effective?.recognition_concurrency??'—')+' · 转存 '+(queue.effective?.transfer_concurrency??'—')],
-      ['待处理','可检索 '+(queue.waiting?.ready||0)+' · 可入库 '+(queue.waiting?.intake_ready||0)+' · 待识别 '+(queue.waiting?.recognition_queued||0)+' · 待复查 '+(queue.waiting?.deferred||0)],
+      ['延后复查',(w.deferred||0)+' 项 · 等待 Emby 识别 '+(w.emby_wait||0)+' 项'],
+      ['连接限流等待','任务 '+(w.account_wait||0)+' · 识别 '+(w.recognition_provider_wait||0)],
       ['元数据配额等待','入库 '+(queue.waiting?.metadata_wait||0)+' · 识别 '+(queue.waiting?.recognition_metadata_wait||0)]])}</section>`+
     `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
@@ -1536,20 +1538,23 @@ if(a==='automation'){
   const binary=['scan_enabled','auto_import','window_enabled','people_images','dashboard_thumbnails'];
   const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','people_budget_mib','task_retry_minutes',
     'background_concurrency','workflow_concurrency','recognition_concurrency','transfer_concurrency'];
+  const stages=['search_concurrency','verify_concurrency','import_concurrency'];
   return modal('编辑自动化',box('入库和检查',field('scan_enabled','定时检查网盘目录',d.scan_enabled,'checkbox')+
     field('auto_import','身份确认后自动入库',d.auto_import,'checkbox')+
     pair(field('scan_hours','目录重访间隔（小时）',d.scan_seconds/3600,'number'),field('api_hours','站点检索间隔（小时）',d.api_seconds/3600,'number'))+
     pair(field('rss_minutes','RSS 检查间隔（分钟）',d.rss_seconds/60,'number'),field('download_slots','下载任务上限（1–4）',d.max_downloads,'number'))+
     field('task_retry_minutes','任务自动复查间隔（分钟）',d.task_retry_minutes,'number','1–10080 分钟。每日预算连续 3 次不足后按北京时间次日复查。'))+
-    box('执行并发',field('background_concurrency','业务总并发（1–4）',d.background_concurrency??1,'number','根据宿主机和 Lite 的实际余量逐档调整准入。已开始的任务正常结束，网盘扫描独立。')+
-      pair(field('workflow_concurrency','任务执行上限（1–4）',d.workflow_concurrency,'number'),field('recognition_concurrency','识别与入库上限（1–3）',d.recognition_concurrency,'number'))+
-      field('transfer_concurrency','转存与上传上限（1–2）',d.transfer_concurrency,'number'))+
+    box('执行并发',field('background_concurrency','业务总并发（1–8）',d.background_concurrency??1,'number','按宿主机和 Lite 的实际余量动态准入。已开始的任务正常完成，网盘扫描独立。')+
+      pair(field('workflow_concurrency','任务执行合计（1–8）',d.workflow_concurrency,'number'),field('recognition_concurrency','资源识别上限（1–6）',d.recognition_concurrency,'number'))+
+      pair(field('search_concurrency','检索并发（1–8）',d.search_concurrency,'number','留空继承任务执行上限。'),field('verify_concurrency','文件检验并发（1–8）',d.verify_concurrency,'number','留空继承任务执行上限。'))+
+      pair(field('import_concurrency','刮削与入库并发（1–8）',d.import_concurrency,'number','留空继承任务执行上限。'),field('transfer_concurrency','转存与上传上限（1–4）',d.transfer_concurrency,'number')))+
     box('运行时间',field('window_enabled','按北京时间限制后台任务',d.window_enabled,'checkbox')+
       pair(field('scan_window_start','开始小时（0–23）',d.scan_window_start,'number'),field('scan_window_end','结束小时（0–24）',d.scan_window_end,'number')))+
     box('网盘与缓存',pair(field('scan_spacing_seconds','同账号分页间隔（秒）',d.scan_spacing_seconds,'number'),field('scan_pages_per_hour','单盘每小时最多翻页次数',d.scan_pages_per_hour,'number'))+
       field('people_images','启用演员资料和头像',d.people_images,'checkbox')+field('people_budget_mib','演员头像最多占用（MiB）',d.people_budget_mib,'number')+
       field('dashboard_thumbnails','后台列表显示作品缩略图',d.dashboard_thumbnails,'checkbox','仅按需加载小图，浏览器缓存，不额外保留服务器图片文件。')),
     async f=>{const result=await api('automation','PUT',{...d,...Object.fromEntries(binary.map(k=>[k,f.has(k)])),...Object.fromEntries(integers.map(k=>[k,Number(f.get(k))])),
+      ...Object.fromEntries(stages.map(k=>[k,f.get(k)===''?null:Number(f.get(k))])),
       scan_seconds:Math.round(Number(f.get('scan_hours'))*3600),api_seconds:Math.round(Number(f.get('api_hours'))*3600),
       rss_seconds:Math.round(Number(f.get('rss_minutes'))*60),max_downloads:Number(f.get('download_slots'))});me.dashboard_thumbnails=f.has('dashboard_thumbnails');return result;});
 }
