@@ -609,10 +609,12 @@ WantedBy=multi-user.target
         database_only = policy['scope'] == 'database'
         include_artwork = policy['include_artwork']
         directories = () if database_only else ('data', 'emby', 'qbittorrent', 'caddy')
-        files = list(BACKUP_INSTANCE_FILES)
+        instance_files = list(BACKUP_INSTANCE_FILES)
+        if any(not (self.runtime / name).is_file() for name in ('instance.env', 'version.json')):
+            raise ValueError('实例恢复配置未就绪，原备份未改动')
         required_local = []
         if database_only:
-            files.append('data/master.key')
+            instance_files.append('data/master.key')
             if not (self.runtime / 'data/master.key').is_file():
                 raise ValueError('实例解密密钥尚未生成，原备份未改动')
             library = self.runtime / 'data/library'
@@ -621,16 +623,16 @@ WantedBy=multi-user.target
             if (self.runtime / 'emby/data/library.db').is_file():
                 required_local.append('emby/data/library.db')
         else:
-            files.append('downloader-password.txt')
+            instance_files.append('downloader-password.txt')
         # Only the database dump and encrypted output need additional disk space.
         payload={'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.vob','.iso','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
         estimated=32*1024**2
         artwork_inodes=set()
         for name in directories:
-            for root,dirs,files in os.walk(self.runtime/name,followlinks=False):
+            for root,dirs,file_names in os.walk(self.runtime/name,followlinks=False):
                 dirs[:]=[d for d in dirs if not (Path(root)/d).is_symlink()
                          and not backup_excludes((Path(root)/d).relative_to(self.runtime),payload,include_artwork)]
-                for file in files:
+                for file in file_names:
                     p=Path(root)/file
                     if p.is_symlink() or not p.is_file() or backup_excludes(p.relative_to(self.runtime),payload,include_artwork):continue
                     info=p.stat();estimated+=1024
@@ -664,7 +666,7 @@ WantedBy=multi-user.target
                             member.size = len(manifest)
                             tar.addfile(member, io.BytesIO(manifest))
                             keep=backup_filter(self.runtime,payload,include_artwork)
-                            for name in (*directories, *files):
+                            for name in (*directories, *instance_files):
                                 p=self.runtime/name
                                 if p.exists():tar.add(p,arcname=name,filter=keep,recursive=name in directories)
                     if process.wait():raise RuntimeError('加密备份写入失败，原备份保留')

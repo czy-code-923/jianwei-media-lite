@@ -131,11 +131,13 @@ def test_database_backup_excludes_media_files_and_requires_original_disk(tmp_pat
     result=m.backup()
     assert result['scope']=='database' and not any(call[0] in ('stop','up','ps') for call in calls)
     archive=Path(result['path'])
-    encrypted=tmp_path/'encrypted'
-    encrypted.write_bytes(archive.read_bytes()[:-32])
-    output=subprocess.check_output(['openssl','enc','-d','-aes-256-cbc','-pbkdf2','-iter','250000',
-        '-pass','file:'+result['key'],'-in',str(encrypted)])
-    with tarfile.open(fileobj=io.BytesIO(output)) as tar:
+    def archive_tar(result):
+        encrypted=tmp_path/'encrypted'
+        encrypted.write_bytes(Path(result['path']).read_bytes()[:-32])
+        output=subprocess.check_output(['openssl','enc','-d','-aes-256-cbc','-pbkdf2','-iter','250000',
+            '-pass','file:'+result['key'],'-in',str(encrypted)])
+        return tarfile.open(fileobj=io.BytesIO(output))
+    with archive_tar(result) as tar:
         assert set(tar.getnames())=={'database.dump','backup-scope.json','data/master.key',
             'instance.env','version.json','backup-policy.json'}
         assert json.load(tar.extractfile('backup-scope.json'))['scope']=='database'
@@ -148,6 +150,13 @@ def test_database_backup_excludes_media_files_and_requires_original_disk(tmp_pat
     assert m.restore(archive,restart=False)['ok']
     assert native.read_text()=='updated watch state'
     assert (m.runtime/'data/library/title/title.srt').read_text()=='subtitle'
+    for scope in ('core','full'):
+        m.set_backup_policy(scope=scope)
+        with archive_tar(m.backup()) as tar:
+            entries=set(tar.getnames())
+            assert {'instance.env','version.json','backup-policy.json','data/library/title/title.strm',
+                    'emby/data/library.db'}.issubset(entries)
+            assert ('data/library/title/poster.jpg' in entries)==(scope=='full')
 
 
 def test_backup_archive_rejects_artwork_link_outside_allowed_paths(tmp_path):
