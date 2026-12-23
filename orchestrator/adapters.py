@@ -27,6 +27,10 @@ class UpstreamError(RuntimeError):
 class Deferred(UpstreamError):
     pass
 
+
+class NoMediaTracks(Deferred):
+    pass
+
 class CloudAuthorizationExpired(UpstreamError):
     def __init__(self):super().__init__('115登录授权已过期，请在网盘账号更新扫码或Cookie授权；不会删除已有资源',status=401,retry_after=600,permanent=True)
 
@@ -664,7 +668,7 @@ class Emby(Adapter):
         if source_id:sources=[s for s in sources if s.get('Id')==source_id]
         from .emby_streams import has_primary_track
         if result.get('ErrorCode') or not sources or not any(has_primary_track(s.get('MediaStreams')) or has_primary_track(s.get('MediaStreams'),audio=True) for s in sources):
-            raise Deferred('Emby 尚未取得真实媒体编码信息，保留资源并稍后重试',retry_after=300)
+            raise NoMediaTracks('Emby 尚未取得真实媒体编码信息，保留资源并稍后重试',retry_after=300)
         return {'Id':str(item_id),'MediaSources':sources}
 
 def dian_adapter(row):

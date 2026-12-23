@@ -936,6 +936,7 @@ def resume_mapped_import(job,emby,library,meta):
 
 def finish_import(job,emby,meta,known_sources=None):
     from .emby_streams import verified_probe,has_primary_track,AUDIO
+    from .adapters import NoMediaTracks
     identity,ctx=job['identity'],job['context']
     if not ctx.get('artwork_synced'):
         from . import artwork
@@ -945,7 +946,7 @@ def finish_import(job,emby,meta,known_sources=None):
         return
     native_call=False
     for f in ctx['files']:
-        with db.tx() as c:resource=c.execute("""SELECT emby_item_id,emby_source_id,labels,size,provider_hash,path FROM resources
+        with db.tx() as c:resource=c.execute("""SELECT id,connector_id,emby_item_id,emby_source_id,labels,size,provider_hash,path FROM resources
             WHERE id=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL
               AND labels->>'content_changed' IS DISTINCT FROM 'true'""",(f['id'],)).fetchone()
         if not resource or not resource['emby_item_id']:raise Deferred('等待文件映射提交后再探测媒体',retry_after=60)
@@ -963,7 +964,12 @@ def finish_import(job,emby,meta,known_sources=None):
             if native_call:
                 transition(job,'importing',97,ctx,1)
                 return
-            info=emby.probe(resource['emby_item_id'],resource['emby_source_id']);native_call=True
+            try:info=emby.probe(resource['emby_item_id'],resource['emby_source_id'])
+            except NoMediaTracks:
+                from .media_file_check import check_after_no_tracks
+                check_after_no_tracks(resource)
+                raise
+            native_call=True
             source=next((s for s in info['MediaSources'] if s.get('Id')==resource['emby_source_id'] and verified_probe(s,resource)),None)
             if not source:
                 # Emby may replace provisional STRM source IDs after probing.
@@ -973,7 +979,7 @@ def finish_import(job,emby,meta,known_sources=None):
         labels=media.native_labels({}, {'MediaSources':[source]})|{'playback_tracks':proof}
         new_source=str(source.get('Id') or resource['emby_source_id'])
         with db.tx() as c:
-            changed=c.execute("""UPDATE resources SET labels=labels||%s,emby_source_id=%s,
+            changed=c.execute("""UPDATE resources SET labels=(labels-'probe_zero'-'invalid_media')||%s,emby_source_id=%s,
               mapping_version=mapping_version+CASE WHEN emby_source_id<>%s THEN 1 ELSE 0 END
               WHERE id=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id=%s AND emby_source_id=%s AND size=%s AND provider_hash=%s
               AND labels->>'content_changed' IS DISTINCT FROM 'true' RETURNING id""",(Jsonb(labels),new_source,new_source,f['id'],resource['emby_item_id'],resource['emby_source_id'],resource['size'],resource['provider_hash'])).fetchone()

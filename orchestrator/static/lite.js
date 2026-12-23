@@ -873,10 +873,10 @@ else if(view==='resources'){
   const discSummary=`<p class="muted">${esc(discLabels[iso.mode])} · 网盘索引 ${iso.indexed.total} 项 · ${bytes(Number(iso.indexed.bytes))}${iso.mode==='delete'?` · 已完成 ${iso.queue.completed||0} · 排队 ${iso.queue.pending||0} · 待核对 ${iso.queue.failed||0}`:''}</p>`;
   items=d.items;listPaging=paging(d);html=scanSummary(scan)+card('资源与映射',selectionBar('resource-batch','批量处理')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>{
     const disc=x.labels?.disc_image,discHold=disc&&iso.mode!=='process',canImport=x.available&&!discHold,recognized=x.labels?.recognition?.state;
-    const state=discHold?(iso.mode==='delete'?'等待 ISO 删除':'保留 ISO · 跳过入库'):(x.imported??!!x.emby_item_id)?(disc?'原盘正片已入库':'已入库'):!x.available?'待修复':x.emby_item_id?'待核验':recognized==='manual'?(disc?'原盘待确认':'待确认'):disc?'原盘待处理':x.identity?.media_id?'身份已确认':'待识别';
+    const state=x.labels?.invalid_media?'源文件无法解码':discHold?(iso.mode==='delete'?'等待 ISO 删除':'保留 ISO · 跳过入库'):(x.imported??!!x.emby_item_id)?(disc?'原盘正片已入库':'已入库'):!x.available?'待修复':x.emby_item_id?'待核验':recognized==='manual'?(disc?'原盘待确认':'待确认'):disc?'原盘待处理':x.identity?.media_id?'身份已确认':'待识别';
     const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
     const subtitle=x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
-    const detail=disc&&recognized==='manual'?x.labels?.recognition?.reason:subtitle;
+    const detail=x.labels?.invalid_media?'保留网盘文件，替换后再执行入库':disc&&recognized==='manual'?x.labels?.recognition?.reason:subtitle;
     return [canImport?rowChoice(x.id,x.path.split('/').pop()):'',mediaCell(x.identity,resourceTitle(x.path)),bytes(x.size),state+(detail?'<br><small>'+esc(detail)+'</small>':''),
       btn('位置与详情','resource-detail',x.id)+(canImport?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
       more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id))];
@@ -1013,7 +1013,7 @@ else if(view==='system'){
     btn('配置域名 / TLS','domain')+(d.domain?.enabled?btn('验证 HTTPS','domain-test'):'')+(d.domain?.enabled&&d.domain.mode!=='external' ? btn('刷新续期检查','certificate-renew')+btn('关闭公网入口','domain-disable') : '')+
     (certs.length&&d.domain?.mode!=='external' ? btn('删除证书','certificate-delete') : '')+(d.dns_certificate?.available?btn('Cloudflare DNS 验证','cloudflare-certificate'):''))+
     card('版本与数据','<dl class="settings-list"><dt>已安装版本</dt><dd>'+esc(d.version?.version)+'</dd><dt>加密备份</dt><dd>'+
-      (d.backup_exists?'已有可用记录':'尚未创建')+'</dd></dl><p class="muted">升级使用同版本校验清单与离线安装包。只保留一份加密备份。</p>',btn('检查新版本','check-update')+btn('备份','backup'))
+      (d.backup_exists?'已有可用记录'+(d.backup_last?.bytes?' · '+bytes(d.backup_last.bytes):''):'尚未创建')+'</dd><dt>下次备份范围</dt><dd>'+(d.backup_policy?.include_artwork===false?'精简 · 核心资料':'完整 · 包含图片')+'</dd></dl><p class="muted">升级使用同版本校验清单与离线安装包。只保留一份加密备份。</p>',btn('检查新版本','check-update')+btn('备份设置','backup-policy')+btn('备份','backup'))
 }
 else if(view==='audit'){const d=await read(payload('audit'));items=d.items;listPaging=paging(d);html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)]))+listPaging.html)}
 if(n===loading){
@@ -1552,7 +1552,7 @@ if(a==='library-sync'||a==='library-order')return api('libraries/'+(a==='library
 if(a==='bindings'){const d=await api('libraries');return modal('分类绑定到原生库',select('category','分类',d.items.map(x=>[x.key||x.category,x.name]),d.items[0]?.key||d.items[0]?.category)+select('library_id','Emby媒体库',[['','解除绑定'],...d.emby.map(x=>[x.id,x.name])],''),f=>api('libraries/bindings','PUT',{category:f.get('category'),library_id:f.get('library_id')}))}
 if(a==='folder-routes'){const d=await api('libraries/folder-routes'),c=(await api('connectors')).items.filter(x=>x.kind==='openlist');return modal('添加专属目录绑定',select('account_id','网盘',c.map(x=>[x.id,x.name]),c[0]?.id)+field('path','网盘目录','/')+select('library_id','目标专属媒体库',d.libraries.map(x=>[x.id,x.name]),d.libraries[0]?.id)+field('prepare','为目标库添加独占SSD目录',false,'checkbox')+'<p>旧规则保留；同一网盘目录不能重复。不会扩大该库的观看权限。</p>',async f=>{if(f.has('prepare'))await api('libraries/'+f.get('library_id')+'/ssd-directory','POST',{});return api('libraries/folder-routes','PUT',{items:[...d.items,{account_id:f.get('account_id'),path:f.get('path'),library_id:f.get('library_id'),enabled:true}]})})}
 
-if(a==='storage-budget'){const d=await api('lite/storage');return modal('海报与缓存预算',field('metadata_budget_mib','SSD 元数据总预算 MiB',d.metadata_budget_mib,'number','64–16384，硬链接共享空间只计一次。')+field('image_cache_mib','可再生图片缓存 MiB',d.image_cache_mib,'number','仅计算可以单独回收的图片缓存。')+'<p>预算不足会暂停新增；已入库资料与播放映射保留。Emby 自身缓存及备份占用独立磁盘空间。</p>',f=>api('lite/storage','PUT',{metadata_budget_mib:Number(f.get('metadata_budget_mib')),image_cache_mib:Number(f.get('image_cache_mib'))}))}
+if(a==='storage-budget'){const d=await api('lite/storage');return modal('海报与缓存预算',field('metadata_budget_mib','SSD 元数据总预算 MiB',d.metadata_budget_mib,'number','0 为自动按实际磁盘余量使用，保留磁盘保底；手动可填 64–32768。')+field('image_cache_mib','可再生图片缓存 MiB',d.image_cache_mib,'number','仅计算可以单独回收的图片缓存。')+'<p>到达磁盘保底或手动预算时暂停新增。Emby 自身缓存及备份计入磁盘可用空间。</p>',f=>api('lite/storage','PUT',{metadata_budget_mib:Number(f.get('metadata_budget_mib')),image_cache_mib:Number(f.get('image_cache_mib'))}))}
 if(a==='storage'){
   const [d,c]=await Promise.all([api('settings'),api('connectors')]), p=d.policy;
   const accounts=c.items.filter(x=>x.kind==='openlist');
@@ -1859,6 +1859,12 @@ if(a==='cloudflare-certificate'){
 if(a==='browser-on'||a==='browser-off'){
   const enabled=a==='browser-on';
   return modal(enabled?'开启癫影浏览器':'关闭癫影浏览器',enabled?'<p>开启后采集时才启动 Chromium。</p>':'<p>停止接收新采集。若当前有任务，正常收尾后停止，最长约 90 秒。</p>',()=>api('system/action','POST',{action:'browser_set',body:{enabled}}));
+}
+if(a==='backup-policy'){
+  const d=await api('system/status');
+  return modal('备份设置',field('include_artwork','备份中保留封面、横图和剧照',d.backup_policy?.include_artwork!==false,'checkbox')+
+    '<p class="muted">关闭后仍备份数据库、账号、观看记录、STRM、NFO、字幕和资料文本。在空磁盘恢复后需重新刮削图片，本机现有封面和播放保持可用。设置从下次备份起生效。</p>',
+    f=>api('system/action','POST',{action:'backup_policy',body:{include_artwork:f.has('include_artwork')}}));
 }
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }

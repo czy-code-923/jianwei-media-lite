@@ -1,6 +1,6 @@
 """Do not create another native item for byte-identical, same-identity copies."""
 from . import db
-from .adapters import Deferred
+from .adapters import Deferred,UpstreamError
 
 def before_import(job):
     files=job['context'].get('files') or []
@@ -9,11 +9,15 @@ def before_import(job):
         r=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(files[0]['id'],)).fetchone()
         if not r or r['labels'].get('disc_image') or not r['provider_hash'] or r['emby_item_id'] and r['verified_at']:return False
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,57))',(r['asset_key']+':'+r['provider_hash']+':'+str(r['size']),))
-        twins=c.execute("SELECT id,emby_item_id,verified_at,identity FROM resources WHERE id<>%s AND asset_key=%s AND provider_hash=%s AND size=%s AND available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())",(r['id'],r['asset_key'],r['provider_hash'],r['size'])).fetchall()
+        twins=c.execute("SELECT id,emby_item_id,verified_at,identity,labels?'invalid_media' AS invalid_media FROM resources WHERE id<>%s AND asset_key=%s AND provider_hash=%s AND size=%s AND available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())",(r['id'],r['asset_key'],r['provider_hash'],r['size'])).fetchall()
         twins=[t for t in twins if t['identity'].get('library_id')==r['identity'].get('library_id')]
         from . import recognition
         canonical=recognition.equivalent(r)
-        pending=not canonical and any(t['emby_item_id'] for t in twins)
+        original=[t for t in twins if t['emby_item_id']]
+        if not canonical and original and all(t['invalid_media'] for t in original):
+            from .media_file_check import INVALID_ORIGINAL
+            raise UpstreamError(INVALID_ORIGINAL,permanent=True)
+        pending=not canonical and bool(original)
         if pending:
             # Nudge an active original once per 15 minutes. Do not silently
             # restart an explicitly cancelled, blocked or failed task.

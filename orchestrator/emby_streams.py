@@ -105,7 +105,7 @@ def source_facts(items):
                 AND labels#>>'{playback_tracks,hash}'=coalesce(provider_hash,'')
                 THEN labels#>'{playback_tracks,streams}' END AS tracks
           FROM resources WHERE emby_item_id=ANY(%s) AND emby_source_id=ANY(%s)
-            AND available AND verified_at IS NOT NULL AND retired_at IS NULL
+            AND available AND verified_at IS NOT NULL AND retired_at IS NULL AND NOT labels?'invalid_media'
             AND (expires_at IS NULL OR expires_at>now())
             AND labels->>'content_changed' IS DISTINCT FROM 'true'
             AND labels->>'library_detached' IS DISTINCT FROM 'true'
@@ -165,6 +165,7 @@ def remove_unavailable(data, requested=''):
             (available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
                 AND labels->>'content_changed' IS DISTINCT FROM 'true'
                 AND labels->>'library_detached' IS DISTINCT FROM 'true'
+                AND NOT labels?'invalid_media'
                 AND (NOT labels?'disc_image' OR coalesce((SELECT value->>'mode' FROM settings WHERE key='disc_policy'),'process')='process')) AS playable
             FROM resources WHERE emby_source_id<>'' AND (emby_item_id=ANY(%s) OR emby_source_id=ANY(%s))
             UNION ALL SELECT emby_item_id,emby_source_id,false FROM resource_deletions

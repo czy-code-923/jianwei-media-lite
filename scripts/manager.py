@@ -85,13 +85,20 @@ def unpack(archive, target, *, backup=False):
         tar.extractall(target, filter='data')
 
 
-def backup_filter(runtime, payload):
+def backup_excludes(path,payload,include_artwork):
+    if (path.suffix.lower() in payload or any(p in ('downloads','staging','cache','logs','transcoding-temp') for p in path.parts)
+            or path.parts[:3]==('data','metadata','_images')):return True
+    if include_artwork or path.suffix.lower() not in ('.jpg','.jpeg','.png','.webp','.gif','.avif'):return False
+    return path.parts[:2] in (('data','metadata'),('data','library'),('emby','metadata'))
+
+
+def backup_filter(runtime, payload, include_artwork=True):
     artwork = set()
     replacements = {}
 
     def keep(info):
         path = PurePosixPath(info.name)
-        if path.suffix.lower() in payload or any(p in ('downloads', 'staging', 'cache', 'logs', 'transcoding-temp') for p in path.parts) or path.parts[:3]==('data','metadata','_images'):
+        if backup_excludes(path,payload,include_artwork):
             return None
         if info.isdir():
             return info
@@ -594,19 +601,18 @@ WantedBy=multi-user.target
         key = self.runtime / 'backup.key'
         if not key.exists():
             write(key, secrets.token_hex(32))
-        # During replacement both a compressed snapshot and its encrypted
-        # output coexist with the previous valid backup. Count the live data
-        # before stopping anything; video payload and regenerable caches are excluded.
-        payload={'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
+        include_artwork=self.backup_policy()['include_artwork']
+        # Only the database dump and encrypted output need additional disk space.
+        payload={'.mkv','.mp4','.avi','.m4v','.ts','.m2ts','.mov','.vob','.iso','.flac','.mp3','.m4a','.aac','.wav','.ape','.ogg','.opus','.dsf'}
         estimated=32*1024**2
         artwork_inodes=set()
         for name in ('data','emby','qbittorrent','caddy'):
             for root,dirs,files in os.walk(self.runtime/name,followlinks=False):
-                dirs[:]=[d for d in dirs if d not in ('downloads','staging','cache','logs','transcoding-temp') and not (Path(root)/d).is_symlink()
-                         and Path(root)/d!=self.runtime/'data/metadata/_images']
+                dirs[:]=[d for d in dirs if not (Path(root)/d).is_symlink()
+                         and not backup_excludes((Path(root)/d).relative_to(self.runtime),payload,include_artwork)]
                 for file in files:
                     p=Path(root)/file
-                    if p.is_symlink() or not p.is_file() or p.suffix.lower() in payload:continue
+                    if p.is_symlink() or not p.is_file() or backup_excludes(p.relative_to(self.runtime),payload,include_artwork):continue
                     info=p.stat();estimated+=1024
                     if info.st_nlink>1 and backup_artwork(p.relative_to(self.runtime).as_posix()):
                         inode=info.st_dev,info.st_ino
@@ -615,7 +621,7 @@ WantedBy=multi-user.target
                     estimated+=info.st_size
         native=self.compose('exec','-T','database','psql','-U','jianwei','-d','jianwei','-Atc',"SELECT pg_database_size('jianwei')",capture_output=True,text=True).stdout.strip()
         estimated+=int(native)
-        if shutil.disk_usage(self.runtime).free<int(estimated*2.2)+5*1024**3:
+        if shutil.disk_usage(self.runtime).free<int(estimated*1.10)+int(native)+5*1024**3:
             raise ValueError('备份暂存与保留一份旧备份所需空间不足，原备份未改动')
         running = self.compose('ps', '--services', '--status', 'running', capture_output=True, text=True).stdout.split()
         paused = [x for x in running if x != 'database']
@@ -626,15 +632,15 @@ WantedBy=multi-user.target
                 dump = Path(temp) / 'database.dump'
                 with dump.open('wb') as f:
                     self.compose('exec', '-T', 'database', 'pg_dump', '-U', 'jianwei', '-Fc', 'jianwei', stdout=f)
-                plain = Path(temp) / 'snapshot.tar.gz'
-                with tarfile.open(plain, 'w:gz') as tar:
-                    tar.add(dump, arcname='database.dump')
-                    keep = backup_filter(self.runtime, payload)
-                    for name in ('data', 'emby', 'qbittorrent', 'caddy', 'Caddyfile', 'domain.json', 'instance.env', 'version.json', 'image-resolution.json', 'downloader-password.txt'):
-                        p = self.runtime / name
-                        if p.exists():
-                            tar.add(p, arcname=name, filter=keep)
-                run(['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '250000', '-salt', '-pass', 'file:' + str(key), '-in', plain, '-out', part])
+                with part.open('wb') as output, subprocess.Popen(['openssl','enc','-aes-256-cbc','-pbkdf2','-iter','250000','-salt','-pass','file:'+str(key)],stdin=subprocess.PIPE,stdout=output) as process:
+                    with process.stdin as encrypted_input:
+                        with gzip.GzipFile(fileobj=encrypted_input,mode='wb',compresslevel=1) as compressed, tarfile.open(fileobj=compressed,mode='w|') as tar:
+                            tar.add(dump,arcname='database.dump')
+                            keep=backup_filter(self.runtime,payload,include_artwork)
+                            for name in ('data','emby','qbittorrent','caddy','Caddyfile','domain.json','instance.env','version.json','image-resolution.json','downloader-password.txt','backup-policy.json'):
+                                p=self.runtime/name
+                                if p.exists():tar.add(p,arcname=name,filter=keep)
+                    if process.wait():raise RuntimeError('加密备份写入失败，原备份保留')
             part.chmod(0o600)
             tag = backup_mac(part, key.read_bytes())
             with part.open('ab') as f:
@@ -642,11 +648,21 @@ WantedBy=multi-user.target
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(part, dest / 'latest.jwbackup')
+            write(dest/'latest.json',json.dumps({'include_artwork':include_artwork,'bytes':(dest/'latest.jwbackup').stat().st_size,'created_at':int(time.time())}))
         finally:
             part.unlink(missing_ok=True)
             if paused:
                 self.compose('up', '-d', *paused)
-        return {'ok': True, 'path': str(dest / 'latest.jwbackup'), 'retention': 1, 'encryption': 'AES-256-CBC + encrypt-then-HMAC-SHA256', 'key': str(key)}
+        return {'ok':True,'path':str(dest/'latest.jwbackup'),'retention':1,'include_artwork':include_artwork,'encryption':'AES-256-CBC + encrypt-then-HMAC-SHA256','key':str(key)}
+
+    def backup_policy(self):
+        path=self.runtime/'backup-policy.json'
+        return {'include_artwork':not path.is_file() or json.loads(path.read_text()).get('include_artwork') is not False}
+
+    def set_backup_policy(self,include_artwork):
+        if type(include_artwork) is not bool:raise ValueError('请选择是否在备份中包含封面、剧照与横图')
+        write(self.runtime/'backup-policy.json',json.dumps({'include_artwork':include_artwork}))
+        return {'ok':True,'include_artwork':include_artwork,'message':'已保存下一次备份的范围'}
 
     def restore(self, archive, restart=True, restore_env=False, target_release=None):
         archive = child(self.runtime / 'backups', Path(archive))
@@ -693,7 +709,7 @@ WantedBy=multi-user.target
                         shutil.copytree(temp / name, self.runtime / name, dirs_exist_ok=True)
                     for p in (self.runtime/name).rglob('*'):
                         if not p.is_symlink():os.chown(p,10004,10004)
-            for name in ('Caddyfile','domain.json','image-resolution.json','downloader-password.txt'):
+            for name in ('Caddyfile','domain.json','image-resolution.json','downloader-password.txt','backup-policy.json'):
                 if (temp/name).exists():write(self.runtime/name,(temp/name).read_text(),0o644 if name=='Caddyfile' else 0o600)
             if (temp / 'version.json').exists():
                 write(self.runtime / 'version.json', (temp / 'version.json').read_text())
@@ -1001,10 +1017,12 @@ WantedBy=multi-user.target
                            'configured': bool(lineage and dns_config.get('lineage')==lineage and (self.runtime/'cloudflare-dns.ini').is_file()),
                            'lineage':lineage,'aliases':{name:{'lineage':site,'configured':bool(site and dns_config.get('aliases',{}).get(name,{}).get('lineage')==site and (self.runtime/'cloudflare-dns.ini').is_file())}
                               for name in (item['host'] for item in domain.get('playback_aliases',[])) if (site:=self.certbot_lineage(domain,name))}}
+        backup_status=self.runtime/'backups/latest.json'
         return {'version': json.loads((self.runtime / 'version.json').read_text()),
                 'domain': domain,
                 'certificates': certs, 'renewal': 'Certbot' if domain.get('mode')=='external' else 'Caddy',
                 'dns_certificate':dns_certificate,'backup_exists': (self.runtime / 'backups/latest.jwbackup').exists(),
+                'backup_policy':self.backup_policy(),'backup_last':json.loads(backup_status.read_text()) if backup_status.is_file() else {},
                 'browser': self.browser_status()}
 
     def action(self, action, body):
@@ -1016,6 +1034,8 @@ WantedBy=multi-user.target
             return self.live_resources(body.get('memory_mib'), body.get('cpus'))
         if action == 'backup':
             return self.backup()
+        if action == 'backup_policy':
+            return self.set_backup_policy(body.get('include_artwork'))
         if action == 'domain_apply':
             return self.domain(body.get('domain', '').lower().strip(), body.get('email', ''),
                                body.get('playback', '').lower().strip(), body.get('mode', 'managed'),body.get('playback_aliases'),body.get('cert_method',''))

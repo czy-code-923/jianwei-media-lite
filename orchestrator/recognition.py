@@ -126,7 +126,7 @@ def equivalent(resource):
     if not resource.get('provider_hash'):return None
     with db.tx() as c:
         rows=c.execute("""SELECT r.* FROM resources r WHERE id<>%s AND provider_hash=%s AND size=%s AND asset_key=%s
-          AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'' AND (expires_at IS NULL OR expires_at>now())
+          AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels?'invalid_media' AND (expires_at IS NULL OR expires_at>now())
           AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.state NOT IN ('completed','cancelled')
             AND j.context->'files' @> jsonb_build_array(jsonb_build_object('id',r.id::text)))
           ORDER BY (labels ? 'owned_replica'),updated_at LIMIT 100""",(resource['id'],resource['provider_hash'],resource['size'],resource['asset_key'])).fetchall()
@@ -139,7 +139,7 @@ def verified_copy(resource,conn=None):
         with db.tx() as c:return verified_copy(resource,c)
     copies=conn.execute("""SELECT identity,asset_key,emby_item_id,emby_source_id FROM resources WHERE id<>%s
       AND provider_hash=%s AND size=%s AND connector_id IS NOT NULL AND available AND retired_at IS NULL AND verified_at IS NOT NULL
-      AND emby_item_id<>'' AND (expires_at IS NULL OR expires_at>now()) LIMIT 101""",
+      AND emby_item_id<>'' AND NOT labels?'invalid_media' AND (expires_at IS NULL OR expires_at>now()) LIMIT 101""",
       (resource['id'],resource['provider_hash'],resource['size'])).fetchall()
     if len(copies)>100:return None
     from . import library_routes
@@ -156,7 +156,7 @@ def alias_one():
           AND r.emby_item_id='' AND r.provider_hash<>'' AND NOT r.labels?'disc_image'
           AND coalesce((r.labels->>'alias_retry_at')::bigint,0)<extract(epoch FROM now())
           AND EXISTS (SELECT 1 FROM resources p WHERE p.id<>r.id AND p.provider_hash=r.provider_hash
-            AND p.size=r.size AND p.available AND p.retired_at IS NULL AND p.verified_at IS NOT NULL
+            AND p.size=r.size AND p.available AND p.retired_at IS NULL AND p.verified_at IS NOT NULL AND NOT p.labels?'invalid_media'
             AND p.emby_item_id<>'' AND (p.expires_at IS NULL OR p.expires_at>now()))
           ORDER BY r.updated_at LIMIT 1""").fetchone()
         if not row:return False

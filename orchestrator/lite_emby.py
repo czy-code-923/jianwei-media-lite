@@ -148,14 +148,14 @@ def mapped_source(item_id,source_id,native_owner=''):
     """Resolve the exact Emby version, with an identity boundary around alternates."""
     with db.tx() as c:
         direct=c.execute("""SELECT connector_id,emby_item_id FROM resources WHERE emby_item_id=%s
-          AND (%s='' OR emby_source_id=%s) AND available AND retired_at IS NULL
+          AND (%s='' OR emby_source_id=%s) AND available AND retired_at IS NULL AND NOT labels?'invalid_media'
           AND (NOT labels?'disc_image' OR coalesce((SELECT value->>'mode' FROM settings WHERE key='disc_policy'),'process')='process')
           AND (expires_at IS NULL OR expires_at>now()) ORDER BY connector_id NULLS LAST LIMIT 1""",
           (item_id,source_id,source_id)).fetchone()
         if direct and native_owner in ('',item_id) or not source_id:return direct
         alternatives=c.execute("""SELECT alt.emby_item_id,min(alt.connector_id::text)::uuid AS connector_id
           FROM resources alt WHERE alt.emby_source_id=%s AND alt.emby_item_id<>%s
-          AND (%s='' OR alt.emby_item_id=%s) AND alt.verified_at IS NOT NULL AND alt.available AND alt.retired_at IS NULL
+          AND (%s='' OR alt.emby_item_id=%s) AND alt.verified_at IS NOT NULL AND alt.available AND alt.retired_at IS NULL AND NOT alt.labels?'invalid_media'
           AND (NOT alt.labels?'disc_image' OR coalesce((SELECT value->>'mode' FROM settings WHERE key='disc_policy'),'process')='process')
           AND (alt.expires_at IS NULL OR alt.expires_at>now()) AND EXISTS(
             SELECT 1 FROM resources owner WHERE owner.emby_item_id=%s AND owner.verified_at IS NOT NULL

@@ -511,13 +511,13 @@ def restore_request_record(key:str):
         db.audit('request_restore','已恢复求片同步记录，不重新下单',key,conn=c)
     return {'ok':True}
 
-IMPORTED_RESOURCE="r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND (r.expires_at IS NULL OR r.expires_at>now())"
+IMPORTED_RESOURCE="r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND NOT r.labels?'invalid_media' AND (r.expires_at IS NULL OR r.expires_at>now())"
 
 @app.get('/api/resources',dependencies=[Depends(admin)])
 def resources(page:int=1,status:str='all',category:str='',q:str=''):
     page=max(1,min(page,10000))
     with db.tx() as c:
-        where=f"r.retired_at IS NULL AND (%s='all' OR (%s='pending' AND r.emby_item_id='') OR (%s='unmatched' AND NOT (r.identity ? 'media_id')) OR (%s='imported' AND {IMPORTED_RESOURCE})) AND (%s='' OR coalesce(r.identity->>'category',r.labels->>'category')=%s) AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
+        where=f"r.retired_at IS NULL AND (%s='all' OR (%s='pending' AND (r.emby_item_id='' OR r.labels?'invalid_media')) OR (%s='unmatched' AND NOT (r.identity ? 'media_id')) OR (%s='imported' AND {IMPORTED_RESOURCE})) AND (%s='' OR coalesce(r.identity->>'category',r.labels->>'category')=%s) AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
         args=(status,status,status,status,category,category,*(['%'+q[:200]+'%']*3))
         rows=c.execute('SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,('+IMPORTED_RESOURCE+') AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id LEFT JOIN subtitle_jobs s ON s.resource_id=r.id WHERE '+where+' ORDER BY r.updated_at DESC,r.id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
         total=c.execute('SELECT count(*) AS n FROM resources r WHERE '+where,args).fetchone()['n']
@@ -821,7 +821,7 @@ class HostAction(BaseModel):
 
 @app.post('/api/system/action',dependencies=[Depends(admin)])
 def host_action(body:HostAction):
-    if body.action not in ('check','upgrade','backup','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','certificate_cloudflare','credentials','storage_policy','storage_cleanup','browser_set','resources_set'):
+    if body.action not in ('check','upgrade','backup','backup_policy','rollback','domain_apply','domain_disable','certificate_renew','certificate_delete','certificate_cloudflare','credentials','storage_policy','storage_cleanup','browser_set','resources_set'):
         raise HTTPException(400,'未开放的主机操作')
     if body.action=='domain_apply':
         active={row['key'] for row in db.setting('playback_lines',[]) if row['enabled']}

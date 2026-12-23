@@ -98,7 +98,7 @@ class Recover(BaseModel):
 
 
 class StorageBudget(BaseModel):
-    metadata_budget_mib:int=Field(default=1536,ge=64,le=16384)
+    metadata_budget_mib:int=Field(default=0,ge=0,le=32768)
     image_cache_mib:int=Field(default=128,ge=16,le=1024)
 
 
@@ -430,8 +430,9 @@ def install(app, admin):
     def storage_budget_save(body:StorageBudget):
         from .lite_storage import wake_metadata_waits
         previous=StorageBudget().model_dump()|db.setting('lite_storage',{})
+        if 0<body.metadata_budget_mib<64:raise HTTPException(400,'手动预算至少 64 MiB；0 表示自动按磁盘余量')
         db.save_setting('lite_storage',body.model_dump())
-        if body.metadata_budget_mib>previous['metadata_budget_mib']:
+        if previous['metadata_budget_mib'] and (not body.metadata_budget_mib or body.metadata_budget_mib>previous['metadata_budget_mib']):
             with db.tx() as c:wake_metadata_waits(c)
         db.audit('storage_budget','SSD元数据与可再生图片缓存预算已保存')
         return {'ok':True}

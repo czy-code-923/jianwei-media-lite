@@ -42,12 +42,15 @@ def sizes():
 
 def admit(amount):
     cfg = db.setting('lite_storage', {})
-    budget = max(64, min(16384, int(cfg.get('metadata_budget_mib', 1536)))) * 1024**2
+    configured = int(cfg.get('metadata_budget_mib', 0))
     floor = max(5, float((config.DEFAULT_POLICY | db.setting('policy', {}))['min_free_gb'])) * 1024**3
     with _lock:
-        if sizes() + amount > budget or shutil.disk_usage(config.ROOT).free - amount < floor:
+        if shutil.disk_usage(config.ROOT).free - amount < floor:
             return False
-        _usage['size'] += amount
+        if configured:
+            budget=max(64,min(32768,configured))*1024**2
+            if sizes()+amount>budget:return False
+            _usage['size']+=amount
         return True
 
 

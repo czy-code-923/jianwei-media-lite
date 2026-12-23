@@ -85,6 +85,21 @@ def test_backup_and_restore_keep_deduplicated_artwork_paths(tmp_path):
     assert main.samefile(alias) and not stale_alias.samefile(main)
 
 
+def test_compact_backup_keeps_core_library_sidecars_and_omits_art(tmp_path):
+    runtime=tmp_path/'runtime'
+    files=('data/library/title/title.strm','data/library/title/title.nfo','data/library/title/title.zh.srt',
+           'data/metadata/title/metadata.json','data/library/title/title-poster.jpg','emby/metadata/title/art.png')
+    for name in files:
+        path=runtime/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('fixture')
+    archive=tmp_path/'test.tgz'
+    with tarfile.open(archive,'w:gz') as tar:
+        keep=manager.backup_filter(runtime,set(),include_artwork=False)
+        tar.add(runtime/'data',arcname='data',filter=keep);tar.add(runtime/'emby',arcname='emby',filter=keep)
+    with tarfile.open(archive) as tar:
+        assert all(name in tar.getnames() for name in files[:4])
+        assert all(name not in tar.getnames() for name in files[4:])
+
+
 def test_backup_archive_rejects_artwork_link_outside_allowed_paths(tmp_path):
     archive = tmp_path / 'backup.tgz'
     with tarfile.open(archive, 'w:gz') as tar:
