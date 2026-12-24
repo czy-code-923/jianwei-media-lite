@@ -725,7 +725,12 @@ def settings_save(body:Settings):
         if 'paused' in body.system and type(body.system['paused']) is not bool:
             raise HTTPException(400,'自动调度暂停状态必须为布尔值')
         was_paused=db.system()['paused'] if body.system.get('paused') is False else False
-        db.update_settings_object('system',body.system)
+        if 'index_max_dirs' in body.system:
+            from . import scan_schedule
+            try:scan_schedule.validate_directory_limit(body.system['index_max_dirs'])
+            except ValueError as error:raise HTTPException(400,str(error)) from None
+            with db.tx() as conn:scan_schedule.save_system(conn,body.system)
+        else:db.update_settings_object('system',body.system)
         if was_paused:
             from .automation import intake_wake
             intake_wake.set()

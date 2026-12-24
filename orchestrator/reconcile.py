@@ -18,13 +18,14 @@ def observed(c,row,path,entry):
     from .security import digest
     if c.execute('SELECT 1 FROM resource_suppressions WHERE key=%s',(digest(str(row['id'])+'\0'+path),)).fetchone():return
     fid,sha=fingerprint(entry);size=int(entry.get('size') or 0)
-    prior=c.execute('SELECT * FROM resources WHERE connector_id=%s AND path=%s',(row['id'],path)).fetchone()
+    prior=c.execute("SELECT * FROM resources WHERE coalesce(connector_id,'00000000-0000-0000-0000-000000000000'::uuid)=%s AND path=%s",
+                    (row['id'],path)).fetchone()
     if (not prior or not prior['emby_item_id']) and (fid or sha):
         matches=c.execute("""SELECT * FROM resources WHERE connector_id=%s AND size=%s AND retired_at IS NULL AND id<>%s
             AND ((%s<>'' AND provider_file_id=%s AND (provider_hash='' OR %s='' OR provider_hash=%s))
                  OR (%s<>'' AND provider_hash=%s AND missing_since IS NOT NULL)) LIMIT 2""",
                           (row['id'],size,prior['id'] if prior else uuid.UUID(int=0),fid,fid,sha,sha,sha,sha)).fetchall()
-        if (not prior or not prior['emby_item_id']) and c.execute("SELECT 1 FROM resources WHERE connector_id=%s AND retired_at IS NULL AND labels->'relocation'->>'target'=%s",(row['id'],path)).fetchone():
+        if c.execute("SELECT 1 FROM resources WHERE connector_id=%s AND retired_at IS NULL AND labels?'relocation' AND labels->'relocation'->>'target'=%s",(row['id'],path)).fetchone():
             return  # The explicit move will verify and commit the target itself.
         busy=prior and (c.execute("SELECT 1 FROM jobs WHERE state NOT IN ('completed','cancelled','failed') AND context::text LIKE %s LIMIT 1",('%'+str(prior['id'])+'%',)).fetchone() or c.execute('SELECT 1 FROM replica_tasks WHERE source_id=%s LIMIT 1',(prior['id'],)).fetchone())
         if len(matches)==1 and not busy:
@@ -69,16 +70,21 @@ def observed(c,row,path,entry):
 def missing(c,connector,directory,started):
     # Only a fully successful directory snapshot can mark a child as missing.
     prefix=directory.rstrip('/')+'/'
-    c.execute("UPDATE resources SET missing_since=coalesce(missing_since,now()) WHERE connector_id=%s AND last_seen_at<%s AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0 AND retired_at IS NULL",(connector,started,prefix,prefix))
+    # In byte ordering, '0' immediately follows '/'. A bounded range lets
+    # PostgreSQL use the cloud-path index even when the query is prepared.
+    end=prefix[:-1]+'0'
+    c.execute("""UPDATE resources SET missing_since=now() WHERE connector_id=%s AND last_seen_at<%s AND missing_since IS NULL
+        AND path COLLATE "C">=%s AND path COLLATE "C"<%s AND position('/' in substring(path from length(%s)+1))=0
+        AND retired_at IS NULL""",(connector,started,prefix,end,prefix))
     # Missing resources leave the routing pool after the configured grace;
     # upstream errors never call this routine and never erase source files.
     from . import db
     c.execute("UPDATE resources SET available=false,mapping_version=mapping_version+1 WHERE connector_id=%s AND available AND missing_since<now()-%s*interval '1 hour'",(connector,int(db.system()['missing_grace_hours'])))
     from . import path_repair
     for row in c.execute("""SELECT r.id FROM resources r LEFT JOIN resource_repairs q ON q.resource_id=r.id
-          WHERE r.connector_id=%s AND r.missing_since IS NOT NULL AND r.last_seen_at<%s AND starts_with(r.path,%s)
+          WHERE r.connector_id=%s AND r.missing_since IS NOT NULL AND r.last_seen_at<%s AND r.path COLLATE "C">=%s AND r.path COLLATE "C"<%s
           AND position('/' in substring(r.path from length(%s)+1))=0 AND r.emby_item_id<>'' AND r.retired_at IS NULL
-          ORDER BY (q.resource_id IS NOT NULL),q.updated_at NULLS FIRST LIMIT 20""",(connector,started,prefix,prefix)).fetchall():
+          ORDER BY (q.resource_id IS NOT NULL),q.updated_at NULLS FIRST LIMIT 20""",(connector,started,prefix,end,prefix)).fetchall():
         path_repair.enqueue(row,conn=c)
 
 
@@ -87,7 +93,7 @@ def missing_directory(c,connector,directory):
     from . import path_repair
     prefix=directory.rstrip('/')+'/'
     rows=c.execute("""SELECT r.id FROM resources r LEFT JOIN resource_repairs q ON q.resource_id=r.id
-      WHERE r.connector_id=%s AND starts_with(r.path,%s) AND r.emby_item_id<>'' AND r.retired_at IS NULL
+      WHERE r.connector_id=%s AND r.path COLLATE "C">=%s AND r.path COLLATE "C"<%s AND r.emby_item_id<>'' AND r.retired_at IS NULL
       AND (q.resource_id IS NULL OR q.context->>'observed_path' IS DISTINCT FROM r.path OR q.state='completed' AND r.available)
-      ORDER BY r.last_seen_at LIMIT 20 FOR UPDATE OF r SKIP LOCKED""",(connector,prefix)).fetchall()
+      ORDER BY r.last_seen_at LIMIT 20 FOR UPDATE OF r SKIP LOCKED""",(connector,prefix,prefix[:-1]+'0')).fetchall()
     for row in rows:path_repair.enqueue(row,conn=c)

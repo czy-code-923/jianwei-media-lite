@@ -7,6 +7,9 @@ from .security import safe_name
 DIGITS={c:i for i,c in enumerate('零一二三四五六七八九')}
 PROVIDER_TAG=re.compile(r'[\[{](tmdb|tvdb)(?:id)?[=:-](\d+)[\]}]',re.I)
 NUMBERED_EPISODE=re.compile(r'(\d{1,4})(?:v[1-9])?(?:[ ._-]+(?:4K|8K|\d{3,4}p|HEVC|AVC|[HX][ .]?26[45]|HDR|SDR|WEB[ ._-]?(?:DL|RIP)|BLU[ ._-]?RAY|REMUX|AV1|10[ ._-]?BIT|HDR10\+?|DV|AAC|DDP(?:[ ._]?[257][ ._]?[01])?))*',re.I)
+YEAR_ONLY_RELEASE=re.compile(r'((?:19|20)\d{2})[ ._-]+(?:[48]K|\d{3,4}p)'
+    r'(?:[ ._-]+(?:NF|AMZN|DSNP|HDR10\+?|HDR|SDR|DV|\d{2,3}FPS|WEB[ ._-]?(?:DL|RIP)|BLU[ ._-]?RAY|'
+    r'REMUX|HEVC|AVC|[HX][ .]?26[45]|AV1|10[ ._-]?BIT|AAC(?:[ ._]?[257][ ._]?[01])?|DDP(?:[ ._]?[257][ ._]?[01])?))*',re.I)
 def number(text):
     text=unicodedata.normalize('NFKC',text)
     if text.isdigit():return int(text)
@@ -45,6 +48,7 @@ def file_evidence(path):
     path=PurePosixPath(path.replace('\\','/'))
     leaf=parse('/cloud/'+path.name)
     if leaf.get('manual_reason') or NUMBERED_EPISODE.fullmatch(path.stem):return None
+    if YEAR_ONLY_RELEASE.fullmatch(path.stem):return None
     if not leaf.get('file_title'):return None
     categories={name:key for key,name,_ in libraries.CATALOG}
     category=next((categories[x] for x in reversed(path.parts[:-1]) if x in categories),'')
@@ -143,6 +147,13 @@ def parse(path):
     if episode is not None and not 1<=episode<=10000:return {'manual_reason':'集数超出支持范围'}
     file_title=clean_title(stem)
     if not re.search(r'\w',file_title or '') or episode and NUMBERED_EPISODE.fullmatch(stem):file_title=''
+    opaque_release=YEAR_ONLY_RELEASE.fullmatch(stem) if file_title.isdigit() else None
+    if opaque_release and parents and episode is None and season is None and category not in tv_categories:
+        # A technical-only filename may inherit an exact folder title only
+        # when its standalone release year independently agrees with that folder.
+        if parent_years[0]!=int(opaque_release[1]):
+            return {'manual_reason':'文件名只有年份和编码参数，所在目录未明确标注同一年份，需手动指定'}
+        file_title=''
     title=parents[0] if parents else file_title
     if not title or len(title)>120 or re.search(r'\d{8,}|[0-9a-f]{16,}|\d{4}-\d{2}-\d{2}',title,re.I):
         return {'manual_reason':'命名无法可靠提取片名，保留原名并等待手动指定'}

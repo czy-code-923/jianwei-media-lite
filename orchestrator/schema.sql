@@ -62,7 +62,13 @@ ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS lease_until timestamptz;
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS manual_until timestamptz;
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS refresh_requested_at timestamptz;
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS provider_modified timestamptz;
+ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS capacity_blocked boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS index_cursors_due ON index_cursors(connector_id,next_run);
+CREATE INDEX IF NOT EXISTS index_cursors_manual_due ON index_cursors(connector_id,next_run) WHERE manual_until IS NOT NULL;
+CREATE INDEX IF NOT EXISTS index_cursors_continuing_due ON index_cursors(connector_id,next_run) WHERE page>1;
+CREATE INDEX IF NOT EXISTS index_cursors_fresh_due ON index_cursors(connector_id,next_run) WHERE last_success IS NULL AND failures=0 AND last_error='' AND page=1;
+CREATE INDEX IF NOT EXISTS index_cursors_success ON index_cursors(connector_id,last_success) WHERE last_success IS NOT NULL;
+CREATE INDEX IF NOT EXISTS index_cursors_capacity_blocked ON index_cursors(connector_id) WHERE capacity_blocked;
 CREATE TABLE IF NOT EXISTS library_cover_tasks(
  library_id text PRIMARY KEY, template text NOT NULL, title text NOT NULL,
  force boolean NOT NULL DEFAULT false, done boolean NOT NULL DEFAULT false,
@@ -155,6 +161,9 @@ ALTER TABLE resources ADD COLUMN IF NOT EXISTS retired_at timestamptz;
 ALTER TABLE resources ADD COLUMN IF NOT EXISTS provider_file_id text NOT NULL DEFAULT '';
 ALTER TABLE resources ADD COLUMN IF NOT EXISTS provider_hash text NOT NULL DEFAULT '';
 ALTER TABLE resources ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS resource_cloud_path ON resources(connector_id,(path COLLATE "C")) WHERE connector_id IS NOT NULL AND retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS resource_cloud_relocation ON resources(connector_id,((labels->'relocation')->>'target')) WHERE retired_at IS NULL AND labels?'relocation';
+CREATE INDEX IF NOT EXISTS resource_cloud_missing ON resources(connector_id,missing_since) WHERE available AND missing_since IS NOT NULL;
 ALTER TABLE index_cursors ADD COLUMN IF NOT EXISTS scan_started_at timestamptz NOT NULL DEFAULT now();
 CREATE TABLE IF NOT EXISTS remote_delete_receipts(
  resource_id uuid PRIMARY KEY REFERENCES resources(id),state text NOT NULL DEFAULT 'prepared',

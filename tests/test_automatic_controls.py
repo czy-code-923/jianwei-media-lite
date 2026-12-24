@@ -32,6 +32,16 @@ def test_multilingual_path_recognition(path,season,episode):
     assert result['season']==season and result['episode']==episode,result
     assert naming.standard_name({'_title':'作品'},IDENT|{'media_type':'tv','season':season,'episode':episode},path).startswith('作品 - S%02dE%02d'%(season,episode))
 
+
+def test_only_technical_filename_requires_independent_matching_folder_year():
+    filename='2025.2160p.HDR.60FPS.WEB-DL.H265.10BIT.DDP.mp4'
+    path=f'/115-nz/国产电影/黑楼惊魂 (2025) 悬疑惊悚/{filename}'
+    parsed=naming.parse(path)
+    assert (parsed['title'],parsed['file_title'],parsed['year'])==('黑楼惊魂','',2025)
+    assert naming.file_evidence(path) is None
+    assert naming.parse(path.replace('(2025)','(2024)'))['manual_reason']
+    assert naming.file_evidence('/115-nz/Movies/1984.1984.1080p.mkv')['file_title']=='1984'
+
 def test_automatic_batch_does_not_loop_on_ambiguous_filename():
     db.save_setting('system',{'paused':False});db.save_setting('automation',{'auto_import':True})
     rid=uuid.uuid4();cid=uuid.uuid4()

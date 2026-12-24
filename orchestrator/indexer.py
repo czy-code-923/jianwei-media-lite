@@ -68,7 +68,6 @@ def one(manual_only=False):
             if attempt in (1,3,8):
                 db.audit('index_error','目录索引暂未成功，保留存量资源并退避重试',row['id'],{'attempts':attempt,'retry_seconds':delay},conn=c)
         return True
-    directory_limit=int(db.system()['index_max_dirs'])
     intake_found=False
     with db.tx() as c:
         from . import reconcile
@@ -89,7 +88,7 @@ def one(manual_only=False):
         more=cursor['page']*page_size<total
         complete=consistent and not more and (not bounded or len(seen)==total)
         restart=not consistent or not more and not complete
-        directory_count=c.execute('SELECT count(*) AS n FROM index_cursors WHERE connector_id=%s',(row['id'],)).fetchone()['n'] if any(e.get('is_dir') for e in content) else 0
+        children={}
         media_count=0
         for entry in content:
             name=entry.get('name','')
@@ -98,8 +97,7 @@ def one(manual_only=False):
             path=posixpath.join(cursor['path'],name)
             if scan_schedule.is_replica(path):continue
             if entry.get('is_dir'):
-                directory_count+=scan_schedule.queue_directory(c,row['id'],path,cursor.get('manual_until'),
-                    allow_new=directory_count<directory_limit,modified=scan_schedule.modified_at(entry.get('modified')))
+                children[path]=scan_schedule.modified_at(entry.get('modified'))
             elif Path(name).suffix.lower() in media.VIDEO|media.DISC_IMAGES:
                 if reconcile.observed(c,row,path,entry) and Path(name).suffix.lower() not in media.DISC_IMAGES:
                     intake_found=True
@@ -107,13 +105,18 @@ def one(manual_only=False):
             else:
                 from . import subtitles
                 subtitles.observe(c,row,path,entry)
+        skipped=scan_schedule.queue_children(c,row['id'],children,limits['directory_limit'],cursor.get('manual_until'))
+        capacity_skipped=bool(skipped or cursor['page']>1 and state.get('capacity_skipped'))
         if complete and bounded:reconcile.missing(c,row['id'],cursor['path'],started)
         delay=120 if restart else limits['spacing_seconds'] if more else limits['revisit_seconds']
         saved={} if restart or complete else {'total':total,'page':cursor['page'],'page_size':page_size,'seen':sorted(seen) if bounded else names,'bounded':bounded}
+        if capacity_skipped and more and not restart:saved['capacity_skipped']=True
         saved['last_page']={'page':cursor['page'],'entries':len(content),'media':media_count,'total':total,'page_size':page_size}
-        c.execute("UPDATE index_cursors SET page=%s,scan_state=%s,next_run=now()+%s*interval '1 second',last_success=now(),fingerprint=%s,failures=0,last_error=%s,lease_until=NULL WHERE connector_id=%s AND path=%s",
+        if skipped:saved['last_page']['skipped_directories']=skipped
+        c.execute("""UPDATE index_cursors SET page=%s,scan_state=%s,next_run=now()+%s*interval '1 second',last_success=now(),fingerprint=%s,
+                   failures=0,last_error=%s,lease_until=NULL,capacity_blocked=%s OR (NOT %s AND capacity_blocked) WHERE connector_id=%s AND path=%s""",
                   (1 if restart or not more else cursor['page']+1,Jsonb(saved),delay,
-                   hashlib.sha256(json.dumps(content,sort_keys=True).encode()).hexdigest(),'分页快照变化或未完整，保留索引并重新核对本目录' if restart else '',row['id'],cursor['path']))
+                   hashlib.sha256(json.dumps(content,sort_keys=True).encode()).hexdigest(),'分页快照变化或未完整，保留索引并重新核对本目录' if restart else '',capacity_skipped,complete,row['id'],cursor['path']))
         if complete:
             c.execute("""UPDATE index_cursors SET next_run=CASE WHEN manual_until>now() AND manual_until IS DISTINCT FROM %s::timestamptz
                 THEN least(next_run,now()) ELSE next_run END,

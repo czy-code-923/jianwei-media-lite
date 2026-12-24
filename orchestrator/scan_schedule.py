@@ -1,16 +1,27 @@
 """Persistent per-account page budgets and bounded directory rechecks."""
 import time,uuid
+from pathlib import PurePosixPath
 from contextvars import ContextVar
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
 from fastapi import Depends,HTTPException
-from pydantic import BaseModel,Field
+from pydantic import BaseModel,Field,AfterValidator
+from typing import Annotated
 from psycopg.types.json import Jsonb
-from . import db,automation
+from . import db,automation,config
 from .security import account_path,GuardError
 
 page_active=ContextVar('bounded_directory_page',default=False)
+
+
+def validate_directory_limit(value):
+    if type(value) is not int or value!=0 and not config.INDEX_DIRECTORY_MIN<=value<=config.INDEX_DIRECTORY_MAX:
+        raise ValueError('目录上限可设为 0（不限）或 100–100000')
+    return value
+
+
+DirectoryLimit=Annotated[int,Field(strict=True),AfterValidator(validate_directory_limit)]
 
 
 def page_wait(config):return min(15,max(4,int(config.get('interval_seconds',5))+1))
@@ -34,6 +45,7 @@ class Limits(BaseModel):
     spacing_seconds:int|None=Field(default=None,ge=15,le=3600)
     pages_per_hour:int|None=Field(default=None,ge=1,le=120)
     page_size:int|None=Field(default=None,ge=automation.SCAN_PAGE_MIN,le=automation.SCAN_PAGE_MAX)
+    directory_limit:DirectoryLimit|None=None
     revisit_hours:int|None=Field(default=None,ge=1,le=168)
     media_revisit_minutes:int|None=Field(default=None,ge=30,le=1440)
 
@@ -43,13 +55,17 @@ class Scan(BaseModel):
     path:str=Field(default='',max_length=2048)
 
 
-def limits(row,cfg):
+def limits(row,cfg,system=None):
     saved=row['config'].get('index_limits') or {}
     seconds=max(cfg['scan_spacing_seconds'],int(row['config'].get('interval_seconds',5)),saved.get('spacing_seconds') or 0)
     revisit=max(cfg['scan_seconds'],(saved.get('revisit_hours') or 0)*3600)
+    directory_limit=saved.get('directory_limit')
+    if directory_limit is None:
+        directory_limit=(db.system() if system is None else system)['index_max_dirs']
     return {'enabled':saved.get('enabled',True),'spacing_seconds':seconds,
             'pages_per_hour':min(cfg['scan_pages_per_hour'],saved.get('pages_per_hour') or 120),
             'page_size':saved.get('page_size') or cfg.get('scan_page_size',automation.SCAN_PAGE_DEFAULT),
+            'directory_limit':directory_limit,
             'revisit_seconds':revisit,'media_revisit_seconds':max(seconds,min(revisit,(saved.get('media_revisit_minutes') or 60)*60))}
 
 
@@ -65,6 +81,58 @@ def media_roots(account):
     root=account['config'].get('root','/').rstrip('/')+'/'
     saved=db.setting('cloud_folders:'+str(account['id']),{})
     return sorted({path for path in saved.values() if isinstance(path,str) and path.startswith(root) and path!=root and not is_replica(path)})
+
+
+def discovery_paths(root,roots):
+    """Check anchors regularly even when a large old directory backlog is due."""
+    root=PurePosixPath(root)
+    anchors={root}
+    for path in map(PurePosixPath,roots):
+        anchors.update(parent for parent in (path,*path.parents) if parent.is_relative_to(root))
+    return sorted(str(path) for path in anchors)
+
+
+def reopened(old,new):
+    return bool(old and (not new or new>old))
+
+
+def wake_directory_capacity(conn,account=None):
+    conn.execute("""UPDATE index_cursors SET next_run=least(next_run,now()) WHERE capacity_blocked
+        AND page=1 AND failures=0 AND last_error='' AND coalesce(lease_until,'-infinity')<=now()
+        AND (connector_id=%s OR (%s::uuid IS NULL AND EXISTS(SELECT 1 FROM connectors WHERE id=connector_id
+            AND config->'index_limits'->>'directory_limit' IS NULL)))""",(account,account))
+
+
+def save_system(conn,changes):
+    if 'index_max_dirs' in changes:
+        conn.execute('SELECT pg_advisory_xact_lock(67922156)')
+        saved=conn.execute("SELECT value FROM settings WHERE key='system'").fetchone()
+        old=(saved['value'] if saved else {}).get('index_max_dirs',config.INDEX_DIRECTORY_DEFAULT)
+        if reopened(old,changes['index_max_dirs']):wake_directory_capacity(conn)
+    db.update_settings_object('system',changes,conn=conn)
+
+
+def queue_children(conn,account,entries,limit,manual_until):
+    if not entries:return 0
+    current={row['path'] for row in conn.execute('SELECT path FROM index_cursors WHERE connector_id=%s AND path=ANY(%s)',
+                                               (account,list(entries))).fetchall()}
+    available=len(entries)
+    if limit and len(current)<len(entries):
+        # Serialize capacity checks only for competing writes to this drive.
+        conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,67922156))',(str(account),))
+        current={row['path'] for row in conn.execute('SELECT path FROM index_cursors WHERE connector_id=%s AND path=ANY(%s)',
+                                                   (account,list(entries))).fetchall()}
+        count=conn.execute('SELECT count(*) AS n FROM index_cursors WHERE connector_id=%s',(account,)).fetchone()['n']
+        available=max(0,limit-count)
+    skipped=0
+    for path,modified in entries.items():
+        existing=path in current
+        if not existing and not available:
+            skipped+=1
+            continue
+        inserted=queue_directory(conn,account,path,manual_until,allow_new=not existing,modified=modified)
+        available-=inserted
+    return skipped
 
 
 def is_replica(path):
@@ -143,28 +211,32 @@ def install(app,admin):
         system=db.system();zone=ZoneInfo(system['timezone']);rows=accounts();items=[]
         for row in rows:
             gate=gates.get(str(row['id']),{})
-            rule=limits(row,cfg);roots=media_roots(row)
+            rule=limits(row,cfg,system);roots=media_roots(row)
             with db.tx() as c:
-                cursor=c.execute(f"""WITH folders AS (
-                    SELECT path,page,last_success,last_error,lease_until,manual_until,scan_state,greatest({MEDIA_DUE},lease_until) AS due
+                cursor=c.execute(f"""WITH folders AS NOT MATERIALIZED (
+                    SELECT path,page,last_error,lease_until,manual_until,capacity_blocked,greatest({MEDIA_DUE},lease_until) AS due
                     FROM index_cursors WHERE connector_id=%s AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
-                ) SELECT min(due) AS next_at,bool_or(lease_until>now()) AS running,
+                ), newest AS (
+                    SELECT path,last_success,scan_state->'last_page' AS last_page FROM index_cursors WHERE connector_id=%s
+                      AND last_success IS NOT NULL AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
+                    ORDER BY last_success DESC LIMIT 1
+                ), summary AS (SELECT min(due) AS next_at,bool_or(lease_until>now()) AS running,
                     min(due) FILTER (WHERE manual_until>greatest(now(),due)) AS manual_at,
                     max(manual_until) FILTER (WHERE manual_until>greatest(now(),due)) AS manual_until,
-                    (array_agg(path ORDER BY CASE WHEN due<=now() AND manual_until>now() THEN 0
-                        WHEN due<=now() AND page>1 THEN 1 ELSE 2 END,due,path))[1] AS next_path,
-                    (array_agg(path ORDER BY due,path) FILTER (WHERE manual_until>greatest(now(),due)))[1] AS manual_path,
-                    (array_agg(path ORDER BY lease_until) FILTER (WHERE lease_until>now()))[1] AS running_path,
-                    max(last_success) AS last_scan,
-                    (array_agg(path ORDER BY last_success DESC NULLS LAST) FILTER (WHERE last_success IS NOT NULL))[1] AS last_path,
-                    (array_agg(scan_state->'last_page' ORDER BY last_success DESC NULLS LAST) FILTER (WHERE last_success IS NOT NULL))[1] AS last_page,
                     count(*) AS directories,count(*) FILTER (WHERE due<=now()) AS due_count,
-                    count(*) FILTER (WHERE last_error<>'') AS errors FROM folders""",(roots,rule['media_revisit_seconds'],row['id'])).fetchone()
+                    count(*) FILTER (WHERE capacity_blocked) AS capacity_blocked,
+                    count(*) FILTER (WHERE last_error<>'') AS errors FROM folders)
+                SELECT summary.*,newest.path AS last_path,newest.last_success AS last_scan,newest.last_page,
+                    (SELECT path FROM folders ORDER BY CASE WHEN due<=now() AND manual_until>now() THEN 0
+                        WHEN due<=now() AND page>1 THEN 1 ELSE 2 END,due,path LIMIT 1) AS next_path,
+                    (SELECT path FROM folders WHERE manual_until>greatest(now(),due) ORDER BY due,path LIMIT 1) AS manual_path,
+                    (SELECT path FROM folders WHERE lease_until>now() ORDER BY lease_until LIMIT 1) AS running_path
+                FROM summary LEFT JOIN newest ON true""",(roots,rule['media_revisit_seconds'],row['id'],row['id'])).fetchone()
             next_at,state=estimate(row,cfg,gate,cursor,now,system['paused'],zone)
             items.append({'id':row['id'],'name':row['name'],'root':row['config'].get('root','/'),'limits':row['config'].get('index_limits',{}),
                           'effective':rule,'used':len(recent(gate,now)),'next_at':next_at,'state':state,'media_roots':roots,
                           'next_path':cursor['running_path'] or (cursor['manual_path'] if system['paused'] else cursor['next_path']) or row['config'].get('root','/'),
-                          **{key:cursor[key] for key in ('last_scan','last_path','last_page','directories','due_count','errors')}})
+                          **{key:cursor[key] for key in ('last_scan','last_path','last_page','directories','due_count','errors','capacity_blocked')}})
         return {'enabled':cfg['scan_enabled'],'paused':system['paused'],'playback_active':playback_active(),
                 'host_busy':busy(memory_floor_mib=48,reclaim_clean_cache=True),'auto_import':cfg['auto_import'],'now':int(now*1000),'timezone':zone.key,'items':items}
 
@@ -173,6 +245,11 @@ def install(app,admin):
         if not any(row['id']==cid for row in accounts()):raise HTTPException(404,'网盘主连接不存在或已停用')
         with db.tx() as c:
             c.execute('SELECT pg_advisory_xact_lock(67922156)')
+            row=c.execute('SELECT config FROM connectors WHERE id=%s AND enabled FOR UPDATE',(cid,)).fetchone()
+            if not row:raise HTTPException(404,'网盘主连接不存在或已停用')
+            default=db.system()['index_max_dirs'];old=(row['config'].get('index_limits') or {}).get('directory_limit')
+            if reopened(default if old is None else old,default if body.directory_limit is None else body.directory_limit):
+                wake_directory_capacity(c,cid)
             c.execute("UPDATE connectors SET config=config||%s WHERE id=%s AND enabled",(Jsonb({'index_limits':body.model_dump()}),cid))
             db.audit('scan_settings','已调整网盘目录限流；保留当前退避和小时额度',cid,conn=c)
         return {'ok':True}
@@ -192,6 +269,7 @@ def install(app,admin):
                 try:path=account_path(body.path,root) if body.path else root
                 except GuardError as error:raise HTTPException(400,str(error)) from None
                 if is_replica(path):raise HTTPException(400,'副本保留目录不参与扫描')
+                c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,67922156))',(str(row['id']),))
                 queue_directory(c,row['id'],path,deadline)
                 if body.path:
                     c.execute("""UPDATE index_cursors SET refresh_requested_at=now()
@@ -208,12 +286,53 @@ def recent(gate,now):
     return [old]*count if 0<=now-old<3600 else []
 
 
+def ready_cursor(conn,account,roots,revisit,manual_only,prefer_discovery):
+    active="""connector_id=%s AND coalesce(lease_until,'-infinity')<=now()
+              AND NOT ('见微副本'=ANY(string_to_array(path,'/')))"""
+    select=f'SELECT * FROM index_cursors WHERE {active}'
+    lock='LIMIT 1 FOR UPDATE SKIP LOCKED'
+    cid=account['id']
+    media_args=(roots,revisit)
+    cursor=conn.execute(f"""{select} AND manual_until>now() AND ({MEDIA_DUE})<=now()
+        ORDER BY (page>1) DESC,({MEDIA_DUE}),path {lock}""",(cid,*media_args,*media_args)).fetchone()
+    if cursor or manual_only:return cursor,False
+    cursor=conn.execute(f'{select} AND page>1 AND next_run<=now() ORDER BY next_run,path {lock}',(cid,)).fetchone()
+    if cursor:return cursor,False
+    if prefer_discovery:
+        anchors=discovery_paths(account['config'].get('root','/'),roots)
+        cursor=conn.execute(f"""{select} AND path=ANY(%s) AND (next_run<=now() OR
+          (page=1 AND failures=0 AND last_error='' AND last_success<=now()-%s*interval '1 second'))
+          ORDER BY last_success NULLS FIRST,next_run,path {lock}""",(cid,anchors,revisit)).fetchone()
+        if not cursor:
+            cursor=conn.execute(f"""{select} AND capacity_blocked AND next_run<=now()
+                ORDER BY next_run,path {lock}""",(cid,)).fetchone()
+        if not cursor:
+            cursor=conn.execute(f"""{select} AND last_success IS NULL AND failures=0 AND last_error='' AND page=1
+                AND next_run<=now() ORDER BY next_run DESC,path {lock}""",(cid,)).fetchone()
+        if cursor:return cursor,True
+    # Each arm uses a matching time index and yields one row. This avoids sorting
+    # every overdue directory on each page while preserving the shorter media revisit.
+    cursor=conn.execute(f"""WITH normal AS (
+            SELECT path,next_run AS due FROM index_cursors WHERE {active} AND next_run<=now()
+            ORDER BY next_run,path LIMIT 1
+        ), media AS (
+            SELECT path,last_success+%s*interval '1 second' AS due FROM index_cursors WHERE {active}
+              AND page=1 AND failures=0 AND last_error='' AND last_success<=now()-%s*interval '1 second'
+              AND EXISTS(SELECT 1 FROM unnest(%s::text[]) prefix(folder) WHERE path=folder OR starts_with(path,folder||'/'))
+            ORDER BY last_success,path LIMIT 1
+        ), picked AS (SELECT path FROM (SELECT * FROM normal UNION ALL SELECT * FROM media) candidates
+            ORDER BY due,path LIMIT 1)
+        {select} AND path=(SELECT path FROM picked) {lock}""",(cid,revisit,cid,revisit,roots,cid)).fetchone()
+    return cursor,False
+
+
 def claim(manual_only=False):
     from .background_budget import busy,playback_active
     if busy(memory_floor_mib=48,reclaim_clean_cache=True):return None
     cfg=automation.settings()
     if not cfg['scan_enabled']:return None
     manual_only=manual_only or not automation.in_window(cfg)
+    system=db.system()
     rows=accounts()
     if not rows:return None
     roots={row['id']:media_roots(row) for row in rows}
@@ -225,16 +344,15 @@ def claim(manual_only=False):
         active_keys={str(r['id']) for r in rows}
         gates={k:v for k,v in gates['value'].items() if k in active_keys} if gates else {}
         for account in sorted(rows,key=lambda row:gates.get(str(row['id']),{}).get('next',0)):
-            key=str(account['id']);gate=gates.get(key,{});rule=limits(account,cfg);turns=recent(gate,now)
+            key=str(account['id']);gate=gates.get(key,{});rule=limits(account,cfg,system);turns=recent(gate,now)
             if not rule['enabled'] or gate.get('next',0)>now or turns and turns[-1]+rule['spacing_seconds']>now or len(turns)>=rule['pages_per_hour']:continue
             if account.get('circuit_until') and account['circuit_until'].timestamp()>time.time():continue
             if account.get('next_allowed') and account['next_allowed'].timestamp()>time.time():continue
             if not manual_only:c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(account['id'],account['config'].get('root','/')))
-            cursor=c.execute(f"""SELECT *,{MEDIA_DUE} AS due_at FROM index_cursors WHERE connector_id=%s AND ({MEDIA_DUE})<=now()
-                AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR manual_until>now())
-                AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
-                ORDER BY (manual_until>now()) DESC NULLS LAST,(page>1) DESC,due_at,path LIMIT 1 FOR UPDATE SKIP LOCKED""",
-                (roots[account['id']],rule['media_revisit_seconds'],account['id'],roots[account['id']],rule['media_revisit_seconds'],manual_only)).fetchone()
+            streak=min(2,int(gate.get('discovery_streak',0)))
+            cursor,favored=ready_cursor(c,account,roots[account['id']],rule['media_revisit_seconds'],manual_only,streak<2)
+            if not cursor and not manual_only and streak>=2:
+                cursor,favored=ready_cursor(c,account,roots[account['id']],rule['media_revisit_seconds'],False,True)
             if not cursor:continue
             # Admission failures do not discover a page. Avoid spending the
             # entire hourly scan budget on requests known to be blocked before
@@ -244,7 +362,7 @@ def claim(manual_only=False):
               EXISTS(SELECT 1 FROM playback_demands WHERE connector_id=%s AND expires_at>now()) OR
               EXISTS(SELECT 1 FROM account_leases WHERE connector_id=%s AND expires_at>now() AND scope IN ('link','mirror-priority')) AS blocked""",(account['id'],)*3).fetchone()['blocked']
             if blocked:continue
-            gates[key]={'turns':[*turns,now],'next':now+rule['spacing_seconds']}
+            gates[key]={'turns':[*turns,now],'next':now+rule['spacing_seconds'],'discovery_streak':streak+1 if favored else 0}
             c.execute("INSERT INTO settings(key,value) VALUES('scan_account_budget',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(gates),))
             # Crash recovery retries after this lease; account budgets survive restarts.
             c.execute("UPDATE index_cursors SET lease_until=now()+interval '5 minutes' WHERE connector_id=%s AND path=%s",(cursor['connector_id'],cursor['path']))

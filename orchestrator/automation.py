@@ -2,7 +2,7 @@
 import threading
 import time
 from fastapi import Depends,HTTPException
-from pydantic import BaseModel,Field
+from pydantic import BaseModel,Field,field_validator
 from psycopg.types.json import Jsonb
 from . import db,recognition
 
@@ -41,12 +41,19 @@ class Settings(BaseModel):
     scan_spacing_seconds:int=Field(default=30,ge=15,le=3600)
     scan_pages_per_hour:int=Field(default=120,ge=1,le=120)
     scan_page_size:int=Field(default=SCAN_PAGE_DEFAULT,ge=SCAN_PAGE_MIN,le=SCAN_PAGE_MAX)
+    index_max_dirs:int|None=Field(default=None,strict=True)
     scan_seconds:int=Field(default=21600,ge=3600,le=604800)
     rss_seconds:int=Field(default=900,ge=600,le=604800)
     api_seconds:int=Field(default=21600,ge=3600,le=604800)
     max_downloads:int=Field(default=1,ge=1,le=4)
     task_retry_minutes:int=Field(default=10,ge=1,le=10080)
     dashboard_thumbnails:bool=True
+
+    @field_validator('index_max_dirs')
+    @classmethod
+    def directory_limit(cls,value):
+        from .scan_schedule import validate_directory_limit
+        return None if value is None else validate_directory_limit(value)
 
 def snapshot(row):return [row['path'],row['size'],row['provider_hash'],row['identity']]
 
@@ -138,26 +145,35 @@ def install(app,admin):
         queue=queue_capacity.snapshot(cfg)
         with db.tx() as c:
             cursors=c.execute('SELECT count(*) AS directories,min(last_success) AS oldest_success,max(last_success) AS newest_success,min(next_run) AS next_run,count(*) FILTER (WHERE failures>0) AS failed FROM index_cursors').fetchone()
-            accounts=c.execute("SELECT a.id,a.name,count(i.path) AS directories,min(i.next_run) AS next_run,max(i.last_success) AS last_success,count(*) FILTER (WHERE i.failures>0) AS failed FROM connectors a LEFT JOIN index_cursors i ON i.connector_id=a.id WHERE a.kind='openlist' AND a.enabled GROUP BY a.id,a.name ORDER BY a.name").fetchall()
+            accounts=c.execute("""SELECT a.id,a.name,(a.config->'index_limits'->>'directory_limit')::int AS directory_limit,
+                count(i.path) AS directories,min(i.next_run) AS next_run,max(i.last_success) AS last_success,
+                count(*) FILTER (WHERE i.failures>0) AS failed FROM connectors a LEFT JOIN index_cursors i ON i.connector_id=a.id
+                WHERE a.kind='openlist' AND a.enabled GROUP BY a.id ORDER BY a.name""").fetchall()
         from . import attention
         alerts=attention.snapshot()
-        return {'settings':cfg,'queue':queue|{'intake':intake_status(cfg,queue)},'storage':people.capacity(),'index':cursors,'accounts':accounts,'paused':db.system()['paused'],'last_submit':db.setting('automation_last_submit',0),'alert':db.setting('automation_last_alert',{}),'alerts':alerts['items'],'alerts_total':alerts['total']}
+        system=db.system()
+        return {'settings':cfg|{'index_max_dirs':system['index_max_dirs']},'queue':queue|{'intake':intake_status(cfg,queue)},'storage':people.capacity(),'index':cursors,'accounts':accounts,'paused':system['paused'],'last_submit':db.setting('automation_last_submit',0),'alert':db.setting('automation_last_alert',{}),'alerts':alerts['items'],'alerts_total':alerts['total']}
     @app.put('/api/automation',dependencies=[Depends(admin)])
     def save(body:Settings):
         from .people import POLICY_KEY
+        from . import scan_schedule
         with db.tx() as c:
             c.execute('SELECT pg_advisory_xact_lock(67922157)')
             previous=c.execute("SELECT value FROM settings WHERE key='automation' FOR UPDATE").fetchone()
-            c.execute("INSERT INTO settings(key,value) VALUES('automation',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(body.model_dump()),))
+            c.execute("INSERT INTO settings(key,value) VALUES('automation',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(body.model_dump(exclude={'index_max_dirs'})),))
             if bool(previous and previous['value'].get('people_images'))!=body.people_images:
                 c.execute("DELETE FROM settings WHERE key=%s OR key LIKE 'people_queue:%%'",(POLICY_KEY,))
             if (previous['value'].get('task_retry_minutes',10) if previous else 10)!=body.task_retry_minutes:
                 from .task_retry import reschedule
                 reschedule(c,body.task_retry_minutes)
-            db.update_settings_object('system',{'index_interval':body.scan_seconds},conn=c)
+            changes={'index_interval':body.scan_seconds}
+            if body.index_max_dirs is not None:changes['index_max_dirs']=body.index_max_dirs
+            scan_schedule.save_system(c,changes)
+            if body.scan_seconds<(previous['value'].get('scan_seconds',DEFAULTS['scan_seconds']) if previous else DEFAULTS['scan_seconds']):
+                c.execute("""UPDATE index_cursors SET next_run=least(next_run,now()+%s*interval '1 second')
+                    WHERE page=1 AND failures=0 AND last_error='' AND coalesce(lease_until,'-infinity')<=now()""",(body.scan_seconds,))
         db.save_setting('policy',db.setting('policy',{})|{'max_active':body.max_downloads})
         with db.tx() as c:
-            c.execute("UPDATE index_cursors SET next_run=least(next_run,now()+%s*interval '1 second')",(body.scan_seconds,))
             c.execute("UPDATE jobs SET next_run=now() WHERE state='downloading' AND last_error LIKE '下载并发达到预算%%' AND archived_at IS NULL")
         db.audit('automation_settings','自动入库、检查间隔和运行时下载并发已更新；不恢复取消任务')
         if body.auto_import and not (previous and previous['value'].get('auto_import')):intake_wake.set()

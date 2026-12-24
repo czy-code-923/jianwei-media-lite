@@ -77,6 +77,53 @@ def test_page_size_limits_and_legacy_cursor():
             with pytest.raises(ValueError):model(**{key:invalid})
 
 
+def test_capacity_defers_only_new_folders_and_reopens_them(monkeypatch):
+    cid=setup(monkeypatch)
+    db.save_setting('system',{'index_max_dirs':100})
+    db.save_setting('scan_account_budget',{str(cid):{'turns':[int(time.time())]}})
+    with db.tx() as c:
+        c.execute("""INSERT INTO index_cursors(connector_id,path)
+            SELECT %s,'/drive/Existing-'||n FROM generate_series(1,98) n""",(cid,))
+        c.execute("INSERT INTO index_cursors(connector_id,path,provider_modified) VALUES(%s,'/drive/Show/Known',now()-interval '2 days')",(cid,))
+    class Cloud:
+        def __init__(self,*a):pass
+        def list(self,path,page):
+            return {'total':2,'content':[{'name':'Known','is_dir':True,'modified':'2025-12-12T00:00:00Z'},
+                                          {'name':'New','is_dir':True}]}
+    monkeypatch.setattr(indexer,'OpenList',Cloud)
+    assert indexer.one()
+    first=cursor(cid)
+    assert first['capacity_blocked'] and first['scan_state']['last_page']['skipped_directories']==1
+    with db.tx() as c:
+        assert c.execute('SELECT count(*) AS n FROM index_cursors').fetchone()['n']==100
+        scan_schedule.save_system(c,{'index_max_dirs':0})
+        assert c.execute("SELECT next_run<=now() AS ready FROM index_cursors WHERE path='/drive/Show'").fetchone()['ready']
+    assert db.setting('scan_account_budget')[str(cid)]['turns']
+    assert indexer.one() and not cursor(cid)['capacity_blocked']
+    with db.tx() as c:
+        assert c.execute("SELECT 1 FROM index_cursors WHERE path='/drive/Show/New'").fetchone()
+    for invalid in (-1,99,100001,True,'30000'):
+        with pytest.raises(ValueError):scan_schedule.Limits(directory_limit=invalid)
+
+
+def test_30000_directory_backlog_keeps_discovery_fair_and_scan_budget_intact():
+    cid=source('openlist',root='/drive',index_limits={'pages_per_hour':1})
+    db.save_setting('automation',{'window_enabled':False})
+    with db.tx() as c:
+        c.execute("""INSERT INTO index_cursors(connector_id,path,last_success,next_run)
+          SELECT %s,'/drive/Old-'||n,now()-interval '2 days',now()-interval '1 day' FROM generate_series(1,30000) n""",(cid,))
+        c.execute("""INSERT INTO index_cursors(connector_id,path,last_success,next_run)
+          VALUES(%s,'/drive',now(),now()+interval '1 day'),(%s,'/drive/Brand-New',NULL,now())""",(cid,cid))
+        c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,expires_at) VALUES('browser','test',%s,now()+interval '1 minute')",(cid,))
+    assert scan_schedule.claim() is None and not db.setting('scan_account_budget')
+    with db.tx() as c:c.execute('DELETE FROM playback_leases')
+    assert scan_schedule.claim()[1]['path']=='/drive/Brand-New'
+    assert scan_schedule.claim() is None
+    db.save_setting('scan_account_budget',{cid:{'turns':[],'discovery_streak':2}})
+    with db.tx() as c:c.execute("INSERT INTO index_cursors(connector_id,path) VALUES(%s,'/drive/Another-New')",(cid,))
+    assert scan_schedule.claim()[1]['path'].startswith('/drive/Old-')
+
+
 @pytest.mark.parametrize('mode',['repeated','changed','truncated','legacy'])
 def test_incomplete_snapshot_observes_additions_but_never_marks_missing(monkeypatch,mode):
     cid=setup(monkeypatch)
