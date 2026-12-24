@@ -54,6 +54,11 @@ def ensure_portrait(path):
         portrait=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7')
     out=io.BytesIO();portrait.save(out,'JPEG',quality=87);atomic_write(path,out.getvalue());return True
 
+
+def cache_path(url, variant=None):
+    key=url if variant is None else f'{url}|jpeg:{variant.width}:{variant.height}:{variant.kib}'
+    return local_path(config.ROOT/'metadata'/'_images'/(digest(key)+'.jpg'),[config.ROOT/'metadata'],exists=False)
+
 def fetch(url,path,replace=False,*,variant=None):
     from .media import atomic_write
     from .adapters import Deferred
@@ -62,8 +67,7 @@ def fetch(url,path,replace=False,*,variant=None):
             with Image.open(path) as image:image.verify()
             return True
         except Exception:pass
-    cache_key=url if variant is None else f'{url}|jpeg:{variant.width}:{variant.height}:{variant.kib}'
-    cache=local_path(config.ROOT/'metadata'/'_images'/(digest(cache_key)+'.jpg'),[config.ROOT/'metadata'],exists=False)
+    cache=cache_path(url,variant)
     if cache.is_file():
         try:
             with Image.open(cache) as image:image.verify()
@@ -164,7 +168,7 @@ def provider_image(meta,role,profile,path,previous=None,*,allow_replace=False,re
             if present and same_source and not previous.get('aspect_adjusted'):
                 with Image.open(path) as current,Image.open(candidate) as new:
                     if new.width<=current.width and new.height<=current.height:
-                        return previous|{'profile':profile}
+                        return previous|{'profile':profile,'cache_profile':previous.get('cache_profile',previous.get('profile','compact'))}
             from .poster_repair import fingerprint
             replaced=fingerprint(path) if present else ''
             link_image(candidate,path)

@@ -105,6 +105,7 @@ class StorageBudget(BaseModel):
 class ArtworkQuality(BaseModel):
     profile: str = Field(pattern=r'^(compact|tv|large)$')
     refresh_existing: bool = False
+    compress_existing: bool = False
 
 
 class Require(BaseModel):
@@ -452,7 +453,8 @@ def install(app, admin):
         from . import artwork_quality,artwork_refresh
         if body.refresh_existing and not artwork_quality.overview()['profiles'][body.profile]['fits_installation']:
             raise HTTPException(409,'按三万条资源估算，此档超过本机磁盘预算。请选择可用档次更新现有图片。')
-        return {'ok':True}|artwork_refresh.configure(body.profile,body.refresh_existing)
+        return {'ok':True}|artwork_refresh.configure(body.profile,body.refresh_existing,
+                                                    body.refresh_existing and body.compress_existing)
 
     from . import lite_emby
     lite_emby.install(app, admin)

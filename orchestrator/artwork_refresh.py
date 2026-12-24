@@ -16,23 +16,25 @@ WORKSET = """available AND retired_at IS NULL AND verified_at IS NOT NULL AND em
     AND NOT labels?'invalid_media' AND identity->>'media_type' IN ('movie','tv')"""
 
 
-def configure(profile, refresh):
+def configure(profile, refresh, compress_existing=False):
     with db.tx() as c:
         c.execute("SELECT pg_advisory_xact_lock(67922248)")
         existing=c.execute("SELECT value FROM settings WHERE key='artwork_refresh'").fetchone()
         prior=existing['value'] if existing else {}
-        if refresh and prior.get('status')=='running' and prior.get('profile')==profile:
+        same_run=prior.get('profile')==profile and prior.get('compress_existing',False)==compress_existing
+        if refresh and prior.get('status')=='running' and same_run:
             return {'message':'现有图片更新正在进行'}
         c.execute("INSERT INTO settings(key,value) VALUES('artwork_quality',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
                   (Jsonb({'profile':profile}),))
-        if refresh and prior.get('status')=='paused' and prior.get('profile')==profile:
+        if refresh and prior.get('status')=='paused' and same_run:
             state=prior|{'status':'running','retry_at':0,'last_error':''}
         elif refresh:
             # Put a recently ingested, real title at the front, then resume
             # the keyset walk. The same asset is visited only once.
             first=c.execute(f"SELECT asset_key FROM resources WHERE {WORKSET} ORDER BY verified_at DESC LIMIT 1").fetchone()
             count=c.execute(f"SELECT count(DISTINCT asset_key) AS n FROM resources WHERE {WORKSET}").fetchone()['n']
-            state={'id':uuid.uuid4().hex,'status':'running','profile':profile,'cursor':'','checked':0,
+            state={'id':uuid.uuid4().hex,'status':'running','profile':profile,'compress_existing':compress_existing,
+                   'cursor':'','checked':0,
                    'updated':0,'kept':0,'errors':0,'total':count,'first':first['asset_key'] if first else ''}
         else:
             state=prior|{'status':'paused'} if prior.get('status')=='running' else prior
@@ -105,7 +107,39 @@ def native_role(emby,item_id,role,source,aliases,known):
     return bool(artwork.sync_item(emby,item_id,{role:source},force=True))
 
 
-def lift(emby,profile,source,role,receipt_key,meta,presentations,title):
+def drop_replaced_cache(prior,role,checksum):
+    """Release a superseded cache inode only after all its live aliases move."""
+    if not prior.get('url') or not checksum or prior.get('compressed'):return
+    profile=prior.get('cache_profile',prior.get('profile','compact'))
+    spec=artwork_quality.PROFILES.get(profile,{})
+    variant=spec.get(role) if profile!='compact' else None
+    try:
+        path=artwork.cache_path(prior['url'],variant)
+        before=path.lstat()
+        if path.is_symlink() or not path.is_file() or before.st_nlink!=1 or fingerprint(path)!=checksum:return
+        after=path.lstat()
+        if (before.st_dev,before.st_ino,before.st_mtime_ns)==(after.st_dev,after.st_ino,after.st_mtime_ns) and after.st_nlink==1:
+            path.unlink()
+    except (FileNotFoundError,GuardError):
+        return
+
+
+def compress_owned_image(source,candidate,role,profile,prior):
+    """Compress only an already provider-managed image, without fetching it again."""
+    from PIL import Image
+    if not prior.get('url') or not source.is_file():return {}
+    limit=artwork_quality.PROFILES[profile][role]
+    old=source.stat().st_size
+    if old>8*1024**2:return {}
+    with Image.open(source) as image:
+        if image.width<=limit.width and image.height<=limit.height and old<=limit.kib*1024:return {}
+    encoded=artwork.jpeg(source.read_bytes(),limit)
+    if len(encoded)>=old:return {}
+    media.atomic_write(candidate,encoded)
+    return prior|{'profile':profile,'compressed':True}
+
+
+def lift(emby,profile,source,role,receipt_key,meta,presentations,title,*,compress_existing=False):
     """Upgrade one owned image atomically, then reattach its known aliases."""
     confirm_idle()
     manifest=source.with_name('artwork.json')
@@ -118,7 +152,8 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title):
     provider=meta.get('_provider','tmdb')
     try:
         if old_hash:artwork.link_image(source,candidate)
-        result=artwork.provider_image(meta,role,profile,candidate,prior,report_failure=True)
+        result=compress_owned_image(source,candidate,role,profile,prior) if compress_existing else {}
+        if not result:result=artwork.provider_image(meta,role,profile,candidate,prior,report_failure=True)
         if not result and prior.get('source')=='poster_fallback' and role=='backdrop':
             # Do not reuse the poster as the background when the provider has
             # no wide artwork. Use a lightweight, separate placeholder.
@@ -146,6 +181,7 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title):
             changed=bool(synced) or changed
             if synced is not None and (native_type in ('Thumb','Backdrop') or role=='episode') and proof.get('source')!='placeholder':
                 changed=trim_managed_backgrounds(emby,item_id,native_type) or changed
+        if old_hash and old_hash!=new_hash:drop_replaced_cache(prior,role,old_hash)
         return changed
     finally:
         candidate.unlink(missing_ok=True)
@@ -167,7 +203,7 @@ def trim_managed_backgrounds(emby,item_id,native_type):
     return bool(extra)
 
 
-def refresh_asset(emby,rows,profile):
+def refresh_asset(emby,rows,profile,*,compress_existing=False):
     row=rows[0]
     identity=row['identity']
     if not media.valid_identity(identity):return False
@@ -190,8 +226,8 @@ def refresh_asset(emby,rows,profile):
             wide.append((item_id,'Thumb',[file.with_name(file.stem+'-landscape.jpg')]))
         if not posters:return False
         with media.metadata_guard(identity):
-            poster=lift(emby,profile,directory/'poster.jpg','poster','poster',data,posters,title)
-            backdrop=lift(emby,profile,directory/'backdrop.jpg','backdrop','backdrop',data,wide,title)
+            poster=lift(emby,profile,directory/'poster.jpg','poster','poster',data,posters,title,compress_existing=compress_existing)
+            backdrop=lift(emby,profile,directory/'backdrop.jpg','backdrop','backdrop',data,wide,title,compress_existing=compress_existing)
         return poster or backdrop
 
     season=int(identity.get('season') or 0)
@@ -206,11 +242,12 @@ def refresh_asset(emby,rows,profile):
     still=directory/f'S{season:02d}E{episode:04d}.jpg'
     with media.metadata_guard(identity):
         changed=lift(emby,profile,still,'episode','episode',episode_data,
-                     [(item_id,'Primary',[file.with_name(file.stem+'-thumb.jpg')])],title)
-    return refresh_series(emby,profile,identity,item,file,data,season_data,title) or changed
+                     [(item_id,'Primary',[file.with_name(file.stem+'-thumb.jpg')])],title,
+                     compress_existing=compress_existing)
+    return refresh_series(emby,profile,identity,item,file,data,season_data,title,compress_existing=compress_existing) or changed
 
 
-def refresh_series(emby,profile,identity,item,file,data,season_data,title):
+def refresh_series(emby,profile,identity,item,file,data,season_data,title,*,compress_existing=False):
     from .artwork import series_backdrop
     season=int(identity['season'])
     show={key:value for key,value in identity.items() if key not in
@@ -219,7 +256,8 @@ def refresh_series(emby,profile,identity,item,file,data,season_data,title):
     directory=metadata_dir(show)
     root=config.ROOT/'library'
     confirmed=read_object(metadata_dir(season_identity)/'quality-refresh.json')
-    if confirmed.get('profile')==profile:return False
+    proof={'profile':profile,'compress_existing':compress_existing}
+    if confirmed==proof:return False
     series_id,season_id=item.get('SeriesId'),item.get('SeasonId')
     if not series_id:return False
     ids=[str(value) for value in (series_id,season_id) if value]
@@ -235,8 +273,10 @@ def refresh_series(emby,profile,identity,item,file,data,season_data,title):
     with media.metadata_guard(show):
         series_poster=directory/'poster.jpg'
         if not series_poster.is_file():series_poster=metadata_dir(identity)/'poster.jpg'
-        poster=lift(emby,profile,series_poster,'poster','poster',data,[(series_id,'Primary',[base/'poster.jpg'])],title)
-        backdrop=lift(emby,profile,series_backdrop(identity),'backdrop','backdrop',data,[(series_id,'Backdrop',[base/'backdrop.jpg'])],title)
+        poster=lift(emby,profile,series_poster,'poster','poster',data,[(series_id,'Primary',[base/'poster.jpg'])],title,
+                    compress_existing=compress_existing)
+        backdrop=lift(emby,profile,series_backdrop(identity),'backdrop','backdrop',data,[(series_id,'Backdrop',[base/'backdrop.jpg'])],title,
+                      compress_existing=compress_existing)
         season_path=next((value.get('Path') for value in parents if str(value['Id'])==str(season_id) and
                          value.get('Type')=='Season' and int(value.get('IndexNumber') or 0)==season),'') or ''
         season_cover=False
@@ -247,8 +287,8 @@ def refresh_series(emby,profile,identity,item,file,data,season_data,title):
                 folders=(metadata_dir(season_identity),directory,metadata_dir(identity))
                 source=next((folder/name for folder in folders if (folder/name).is_file()),folders[0]/name)
                 season_cover=lift(emby,profile,source,'poster','season',season_data,
-                    [(season_id,'Primary',[local/'poster.jpg',base/name])],title)
-        media.atomic_write(metadata_dir(season_identity)/'quality-refresh.json',json.dumps({'profile':profile}).encode())
+                    [(season_id,'Primary',[local/'poster.jpg',base/name])],title,compress_existing=compress_existing)
+        media.atomic_write(metadata_dir(season_identity)/'quality-refresh.json',json.dumps(proof).encode())
     return poster or backdrop or season_cover
 
 
@@ -274,7 +314,8 @@ def one():
         return False
     result='kept'
     try:
-        if rows and refresh_asset(Emby(accounts[0]),rows,state['profile']):result='updated'
+        if rows and refresh_asset(Emby(accounts[0]),rows,state['profile'],
+                                  compress_existing=state.get('compress_existing',False)):result='updated'
     except Deferred as error:
         update_state(state,retry_at=int(time.time())+max(20,error.retry_after),last_error=error.safe_message)
         return False

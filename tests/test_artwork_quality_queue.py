@@ -20,7 +20,7 @@ def test_quality_queue_preserves_cursor_across_pause_and_resume(monkeypatch):
     monkeypatch.setattr(background_budget,'busy',lambda **kwargs:False)
     seen=[]
     monkeypatch.setattr(artwork_refresh,'refresh_asset',
-                        lambda client,rows,profile:seen.append((rows[0]['asset_key'],profile)) or True)
+                        lambda client,rows,profile,**kwargs:seen.append((rows[0]['asset_key'],profile)) or True)
     artwork_refresh.configure('tv',True)
     assert artwork_refresh.one()
     assert seen==[('artB','tv')]
@@ -32,3 +32,6 @@ def test_quality_queue_preserves_cursor_across_pause_and_resume(monkeypatch):
     state=db.setting('artwork_refresh')
     assert (state['status'],state['checked'],state['updated'])==('completed',2,2)
     assert db.system()['paused']
+    artwork_refresh.configure('compact',True,compress_existing=True)
+    assert db.setting('artwork_refresh')['compress_existing'] is True
+    assert artwork_refresh.one() and seen[-1]==('artB','compact')

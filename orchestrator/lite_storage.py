@@ -71,17 +71,18 @@ def maintain():
         try:info=p.stat()
         except FileNotFoundError:continue
         # A cache name hardlinked to a live poster or still takes no extra blocks.
-        if info.st_nlink==1:files.append((info.st_mtime,p,info.st_size))
+        if info.st_nlink==1:files.append((info.st_mtime,p,info))
     files.sort()
-    total=sum(size for _,_,size in files)
+    total=sum(info.st_size for _,_,info in files)
     freed=0
-    for _,p,size in files:
-        if total <= cap:
-            break
+    oldest=time.time()-24*3600
+    for updated,p,previous in files:
+        if total <= cap and updated>=oldest:break
         try:
             info=p.stat()
-            if info.st_nlink!=1:continue
-            p.unlink();total-=size;freed+=info.st_size
+            if p.is_symlink() or (info.st_dev,info.st_ino,info.st_mtime_ns,info.st_nlink)!=(
+                    previous.st_dev,previous.st_ino,previous.st_mtime_ns,1):continue
+            p.unlink();total-=info.st_size;freed+=info.st_size
         except FileNotFoundError:continue
     with db.tx() as c:
         if freed>=1024**2:wake_metadata_waits(c)

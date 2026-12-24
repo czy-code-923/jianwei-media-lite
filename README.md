@@ -172,6 +172,8 @@ sudo python3 /opt/jianwei-lite/current/scripts/manager.py resources --root /opt/
 
 在「刮削资料源 → 图片档次」或「存储 → 图片档次」可选省空间、电视均衡和大屏清晰。电视均衡档的海报上限为 960 × 1440，背景上限为 1600 × 960，分集横图上限为 1280 × 800。后台按当前电影与分集比例，估算三万条资源占用的本机图片、资料和映射空间，并用扣除现有系统占用与磁盘保底后的空间作比较。已有图片有独立更新开关，按项核对并更新，播放期间让出资源。已经更清晰或暂时缺少更大原图的条目保留现有图。
 
+降档后如需回收已有图片的空间，同时勾选更新已入库图片和压缩已有图片。图片替换后会回收没有任何其他引用的旧缓存。其他资源正在使用的图片、手工图片和历史资料快照继续保留。
+
 页面布局参考 [Tabler](https://github.com/tabler/tabler) 的分组导航、表单和表格，以及 [shadcn/ui Dashboard](https://github.com/shadcn-ui/ui/blob/main/apps/v4/app/%28app%29/examples/dashboard/page.tsx) 的响应式工作区。前端使用本地 CSS 和 JavaScript，离线安装无需 UI 框架或 CDN。
 
 保留的剧集封面降级逻辑使用 FFmpeg 只解码一张静态图，子进程单线程、192MiB数据限制、2MiB线程栈限制、20秒CPU限制；不会因此启用服务器视频转码或remux。正式镜像包含该解码工具，大小计入镜像预算。

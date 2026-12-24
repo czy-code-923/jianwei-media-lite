@@ -1587,9 +1587,10 @@ if(a==='artwork-profile'){
       ${cards}
       <p class="muted">用 30 GiB 磁盘作比较，扣除现有其他数据和磁盘保底后，以上内容约有 ${esc(bytes(d.projected_room_bytes))} 可用。</p>
     </section>`+
-    field('refresh_existing','同时分批更新已入库的图片',d.refresh?.status==='running','checkbox','播放优先，遇到磁盘保底暂停。已经更清晰的同源图片会保留。')+
+    field('refresh_existing','同时分批更新已入库的图片',d.refresh?.status==='running','checkbox','升档时补齐有更清晰原图的封面，默认保留已有高清图。播放优先，遇到磁盘保底暂停。')+
+    field('compress_existing','同时压缩超出此档的已有图片',d.refresh?.status==='running'&&d.refresh?.compress_existing,'checkbox','仅在同时更新已入库图片时生效。降档需要回收空间时可勾选，手工图片保留。')+
     '<p class="muted" role="status">'+esc(artworkProgress(d))+'</p>',
-    f=>api('lite/artwork-quality','PUT',{profile:f.get('profile'),refresh_existing:f.has('refresh_existing')}));
+    f=>api('lite/artwork-quality','PUT',{profile:f.get('profile'),refresh_existing:f.has('refresh_existing'),compress_existing:f.has('compress_existing')}));
 }
 if(a==='storage'){
   const [d,c]=await Promise.all([api('settings'),api('connectors')]), p=d.policy;

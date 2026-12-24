@@ -42,6 +42,8 @@ def test_quality_replaces_only_a_matching_sidecar(tmp_path,monkeypatch):
     canonical.write_bytes(encoded(780,439))
     canonical.with_name('artwork.json').write_text(
         '{"backdrop":{"source":"tmdb","url":"https://image.tmdb.org/t/p/w780/test.jpg"}}',encoding='utf-8')
+    cache=artwork.cache_path('https://image.tmdb.org/t/p/w780/test.jpg')
+    artwork.link_image(canonical,cache)
     owned=tmp_path/'library'/'a-landscape.jpg'
     custom=tmp_path/'library'/'custom-landscape.jpg'
     artwork.link_image(canonical,owned)
@@ -56,8 +58,35 @@ def test_quality_replaces_only_a_matching_sidecar(tmp_path,monkeypatch):
     assert artwork_refresh.lift(None,'tv',canonical,'backdrop','backdrop',{'backdrop_path':'/test.jpg'},
                                [('7','Thumb',[owned,custom])],'Fixture')
     assert 'original' in seen[0] and canonical.samefile(owned)
+    assert not cache.exists()
     with Image.open(canonical) as image:assert image.size==(1600,900)
     assert custom.read_bytes()==previous
+
+
+def test_downgrade_only_recompresses_owned_artwork_with_permission(tmp_path,monkeypatch):
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    monkeypatch.setattr(artwork_refresh,'confirm_idle',lambda:None)
+    monkeypatch.setattr('orchestrator.lite_storage.admit',lambda *_:True)
+    monkeypatch.setattr(artwork_refresh,'native_role',lambda *_:True)
+    monkeypatch.setattr(artwork_refresh,'trim_managed_backgrounds',lambda *_:False)
+    original=tmp_path/'metadata'/'fixture'/'poster.jpg'
+    original.parent.mkdir(parents=True)
+    original.write_bytes(encoded(1280,1920))
+    url='https://image.tmdb.org/t/p/original/test.jpg'
+    original.with_name('artwork.json').write_text(
+        '{"poster":{"source":"tmdb","profile":"large","url":"'+url+'"}}',encoding='utf-8')
+    history=original.parent/'history'/'retained.jpg'
+    cache=artwork.cache_path(url,artwork_quality.PROFILES['large']['poster'])
+    for alias in (cache,history):artwork.link_image(original,alias)
+    sidecar=tmp_path/'library'/'fixture-poster.jpg'
+    artwork.link_image(original,sidecar)
+    monkeypatch.setattr(artwork,'provider_image',lambda *_,**__: {})
+    rows=[('cast','Primary',[sidecar])]
+    assert not artwork_refresh.lift(None,'compact',original,'poster','poster',{},rows,'Fixture')
+    assert artwork_refresh.lift(None,'compact',original,'poster','poster',{},rows,'Fixture',compress_existing=True)
+    assert sidecar.samefile(original) and history.samefile(cache) and not original.samefile(history)
+    with Image.open(original) as image:assert image.size==(720,1080)
+    with Image.open(history) as image:assert image.size==(1280,1920)
 
 
 def test_cleanup_keeps_only_one_preferred_native_background(monkeypatch):
