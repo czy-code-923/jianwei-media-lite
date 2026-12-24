@@ -1566,15 +1566,27 @@ if(a==='folder-routes'){const d=await api('libraries/folder-routes'),c=(await ap
 if(a==='storage-budget'){const d=await api('lite/storage');return modal('海报与缓存预算',field('metadata_budget_mib','SSD 元数据总预算 MiB',d.metadata_budget_mib,'number','0 为自动按实际磁盘余量使用，保留磁盘保底；手动可填 64–32768。')+field('image_cache_mib','可再生图片缓存 MiB',d.image_cache_mib,'number','仅计算可以单独回收的图片缓存。')+'<p>到达磁盘保底或手动预算时暂停新增。Emby 自身缓存及备份计入磁盘可用空间。</p>',f=>api('lite/storage','PUT',{metadata_budget_mib:Number(f.get('metadata_budget_mib')),image_cache_mib:Number(f.get('image_cache_mib'))}))}
 if(a==='artwork-profile'){
   const d=await api('lite/artwork-quality');
-  const dims=size=>size.width+' × '+size.height;
-  const rows=Object.entries(d.profiles).map(([key,entry])=>[
-    '<strong>'+esc(entry.label)+'</strong><br><span class="muted">'+esc(entry.detail)+'</span>',
-    list([['海报 / 季封面',dims(entry.sizes.poster)],['背景',dims(entry.sizes.backdrop)],['分集横图',dims(entry.sizes.episode)]]),
-    '<strong>'+bytes(entry.forecast_bytes)+'</strong><br><span class="muted">'+(entry.projected_fit?'适合 30 GiB 预算':'超出 30 GiB 预算')+'</span>'
-  ]);
+  const roles=[['poster','海报 / 季封面'],['backdrop','背景'],['episode','分集横图']];
+  const cards=Object.values(d.profiles).map(entry=>`
+    <article class="artwork-profile-card">
+      <div class="artwork-profile-heading">
+        <h3>${esc(entry.label)}</h3>
+        <strong class="artwork-profile-space">${esc(bytes(entry.forecast_bytes))}</strong>
+      </div>
+      <p class="muted">${esc(entry.detail)}</p>
+      <dl class="artwork-profile-dimensions">${roles.map(([role,label])=>`
+        <div><dt>${esc(label)}</dt><dd>${esc(entry.sizes[role].width)} × ${esc(entry.sizes[role].height)}</dd></div>
+      `).join('')}</dl>
+      <p class="artwork-profile-fit">${entry.projected_fit?'适合 30 GiB 磁盘预算':'超出 30 GiB 磁盘预算'}</p>
+    </article>`).join('');
+  const resourceCount=Number(d.target_count||30000).toLocaleString('zh-CN');
   return modal('图片档次与现有媒体',select('profile','新入库图片档次',Object.entries(d.profiles).map(([key,entry])=>[key,entry.label]),d.profile)+
-    table(['档次','尺寸上限','三万条元数据估算'],rows)+
-    '<p class="muted">按当前影片与分集比例估算。30 GiB 磁盘扣除现有其他数据和保底后，可给元数据使用约 '+bytes(d.projected_room_bytes)+'。源图尺寸不足时保留原分辨率。</p>'+
+    `<section class="artwork-profile-comparison" aria-labelledby="artwork-estimate-title">
+      <h3 id="artwork-estimate-title">按 ${esc(resourceCount)} 条资源估算</h3>
+      <p class="muted">按当前影片和分集比例，估算本机图片、资料和映射的总占用，视频原文件单独计算。以下尺寸为上限，源图较小时会保留原分辨率。</p>
+      ${cards}
+      <p class="muted">用 30 GiB 磁盘作比较，扣除现有其他数据和磁盘保底后，以上内容约有 ${esc(bytes(d.projected_room_bytes))} 可用。</p>
+    </section>`+
     field('refresh_existing','同时分批更新已入库的图片',d.refresh?.status==='running','checkbox','播放优先，遇到磁盘保底暂停。已经更清晰的同源图片会保留。')+
     '<p class="muted" role="status">'+esc(artworkProgress(d))+'</p>',
     f=>api('lite/artwork-quality','PUT',{profile:f.get('profile'),refresh_existing:f.has('refresh_existing')}));

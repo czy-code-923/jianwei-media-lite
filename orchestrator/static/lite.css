@@ -111,6 +111,14 @@ tbody tr:hover { background: #f7faff; }
 dl.settings-list { display: grid; grid-template-columns: minmax(80px,130px) 1fr; gap: 7px 12px; margin-block: 10px; }
 .settings-list dt { color: var(--muted); }
 .settings-list dd { margin: 0; overflow-wrap: anywhere; }
+.artwork-profile-comparison { display: grid; gap: 10px; min-width: 0; margin: 12px 0 16px; }
+.artwork-profile-comparison h3, .artwork-profile-comparison p { margin: 0; }
+.artwork-profile-card { min-width: 0; border: 1px solid var(--line); padding: 12px; border-radius: 10px; }
+.artwork-profile-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; margin-bottom: 4px; }
+.artwork-profile-space, .artwork-profile-dimensions dd { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.artwork-profile-dimensions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(90px, 100%), 1fr)); gap: 8px 10px; margin: 10px 0 6px; }
+.artwork-profile-dimensions dt, .artwork-profile-fit { color: var(--muted); font-size: .84rem; }
+.artwork-profile-dimensions dd { margin: 2px 0 0; font-size: .93rem; }
 pre { max-height: 48vh; overflow: auto; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 8px; background: var(--soft); font: .8rem/1.6 ui-monospace,Consolas,monospace; }
 footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px; padding-top: 10px; color: var(--muted); font-size: .77rem; }
 #login { display: grid; place-items: center; min-height: 100vh; padding: 20px; background: radial-gradient(ellipse at top right,#dce9fa,transparent 65%); }
