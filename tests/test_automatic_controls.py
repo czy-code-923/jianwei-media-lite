@@ -76,6 +76,26 @@ def test_resume_requests_fresh_automatic_intake_without_replaying_reviewed_items
         api.app.dependency_overrides.clear()
 
 
+def test_missing_movie_metadata_id_moves_to_review_instead_of_periodic_retry(monkeypatch):
+    from orchestrator.adapters import MetadataIdentityMissing
+    db.save_setting('system',{'paused':False});db.save_setting('automation',{'auto_import':True})
+    rid,cid=uuid.uuid4(),uuid.uuid4()
+    identity={'source':'tmdb','media_type':'movie','media_id':887766}
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled) VALUES(%s,'openlist','fixture',true)",(cid,))
+        c.execute("INSERT INTO resources(id,connector_id,path,size,asset_key,identity) VALUES(%s,%s,'/cloud/feature.mkv',10,'old',%s)",
+                  (rid,cid,Jsonb(identity)))
+    def missing(*a,**kwargs):raise MetadataIdentityMissing('tmdb',identity['media_id'])
+    monkeypatch.setattr(recognition,'queue_resource',missing)
+    assert automation.one() and recognition.one()
+    with db.tx() as c:
+        row=c.execute('SELECT labels,identity FROM resources WHERE id=%s',(rid,)).fetchone()
+        assert row['labels']['recognition']['state']=='manual'
+        assert row['identity']==identity and '887766' in row['labels']['recognition']['reason']
+        assert row['labels']['automation_snapshot'][-1]==recognition.RECOGNITION_VERSION
+    assert not automation.one(expedite=True)
+
+
 def test_rss_and_api_source_clocks_are_independent(monkeypatch):
     calls=[]
     class Adapter:

@@ -5,7 +5,7 @@ from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
 from . import db,media,workflow,naming,catalog,libraries
-from .adapters import OpenList,Deferred,UpstreamError
+from .adapters import OpenList,Deferred,UpstreamError,MetadataIdentityMissing
 from .security import digest,redacted_error
 
 RECOGNITION_VERSION=15
@@ -88,6 +88,7 @@ def identify(resource,options=None):
         if not matched:return mark(resource,'manual',reason,parsed=parsed)
         identity.update(matched)
     try:meta=media.metadata(identity,parsed['title'])
+    except MetadataIdentityMissing:raise
     except UpstreamError as error:
         if error.status!=404 or identity.get('media_type')!='tv' or not identity.get('season'):raise
         supplied=options.get('identity') or {}
@@ -351,11 +352,14 @@ def one(manual_only=False):
                     rescrape_selected(Rescrape(title=title,identity=identity),rid)
                     result={'state':'completed','reason':'已刷新所选资源的元数据和封面'}
             else:
-                result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
-                if result['state']=='matched' and batch['organize']:
-                    queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
-                    if queued.get('review'):result=mark(resource|{'identity':result.get('identity',resource['identity'])},'manual',queued['message'])
-                    else:result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
+                try:
+                    result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
+                    if result['state']=='matched' and batch['organize']:
+                        queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
+                        if queued.get('review'):result=mark(resource|{'identity':result.get('identity',resource['identity'])},'manual',queued['message'])
+                        else:result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
+                except MetadataIdentityMissing as error:
+                    result=mark(resource,'manual',error.safe_message)
         if result['state']=='manual':
             from . import title_identity
             title_identity.notice(resource,result['reason'])

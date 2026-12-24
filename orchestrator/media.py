@@ -204,7 +204,11 @@ class TMDB(Adapter):
         from .automation import settings
         policy=settings()
         includes='external_ids,credits' if season_details and policy['people_images'] else 'external_ids'
-        data=self.get(kind+'/'+str(identity['media_id']),append_to_response=includes)
+        try:data=self.get(kind+'/'+str(identity['media_id']),append_to_response=includes)
+        except UpstreamError as error:
+            if error.status!=404:raise
+            from .adapters import MetadataIdentityMissing
+            raise MetadataIdentityMissing('tmdb',identity['media_id']) from None
         english=self.get(kind+'/'+str(identity['media_id']),language='en-US')
         data['_aliases']=list(dict.fromkeys(x for x in (english.get('title'),english.get('name'),english.get('original_title'),english.get('original_name')) if x))
         if kind=='tv' and season_details:

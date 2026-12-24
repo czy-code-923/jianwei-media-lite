@@ -28,6 +28,12 @@ class Deferred(UpstreamError):
     pass
 
 
+class MetadataIdentityMissing(UpstreamError):
+    def __init__(self, provider, media_id):
+        super().__init__(f'{provider.upper()} 未找到资料编号 {media_id}，请核对片名并重新指定资料',
+                         status=404,permanent=True)
+
+
 class NoMediaTracks(Deferred):
     pass
 

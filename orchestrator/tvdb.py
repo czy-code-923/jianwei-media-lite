@@ -1,7 +1,7 @@
 """Bounded TheTVDB v4 search and default-order episode metadata."""
 import json
 from . import db
-from .adapters import Adapter,UpstreamError
+from .adapters import Adapter,UpstreamError,MetadataIdentityMissing
 from .security import seal,unseal,digest
 
 class TVDB(Adapter):
@@ -43,7 +43,10 @@ class TVDB(Adapter):
         movie=identity['media_type']=='movie';kind='movies' if movie else 'series';mid=str(int(identity['media_id']))
         from .people import enabled
         cast_enabled=enabled()
-        data=self.get(kind+'/'+mid+'/extended',**({} if cast_enabled else {'short':'true'})).get('data') or {}
+        try:data=self.get(kind+'/'+mid+'/extended',**({} if cast_enabled else {'short':'true'})).get('data') or {}
+        except UpstreamError as error:
+            if error.status!=404:raise
+            raise MetadataIdentityMissing('tvdb',mid) from None
         if str(data.get('id',''))!=mid:raise UpstreamError('TVDB 未核实该影片或剧集编号',permanent=True)
         translated={}
         try:translated=self.get(kind+'/'+mid+'/translations/zho').get('data') or {}
