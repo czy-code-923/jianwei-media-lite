@@ -104,7 +104,8 @@ def test_movie_has_one_poster_and_landscape_with_single_artwork_fallback(tmp_pat
     title={'source':'tmdb','media_type':'movie','media_id':22}
     poster=artwork.prepare({'poster_path':'/poster.jpg','backdrop_path':'/wide.jpg'},title)
     assert downloads==['poster.jpg','wide.jpg']
-    assert {key:Path(path).name for key,path in artwork.presentation_roles(poster,title).items()}=={'Primary':'poster.jpg','Thumb':'backdrop.jpg'}
+    assert {key:Path(path).name for key,path in artwork.presentation_roles(poster,title).items()}=={
+        'Primary':'poster.jpg','Thumb':'backdrop.jpg','Backdrop':'backdrop.jpg'}
     fallback=artwork.prepare({'backdrop_path':'/wide.jpg'},title|{'media_id':23})
     assert downloads[-1]=='wide.jpg'
     assert {key:Path(path).name for key,path in artwork.presentation_roles(fallback,title).items()}=={'Primary':'poster.jpg','Thumb':'backdrop.jpg'}
