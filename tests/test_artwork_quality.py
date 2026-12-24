@@ -1,4 +1,5 @@
 import io
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,5 +102,28 @@ def test_cleanup_keeps_only_one_preferred_native_background(monkeypatch):
         return SimpleNamespace(json=lambda:images)
     assert artwork_refresh.trim_managed_backgrounds(SimpleNamespace(api=api),'9','Thumb')
     assert calls[1:]==[('DELETE','/Items/9/Images/Backdrop/1'),('DELETE','/Items/9/Images/Backdrop/0')]
+
+
+def test_refresh_recognizes_real_series_and_season_directories(tmp_path,monkeypatch):
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    monkeypatch.setattr(artwork_refresh.media,'metadata_guard',lambda identity:nullcontext())
+    monkeypatch.setattr('orchestrator.lite_storage.admit',lambda amount:True)
+    show=tmp_path/'library'/'Series'
+    season=show/'Season 01'
+    season.mkdir(parents=True)
+    file=season/'Episode.strm'
+    file.touch()
+    native=[{'Id':'71','Type':'Series','Path':'/media/jianwei/Series','ProviderIds':{'Tmdb':'12'}},
+            {'Id':'72','Type':'Season','Path':'/media/jianwei/Series/Season 01','IndexNumber':1}]
+    emby=SimpleNamespace(api=lambda *_,**__:SimpleNamespace(json=lambda:{'Items':native}))
+    touched=[]
+    monkeypatch.setattr(artwork_refresh,'lift',lambda *args,**kwargs:touched.extend(args[6]) or True)
+    identity={'media_type':'tv','source':'tmdb','media_id':12,'season':1,'episode':2}
+    assert artwork_refresh.refresh_series(emby,'tv',identity,{'SeriesId':'71','SeasonId':'72'},file,{}, {},'Series')
+    assert touched==[('71','Primary',[show/'poster.jpg']),('71','Backdrop',[show/'backdrop.jpg']),
+                     ('72','Primary',[season/'poster.jpg',show/'season01-poster.jpg'])]
+    touched.clear()
+    assert not artwork_refresh.refresh_series(emby,'tv',identity,{'SeriesId':'71','SeasonId':'72'},file,{}, {},'Series')
+    assert not touched
 
 

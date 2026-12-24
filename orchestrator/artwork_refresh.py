@@ -268,8 +268,8 @@ def refresh_series(emby,profile,identity,item,file,data,season_data,title,*,comp
     if not path.startswith(prefix):return False
     if not any(key.casefold()==identity['source'] and str(value)==str(identity['media_id'])
                for key,value in (series.get('ProviderIds') or {}).items()):return False
-    base=local_path(root/path.removeprefix(prefix),[root])
-    if not file.is_relative_to(base):return False
+    base=local_path(root/path.removeprefix(prefix),[root],exists=False)
+    if not base.is_dir() or not file.is_relative_to(base):return False
     with media.metadata_guard(show):
         series_poster=directory/'poster.jpg'
         if not series_poster.is_file():series_poster=metadata_dir(identity)/'poster.jpg'
@@ -281,8 +281,8 @@ def refresh_series(emby,profile,identity,item,file,data,season_data,title,*,comp
                          value.get('Type')=='Season' and int(value.get('IndexNumber') or 0)==season),'') or ''
         season_cover=False
         if season_path.startswith(prefix):
-            local=local_path(root/season_path.removeprefix(prefix),[root])
-            if local.is_relative_to(base) and file.is_relative_to(local):
+            local=local_path(root/season_path.removeprefix(prefix),[root],exists=False)
+            if local.is_dir() and local!=base and local.is_relative_to(base) and file.is_relative_to(local):
                 name=f'season{season:02d}-poster.jpg'
                 folders=(metadata_dir(season_identity),directory,metadata_dir(identity))
                 source=next((folder/name for folder in folders if (folder/name).is_file()),folders[0]/name)
