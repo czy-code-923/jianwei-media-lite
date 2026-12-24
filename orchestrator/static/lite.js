@@ -1570,7 +1570,7 @@ if(a==='artwork-profile'){
   const rows=Object.entries(d.profiles).map(([key,entry])=>[
     '<strong>'+esc(entry.label)+'</strong><br><span class="muted">'+esc(entry.detail)+'</span>',
     list([['海报 / 季封面',dims(entry.sizes.poster)],['背景',dims(entry.sizes.backdrop)],['分集横图',dims(entry.sizes.episode)]]),
-    '<strong>'+bytes(entry.forecast_bytes)+'</strong><br><span class="muted">'+(entry.projected_fit?'适合当前预算':'超出当前预算')+'</span>'
+    '<strong>'+bytes(entry.forecast_bytes)+'</strong><br><span class="muted">'+(entry.projected_fit?'适合 30 GiB 预算':'超出 30 GiB 预算')+'</span>'
   ]);
   return modal('图片档次与现有媒体',select('profile','新入库图片档次',Object.entries(d.profiles).map(([key,entry])=>[key,entry.label]),d.profile)+
     table(['档次','尺寸上限','三万条元数据估算'],rows)+

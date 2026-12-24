@@ -450,8 +450,8 @@ def install(app, admin):
     @app.put('/api/lite/artwork-quality',dependencies=[Depends(admin)])
     def artwork_quality_save(body:ArtworkQuality):
         from . import artwork_quality,artwork_refresh
-        if body.refresh_existing and not artwork_quality.overview()['profiles'][body.profile]['projected_fit']:
-            raise HTTPException(409,'按三万条资源估算，此档会超过磁盘预算。请选择可用档次更新现有图片。')
+        if body.refresh_existing and not artwork_quality.overview()['profiles'][body.profile]['fits_installation']:
+            raise HTTPException(409,'按三万条资源估算，此档超过本机磁盘预算。请选择可用档次更新现有图片。')
         return {'ok':True}|artwork_refresh.configure(body.profile,body.refresh_existing)
 
     from . import lite_emby

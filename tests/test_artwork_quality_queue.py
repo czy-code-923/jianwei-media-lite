@@ -7,6 +7,7 @@ from test_workflow import isolated
 
 
 def test_quality_queue_preserves_cursor_across_pause_and_resume(monkeypatch):
+    db.save_setting('system',{'paused':False})
     with db.tx() as c:
         for key,age in (('artA',15),('artB',0)):
             c.execute("""INSERT INTO resources(id,asset_key,path,size,identity,emby_item_id,verified_at)

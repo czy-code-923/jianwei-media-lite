@@ -62,18 +62,25 @@ def overview():
     disk = shutil.disk_usage(ROOT)
     reserve = status()['reserve']
     # Use the actual disk, plus a 30 GiB comparison that includes its other data.
-    capacity = min(disk.total, 30 * 1024**3)
-    room = max(0, capacity - (disk.used - min(disk.used, usage)) - reserve)
+    other_used=disk.used-min(disk.used,usage)
+    room=max(0,min(disk.total,30*1024**3)-other_used-reserve)
+    live_room=max(0,disk.total-other_used-reserve)
     configured = int(db.setting('lite_storage', {}).get('metadata_budget_mib', 0))
     if configured:
         room = min(room, configured * 1024**2)
+        live_room = min(live_room, configured * 1024**2)
+    observed=round(usage*30000/count) if count else 0
     profiles = {}
     for key, spec in PROFILES.items():
-        observed=round(usage*30000/count) if count else 0
         forecast = max(estimate(key, 30000, fraction),observed)
         profiles[key] = {'label':spec['label'], 'detail':spec['detail'], 'forecast_bytes':forecast,
-                         'projected_fit':forecast<=room,
+                         'projected_fit':forecast<=room, 'fits_installation':forecast<=live_room,
                          'sizes':{role:spec[role]._asdict() for role in ('poster','backdrop','episode')}}
     state = db.setting('artwork_refresh', {})
+    if state.get('status')=='running':
+        from .automation import settings
+        if not settings()['media_artwork']:state=state|{'last_error':'片库封面已关闭，队列保留'}
+        elif db.system()['paused']:state=state|{'last_error':'全局自动化已暂停，队列保留'}
     return {'profile':selected(), 'profiles':profiles, 'target_count':30000, 'mapped':count,
-            'allocated_bytes':usage, 'projected_room_bytes':room, 'refresh':state}
+            'allocated_bytes':usage, 'projected_room_bytes':room, 'installation_room_bytes':live_room,
+            'refresh':state}
