@@ -300,9 +300,8 @@ def ready_cursor(conn,account,roots,revisit,manual_only,prefer_discovery):
     if cursor:return cursor,False
     if prefer_discovery:
         anchors=discovery_paths(account['config'].get('root','/'),roots)
-        cursor=conn.execute(f"""{select} AND path=ANY(%s) AND (next_run<=now() OR
-          (page=1 AND failures=0 AND last_error='' AND last_success<=now()-%s*interval '1 second'))
-          ORDER BY last_success NULLS FIRST,next_run,path {lock}""",(cid,anchors,revisit)).fetchone()
+        cursor=conn.execute(f"""{select} AND path=ANY(%s) AND ({MEDIA_DUE})<=now()
+          ORDER BY last_success NULLS FIRST,next_run,path {lock}""",(cid,anchors,*media_args)).fetchone()
         if not cursor:
             cursor=conn.execute(f"""{select} AND capacity_blocked AND next_run<=now()
                 ORDER BY next_run,path {lock}""",(cid,)).fetchone()
