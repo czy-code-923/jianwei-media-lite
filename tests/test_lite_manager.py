@@ -15,6 +15,23 @@ manager=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manager)
 
 
+def test_recovery_waits_for_repeated_failures_and_leaves_other_services_alone(tmp_path,monkeypatch):
+    instance=manager.Manager(tmp_path)
+    lite,database,emby='a'*64,'b'*64,'c'*64
+    rows=f'{lite} lite running unhealthy\n{database} database running healthy\n{emby} emby running -\n'
+    monkeypatch.setattr(instance,'compose',lambda *args,**kwargs:SimpleNamespace(stdout=f'{lite}\n{database}\n{emby}'))
+    monkeypatch.setattr(manager,'run',lambda *args,**kwargs:SimpleNamespace(stdout=rows))
+    monkeypatch.setattr(manager,'local_service_ok',lambda *_:True)
+    commands=[]
+    monkeypatch.setattr(manager.subprocess,'run',lambda args,**kwargs:commands.append(args) or SimpleNamespace(returncode=0))
+    state=tmp_path/'health.json'
+    assert instance.recover(state)['restarted']==[]
+    assert instance.recover(state)['restarted']==[]
+    assert instance.recover(state)['restarted']==['lite']
+    assert instance.recover(state)['restarted']==[]
+    assert commands==[['docker','restart','--time','10',lite]]
+
+
 @pytest.mark.parametrize('kind',['traversal','symlink','hardlink'])
 def test_archive_never_escapes_or_installs_links(tmp_path,kind):
     archive=tmp_path/'source.tgz'

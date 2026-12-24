@@ -32,6 +32,49 @@ def test_forecast_accounts_for_sharing_episode_backgrounds():
     assert sizes('tv',30000,.64)>sizes('compact',30000,.64)
 
 
+def test_measured_forecast_counts_regenerable_cache_once_and_keeps_tiers_distinct():
+    measured={'allocated':730*2**20,'reclaimable_cache_bytes':80*2**20,
+              'artwork_bytes':{'poster':250*2**20,'backdrop':160*2**20,'episode':80*2**20}}
+    forecasts={profile:artwork_quality.measured_estimate(profile,'tv',1700,30000,measured,128*2**20)
+               for profile in artwork_quality.PROFILES}
+    assert forecasts['tv']==round(650*2**20*30000/1700+128*2**20)
+    assert forecasts['compact']<forecasts['tv']<forecasts['large']
+
+
+def test_movie_backdrop_uses_one_file_and_checks_folder_identity(tmp_path,monkeypatch):
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    identity={'source':'tmdb','media_id':71,'media_type':'movie'}
+    directory=tmp_path/'library'/'fixture'
+    directory.mkdir(parents=True)
+    file=directory/'fixture.strm'
+    file.touch()
+    assert artwork.movie_backdrop_path(file,identity) is None
+    nfo=directory/'movie.nfo'
+    nfo.write_text('<movie><uniqueid type="tmdb">71</uniqueid></movie>')
+    assert artwork.movie_backdrop_path(file,identity)==directory/'backdrop.jpg'
+    assert artwork.movie_backdrop_path(file,identity|{'media_id':72}) is None
+    (directory/'artwork.json').write_text('{"backdrop":{"source":"placeholder"}}')
+    assert 'Backdrop' not in artwork.presentation_roles(directory,identity)
+    (directory/'artwork.json').write_text('{"backdrop":{"source":"first_frame"}}')
+    roles=artwork.presentation_roles(directory,identity)
+    assert roles['Backdrop']==roles['Thumb'] and roles['Primary']!=roles['Backdrop']
+
+
+def test_movie_image_list_is_bound_to_verified_provider_id(monkeypatch):
+    identity={'source':'tmdb','media_id':71,'media_type':'movie'}
+    metadata={'id':71}
+    calls=[]
+    def get(path,**query):
+        calls.append(path)
+        return {'id':71,'backdrops':[{'file_path':'/portrait.jpg','width':640,'height':800},
+                                     {'file_path':'/scene.jpg','width':1920,'height':1080}]}
+    monkeypatch.setattr('orchestrator.db.connectors',lambda _: [{}])
+    monkeypatch.setattr('orchestrator.media.TMDB',lambda _:SimpleNamespace(get=get))
+    assert artwork.movie_image_metadata(identity,metadata)['_backdrop_paths']==['/scene.jpg']
+    assert artwork.movie_image_metadata(identity|{'media_id':72},metadata)==metadata
+    assert calls==['movie/71/images']
+
+
 def test_quality_replaces_only_a_matching_sidecar(tmp_path,monkeypatch):
     monkeypatch.setattr(config,'ROOT',tmp_path)
     monkeypatch.setattr(artwork_refresh,'confirm_idle',lambda:None)

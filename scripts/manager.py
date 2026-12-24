@@ -34,6 +34,7 @@ REPO = 'czy-code-923/jianwei-media-lite'
 BACKUP_SCOPES = ('database', 'core', 'full')
 BACKUP_INSTANCE_FILES = ('Caddyfile', 'domain.json', 'instance.env', 'version.json',
                          'image-resolution.json', 'backup-policy.json')
+HEALTH_PORTS = {'emby':(13296,'/System/Info/Public'), 'openlist':(13202,'/ping'), 'downloader':(13201,'/')}
 
 
 def run(args, **kwargs):
@@ -265,6 +266,16 @@ def trim_emby_image_cache(runtime,cap=192*1024**2):
         except FileNotFoundError:continue
         size=old.st_blocks*512;total-=size;freed+=size
     return freed
+
+
+def local_service_ok(port,path):
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f'http://127.0.0.1:{port}{path}',timeout=3) as response:
+            return response.status<500
+    except urllib.error.HTTPError as error:
+        return 400<=error.code<500
+    except (OSError,TimeoutError):return False
 
 
 def publish_budget(manager,stop):
@@ -572,12 +583,34 @@ Requires=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+Restart=on-failure
+RestartSec=15
 ExecStart=/usr/bin/python3 {script} boot --root {self.root}
 [Install]
 WantedBy=multi-user.target
 ''', 0o644)
+        write(Path('/etc/systemd/system/jianwei-lite-recover.service'), f'''[Unit]
+Description=Recover unresponsive Jianwei Lite services
+After=docker.service jianwei-lite.service
+ConditionPathExists={self.envfile}
+[Service]
+Type=oneshot
+TimeoutStartSec=75
+Nice=15
+{slice_line}ExecStart=/usr/bin/python3 {script} recover --root {self.root}
+''', 0o644)
+        write(Path('/etc/systemd/system/jianwei-lite-recover.timer'), '''[Unit]
+Description=Check Jianwei Lite local service health
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=90s
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+''', 0o644)
         run(['systemctl', 'daemon-reload'])
         run(['systemctl', 'enable', 'jianwei-lite.service', 'jianwei-lite-control.service'])
+        run(['systemctl', 'enable', '--now', 'jianwei-lite-recover.timer'])
         run(['systemctl', 'restart', 'jianwei-lite-control.service'])
         for _ in range(30):
             try:
@@ -595,6 +628,38 @@ WantedBy=multi-user.target
                     if b' 200 ' in reply.split(b'\r\n',1)[0]:return
             except OSError:time.sleep(.2)
         raise RuntimeError('本机控制服务未就绪，请查看journalctl -u jianwei-lite-control.service')
+
+    def recover(self, state_path):
+        """Check only running services of this instance; preserve deliberate stops."""
+        ids=self.compose('ps','--status','running','-q',capture_output=True,text=True,timeout=12).stdout.split()
+        if not ids:return {'ok':True,'restarted':[]}
+        if any(not re.fullmatch(r'[0-9a-f]{12,64}',container) for container in ids):raise ValueError('容器编号无效')
+        fields='{{.Id}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}'
+        inspected=run(['docker','inspect','--format',fields,*ids],capture_output=True,text=True,timeout=12).stdout.splitlines()
+        try:previous=json.loads(state_path.read_text())
+        except (OSError,ValueError):previous={}
+        tracked={};restarted=[];now=int(time.time())
+        states={}
+        for line in inspected:
+            container,service,running,health=line.split()
+            if running=='running':states[service]=(container,health)
+        for service,(container,health) in states.items():
+            entry=previous.get(container,{})
+            cooldown=entry.get('restarted_at',0)
+            if cooldown and now-cooldown<900:
+                tracked[container]={'failures':0,'restarted_at':cooldown}
+            port=HEALTH_PORTS.get(service)
+            if health!='unhealthy' and (health!='-' or not port or local_service_ok(*port)):continue
+            if service=='lite' and states.get('database',('', ''))[1]!='healthy':continue
+            count=entry.get('failures',0)+1
+            if count>=3 and now-cooldown>=900 and not restarted:
+                result=subprocess.run(['docker','restart','--time','10',container],capture_output=True,timeout=22)
+                if result.returncode==0:
+                    restarted.append(service)
+                    count=0;cooldown=now
+            tracked[container]={'failures':count,'restarted_at':cooldown}
+        write(state_path,json.dumps(tracked))
+        return {'ok':True,'restarted':restarted}
 
     def backup(self, *, for_upgrade=False):
         dest = self.runtime / 'backups'
@@ -1159,7 +1224,7 @@ def serve(manager):
 
 def main():
     parser = argparse.ArgumentParser(description='见微 Lite 离线安装、升级、备份恢复')
-    parser.add_argument('command', choices=['install', 'upgrade', 'components', 'resources', 'fetch-emby', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot'])
+    parser.add_argument('command', choices=['install', 'upgrade', 'components', 'resources', 'fetch-emby', 'uninstall', 'backup', 'restore', 'rollback', 'status', 'domain', 'domain-disable', 'reset-admin', 'serve', 'boot', 'recover'])
     parser.add_argument('--root', default='/opt/jianwei-lite')
     parser.add_argument('--assets', default=str(SOURCE))
     parser.add_argument('--profiles', default='emby')
@@ -1199,6 +1264,11 @@ def main():
         return
     manager.runtime.mkdir(parents=True,exist_ok=True,mode=0o700)
     lock=(manager.runtime/'manager.lock').open('a')
+    if args.command=='recover':
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return
+        print(json.dumps(manager.recover(Path('/run/jianwei-lite-budget/health-recovery.json')),ensure_ascii=False))
+        return
     if args.command!='status':fcntl.flock(lock,fcntl.LOCK_EX)
     if args.command in ('install', 'upgrade'):
         result = manager.install(args.assets, args.profiles, args.command == 'upgrade', not args.no_systemd,args.resource_memory_mib,args.resource_cpus)
@@ -1221,7 +1291,7 @@ def main():
         result = {'ok': True, 'rolled_back': previous.name}
     elif args.command == 'uninstall':
         manager.compose('down', '--remove-orphans')
-        for service in ('jianwei-lite.service', 'jianwei-lite-control.service'):
+        for service in ('jianwei-lite-recover.timer', 'jianwei-lite.service', 'jianwei-lite-control.service'):
             subprocess.run(['systemctl', 'disable', '--now', service], capture_output=True)
         result = {'ok': True, 'retained_data': str(manager.runtime)}
     elif args.command == 'domain':

@@ -324,9 +324,10 @@ def _metadata(identity, title, force=False):
         people.strip_credits(data)
     data['_identity']=identity
     data['_title']=data.get('title') or data.get('name') or title
-    if current.exists():
+    content=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
+    if current.exists() and current.read_bytes()!=content:
         snapshot_metadata(directory)
-    atomic_write(current,json.dumps(data,ensure_ascii=False,separators=(',',':')).encode())
+    atomic_write(current,content)
     from . import artwork
     artwork.prepare(data,identity)
 
@@ -491,8 +492,11 @@ def _organize(job,files,meta):
         art_roles=artwork.presentation_roles(art,art_identity) if covers else {}
         if covers and identity['media_type']=='movie':
             # Emby ignores folder-wide art for some multi-movie directories.
-            for role,suffix in [('Primary','-poster.jpg'),('Thumb','-landscape.jpg')]:
+            for role,suffix in artwork.MOVIE_ART_SUFFIXES.items():
                 if (image:=art_roles.get(role)) and image.is_file():artwork.link_image(image,target.with_name(target.stem+suffix))
+            backdrop=art_roles.get('Backdrop')
+            if backdrop and backdrop.is_file() and not (base/'backdrop.jpg').exists():
+                artwork.link_image(backdrop,base/'backdrop.jpg')
         if covers and identity['media_type']=='tv':
             still=art/('S%02dE%04d.jpg'%ep)
             if still.is_file():artwork.link_image(still,target.with_name(target.stem+'-thumb.jpg'))

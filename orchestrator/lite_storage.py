@@ -1,5 +1,7 @@
 """Bounded metadata growth; canonical metadata is never evicted automatically."""
 import shutil
+import os
+import stat
 import threading
 import time
 from . import config, db
@@ -7,6 +9,31 @@ from . import config, db
 _usage = {'at': 0, 'size': 0, 'root': '', 'report': {}}
 _lock = threading.RLock()
 BUDGET_WAIT = 'SSD元数据预算或磁盘保底不足，请调整存储预算后继续'
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.avif'}
+
+
+def measured_files(root, exclude_cache=False):
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    if not (exclude_cache and entry.name == '_images'):
+                        yield from measured_files(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    yield entry
+    except FileNotFoundError:
+        pass
+
+
+def artwork_role(name):
+    stem, _ = os.path.splitext(name.casefold())
+    if stem.endswith(('backdrop', '-landscape', '-fanart')):
+        return 'backdrop'
+    if stem.endswith('-thumb') or stem.startswith('s') and stem[1:3].isdigit() and stem[3:4] == 'e':
+        return 'episode'
+    if stem.endswith('poster'):
+        return 'poster'
+    return 'other'
 
 
 def inventory():
@@ -14,22 +41,32 @@ def inventory():
         if _usage['root'] != str(config.ROOT) or time.monotonic() - _usage['at'] > 60:
             total=allocated=logical=count=unique=0
             linked=set()
+            image_bytes=dict.fromkeys(('poster', 'backdrop', 'episode', 'other'), 0)
+            spare_cache=0
             from .media import VIDEO, DISC_IMAGES
-            for folder in ('metadata', 'library'):
-                for p in (config.ROOT / folder).rglob('*'):
-                    if p.suffix.lower() in VIDEO|DISC_IMAGES or p.is_symlink():continue
+            metadata=config.ROOT/'metadata'
+            for folder in (metadata,config.ROOT/'library',metadata/'_images'):
+                for entry in measured_files(folder, exclude_cache=folder==metadata):
+                    suffix=os.path.splitext(entry.name)[1].lower()
+                    if suffix in VIDEO|DISC_IMAGES:continue
                     try:
-                        if not p.is_file():continue
-                        info=p.stat()
+                        info=entry.stat(follow_symlinks=False)
                     except FileNotFoundError:continue
+                    if not stat.S_ISREG(info.st_mode):continue
                     logical+=info.st_size;count+=1
                     if info.st_nlink>1:
                         key=(info.st_dev,info.st_ino)
                         if key in linked:continue
                         linked.add(key)
                     total += info.st_size
-                    allocated+=getattr(info,'st_blocks',(info.st_size+511)//512)*512;unique+=1
-            report={'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':False}
+                    used=getattr(info,'st_blocks',(info.st_size+511)//512)*512
+                    allocated+=used;unique+=1
+                    if folder==metadata/'_images' and info.st_nlink==1:
+                        spare_cache+=used
+                    elif suffix in IMAGE_EXTENSIONS:
+                        image_bytes[artwork_role(entry.name)]+=used
+            report={'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':False,
+                    'artwork_bytes':image_bytes,'reclaimable_cache_bytes':spare_cache}
             _usage.update(at=time.monotonic(), size=total, root=str(config.ROOT),report=report)
         return dict(_usage['report'])
 

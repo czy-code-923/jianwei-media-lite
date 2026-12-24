@@ -46,9 +46,20 @@ def run(stop):
     scanner=threading.Thread(target=scan,name='lite-scan',daemon=True)
     scanner.start()
     def refresh_art():
-        while not stop.wait(7):
-            try:artwork_refresh.one()
-            except Exception as error:record_error('artwork-refresh',error)
+        delay=7
+        while not stop.is_set():
+            artwork_refresh.wake.wait(delay)
+            artwork_refresh.wake.clear()
+            if stop.is_set():break
+            try:
+                if artwork_refresh.one():delay=7
+                else:
+                    state=db.setting('artwork_refresh',{})
+                    remaining=int(state.get('retry_at',0)-time.time())
+                    delay=max(7,min(60,remaining)) if state.get('status')=='running' else 60
+            except Exception as error:
+                record_error('artwork-refresh',error)
+                delay=30
     art_thread=threading.Thread(target=refresh_art,name='lite-artwork',daemon=True)
     art_thread.start()
     actions = [
@@ -118,6 +129,7 @@ def run(stop):
             record_error('worker', error)
         stop.wait(3)
     queue_stop.set()
+    artwork_refresh.wake.set()
     queue_thread.join(timeout=3)
     scanner.join(timeout=3)
     art_thread.join(timeout=3)

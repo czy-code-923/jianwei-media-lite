@@ -1,6 +1,7 @@
 """Apply artwork quality to existing mapped items without scanning the library."""
 
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +15,7 @@ from .security import GuardError, digest, local_path
 
 WORKSET = """available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>''
     AND NOT labels?'invalid_media' AND identity->>'media_type' IN ('movie','tv')"""
+wake=threading.Event()
 
 
 def configure(profile, refresh, compress_existing=False):
@@ -42,6 +44,7 @@ def configure(profile, refresh, compress_existing=False):
             c.execute("INSERT INTO settings(key,value) VALUES('artwork_refresh',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
                       (Jsonb(state),))
         db.audit('artwork_quality','已保存图片档次及现有媒体更新范围',conn=c)
+    wake.set()
     return {'message':'已排队分批更新现有图片' if refresh else '图片档次已保存'}
 
 
@@ -179,7 +182,7 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title,*,compres
         for item_id,native_type,aliases in presentations:
             synced=native_role(emby,item_id,native_type,source,aliases,hashes)
             changed=bool(synced) or changed
-            if synced is not None and (native_type in ('Thumb','Backdrop') or role=='episode') and proof.get('source')!='placeholder':
+            if synced is not None and (native_type=='Backdrop' or role=='episode') and proof.get('source')!='placeholder':
                 changed=trim_managed_backgrounds(emby,item_id,native_type) or changed
         if old_hash and old_hash!=new_hash:drop_replaced_cache(prior,role,old_hash)
         return changed
@@ -223,7 +226,9 @@ def refresh_asset(emby,rows,profile,*,compress_existing=False):
                        for key,value in (item.get('ProviderIds') or {}).items()):continue
             item_id=entry['emby_item_id']
             posters.append((item_id,'Primary',[file.parent/'poster.jpg',file.with_name(file.stem+'-poster.jpg')]))
-            wide.append((item_id,'Thumb',[file.with_name(file.stem+'-landscape.jpg')]))
+            wide.append((item_id,'Thumb',[file.with_name(file.stem+artwork.MOVIE_ART_SUFFIXES['Thumb'])]))
+            backdrop=artwork.movie_backdrop_path(file,identity)
+            if backdrop and backdrop.is_file():wide.append((item_id,'Backdrop',[backdrop]))
         if not posters:return False
         with media.metadata_guard(identity):
             poster=lift(emby,profile,directory/'poster.jpg','poster','poster',data,posters,title,compress_existing=compress_existing)

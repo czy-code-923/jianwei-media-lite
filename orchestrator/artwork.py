@@ -32,9 +32,11 @@ def jpeg(raw,variant=None):
         if variant:
             # Decode large source JPEGs near the required dimensions when
             # supported. Rotation may swap the final width and height.
-            extent=max(variant.width,variant.height)
-            image.draft('RGB',(extent,extent))
-        image.load();image=ImageOps.exif_transpose(image).convert('RGB')
+            dimensions=(variant.width,variant.height)
+            if image.getexif().get(274) in (5,6,7,8):dimensions=dimensions[::-1]
+            image.draft('RGB',dimensions)
+        ImageOps.exif_transpose(image,in_place=True)
+        if image.mode!='RGB':image=image.convert('RGB')
         limit=variant or artwork_quality.PROFILES['compact']['poster' if image.height>image.width else 'backdrop']
         image.thumbnail((limit.width,limit.height),Image.Resampling.LANCZOS)
         minimum=max(1,round(max(image.size)*0.7))
@@ -104,7 +106,39 @@ def tmdb_image(value,width='w1280'):
 def landscape_urls(meta,profile='compact'):
     path=meta.get('backdrop_path')
     widths=('w780','w1280') if profile=='compact' else ('original','w1280','w780')
-    return tuple(dict.fromkeys(url for url in (*(tmdb_image(path,width) for width in widths),meta.get('_backdrop_url')) if url))
+    paths=(path,*(meta.get('_backdrop_paths') or [])[:3])
+    return tuple(dict.fromkeys(url for url in (*(tmdb_image(item,width) for item in paths for width in widths),meta.get('_backdrop_url')) if url))
+
+
+def movie_image_metadata(identity, meta):
+    """Only query artwork belonging to the already verified movie identity."""
+    from . import media
+    if str(meta.get('id'))!=str(identity.get('media_id')) or not media.valid_identity(identity):return meta
+    def from_tmdb(movie_id):
+        accounts=db.connectors('tmdb')
+        if not accounts:return meta
+        result=media.TMDB(accounts[0]).get(f'movie/{movie_id}/images',language='',include_image_language='null,zh,en')
+        if str(result.get('id'))!=str(movie_id):return meta
+        rows=sorted((image for image in result.get('backdrops',[]) if image.get('width',0)>image.get('height',0)),
+                    key=lambda image:(image.get('iso_639_1') is None,image.get('vote_count',0),image.get('width',0)),reverse=True)
+        return meta|{'_backdrop_paths':[image['file_path'] for image in rows if tmdb_image(image.get('file_path'))][:3]}
+    if identity.get('source')=='tmdb':return from_tmdb(int(identity['media_id']))
+    if identity.get('source')=='tvdb':
+        accounts=db.connectors('tvdb')
+        if accounts:
+            api=media.TVDB(accounts[0])
+            current=api.get(f"movies/{int(identity['media_id'])}/extended").get('data') or {}
+            if str(current.get('id'))==str(identity['media_id']):
+                types=api.get('artwork/types').get('data') or []
+                wide={row['id'] for row in types if str(row.get('recordType','')).casefold()=='movie'
+                      and any(word in str(row.get('name','')).casefold() for word in ('background','backdrop','fanart'))}
+                rows=sorted((image for image in current.get('artworks',[]) if image.get('type') in wide and image.get('image')),
+                            key=lambda image:image.get('score') or 0,reverse=True)
+                if rows:return meta|{'_backdrop_url':rows[0]['image']}
+                tmdb={str(row.get('id')) for row in current.get('remoteIds',[]) if 'themoviedb' in str(row.get('sourceName','')).casefold()
+                      and re.fullmatch(r'[1-9][0-9]{0,9}',str(row.get('id')))}
+                if len(tmdb)==1:return from_tmdb(int(tmdb.pop()))
+    return meta
 
 def valid_shape(path,portrait):
     try:
@@ -216,11 +250,16 @@ def placeholder_poster(target,title):
     canvas.save(output,'JPEG',quality=84,optimize=True)
     atomic_write(target,output.getvalue())
 
-def first_frame(entry,target):
+def first_frame(entry,target,*,defer_if_busy=False):
     from .background_budget import busy,playback_active
-    if busy() or playback_active():return False
+    from .adapters import Deferred
+    if busy(reclaim_clean_cache=True) or playback_active():
+        if defer_if_busy:raise Deferred('播放或系统繁忙，封面视频取帧稍后继续',retry_after=30)
+        return False
     with db.tx() as conn:
-        if not conn.execute('SELECT pg_try_advisory_xact_lock(67922123) AS ok').fetchone()['ok']:return False
+        if not conn.execute('SELECT pg_try_advisory_xact_lock(67922123) AS ok').fetchone()['ok']:
+            if defer_if_busy:raise Deferred('已有封面取帧任务，稍后继续',retry_after=30)
+            return False
         return _first_frame(entry,target)
 
 def _mp4_tail(client,url,path,total):
@@ -376,9 +415,30 @@ def presentation_roles(directory,identity):
     roles={'Primary':directory/'poster.jpg'}
     if identity.get('media_type')=='movie':
         roles['Thumb']=directory/'backdrop.jpg'
+        manifest=directory/'artwork.json'
+        saved=json.loads(manifest.read_text()) if manifest.is_file() else {}
+        if saved.get('backdrop',{}).get('source') not in (None,'placeholder','poster_fallback'):
+            roles['Backdrop']=roles['Thumb']
     elif identity.get('media_type')=='tv':
         roles['Backdrop']=series_backdrop(identity)
     return roles
+
+
+MOVIE_ART_SUFFIXES={'Primary':'-poster.jpg','Thumb':'-landscape.jpg'}
+
+
+def movie_backdrop_path(file, identity):
+    """Folder-wide Backdrop is safe when movie.nfo confirms the folder identity."""
+    import xml.etree.ElementTree as ET
+    try:
+        nfo=local_path(file.parent/'movie.nfo',[config.ROOT/'library'])
+        if nfo.stat().st_size>256*1024:return None
+        movie=ET.parse(nfo).getroot()
+    except (OSError,ValueError,ET.ParseError):return None
+    if movie.tag=='movie' and any(tag.get('type','').casefold()==identity['source'] and tag.text==str(identity['media_id'])
+                                  for tag in movie.findall('uniqueid')):
+        return file.parent/'backdrop.jpg'
+    return None
 
 
 def sync_item(emby,item_id,roles,force=False):

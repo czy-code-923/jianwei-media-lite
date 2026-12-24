@@ -1583,7 +1583,8 @@ if(a==='artwork-profile'){
   return modal('图片档次与现有媒体',select('profile','新入库图片档次',Object.entries(d.profiles).map(([key,entry])=>[key,entry.label]),d.profile)+
     `<section class="artwork-profile-comparison" aria-labelledby="artwork-estimate-title">
       <h3 id="artwork-estimate-title">按 ${esc(resourceCount)} 条资源估算</h3>
-      <p class="muted">按当前影片和分集比例，估算本机图片、资料和映射的总占用，视频原文件单独计算。以下尺寸为上限，源图较小时会保留原分辨率。</p>
+      <p class="muted">当前 ${esc(d.mapped)} 条已入库资源实际占用 ${esc(bytes(d.allocated_bytes))}，其中 ${esc(bytes(d.reclaimable_cache_bytes||0))} 可再生缓存。</p>
+      <p class="muted">${d.basis==='measured'?'按本机实际文件占用、各档单图上限和当前资源构成推算。可再生缓存按磁盘预算计一次。':'入库样本较少，暂按默认媒体构成估算。'} 估算包含图片、资料和映射，视频原文件单独计算。</p>
       ${cards}
       <p class="muted">用 30 GiB 磁盘作比较，扣除现有其他数据和磁盘保底后，以上内容约有 ${esc(bytes(d.projected_room_bytes))} 可用。</p>
     </section>`+

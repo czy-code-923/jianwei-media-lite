@@ -46,6 +46,17 @@ def estimate(profile, count, movie_fraction):
     return round(artwork * 1.18 + count * 64 * 1024)
 
 
+def measured_estimate(profile, selected_profile, count, target, usage, cache_budget):
+    """Scale observed recurring files; budget expendable cache once per disk."""
+    measured=usage['artwork_bytes']
+    recurring=usage['allocated']-usage['reclaimable_cache_bytes']
+    changed=0
+    for role in ('poster','backdrop','episode'):
+        ratio=PROFILES[profile][role].kib/PROFILES[selected_profile][role].kib
+        changed+=measured[role]*(ratio-1)
+    return round((recurring+changed)*target/count+cache_budget)
+
+
 def overview():
     from .capacity import status
     from .config import ROOT
@@ -53,33 +64,47 @@ def overview():
     import shutil
 
     with db.tx() as c:
-        mix = c.execute("""SELECT count(*) AS total, count(*) FILTER (WHERE identity->>'media_type'='movie') AS movies
+        mix = c.execute("""SELECT count(*) AS total, count(*) FILTER (WHERE movie) AS movies FROM (
+            SELECT bool_or(identity->>'media_type'='movie') AS movie
             FROM resources WHERE available AND retired_at IS NULL AND verified_at IS NOT NULL
-              AND emby_item_id<>'' AND NOT labels?'invalid_media' AND identity->>'media_type' IN ('movie','tv')""").fetchone()
+              AND emby_item_id<>'' AND NOT labels?'invalid_media' AND identity->>'media_type' IN ('movie','tv')
+            GROUP BY emby_item_id,emby_source_id) AS mapped""").fetchone()
     count = mix['total']
     fraction = mix['movies'] / count if count else 0.65
-    usage = inventory()['allocated']
+    report = inventory()
+    usage = report['allocated']
     disk = shutil.disk_usage(ROOT)
     reserve = status()['reserve']
+    current_profile = selected()
+    target = 30000
     # Use the actual disk, plus a 30 GiB comparison that includes its other data.
     other_used=disk.used-min(disk.used,usage)
     room=max(0,min(disk.total,30*1024**3)-other_used-reserve)
     live_room=max(0,disk.total-other_used-reserve)
-    configured = int(db.setting('lite_storage', {}).get('metadata_budget_mib', 0))
+    budget = db.setting('lite_storage', {})
+    configured = int(budget.get('metadata_budget_mib', 0))
     if configured:
         room = min(room, configured * 1024**2)
         live_room = min(live_room, configured * 1024**2)
-    observed=round(usage*30000/count) if count else 0
+    cache_budget = max(16,min(1024,int(budget.get('image_cache_mib',128))))*1024**2
+    observed=round(usage*target/count) if count else 0
+    measured=count>=40
     profiles = {}
     for key, spec in PROFILES.items():
-        forecast = max(estimate(key, 30000, fraction),observed)
+        forecast = (measured_estimate(key,current_profile,count,target,report,cache_budget)
+                    if measured else estimate(key,target,fraction)+cache_budget)
+        existing = (measured_estimate(key,current_profile,count,count,report,cache_budget)
+                    if measured else estimate(key,count,fraction)+cache_budget)
         profiles[key] = {'label':spec['label'], 'detail':spec['detail'], 'forecast_bytes':forecast,
                          'projected_fit':forecast<=room, 'fits_installation':forecast<=live_room,
+                         'fits_current_library':max(usage,existing)<=live_room,
                          'sizes':{role:spec[role]._asdict() for role in ('poster','backdrop','episode')}}
     state = db.setting('artwork_refresh', {})
     if state.get('status')=='running':
         from .automation import settings
         if not settings()['media_artwork']:state=state|{'last_error':'片库封面已关闭，队列保留'}
-    return {'profile':selected(), 'profiles':profiles, 'target_count':30000, 'mapped':count,
-            'allocated_bytes':usage, 'projected_room_bytes':room, 'installation_room_bytes':live_room,
+    return {'profile':current_profile, 'profiles':profiles, 'target_count':target, 'mapped':count,
+            'allocated_bytes':usage, 'reclaimable_cache_bytes':report['reclaimable_cache_bytes'],
+            'linear_bytes':observed, 'basis':'measured' if measured else 'default',
+            'projected_room_bytes':room, 'installation_room_bytes':live_room,
             'refresh':state}
