@@ -338,10 +338,10 @@ function updateScanTimes(data){
     scanText(node,'[data-scan-countdown]',row.next_at?(seconds?'约 '+countdown:'已到计划时间'):'');
     scanText(node,'[data-scan-path]',row.next_path||row.root||'');
     scanText(node,'[data-scan-last]',row.last_scan?'最近扫到 '+format.format(new Date(row.last_scan)):'还没有成功记录');
-    scanText(node,'[data-scan-used]',row.used+' / '+row.effective.pages_per_hour+' 页 · 近一小时');
+    scanText(node,'[data-scan-used]',row.used+' / '+row.effective.pages_per_hour+' 页 · 近一小时 · 每页最多 '+(row.effective.page_size??100)+' 项');
     scanText(node,'[data-scan-due]',(row.due_count||0)+' 个目录待扫'+(row.errors?' · '+row.errors+' 个退避':''));
     const last=row.last_page;
-    scanText(node,'[data-scan-page]',last?'上次第 '+last.page+' 页 · '+last.entries+' 项 · '+last.media+' 个媒体文件':'');
+    scanText(node,'[data-scan-page]',last?'上次第 '+last.page+' 页 · '+last.entries+' / '+(last.page_size??100)+' 项 · '+last.media+' 个媒体文件':'');
   }
 }
 let scanRefreshing=false;
@@ -362,6 +362,10 @@ function renderQueue(queue){
   const effective=queue.stale?null:queue.effective_total;
   const throttled=effective!=null&&effective<queue.configured_total;
   const memory=queue.memory_budget||{};
+  const intake=queue.intake;
+  const intakeLabel={paused:'全局已暂停',disabled:'自动入库已关闭',outside_window:'等待允许时段',worker_stale:'等待工作器上报',
+    playback_priority:'播放优先，暂缓自动入库',processing:'正在识别或入库',ready:'有新资源，等待调度',retry:'等待上游复查',
+    review:'待确认或需处理异常',scan_disabled:'网盘扫描已关闭',idle:'暂无符合条件的新资源'};
   const mib=value=>value==null?'—':`${Number(value)} MiB`;
   return `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>`<div class="queue-stat${count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong>${pending!=null||limit!=null?`<small>${pending!=null?'待处理 '+Number(pending):''}${pending!=null&&limit!=null?' · ':''}${limit!=null?'准入 '+Number(limit):''}</small>`:''}</div>`).join('')}</div>`+
     `<div class="queue-capacity"><section><h4>并发和队列</h4>${list([
@@ -373,7 +377,10 @@ function renderQueue(queue){
     `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
       ['工作容器可用',mib(memory.worker_available_mib)]])}</section></div>`+
-    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'网盘扫描独立执行，遵守每盘限额和播放优先。'}</p>`;
+    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'网盘扫描独立执行，遵守每盘限额和播放优先。'}</p>`+
+    (intake?`<section class="queue-capacity"><section><h4>自动入库状态</h4>${list([
+      ['当前',intakeLabel[intake.state]||'等待状态'],['可识别与待确认',Number(intake.eligible)+' 项可识别 · '+Number(intake.review)+' 项待确认'],
+      ['异常与复查',Number(intake.blocked)+' 项阻塞 · '+Number(intake.waiting)+' 项待复查'],['下次上游复查',intake.retry_at?date(intake.retry_at*1000):'—']])}</section></section>`:'');
 }
 async function refreshQueueActivity(){
   if(me?.role!=='admin'||page!=='automation'||document.hidden||queueRefreshing)return;
@@ -924,7 +931,7 @@ else if(view==='automation'){
     ['确认身份后自动入库',toggleLabel(a.auto_import)],['每日允许时段',a.window_enabled?hour(a.scan_window_start)+'–'+hour(a.scan_window_end):'全天'],
     ['目录重访',a.scan_seconds/3600+' 小时'],['任务自动复查',a.task_retry_minutes+' 分钟'],['每日预算不足','连续 3 次后北京时间次日复查'],['RSS',a.rss_seconds+' 秒'],['资料检查',a.api_seconds/3600+' 小时'],['演员资料与头像',toggleLabel(a.people_images)],['片库封面与剧照',toggleLabel(a.media_artwork)]]),
     btn('编辑自动化','automation')+btn(d.paused?'恢复自动任务':'暂停自动任务','pause'))+
-    card('目录检查',table(['网盘','目录数','最近成功','异常目录'],d.accounts.map(x=>[esc(x.name),esc(x.directories),date(x.last_success),esc(x.failed)])),btn('增量扫描','resource-scan'))+
+    card('目录检查',table(['网盘','目录数','最近成功','异常目录'],d.accounts.map(x=>[esc(x.name),esc(x.directories)+(d.queue.intake&&x.directories>=d.queue.intake.directory_limit?'（已达索引上限）':''),date(x.last_success),esc(x.failed)])),btn('增量扫描','resource-scan'))+
     card('待处理事项',table(['事项','说明'],(d.alerts||[]).map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)])),`<a href="#resources">资源识别批次</a> <a href="#jobs">任务记录</a>`);
 }
 else if(view==='gateway'&&me.role!=='admin'){
@@ -1483,10 +1490,11 @@ if(a==='resource-scan-limit'){
   return modal('网盘扫描限流 · '+x.name,field('enabled','允许扫描此网盘',x.effective.enabled,'checkbox')+
     field('spacing_seconds','最短分页间隔（秒）',p.spacing_seconds??'','number','15–3600，当前生效 '+x.effective.spacing_seconds+' 秒')+
     field('pages_per_hour','任意连续一小时最多分页',p.pages_per_hour??'','number','1–120，当前生效 '+x.effective.pages_per_hour+' 页')+
+    field('page_size','每页最多抓取条数',p.page_size??'','number','20–200，留空继承全局。当前 '+(x.effective.page_size??100)+' 条，正在分页的目录会继续使用原值。')+
     field('revisit_hours','单个目录重访间隔（小时）',p.revisit_hours??'','number','1–168，当前生效 '+x.effective.revisit_seconds/3600+' 小时')+
     field('media_revisit_minutes','媒体库目录重访间隔（分钟）',p.media_revisit_minutes??'','number','30–1440，当前生效 '+x.effective.media_revisit_seconds/60+' 分钟')+
     '<p class="muted">已绑定媒体目录使用独立重访间隔，两类目录共用网盘分页额度。</p>',f=>api('resources/scan-settings/'+id,'PUT',{
-      enabled:f.has('enabled'),...Object.fromEntries(['spacing_seconds','pages_per_hour','revisit_hours','media_revisit_minutes'].map(k=>[k,f.get(k)===''?null:Number(f.get(k))]))}));
+      enabled:f.has('enabled'),...Object.fromEntries(['spacing_seconds','pages_per_hour','page_size','revisit_hours','media_revisit_minutes'].map(k=>[k,f.get(k)===''?null:Number(f.get(k))]))}));
 }
 if(a==='resource-batch'){
   const ids=[...selectedRows.keys()];
@@ -1620,7 +1628,7 @@ if(a==='storage'){
 if(a==='automation'){
   const d=(await api('automation')).settings;
   const binary=['scan_enabled','auto_import','window_enabled','people_images','dashboard_thumbnails'];
-  const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','people_budget_mib','task_retry_minutes',
+  const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','scan_page_size','people_budget_mib','task_retry_minutes',
     'background_concurrency','workflow_concurrency','recognition_concurrency','transfer_concurrency'];
   const stages=['search_concurrency','verify_concurrency','import_concurrency'];
   return modal('编辑自动化',box('入库和检查',field('scan_enabled','定时检查网盘目录',d.scan_enabled,'checkbox')+
@@ -1635,6 +1643,7 @@ if(a==='automation'){
     box('运行时间',field('window_enabled','按北京时间限制后台任务',d.window_enabled,'checkbox')+
       pair(field('scan_window_start','开始小时（0–23）',d.scan_window_start,'number'),field('scan_window_end','结束小时（0–24）',d.scan_window_end,'number')))+
     box('网盘与缓存',pair(field('scan_spacing_seconds','同账号分页间隔（秒）',d.scan_spacing_seconds,'number'),field('scan_pages_per_hour','单盘每小时最多翻页次数',d.scan_pages_per_hour,'number'))+
+    field('scan_page_size','默认每页最多抓取条数',d.scan_page_size??100,'number','20–200。修改后从各目录下一轮首页开始生效。')+
       field('people_images','启用演员资料和头像',d.people_images,'checkbox')+field('people_budget_mib','演员头像最多占用（MiB）',d.people_budget_mib,'number')+
       field('dashboard_thumbnails','后台列表显示作品缩略图',d.dashboard_thumbnails,'checkbox','仅按需加载小图，浏览器缓存，不额外保留服务器图片文件。')),
     async f=>{const result=await api('automation','PUT',{...d,...Object.fromEntries(binary.map(k=>[k,f.has(k)])),...Object.fromEntries(integers.map(k=>[k,Number(f.get(k))])),

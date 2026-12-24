@@ -40,7 +40,41 @@ def test_112_files_lexical_second_page_discovers_88_through_99(monkeypatch):
         rows=c.execute('SELECT path,missing_since FROM resources').fetchall()
     assert calls==[1,2] and len(rows)==112 and all(not r['missing_since'] for r in rows)
     assert all(any(f'E{i:02d}.' in r['path'] for r in rows) for i in range(88,100))
-    assert cursor(cid)['scan_state']=={'last_page':{'page':2,'entries':12,'media':12,'total':112}}
+    assert cursor(cid)['scan_state']=={'last_page':{'page':2,'entries':12,'media':12,'total':112,'page_size':100}}
+
+
+def test_page_size_switch_waits_for_the_next_directory_pass(monkeypatch):
+    cid=setup(monkeypatch)
+    db.save_setting('automation',{'scan_page_size':50})
+    calls=[]
+    names=[f'Show.S01E{i:03d}.mkv' for i in range(1,116)]
+    class Cloud:
+        def __init__(self,*a):pass
+        def list(self,path,page,*,per_page=100):
+            calls.append((page,per_page))
+            return {'total':len(names),'content':[{'name':name,'size':100} for name in names[(page-1)*per_page:page*per_page]]}
+    monkeypatch.setattr(indexer,'OpenList',Cloud)
+    assert indexer.one() and cursor(cid)['page']==2
+    db.save_setting('automation',{'scan_page_size':20})
+    assert indexer.one() and cursor(cid)['page']==3
+    assert indexer.one() and cursor(cid)['page']==1
+    assert cursor(cid)['scan_state']['last_page']['page_size']==50
+    assert indexer.one() and cursor(cid)['page']==2
+    assert calls==[(1,50),(2,50),(3,50),(1,20)]
+    with db.tx() as c:
+        assert c.execute('SELECT count(*) AS n FROM resources WHERE missing_since IS NULL').fetchone()['n']==len(names)
+
+
+def test_page_size_limits_and_legacy_cursor():
+    from orchestrator import automation
+    default=automation.Settings()
+    account={'config':{'index_limits':{'page_size':180}}}
+    rule=scan_schedule.limits(account,default.model_dump())
+    assert scan_schedule.page_size({'page':1},rule)==180
+    assert scan_schedule.page_size({'page':2,'scan_state':{}},rule)==100
+    for model,key in ((automation.Settings,'scan_page_size'),(scan_schedule.Limits,'page_size')):
+        for invalid in (19,201):
+            with pytest.raises(ValueError):model(**{key:invalid})
 
 
 @pytest.mark.parametrize('mode',['repeated','changed','truncated','legacy'])

@@ -249,6 +249,9 @@ def main():
         assert run(['systemctl','is-enabled','jianwei-lite.service'],capture_output=True,text=True).stdout.strip()=='enabled'
         run(['systemctl','restart','jianwei-lite.service'])
         manager.health(VERSION)
+        run(['systemctl','start','jianwei-lite-recover.service'])
+        assert run(['systemctl','is-active','jianwei-lite-recover.timer'],capture_output=True,text=True).stdout.strip()=='active'
+        REPORT['checks']['watchdog_probes_services_with_and_without_container_healthchecks']=True
         REPORT['checks']['authenticated_host_socket_and_boot_service']=True
         run([sys.executable,str(SOURCE/'scripts/manager.py'),'resources','--root',str(ROOT),'--resource-memory-mib','992','--resource-cpus','0.75'])
         assert int((CG/'memory.max').read_text())==992*1024**2

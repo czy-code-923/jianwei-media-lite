@@ -634,15 +634,16 @@ WantedBy=timers.target
         ids=self.compose('ps','--status','running','-q',capture_output=True,text=True,timeout=12).stdout.split()
         if not ids:return {'ok':True,'restarted':[]}
         if any(not re.fullmatch(r'[0-9a-f]{12,64}',container) for container in ids):raise ValueError('容器编号无效')
-        fields='{{.Id}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}'
+        fields='{{.Id}} {{index .Config.Labels "com.docker.compose.service"}} {{json .State}}'
         inspected=run(['docker','inspect','--format',fields,*ids],capture_output=True,text=True,timeout=12).stdout.splitlines()
         try:previous=json.loads(state_path.read_text())
         except (OSError,ValueError):previous={}
         tracked={};restarted=[];now=int(time.time())
         states={}
         for line in inspected:
-            container,service,running,health=line.split()
-            if running=='running':states[service]=(container,health)
+            container,service,value=line.split(maxsplit=2)
+            state=json.loads(value)
+            if state['Status']=='running':states[service]=(container,(state.get('Health') or {}).get('Status','-'))
         for service,(container,health) in states.items():
             entry=previous.get(container,{})
             cooldown=entry.get('restarted_at',0)

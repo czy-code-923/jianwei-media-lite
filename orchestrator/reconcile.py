@@ -37,7 +37,8 @@ def observed(c,row,path,entry):
     labels=media.quality(path)
     if disc:labels.update(disc_image=True)
     if prior:
-        if prior['size']!=size or sha and prior['provider_hash'] and sha!=prior['provider_hash']:
+        replaced=prior['size']!=size or bool(sha and prior['provider_hash'] and sha!=prior['provider_hash'])
+        if replaced:
             # A replaced path is new content, never an already verified movie.
             # Do not rewrite/delete the remote file or silently retain old art.
             c.execute("UPDATE resources SET verified_at=NULL,emby_item_id='',emby_source_id='',mapping_version=mapping_version+1,labels=(labels-'automation_snapshot'-'disc_stream'-'probe_zero'-'invalid_media')||%s WHERE id=%s",(Jsonb({'content_changed':True,'previous_emby_item_id':prior['emby_item_id'],'recognition':{'state':'manual','reason':'同路径文件大小或强散列已变化，旧播放映射已隔离；请核实身份后重新入库'}}),prior['id']))
@@ -56,13 +57,14 @@ def observed(c,row,path,entry):
             # observation; the worker will still verify before serving it.
             c.execute("""INSERT INTO resource_repairs(resource_id,context) VALUES(%s,'{"applied":true}')
               ON CONFLICT(resource_id) DO UPDATE SET state='queued',context=excluded.context,next_run=now(),error=''""",(prior['id'],))
-        return
+        return not prior['retired_at'] and (replaced or not prior['emby_item_id'] and
+            (not prior['available'] or bool(sha and sha!=prior['provider_hash'])))
     from .indexer import infer_identity
     ident=None if disc else infer_identity(path)
     if disc:labels['recognition']={'state':'pending','reason':media.DISC_IMAGE_NOTE}
     key=media.asset_key(ident) if ident else 'unmatched:'+__import__('hashlib').sha256(path.encode()).hexdigest()
-    c.execute('INSERT INTO resources(id,asset_key,connector_id,path,size,identity,labels,provider_file_id,provider_hash,last_seen_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING',
-              (uuid.uuid4(),key,row['id'],path,size,Jsonb(ident or {}),Jsonb(labels),fid,sha))
+    return bool(c.execute('INSERT INTO resources(id,asset_key,connector_id,path,size,identity,labels,provider_file_id,provider_hash,last_seen_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING',
+              (uuid.uuid4(),key,row['id'],path,size,Jsonb(ident or {}),Jsonb(labels),fid,sha)).rowcount)
 
 def missing(c,connector,directory,started):
     # Only a fully successful directory snapshot can mark a child as missing.

@@ -45,6 +45,37 @@ def test_automatic_batch_does_not_loop_on_ambiguous_filename():
         assert c.execute('SELECT count(*) AS n FROM jobs').fetchone()['n']==0
         assert c.execute("SELECT count(*) AS n FROM audit WHERE category='recognition_manual'").fetchone()['n']==1
 
+def test_resume_requests_fresh_automatic_intake_without_replaying_reviewed_items():
+    db.save_setting('system',{'paused':True,'timezone':'UTC'})
+    db.save_setting('automation',{'auto_import':True})
+    db.save_setting('automation_last_submit',int(time.time()))
+    reviewed,new=uuid.uuid4(),uuid.uuid4()
+    connector=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled) VALUES(%s,'openlist','fixture',true)",(connector,))
+        c.execute("INSERT INTO resources(id,connector_id,path,size,asset_key) VALUES(%s,%s,'/cloud/review.mkv',10,'review'),(%s,%s,'/cloud/new.mkv',11,'new')",
+                  (reviewed,connector,new,connector))
+        c.execute("""UPDATE resources SET labels=jsonb_build_object('recognition',jsonb_build_object('state','manual'),
+          'automation_snapshot',jsonb_build_array(path,size,provider_hash,identity,%s::int)) WHERE id=%s""",
+                  (recognition.RECOGNITION_VERSION,reviewed))
+    automation.intake_wake.clear()
+    api.app.dependency_overrides[api.admin]=lambda:None
+    try:
+        with TestClient(api.app) as client:
+            result=client.put('/api/settings',json={'system':{'paused':False}},headers={'X-JW-Intent':'admin'})
+            assert result.status_code==200
+            assert automation.intake_wake.is_set()
+            assert db.system()['timezone']=='UTC'
+            before=client.get('/api/automation/activity').json()['intake']
+            assert before['eligible']==1 and before['review']==1
+        assert automation.one(expedite=automation.intake_wake.is_set())
+        with db.tx() as c:
+            assert c.execute('SELECT ids FROM resource_automation').fetchone()['ids']==[str(new)]
+    finally:
+        automation.intake_wake.clear()
+        api.app.dependency_overrides.clear()
+
+
 def test_rss_and_api_source_clocks_are_independent(monkeypatch):
     calls=[]
     class Adapter:

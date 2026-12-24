@@ -722,7 +722,13 @@ def settings_save(body:Settings):
             raise HTTPException(400,'用户求片限额由Lite统一设置，请在该系统调整')
         if not 30<=int(body.system.get('poll_seconds',60))<=3600 or not 1<=int(body.system.get('user_active_quota',5))<=100:
             raise HTTPException(400,'轮询或配额超出范围')
-        db.save_setting('system',db.system() | body.system)
+        if 'paused' in body.system and type(body.system['paused']) is not bool:
+            raise HTTPException(400,'自动调度暂停状态必须为布尔值')
+        was_paused=db.system()['paused'] if body.system.get('paused') is False else False
+        db.update_settings_object('system',body.system)
+        if was_paused:
+            from .automation import intake_wake
+            intake_wake.set()
     if body.policy is not None:
         policy=config.DEFAULT_POLICY | db.setting('policy',{}) | body.policy
         if policy['mode'] not in ('local','cloud_direct','upload_then_delete'):

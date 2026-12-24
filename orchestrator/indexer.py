@@ -24,23 +24,28 @@ def one(manual_only=False):
     claimed=scan_schedule.claim(manual_only=True) if manual_only else scan_schedule.claim()
     if not claimed:return False
     row,cursor=claimed
-    limits=scan_schedule.limits(row,automation.settings())
+    cfg=automation.settings()
+    limits=scan_schedule.limits(row,cfg)
+    page_size=scan_schedule.page_size(cursor,limits)
     refresh=cursor['page']==1 and cursor.get('refresh_requested_at') is not None
     try:
         cloud=OpenList(row)
         from .scan_schedule import page_turn
+        options={'per_page':page_size} if page_size!=automation.SCAN_PAGE_DEFAULT else {}
+        if refresh:options['refresh']=True
         with page_turn(row):
-            data=cloud.list(cursor['path'],cursor['page'],refresh=True) if refresh else cloud.list(cursor['path'],cursor['page'])
+            data=cloud.list(cursor['path'],cursor['page'],**options)
         content=data.get('content')
+        total=data.get('total')
+        past_end=cursor['page']>1 and type(total) is int and (cursor['page']-1)*page_size>=total
         # OpenList 成功响应的空目录使用 content:null,total:0。
         # 缺少总数、非零总数或上游失败均不能作为空目录处理。
-        if content is None and type(data.get('total')) is int and data['total']==0:
+        if content is None and (type(total) is int and total==0 or past_end):
             content=[]
         if not isinstance(content,list):
             from .adapters import UpstreamError
             raise UpstreamError('网盘没有返回有效目录快照',retry_after=120)
-        total=data.get('total')
-        if type(total) is not int or total<0 or len(content)>100 or any(not isinstance(e,dict) or not isinstance(e.get('name'),str) or not e['name'] for e in content) or (not content and total>0):
+        if type(total) is not int or total<0 or len(content)>page_size or any(not isinstance(e,dict) or not isinstance(e.get('name'),str) or not e['name'] for e in content) or (not content and total>0 and not past_end):
             from .adapters import UpstreamError
             raise UpstreamError('目录分页不完整或总数无效，保留原索引并重试',retry_after=120)
     except Exception as e:
@@ -64,6 +69,7 @@ def one(manual_only=False):
                 db.audit('index_error','目录索引暂未成功，保留存量资源并退避重试',row['id'],{'attempts':attempt,'retry_seconds':delay},conn=c)
         return True
     directory_limit=int(db.system()['index_max_dirs'])
+    intake_found=False
     with db.tx() as c:
         from . import reconcile
         started=cursor['scan_started_at']
@@ -72,15 +78,15 @@ def one(manual_only=False):
         state=cursor.get('scan_state') or {}
         bounded=total<=10000 and (cursor['page']==1 or state.get('bounded',True))
         seen_before=state.get('seen',[])
-        previous=set(seen_before if bounded else seen_before[-100:]) if cursor['page']>1 else set()
+        previous=set(seen_before if bounded else seen_before[-page_size:]) if cursor['page']>1 else set()
         names=[hashlib.sha256(e['name'].encode()).hexdigest() for e in content]
         seen=previous|set(names)
         # A changed/split directory or stale legacy continuation is not a
         # complete snapshot. Observe safe additions, then restart this directory
         # at a bounded interval; never infer deletion from an incomplete pass.
-        consistent=(len(names)==len(set(names)) and not previous.intersection(names)
+        consistent=(not past_end and len(names)==len(set(names)) and not previous.intersection(names)
                     and (cursor['page']==1 or state.get('total')==total and state.get('page')==cursor['page']-1))
-        more=cursor['page']*100<total
+        more=cursor['page']*page_size<total
         complete=consistent and not more and (not bounded or len(seen)==total)
         restart=not consistent or not more and not complete
         directory_count=c.execute('SELECT count(*) AS n FROM index_cursors WHERE connector_id=%s',(row['id'],)).fetchone()['n'] if any(e.get('is_dir') for e in content) else 0
@@ -95,15 +101,16 @@ def one(manual_only=False):
                 directory_count+=scan_schedule.queue_directory(c,row['id'],path,cursor.get('manual_until'),
                     allow_new=directory_count<directory_limit,modified=scan_schedule.modified_at(entry.get('modified')))
             elif Path(name).suffix.lower() in media.VIDEO|media.DISC_IMAGES:
-                reconcile.observed(c,row,path,entry)
+                if reconcile.observed(c,row,path,entry) and Path(name).suffix.lower() not in media.DISC_IMAGES:
+                    intake_found=True
                 media_count+=1
             else:
                 from . import subtitles
                 subtitles.observe(c,row,path,entry)
         if complete and bounded:reconcile.missing(c,row['id'],cursor['path'],started)
         delay=120 if restart else limits['spacing_seconds'] if more else limits['revisit_seconds']
-        saved={} if restart or complete else {'total':total,'page':cursor['page'],'seen':sorted(seen) if bounded else names,'bounded':bounded}
-        saved['last_page']={'page':cursor['page'],'entries':len(content),'media':media_count,'total':total}
+        saved={} if restart or complete else {'total':total,'page':cursor['page'],'page_size':page_size,'seen':sorted(seen) if bounded else names,'bounded':bounded}
+        saved['last_page']={'page':cursor['page'],'entries':len(content),'media':media_count,'total':total,'page_size':page_size}
         c.execute("UPDATE index_cursors SET page=%s,scan_state=%s,next_run=now()+%s*interval '1 second',last_success=now(),fingerprint=%s,failures=0,last_error=%s,lease_until=NULL WHERE connector_id=%s AND path=%s",
                   (1 if restart or not more else cursor['page']+1,Jsonb(saved),delay,
                    hashlib.sha256(json.dumps(content,sort_keys=True).encode()).hexdigest(),'分页快照变化或未完整，保留索引并重新核对本目录' if restart else '',row['id'],cursor['path']))
@@ -115,6 +122,7 @@ def one(manual_only=False):
         if refresh:
             c.execute("""UPDATE index_cursors SET refresh_requested_at=NULL WHERE connector_id=%s AND path=%s
                 AND refresh_requested_at=%s""",(row['id'],cursor['path'],cursor['refresh_requested_at']))
+    if intake_found and cfg['auto_import']:automation.intake_wake.set()
     # 不支持变化游标的驱动做有界低频分页对账；删除由单资源可用性复核处理。
     return True
 

@@ -33,6 +33,7 @@ class Limits(BaseModel):
     enabled:bool=True
     spacing_seconds:int|None=Field(default=None,ge=15,le=3600)
     pages_per_hour:int|None=Field(default=None,ge=1,le=120)
+    page_size:int|None=Field(default=None,ge=automation.SCAN_PAGE_MIN,le=automation.SCAN_PAGE_MAX)
     revisit_hours:int|None=Field(default=None,ge=1,le=168)
     media_revisit_minutes:int|None=Field(default=None,ge=30,le=1440)
 
@@ -48,7 +49,16 @@ def limits(row,cfg):
     revisit=max(cfg['scan_seconds'],(saved.get('revisit_hours') or 0)*3600)
     return {'enabled':saved.get('enabled',True),'spacing_seconds':seconds,
             'pages_per_hour':min(cfg['scan_pages_per_hour'],saved.get('pages_per_hour') or 120),
+            'page_size':saved.get('page_size') or cfg.get('scan_page_size',automation.SCAN_PAGE_DEFAULT),
             'revisit_seconds':revisit,'media_revisit_seconds':max(seconds,min(revisit,(saved.get('media_revisit_minutes') or 60)*60))}
+
+
+def page_size(cursor, rule):
+    # The provider uses page-number offsets. A new size applies only when a
+    # directory starts again, including when resuming an older 100-item cursor.
+    if cursor['page']>1:
+        return (cursor.get('scan_state') or {}).get('page_size',automation.SCAN_PAGE_DEFAULT)
+    return rule['page_size']
 
 
 def media_roots(account):

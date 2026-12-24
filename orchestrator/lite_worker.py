@@ -62,13 +62,17 @@ def run(stop):
                 delay=30
     art_thread=threading.Thread(target=refresh_art,name='lite-artwork',daemon=True)
     art_thread.start()
+    def auto_import():
+        expedited=automation.intake_wake.is_set()
+        if expedited:automation.intake_wake.clear()
+        return automation.one(expedite=expedited)
     actions = [
         ('outbox', 3, tracking.dispatch_one, True),
         ('foreground-feed', 5, lambda: feeds.one(manual_only=manual_only(),foreground_only=True), True),
         ('subscription', 15, lambda: indexer.subscriptions(manual_only=manual_only()), True),
         ('native-playback-hint', 90, cloud_links.prepare_one, True),
         ('feed', 30, lambda: feeds.one(manual_only=manual_only()), True),
-        ('auto-import', 60, automation.one, False),
+        ('auto-import', 60, auto_import, False),
         ('iso-policy', 15, disc_policy.one, False),
         ('request-inventory', 30, request_inventory.one, True),
         ('resource-delete', 15, resource_delete.one, True),
@@ -112,10 +116,11 @@ def run(stop):
                     break
                 if ran_foreground and name in BACKGROUND_INTAKE:
                     continue
-                if due.get(name, 0) > time.monotonic():
+                if due.get(name, 0) > time.monotonic() and not (name=='auto-import' and automation.intake_wake.is_set()):
                     continue
                 due[name] = time.monotonic() + interval
                 if not manual and (db.system()['paused'] or not automation.in_window()):
+                    if name=='auto-import':automation.intake_wake.clear()
                     continue
                 # All browser/download/index operations share this one lane.
                 _activity=name.removeprefix('foreground-')

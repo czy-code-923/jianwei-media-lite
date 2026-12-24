@@ -72,6 +72,14 @@ def save_setting(name, value):
     with tx() as c:
         c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()', (name, Jsonb(value)))
 
+def update_settings_object(name, changes, conn=None):
+    statement='INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=settings.value||excluded.value,updated_at=now()'
+    if conn is not None:
+        conn.execute(statement,(name,Jsonb(changes)))
+    else:
+        with tx() as c:c.execute(statement,(name,Jsonb(changes)))
+
+
 def audit(category, message, entity='', details=None, conn=None):
     args = (category, str(entity), message[:500], Jsonb(details or {}))
     if conn:
