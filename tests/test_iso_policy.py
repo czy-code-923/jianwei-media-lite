@@ -137,7 +137,7 @@ def test_movie_landscape_replaces_placeholder_and_uses_next_provider_image(tmp_p
     monkeypatch.setattr(artwork,'fetch',fetch)
     directory=artwork.prepare({'poster_path':'/poster.jpg'},identity)
     manifest=directory/'artwork.json'
-    assert json.loads(manifest.read_text())['backdrop']['source']=='poster_fallback'
+    assert json.loads(manifest.read_text())['backdrop']['source']=='placeholder'
     artwork.prepare({'poster_path':'/poster.jpg','backdrop_path':'/wide.jpg','_backdrop_url':'https://static.tvmaze.com/wide.jpg'},identity)
     assert downloaded[-3:]==['https://image.tmdb.org/t/p/w780/wide.jpg','https://image.tmdb.org/t/p/w1280/wide.jpg','https://static.tvmaze.com/wide.jpg']
     assert json.loads(manifest.read_text())['backdrop']['url']==downloaded[-1]

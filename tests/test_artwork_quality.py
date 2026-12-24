@@ -1,0 +1,76 @@
+import io
+from pathlib import Path
+from types import SimpleNamespace
+
+from PIL import Image
+from orchestrator import artwork, artwork_quality, artwork_refresh, config
+
+
+def encoded(width,height,color='navy'):
+    result=io.BytesIO()
+    Image.new('RGB',(width,height),color).save(result,'JPEG',quality=95)
+    return result.getvalue()
+
+
+def test_tv_profile_uses_larger_source_and_never_upscales():
+    target=artwork_quality.PROFILES['tv']['backdrop']
+    result=artwork.jpeg(encoded(2672,1503),target)
+    with Image.open(io.BytesIO(result)) as image:
+        assert image.size==(1600,900)
+    with Image.open(io.BytesIO(artwork.jpeg(encoded(780,439),target))) as image:
+        assert image.size==(780,439)
+    assert len(result)<=target.kib*1024
+    urls=artwork.provider_images({'backdrop_path':'/test.jpg'},'backdrop','tv')
+    assert [url.split('/')[-2] for url in urls]==['original','w1280','w780']
+
+
+def test_forecast_accounts_for_sharing_episode_backgrounds():
+    sizes=artwork_quality.estimate
+    assert sizes('tv',30000,.64)<sizes('large',30000,.64)
+    assert sizes('tv',30000,.0)<sizes('tv',30000,1)
+    assert sizes('tv',30000,.64)>sizes('compact',30000,.64)
+
+
+def test_quality_replaces_only_a_matching_sidecar(tmp_path,monkeypatch):
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    monkeypatch.setattr(artwork_refresh,'confirm_idle',lambda:None)
+    monkeypatch.setattr('orchestrator.lite_storage.admit',lambda *_:True)
+    monkeypatch.setattr(artwork_refresh,'native_role',lambda *_:True)
+    monkeypatch.setattr(artwork_refresh,'trim_managed_backgrounds',lambda *_:False)
+    canonical=tmp_path/'metadata'/'fixture'/'backdrop.jpg'
+    canonical.parent.mkdir(parents=True)
+    canonical.write_bytes(encoded(780,439))
+    canonical.with_name('artwork.json').write_text(
+        '{"backdrop":{"source":"tmdb","url":"https://image.tmdb.org/t/p/w780/test.jpg"}}',encoding='utf-8')
+    owned=tmp_path/'library'/'a-landscape.jpg'
+    custom=tmp_path/'library'/'custom-landscape.jpg'
+    artwork.link_image(canonical,owned)
+    custom.write_bytes(encoded(800,450,'orange'))
+    previous=custom.read_bytes()
+    seen=[]
+    def fetch(url,path,*,replace,variant):
+        seen.append(url)
+        Path(path).write_bytes(artwork.jpeg(encoded(1920,1080,'green'),variant))
+        return True
+    monkeypatch.setattr(artwork,'fetch',fetch)
+    assert artwork_refresh.lift(None,'tv',canonical,'backdrop','backdrop',{'backdrop_path':'/test.jpg'},
+                               [('7','Thumb',[owned,custom])],'Fixture')
+    assert 'original' in seen[0] and canonical.samefile(owned)
+    with Image.open(canonical) as image:assert image.size==(1600,900)
+    assert custom.read_bytes()==previous
+
+
+def test_cleanup_keeps_only_one_preferred_native_background(monkeypatch):
+    monkeypatch.setattr(artwork_refresh,'confirm_idle',lambda:None)
+    calls=[]
+    images=[{'ImageType':'Thumb','Width':1600,'Height':900,'Path':'/media/jianwei/main.jpg'},
+            {'ImageType':'Backdrop','ImageIndex':0,'Path':'/config/metadata/one.jpg'},
+            {'ImageType':'Backdrop','ImageIndex':1,'Path':'/config/metadata/two.jpg'},
+            {'ImageType':'Backdrop','ImageIndex':2,'Path':'/external/hand-made.jpg'}]
+    def api(method,path,**kwargs):
+        calls.append((method,path))
+        return SimpleNamespace(json=lambda:images)
+    assert artwork_refresh.trim_managed_backgrounds(SimpleNamespace(api=api),'9','Thumb')
+    assert calls[1:]==[('DELETE','/Items/9/Images/Backdrop/1'),('DELETE','/Items/9/Images/Backdrop/0')]
+
+

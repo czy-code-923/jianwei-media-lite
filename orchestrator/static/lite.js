@@ -217,6 +217,14 @@ const select=(name,label,options,value)=>`<label>${esc(label)}<select name="${es
 const backupModes={database:'仅数据库',core:'精简 · 核心资料',full:'完整 · 包含封面'};
 const backupScope=(policy)=>policy?.scope||(policy?.include_artwork===false?'core':'full');
 const backupMode=(policy)=>backupModes[backupScope(policy)]||backupModes.full;
+function artworkProgress(data){
+  const status=data?.refresh||{};
+  if(!status.status)return '尚未排队';
+  const state={running:'后台分批更新',paused:'已暂停',completed:'本轮已结束'}[status.status]||'等待更新';
+  return state+' · 已检查 '+(status.checked||0)+' / '+(status.total||0)
+    +' · 已更新 '+(status.updated||0)+' · 保留 '+(status.kept||0)
+    +(status.errors?' · 待处理 '+status.errors:'')+(status.last_error?' · '+status.last_error:'');
+}
 function provinceChoices(options,selected){
   const current=new Set(selected);
   return '<div class="province-choices">'+options.map(name=>
@@ -824,14 +832,14 @@ else if(view==='downloaders'){
     card('下载器连接',table(['名称','状态','操作'],connectors.filter(x=>x.kind==='qbittorrent').map(x=>[esc(x.name),toggleLabel(x.enabled),btn('设置','connector',x.id)+btn('测试','test',x.id)])),btn('添加连接','connector'));
 }
 else if(view==='metadata'){
-  const [p,c,a]=await Promise.all([read('metadata/providers'),read('connectors'),read('automation')]);
+  const [p,c,a,images]=await Promise.all([read('metadata/providers'),read('connectors'),read('automation'),read('lite/artwork-quality')]);
   connectors=c.items;
   html=card('刮削资料源',table(['资料源','授权要求','状态','操作'],p.items.map(x=>{
     const row=x.connections[0];
     return [esc(x.name),esc(x.credentials),row?(row.health?.ok?'验证通过':row.enabled?'已启用 · 待检测':'已停用'):'待配置',
       row?btn('配置','connector',row.id)+btn('实时检查','test',row.id)+btn(row.enabled?'停用':'启用','toggle-connector',row.id):btn('配置','metadata-connector',x.kind)];
   })),btn('启用公开资料源','metadata-public')+btn('调整优先级','metadata-order'))+
-  card('封面与资料',list([['片库封面与剧照',toggleLabel(a.settings.media_artwork)],['演员资料与头像',toggleLabel(a.settings.people_images)],['简介、厂牌等扩展资料',toggleLabel(a.settings.rich_metadata)]]),btn('设置刮削范围','metadata-assets'));
+  card('封面与资料',list([['片库封面与剧照',toggleLabel(a.settings.media_artwork)],['图片档次',images.profiles?.[images.profile]?.label||'省空间'],['已有图片',artworkProgress(images)],['演员资料与头像',toggleLabel(a.settings.people_images)],['简介、厂牌等扩展资料',toggleLabel(a.settings.rich_metadata)]]),btn('设置刮削范围','metadata-assets')+btn('图片档次','artwork-profile'));
 }
 else if(['sites','emby','drives'].includes(view)){
   const [d,status]=await Promise.all([read('connectors'),view==='sites'?read('system/status').catch(()=>({})):null]);
@@ -902,7 +910,7 @@ else if(view==='libraries'){
 else if(view==='storage'){
   const [d,s,i,c]=await Promise.all([read('settings'),read('storage/status'),read('storage/inventory'),read('connectors')]);
   const names=new Map(c.items.map(x=>[x.id,x.name])), p=d.policy;
-  html=card('存储与空间',list([['可用于新任务',bytes(s.usable)],['磁盘保底',bytes(s.reserve)],['入库方式',storageModes[p.mode]],['主盘',names.get(p.primary_account||p.account_ids?.[0])||'未指定'],['副盘',p.secondary_accounts?.map(x=>(names.get(x.account_id)||'已移除')+' · '+(x.retention_days?x.retention_days+' 天':'永久')).join('、')||'未设置'],['本地单文件上限',p.local_max_file_gb+' GiB'],['继续保种',toggleLabel(p.seed_enabled)],['保留下载源',toggleLabel(p.retain_seeding)]]),btn('修改存储策略','storage')+btn('海报与缓存预算','storage-budget'))+
+  html=card('存储与空间',list([['可用于新任务',bytes(s.usable)],['磁盘保底',bytes(s.reserve)],['入库方式',storageModes[p.mode]],['主盘',names.get(p.primary_account||p.account_ids?.[0])||'未指定'],['副盘',p.secondary_accounts?.map(x=>(names.get(x.account_id)||'已移除')+' · '+(x.retention_days?x.retention_days+' 天':'永久')).join('、')||'未设置'],['本地单文件上限',p.local_max_file_gb+' GiB'],['继续保种',toggleLabel(p.seed_enabled)],['保留下载源',toggleLabel(p.retain_seeding)]]),btn('修改存储策略','storage')+btn('海报与缓存预算','storage-budget')+btn('图片档次','artwork-profile'))+
     card('文件保存位置',list([['索引、STRM、NFO 与封面','本机持久存储'],['新视频原文件',p.mode==='local'?'本机保留':p.mode==='upload_then_delete'?'先下载，再写入主盘并按保留源规则处理本机文件':'通过已授权的云端转存接口保存到主盘']]))+
     card('实际占用',list(Object.entries(i.areas).map(([key,value])=>[({downloads:'下载源',staging:'上传暂存',metadata:'图片、元数据与本地映射'})[key]||key,`${bytes(value.allocated)} · ${value.unique_files??value.files} 个独立文件${value.bounded?'（部分统计）':''}`]))+
       table(['内容','状态','已占用','保留原因'],i.downloads.map(x=>[esc(x.title),esc(stateNames[x.state]||x.state),bytes(x.allocated),esc(x.reason)])))+
@@ -1556,6 +1564,21 @@ if(a==='bindings'){const d=await api('libraries');return modal('分类绑定到�
 if(a==='folder-routes'){const d=await api('libraries/folder-routes'),c=(await api('connectors')).items.filter(x=>x.kind==='openlist');return modal('添加专属目录绑定',select('account_id','网盘',c.map(x=>[x.id,x.name]),c[0]?.id)+field('path','网盘目录','/')+select('library_id','目标专属媒体库',d.libraries.map(x=>[x.id,x.name]),d.libraries[0]?.id)+field('prepare','为目标库添加独占SSD目录',false,'checkbox')+'<p>旧规则保留；同一网盘目录不能重复。不会扩大该库的观看权限。</p>',async f=>{if(f.has('prepare'))await api('libraries/'+f.get('library_id')+'/ssd-directory','POST',{});return api('libraries/folder-routes','PUT',{items:[...d.items,{account_id:f.get('account_id'),path:f.get('path'),library_id:f.get('library_id'),enabled:true}]})})}
 
 if(a==='storage-budget'){const d=await api('lite/storage');return modal('海报与缓存预算',field('metadata_budget_mib','SSD 元数据总预算 MiB',d.metadata_budget_mib,'number','0 为自动按实际磁盘余量使用，保留磁盘保底；手动可填 64–32768。')+field('image_cache_mib','可再生图片缓存 MiB',d.image_cache_mib,'number','仅计算可以单独回收的图片缓存。')+'<p>到达磁盘保底或手动预算时暂停新增。Emby 自身缓存及备份计入磁盘可用空间。</p>',f=>api('lite/storage','PUT',{metadata_budget_mib:Number(f.get('metadata_budget_mib')),image_cache_mib:Number(f.get('image_cache_mib'))}))}
+if(a==='artwork-profile'){
+  const d=await api('lite/artwork-quality');
+  const dims=size=>size.width+' × '+size.height;
+  const rows=Object.entries(d.profiles).map(([key,entry])=>[
+    '<strong>'+esc(entry.label)+'</strong><br><span class="muted">'+esc(entry.detail)+'</span>',
+    list([['海报 / 季封面',dims(entry.sizes.poster)],['背景',dims(entry.sizes.backdrop)],['分集横图',dims(entry.sizes.episode)]]),
+    '<strong>'+bytes(entry.forecast_bytes)+'</strong><br><span class="muted">'+(entry.projected_fit?'适合当前预算':'超出当前预算')+'</span>'
+  ]);
+  return modal('图片档次与现有媒体',select('profile','新入库图片档次',Object.entries(d.profiles).map(([key,entry])=>[key,entry.label]),d.profile)+
+    table(['档次','尺寸上限','三万条元数据估算'],rows)+
+    '<p class="muted">按当前影片与分集比例估算。30 GiB 磁盘扣除现有其他数据和保底后，可给元数据使用约 '+bytes(d.projected_room_bytes)+'。源图尺寸不足时保留原分辨率。</p>'+
+    field('refresh_existing','同时分批更新已入库的图片',d.refresh?.status==='running','checkbox','播放优先，遇到磁盘保底暂停。已经更清晰的同源图片会保留。')+
+    '<p class="muted" role="status">'+esc(artworkProgress(d))+'</p>',
+    f=>api('lite/artwork-quality','PUT',{profile:f.get('profile'),refresh_existing:f.has('refresh_existing')}));
+}
 if(a==='storage'){
   const [d,c]=await Promise.all([api('settings'),api('connectors')]), p=d.policy;
   const accounts=c.items.filter(x=>x.kind==='openlist');

@@ -170,6 +170,8 @@ sudo python3 /opt/jianwei-lite/current/scripts/manager.py resources --root /opt/
 
 应用元数据默认按磁盘余量增长（空间保底 5 GiB，可手动设上限），可再生图片缓存 128 MiB，审计 30 天，已投递本地事件 7 天。Docker 日志每服务最多 2×3 MiB。Emby 自身元数据与缓存、操作系统、运行及回滚镜像均须计入整机预算。低配全组件同时峰值、真实媒体下载、全部网盘和客户端播放仍以验收报告的实际覆盖为准。
 
+在「刮削资料源 → 图片档次」或「存储 → 图片档次」可选省空间、电视均衡和大屏清晰。电视均衡档的海报上限为 960 × 1440，背景上限为 1600 × 960，分集横图上限为 1280 × 800。后台按当前电影与分集比例估算三万条元数据的占用，同时计入现有系统使用和磁盘保底。选择更新现有图片后，任务逐项更新已核对的媒体，播放期间让出资源。已更清晰的同源图片会保留，未获更大原图的条目继续使用现有图。
+
 页面布局参考 [Tabler](https://github.com/tabler/tabler) 的分组导航、表单和表格，以及 [shadcn/ui Dashboard](https://github.com/shadcn-ui/ui/blob/main/apps/v4/app/%28app%29/examples/dashboard/page.tsx) 的响应式工作区。前端使用本地 CSS 和 JavaScript，离线安装无需 UI 框架或 CDN。
 
 保留的剧集封面降级逻辑使用 FFmpeg 只解码一张静态图，子进程单线程、192MiB数据限制、2MiB线程栈限制、20秒CPU限制；不会因此启用服务器视频转码或remux。正式镜像包含该解码工具，大小计入镜像预算。

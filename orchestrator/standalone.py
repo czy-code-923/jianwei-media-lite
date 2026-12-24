@@ -102,6 +102,11 @@ class StorageBudget(BaseModel):
     image_cache_mib:int=Field(default=128,ge=16,le=1024)
 
 
+class ArtworkQuality(BaseModel):
+    profile: str = Field(pattern=r'^(compact|tv|large)$')
+    refresh_existing: bool = False
+
+
 class Require(BaseModel):
     title: str = Field(min_length=1, max_length=250)
     source: str = Field(default='tmdb', pattern=r'^(tmdb|tvdb)$')
@@ -436,6 +441,18 @@ def install(app, admin):
             with db.tx() as c:wake_metadata_waits(c)
         db.audit('storage_budget','SSD元数据与可再生图片缓存预算已保存')
         return {'ok':True}
+
+    @app.get('/api/lite/artwork-quality',dependencies=[Depends(admin)])
+    def artwork_quality_view():
+        from .artwork_quality import overview
+        return overview()
+
+    @app.put('/api/lite/artwork-quality',dependencies=[Depends(admin)])
+    def artwork_quality_save(body:ArtworkQuality):
+        from . import artwork_quality,artwork_refresh
+        if body.refresh_existing and not artwork_quality.overview()['profiles'][body.profile]['projected_fit']:
+            raise HTTPException(409,'按三万条资源估算，此档会超过磁盘预算。请选择可用档次更新现有图片。')
+        return {'ok':True}|artwork_refresh.configure(body.profile,body.refresh_existing)
 
     from . import lite_emby
     lite_emby.install(app, admin)

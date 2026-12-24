@@ -1,13 +1,14 @@
 """Role-specific SSD artwork with bounded downloads and optional frame fallback."""
-import base64,io,json,os,re,shutil,subprocess,sys,tempfile,time,uuid
+import base64,io,json,os,re,shutil,subprocess,sys,tempfile,threading,time,uuid
 from pathlib import Path
 import httpx
 from PIL import Image,ImageDraw,ImageFont,ImageOps,ImageStat
-from . import config,db
+from . import artwork_quality,config,db
 from .security import digest,endpoint,local_path
 
 Image.MAX_IMAGE_PIXELS=24000000
 HOSTS={'image.tmdb.org','lain.bgm.tv','covers.openlibrary.org','static.tvmaze.com','artworks.thetvdb.com','assets.fanart.tv','coverartarchive.org','archive.org'}
+_encode_lock=threading.Lock()
 
 def link_image(source,target):
     """Keep native image filenames without storing duplicate image bytes."""
@@ -25,18 +26,25 @@ def link_image(source,target):
         os.replace(temp,target)
     finally:temp.unlink(missing_ok=True)
 
-def jpeg(raw):
-    with Image.open(io.BytesIO(raw)) as image:
+def jpeg(raw,variant=None):
+    with _encode_lock,Image.open(io.BytesIO(raw)) as image:
         if image.width*image.height>24000000:raise ValueError('image dimensions exceed budget')
+        if variant:
+            # Decode large source JPEGs near the required dimensions when
+            # supported. Rotation may swap the final width and height.
+            extent=max(variant.width,variant.height)
+            image.draft('RGB',(extent,extent))
         image.load();image=ImageOps.exif_transpose(image).convert('RGB')
-        portrait=image.height>image.width
-        image.thumbnail((720,1080) if portrait else (960,640),Image.Resampling.LANCZOS)
-        # Keep detail in poster lettering and artwork at normal client sizes.
-        # Highly detailed photos can use additional bytes up to this soft target.
-        for quality in (82,76,70,64):
-            out=io.BytesIO();image.save(out,'JPEG',quality=quality,optimize=True,progressive=True)
-            if out.tell()<=96*1024:break
-        return out.getvalue()
+        limit=variant or artwork_quality.PROFILES['compact']['poster' if image.height>image.width else 'backdrop']
+        image.thumbnail((limit.width,limit.height),Image.Resampling.LANCZOS)
+        minimum=max(1,round(max(image.size)*0.7))
+        while True:
+            qualities=(86,82,78,73) if max(image.size)>minimum else (73,68,63,58)
+            for quality in (qualities if variant else (82,76,70,64)):
+                out=io.BytesIO();image.save(out,'JPEG',quality=quality,optimize=True,progressive=True)
+                if out.tell()<=limit.kib*1024:return out.getvalue()
+            if not variant:return out.getvalue()
+            image.thumbnail((max(1,int(image.width*.90)),max(1,int(image.height*.90))),Image.Resampling.LANCZOS)
 
 def ensure_portrait(path):
     from .media import atomic_write
@@ -46,7 +54,7 @@ def ensure_portrait(path):
         portrait=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7')
     out=io.BytesIO();portrait.save(out,'JPEG',quality=87);atomic_write(path,out.getvalue());return True
 
-def fetch(url,path,replace=False):
+def fetch(url,path,replace=False,*,variant=None):
     from .media import atomic_write
     from .adapters import Deferred
     if path.is_file() and not replace:
@@ -54,7 +62,8 @@ def fetch(url,path,replace=False):
             with Image.open(path) as image:image.verify()
             return True
         except Exception:pass
-    cache=local_path(config.ROOT/'metadata'/'_images'/(digest(url)+'.jpg'),[config.ROOT/'metadata'],exists=False)
+    cache_key=url if variant is None else f'{url}|jpeg:{variant.width}:{variant.height}:{variant.kib}'
+    cache=local_path(config.ROOT/'metadata'/'_images'/(digest(cache_key)+'.jpg'),[config.ROOT/'metadata'],exists=False)
     if cache.is_file():
         try:
             with Image.open(cache) as image:image.verify()
@@ -77,10 +86,10 @@ def fetch(url,path,replace=False):
                     for part in response.iter_bytes():
                         raw.extend(part)
                         if len(raw)>8*1024**2:raise ValueError('image exceeds budget')
-                    content=jpeg(raw);atomic_write(path,content);link_image(path,cache);failure.unlink(missing_ok=True);return True
+                    content=jpeg(raw,variant);atomic_write(path,content);link_image(path,cache);failure.unlink(missing_ok=True);return True
     except Deferred:raise
     except Exception as error:
-        try:atomic_write(failure,json.dumps({'after':int(time.time())+1800,'error':type(error).__name__}).encode())
+        try:atomic_write(failure,json.dumps({'after':int(time.time())+(120 if variant else 1800),'error':type(error).__name__}).encode())
         except Deferred:pass
     return False
 
@@ -88,9 +97,10 @@ def tmdb_image(value,width='w1280'):
     return 'https://image.tmdb.org/t/p/'+width+value if isinstance(value,str) and re.fullmatch(r'/[A-Za-z0-9_-]+\.(jpg|png)',value) else ''
 
 
-def landscape_urls(meta):
+def landscape_urls(meta,profile='compact'):
     path=meta.get('backdrop_path')
-    return tuple(dict.fromkeys(url for url in (tmdb_image(path,'w780'),tmdb_image(path),meta.get('_backdrop_url')) if url))
+    widths=('w780','w1280') if profile=='compact' else ('original','w1280','w780')
+    return tuple(dict.fromkeys(url for url in (*(tmdb_image(path,width) for width in widths),meta.get('_backdrop_url')) if url))
 
 def valid_shape(path,portrait):
     try:
@@ -101,18 +111,68 @@ def valid_shape(path,portrait):
     except (OSError,ValueError):return False
 
 
-def fetch_portrait(url,path,replace=False):
+def fetch_portrait(url,path,replace=False,*,variant=None):
     """Check the downloaded image before replacing an existing portrait."""
-    return fetch_shaped(url,path,portrait=True,replace=replace)
+    return fetch_shaped(url,path,portrait=True,replace=replace,variant=variant)
 
 
-def fetch_shaped(url,path,*,portrait,replace=False):
+def fetch_shaped(url,path,*,portrait,replace=False,variant=None):
     if not replace and valid_shape(path,portrait):return True
     candidate=path.with_name('.'+path.stem+'-'+uuid.uuid4().hex+'.jpg')
     try:
-        if not fetch(url,candidate,replace=True) or not valid_shape(candidate,portrait):return False
+        options={'variant':variant} if variant else {}
+        if not fetch(url,candidate,replace=True,**options) or not valid_shape(candidate,portrait):return False
         link_image(candidate,path)
         return True
+    finally:candidate.unlink(missing_ok=True)
+
+
+def provider_images(meta,role,profile):
+    if role=='backdrop':return landscape_urls(meta,profile)
+    if role=='episode':
+        widths=('w1280',) if profile=='compact' else ('original','w1280')
+        key,alternate='still_path','_still_url'
+    else:
+        widths=('w780',) if profile=='compact' else ('original','w780')
+        key,alternate='poster_path','_poster_url'
+    return tuple(dict.fromkeys(url for url in (*(tmdb_image(meta.get(key),width) for width in widths),meta.get(alternate)) if url))
+
+
+def provider_image(meta,role,profile,path,previous=None,*,allow_replace=False,report_failure=False):
+    """Fetch a verified orientation without overwriting sharper existing art."""
+    previous=previous or {}
+    urls=provider_images(meta,role,profile)
+    if not urls:return {}
+    portrait=role=='poster'
+    present=valid_shape(path,portrait)
+    old_url=previous.get('url')
+    same_source=old_url in urls or any(
+        old_url and old_url.startswith('https://image.tmdb.org/t/p/') and
+        candidate.startswith('https://image.tmdb.org/t/p/') and
+        candidate.rsplit('/',1)[-1]==old_url.rsplit('/',1)[-1] for candidate in urls)
+    if present and same_source and previous.get('profile','compact')==profile and not previous.get('aspect_adjusted'):
+        return previous
+    if present and not allow_replace and not same_source and not previous.get('source') in (
+            'placeholder','local_frame_or_placeholder','series_poster_fallback','poster_fallback',
+            'local_art_fallback','series_art_fallback','first_frame'):
+        return {}
+    variant=artwork_quality.PROFILES[profile][role] if profile!='compact' else None
+    candidate=path.with_name('.'+path.stem+'-'+uuid.uuid4().hex+'.refresh.jpg')
+    try:
+        for url in urls:
+            if not fetch_shaped(url,candidate,portrait=portrait,replace=True,variant=variant):continue
+            if present and same_source and not previous.get('aspect_adjusted'):
+                with Image.open(path) as current,Image.open(candidate) as new:
+                    if new.width<=current.width and new.height<=current.height:
+                        return previous|{'profile':profile}
+            from .poster_repair import fingerprint
+            replaced=fingerprint(path) if present else ''
+            link_image(candidate,path)
+            return {'url':url,'profile':profile,**({'replaced_sha':replaced} if replaced else {})}
+        if report_failure:
+            from .adapters import UpstreamError
+            raise UpstreamError('图片来源暂未返回有效原图，保留现有图片')
+        return {}
     finally:candidate.unlink(missing_ok=True)
 
 
@@ -139,6 +199,18 @@ def landscape(source,target,title='',placeholder=False):
         draw.text((570 if source else 100,270),title[:18],fill='#394b67',font=font)
         draw.text((570 if source else 100,350),'见微 · 暂无横版资料图',fill='#687b97',font=small)
     out=io.BytesIO();canvas.save(out,'JPEG',quality=87);atomic_write(target,jpeg(out.getvalue()))
+
+
+def placeholder_poster(target,title):
+    from .media import atomic_write
+    canvas=Image.new('RGB',(720,1080),'#e7edf7')
+    font_path=Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
+    font=ImageFont.truetype(str(font_path),42) if font_path.is_file() else ImageFont.load_default(size=32)
+    text='\n'.join(title[index:index+13] for index in range(0,min(len(title),39),13))
+    ImageDraw.Draw(canvas).multiline_text((74,435),text,fill='#394b67',font=font,spacing=18)
+    output=io.BytesIO()
+    canvas.save(output,'JPEG',quality=84,optimize=True)
+    atomic_write(target,output.getvalue())
 
 def first_frame(entry,target):
     from .background_budget import busy,playback_active
@@ -247,63 +319,53 @@ def prepare(meta,identity,entry=None):
     directory.mkdir(parents=True,exist_ok=True)
     manifest=directory/'artwork.json';saved=json.loads(manifest.read_text()) if manifest.is_file() else {}
     roles={}
+    profile=artwork_quality.selected()
     provider=meta.get('_provider',identity.get('source','tmdb'))
     movie=identity.get('media_type')=='movie'
     television=identity.get('media_type')=='tv'
     poster=directory/'poster.jpg'
     backdrop=series_backdrop(identity) if television else directory/'backdrop.jpg'
-    poster_saved=saved.get('poster',{})
-    for url in dict.fromkeys((tmdb_image(meta.get('poster_path'),'w780'),meta.get('_poster_url',''))):
-        if not url:continue
-        old_url=poster_saved.get('url','')
-        same_tmdb=old_url.startswith('https://image.tmdb.org/t/p/') and url.startswith('https://image.tmdb.org/t/p/') and old_url.rsplit('/',1)[-1]==url.rsplit('/',1)[-1]
-        if fetch_portrait(url,poster,replace=bool(poster_saved.get('aspect_adjusted')) or not (old_url==url or same_tmdb)):
-            roles['poster']={'source':provider,'url':url};break
+    if result:=provider_image(meta,'poster',profile,poster,saved.get('poster'),allow_replace=True):
+        roles['poster']={'source':provider}|result
     if movie or television or not poster.is_file():
-        if not television or not valid_shape(backdrop,False):
-            urls=landscape_urls(meta)
-            old_url=saved.get('backdrop',{}).get('url')
-            if old_url in urls and valid_shape(backdrop,False):roles['backdrop']=saved['backdrop']
-            else:
-                for url in urls:
-                    if fetch_shaped(url,backdrop,portrait=False,replace=True):
-                        roles['backdrop']={'source':provider,'url':url};break
+        backdrop_manifest=backdrop.with_name('artwork.json')
+        shared=(json.loads(backdrop_manifest.read_text()) if backdrop_manifest.is_file() else {}) if backdrop.parent!=directory else saved
+        if result:=provider_image(meta,'backdrop',profile,backdrop,shared.get('backdrop'),allow_replace=True):
+            roles['backdrop']={'source':provider}|result
+            if backdrop.parent!=directory and roles['backdrop']!=shared.get('backdrop'):
+                atomic_write(backdrop_manifest,json.dumps(shared|{'backdrop':roles['backdrop']},ensure_ascii=False).encode())
     if ensure_portrait(poster):roles.setdefault('poster',saved.get('poster',{}))['aspect_adjusted']=True
     season=int(identity.get('season') or 0);episode=int(identity.get('episode') or 0)
     season_meta=season_metadata(meta,season)
     season_path=directory/('season%02d-poster.jpg'%season)
     if identity.get('media_type')=='tv' and identity.get('season') is not None:
-        url=tmdb_image(season_meta.get('poster_path'),'w780') or season_meta.get('_poster_url','')
-        if url and fetch_portrait(url,season_path,replace=saved.get('season',{}).get('url')!=url or bool(saved.get('season',{}).get('aspect_adjusted'))):roles['season']={'source':meta.get('_provider',identity.get('source','tmdb')),'url':url}
+        if result:=provider_image(season_meta,'poster',profile,season_path,saved.get('season'),allow_replace=True):
+            roles['season']={'source':provider}|result
         elif not season_path.exists() and (directory/'poster.jpg').exists():link_image(directory/'poster.jpg',season_path);roles['season']={'source':'series_poster_fallback'}
     still=directory/('S%02dE%04d.jpg'%(season,episode))
     if episode:
         data=next((x for x in season_meta.get('episodes',[]) if int(x.get('episode_number',0))==episode),{})
-        url=tmdb_image(data.get('still_path')) or data.get('_still_url','')
-        if url and fetch(url,still,replace=saved.get('episode',{}).get('url')!=url):roles['episode']={'source':meta.get('_provider',identity.get('source','tmdb'))+'_episode','url':url}
+        if result:=provider_image(data,'episode',profile,still,saved.get('episode'),allow_replace=True):
+            roles['episode']={'source':provider+'_episode'}|result
         elif not still.exists() or (entry and saved.get('episode',{}).get('source') in ('placeholder','series_art_fallback') and time.time()-saved.get('episode',{}).get('frame_attempt_at',0)>86400):
             if entry and db.setting('artwork_policy',{}).get('frame_fallback',True) and first_frame(entry,still):roles['episode']={'source':'first_frame','budget_bytes':24*1024**2}
             else:
-                source=backdrop if backdrop.is_file() else poster
-                landscape(source if source.exists() else None,still,meta.get('_title','媒体'),placeholder=not source.exists());roles['episode']={'source':'series_art_fallback' if source.exists() else 'placeholder','frame_attempt_at':int(time.time()) if entry else 0}
-    improved=roles.get('episode',{}).get('source') in ('first_frame','tmdb_episode')
+                shared=valid_shape(backdrop,False)
+                if shared:link_image(backdrop,still)
+                else:landscape(None,still,f"{meta.get('_title','媒体')} · 第 {episode} 集",placeholder=True)
+                roles['episode']={'source':'series_art_fallback' if shared else 'placeholder','frame_attempt_at':int(time.time()) if entry else 0}
     if not poster.is_file():
-        if not backdrop.is_file() or not television and improved and saved.get('backdrop',{}).get('source') in ('local_art_fallback','placeholder'):
-            source=still if still.is_file() else None
-            landscape(source,backdrop,meta.get('_title','媒体'),placeholder=source is None)
-            roles['backdrop']={'source':'local_art_fallback' if source else 'placeholder'}
-        with Image.open(backdrop) as image:
-            image=ImageOps.pad(image.convert('RGB'),(720,1080),color='#e7edf7');out=io.BytesIO();image.save(out,'JPEG',quality=87);atomic_write(directory/'poster.jpg',out.getvalue())
-        roles['poster']={'source':'local_frame_or_placeholder'}
+        placeholder_poster(poster,meta.get('_title','媒体'))
+        roles['poster']={'source':'local_frame_or_placeholder','distinct_placeholder':True}
     if (movie or television) and not backdrop.is_file():
-        landscape(poster,backdrop,meta.get('_title','媒体'))
-        roles['backdrop']={'source':'poster_fallback'}
+        landscape(None,backdrop,meta.get('_title','媒体'),placeholder=True)
+        roles['backdrop']={'source':'placeholder'}
     if identity.get('media_type')=='tv' and identity.get('season') is not None and not season_path.exists():
         link_image(directory/'poster.jpg',season_path)
     if ensure_portrait(season_path):roles.setdefault('season',saved.get('season',{}))['aspect_adjusted']=True
     current=directory/'metadata.json'
     if not current.exists():atomic_write(current,json.dumps(meta|{'_identity':identity},ensure_ascii=False).encode())
-    atomic_write(manifest,json.dumps(saved|roles,ensure_ascii=False,indent=2).encode())
+    atomic_write(manifest,json.dumps(saved|roles,ensure_ascii=False,separators=(',',':')).encode())
     return directory
 
 def presentation_roles(directory,identity):

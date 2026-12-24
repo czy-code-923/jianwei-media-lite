@@ -29,7 +29,7 @@ def run(stop):
     from . import dianying, libraries, share_intake, share_mirrors, people
     from . import lite_storage, mirror_service, primary_lifecycle, path_repair, library_art
     from . import region_update, cloud_links, connector_health,queue_service
-    from . import disc_policy,poster_repair
+    from . import artwork_refresh,disc_policy,poster_repair
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
     next_heartbeat=0
@@ -45,6 +45,12 @@ def run(stop):
     queue_stop,queue_thread=queue_service.start(owner)
     scanner=threading.Thread(target=scan,name='lite-scan',daemon=True)
     scanner.start()
+    def refresh_art():
+        while not stop.wait(7):
+            try:artwork_refresh.one()
+            except Exception as error:record_error('artwork-refresh',error)
+    art_thread=threading.Thread(target=refresh_art,name='lite-artwork',daemon=True)
+    art_thread.start()
     actions = [
         ('outbox', 3, tracking.dispatch_one, True),
         ('foreground-feed', 5, lambda: feeds.one(manual_only=manual_only(),foreground_only=True), True),
@@ -114,6 +120,7 @@ def run(stop):
     queue_stop.set()
     queue_thread.join(timeout=3)
     scanner.join(timeout=3)
+    art_thread.join(timeout=3)
     _activity=None
 
 

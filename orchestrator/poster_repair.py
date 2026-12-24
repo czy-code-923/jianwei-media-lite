@@ -5,7 +5,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import artwork, background_budget, config, db, media
+from . import artwork, artwork_quality, background_budget, config, db, media
 from .adapters import Emby, UpstreamError, Deferred
 from .security import digest, local_path
 
@@ -27,7 +27,9 @@ def repair_movie(resource):
         if old.get('source')!='local_frame_or_placeholder' and not old.get('aspect_adjusted'):return False
         data=json.loads(metadata.read_text())
         if str(data.get('id'))!=str(identity['media_id']):return False
-        urls=[url for url in dict.fromkeys((artwork.tmdb_image(data.get('poster_path'),'w780'),data.get('_poster_url',''))) if url]
+        profile=artwork_quality.selected()
+        variant=artwork_quality.PROFILES[profile]['poster'] if profile!='compact' else None
+        urls=artwork.provider_images(data,'poster',profile)
         if not urls:return False
         rows=db.connectors('emby')
         if not rows:return False
@@ -36,7 +38,7 @@ def repair_movie(resource):
         candidate=directory/('.poster-repair-'+uuid.uuid4().hex+'.jpg')
         try:
             for url in urls:
-                if artwork.fetch(url,candidate,replace=True) and artwork.valid_shape(candidate,True):break
+                if artwork.fetch_portrait(url,candidate,replace=True,variant=variant):break
             else:return False
             new_hash=fingerprint(candidate)
             with db.tx() as c:
@@ -75,7 +77,7 @@ def repair_movie(resource):
                 changed=True
             if not changed:return False
             artwork.link_image(candidate,poster)
-            saved['poster']={'source':data.get('_provider',identity['source']),'url':url}
+            saved['poster']={'source':data.get('_provider',identity['source']),'url':url,'profile':profile}
             media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False,indent=2).encode())
             db.audit('poster_repair','已用真实资料源竖版封面替换旧备用图',resource['id'])
             return True
@@ -99,18 +101,20 @@ def repair_landscape(resource,emby,item):
         data=json.loads(metadata.read_text());saved=json.loads(manifest.read_text()) if manifest.is_file() else {}
         if str(data.get('id'))!=str(identity['media_id']):return False
         image=directory/'backdrop.jpg'
-        urls=artwork.landscape_urls(data);old_hash=fingerprint(image)
+        profile=artwork_quality.selected()
+        variant=artwork_quality.PROFILES[profile]['backdrop'] if profile!='compact' else None
+        urls=artwork.landscape_urls(data,profile);old_hash=fingerprint(image)
         upgrade=bool(urls and saved.get('backdrop',{}).get('source') in FALLBACK_LANDSCAPES)
         if not upgrade and item.get('ImageTags',{}).get('Thumb'):return False
         candidate=directory/('.landscape-repair-'+uuid.uuid4().hex+'.jpg')
         try:
             url=next((url for url in urls if (upgrade or not artwork.valid_shape(image,False))
-                      and artwork.fetch_shaped(url,candidate,portrait=False,replace=True)),None)
+                      and artwork.fetch_shaped(url,candidate,portrait=False,replace=True,variant=variant)),None)
             if not url and item.get('ImageTags',{}).get('Thumb'):return False
             if not url and not artwork.valid_shape(image,False):
                 poster=directory/'poster.jpg'
                 if not artwork.valid_shape(poster,True):return False
-                artwork.landscape(poster,candidate,data.get('_title','媒体'))
+                artwork.landscape(None,candidate,data.get('_title','媒体'),placeholder=True)
             replacement=candidate if candidate.is_file() else image
             new_hash=fingerprint(replacement)
             with db.tx() as conn:
@@ -136,7 +140,7 @@ def repair_landscape(resource,emby,item):
             if not checked:return False
             if url or replacement==candidate:
                 artwork.link_image(replacement,image)
-                saved['backdrop']={'source':data.get('_provider',identity['source']),'url':url} if url else {'source':'poster_fallback'}
+                saved['backdrop']={'source':data.get('_provider',identity['source']),'url':url,'profile':profile} if url else {'source':'placeholder'}
                 media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False,indent=2).encode())
             if changed:db.audit('poster_repair','已核验并补齐电影横版封面',resource['id'])
             return changed
