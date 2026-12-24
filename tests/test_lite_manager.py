@@ -17,19 +17,20 @@ spec.loader.exec_module(manager)
 
 def test_recovery_waits_for_repeated_failures_and_leaves_other_services_alone(tmp_path,monkeypatch):
     instance=manager.Manager(tmp_path)
+    instance.runtime.mkdir()
     lite,database,emby='a'*64,'b'*64,'c'*64
     rows=f'{lite} lite running unhealthy\n{database} database running healthy\n{emby} emby running -\n'
     monkeypatch.setattr(instance,'compose',lambda *args,**kwargs:SimpleNamespace(stdout=f'{lite}\n{database}\n{emby}'))
     monkeypatch.setattr(manager,'run',lambda *args,**kwargs:SimpleNamespace(stdout=rows))
     monkeypatch.setattr(manager,'local_service_ok',lambda *_:True)
     commands=[]
-    monkeypatch.setattr(manager.subprocess,'run',lambda args,**kwargs:commands.append(args) or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(manager.subprocess,'run',lambda args,**kwargs:commands.append(args) or SimpleNamespace(returncode=0,stdout='running\n'))
     state=tmp_path/'health.json'
     assert instance.recover(state)['restarted']==[]
     assert instance.recover(state)['restarted']==[]
     assert instance.recover(state)['restarted']==['lite']
     assert instance.recover(state)['restarted']==[]
-    assert commands==[['docker','restart','--time','10',lite]]
+    assert commands==[['docker','inspect','--format','{{.State.Status}}',lite],['docker','restart','--time','10',lite]]
 
 
 @pytest.mark.parametrize('kind',['traversal','symlink','hardlink'])

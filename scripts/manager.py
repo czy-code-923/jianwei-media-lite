@@ -602,7 +602,7 @@ Nice=15
         write(Path('/etc/systemd/system/jianwei-lite-recover.timer'), '''[Unit]
 Description=Check Jianwei Lite local service health
 [Timer]
-OnBootSec=3min
+OnActiveSec=90s
 OnUnitActiveSec=90s
 AccuracySec=10s
 [Install]
@@ -653,10 +653,17 @@ WantedBy=timers.target
             if service=='lite' and states.get('database',('', ''))[1]!='healthy':continue
             count=entry.get('failures',0)+1
             if count>=3 and now-cooldown>=900 and not restarted:
-                result=subprocess.run(['docker','restart','--time','10',container],capture_output=True,timeout=22)
-                if result.returncode==0:
-                    restarted.append(service)
-                    count=0;cooldown=now
+                with (self.runtime/'manager.lock').open('a') as lock:
+                    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except BlockingIOError:pass
+                    else:
+                        status=subprocess.run(['docker','inspect','--format','{{.State.Status}}',container],
+                                              capture_output=True,text=True,timeout=5)
+                        if status.returncode==0 and status.stdout.strip()=='running':
+                            result=subprocess.run(['docker','restart','--time','10',container],capture_output=True,timeout=22)
+                            if result.returncode==0:
+                                restarted.append(service)
+                                count=0;cooldown=now
             tracked[container]={'failures':count,'restarted_at':cooldown}
         write(state_path,json.dumps(tracked))
         return {'ok':True,'restarted':restarted}
@@ -1265,8 +1272,6 @@ def main():
     manager.runtime.mkdir(parents=True,exist_ok=True,mode=0o700)
     lock=(manager.runtime/'manager.lock').open('a')
     if args.command=='recover':
-        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:return
         print(json.dumps(manager.recover(Path('/run/jianwei-lite-budget/health-recovery.json')),ensure_ascii=False))
         return
     if args.command!='status':fcntl.flock(lock,fcntl.LOCK_EX)
