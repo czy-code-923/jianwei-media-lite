@@ -80,7 +80,6 @@ def overview():
     if state.get('status')=='running':
         from .automation import settings
         if not settings()['media_artwork']:state=state|{'last_error':'片库封面已关闭，队列保留'}
-        elif db.system()['paused']:state=state|{'last_error':'全局自动化已暂停，队列保留'}
     return {'profile':selected(), 'profiles':profiles, 'target_count':30000, 'mapped':count,
             'allocated_bytes':usage, 'projected_room_bytes':room, 'installation_room_bytes':live_room,
             'refresh':state}

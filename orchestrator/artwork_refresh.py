@@ -256,7 +256,9 @@ def one():
     from . import automation
     state=db.setting('artwork_refresh',{})
     if state.get('status')!='running' or state.get('retry_at',0)>time.time():return False
-    if not automation.settings()['media_artwork'] or db.system()['paused'] or not automation.in_window():return False
+    # This queue is expressly started by the artwork settings. The automatic
+    # intake pause and cloud scan window govern other workloads.
+    if not automation.settings()['media_artwork']:return False
     if background_budget.playback_active() or background_budget.busy(memory_floor_mib=128,reclaim_clean_cache=True):return False
     accounts=db.connectors('emby')
     if not accounts:return False
