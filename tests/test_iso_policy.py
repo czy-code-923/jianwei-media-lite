@@ -104,11 +104,11 @@ def test_movie_has_one_poster_and_landscape_with_single_artwork_fallback(tmp_pat
     title={'source':'tmdb','media_type':'movie','media_id':22}
     poster=artwork.prepare({'poster_path':'/poster.jpg','backdrop_path':'/wide.jpg'},title)
     assert downloads==['poster.jpg','wide.jpg']
-    assert {key:Path(path).name for key,path in artwork.presentation_roles(poster,title).items()}=={
-        'Primary':'poster.jpg','Thumb':'backdrop.jpg','Backdrop':'backdrop.jpg'}
+    wide_roles={'Primary':'poster.jpg','Thumb':'backdrop.jpg','Backdrop':'backdrop.jpg'}
+    assert {key:Path(path).name for key,path in artwork.presentation_roles(poster,title).items()}==wide_roles
     fallback=artwork.prepare({'backdrop_path':'/wide.jpg'},title|{'media_id':23})
     assert downloads[-1]=='wide.jpg'
-    assert {key:Path(path).name for key,path in artwork.presentation_roles(fallback,title).items()}=={'Primary':'poster.jpg','Thumb':'backdrop.jpg'}
+    assert {key:Path(path).name for key,path in artwork.presentation_roles(fallback,title).items()}==wide_roles
     tv={'source':'tmdb','media_type':'tv','media_id':24}
     tv_meta={'poster_path':'/poster.jpg','backdrop_path':'/show-wide.jpg',
              '_season':{'season_number':1,'episodes':[{'episode_number':7,'still_path':'/episode-wide.jpg'}]}}
