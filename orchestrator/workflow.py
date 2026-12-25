@@ -271,6 +271,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
     from .background_budget import playback_active
     with db.tx() as c:
         full=[]
+        probe_busy=False
         if stage_limits:
             from .queue_capacity import STAGES
             # Serialize admissions at the per-stage limit. Running tasks and
@@ -278,6 +279,13 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
             c.execute('SELECT pg_advisory_xact_lock(67922241)')
             active={row['state']:row['n'] for row in c.execute("""SELECT state,count(*) AS n FROM jobs
                 WHERE archived_at IS NULL AND lease_until>now() GROUP BY state""")}
+            # A second automatic probe cannot use the global Emby slot. Let
+            # another stage run instead of re-reading mappings and deferring.
+            # probe_guard remains authoritative for interactive and API work.
+            probe_busy=c.execute("""SELECT EXISTS(SELECT 1 FROM operation_leases
+                WHERE key='probe:global' AND expires_at>now()) OR EXISTS(
+                SELECT 1 FROM jobs WHERE archived_at IS NULL AND lease_until>now()
+                AND state='importing' AND progress IN (96,97)) AS busy""").fetchone()['busy']
             for field,maximum in stage_limits.items():
                 states=STAGES[field]
                 if sum(active.get(state,0) for state in states)>=maximum:full.extend(states)
@@ -285,6 +293,8 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
           AND archived_at IS NULL AND (cancel_requested OR state<>ALL(%s::text[]))
           AND (NOT %s OR cancel_requested) AND (NOT %s OR cancel_requested OR {FOREGROUND})
+          AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97)
+            OR context->>'automatic_origin' IS DISTINCT FROM 'true' OR context->>'run_now'='true' OR {FOREGROUND})
           AND (state<>'searching' OR cancel_requested OR context ? 'dian_feed_id' OR context->>'execution_confirmed'='true'
             OR context->>'run_now'='true' OR CASE WHEN policy ? '_follow_window_until'
               THEN (policy->>'_follow_window_until' IS NULL OR (policy->>'_follow_window_until')::double precision>extract(epoch FROM now())) AND EXISTS(
@@ -293,8 +303,9 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=jobs.asset_key AND earlier.generation<jobs.generation
             AND earlier.cancel_requested AND earlier.state NOT IN ('completed','failed','cancelled'))
           ORDER BY cancel_requested DESC,{FOREGROUND} DESC,(coalesce(context->>'run_now','false')='true') DESC,
-            next_run,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1""",
-          (manual_only,full,playback_active(c),foreground_only)).fetchone()
+            next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
+              ELSE interval '0 seconds' END,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1""",
+          (manual_only,full,playback_active(c),foreground_only,probe_busy)).fetchone()
         if not row:
             return None
         return c.execute(f"UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds',context=context-'run_now' WHERE id=%s RETURNING *,{FOREGROUND} AS foreground",
@@ -771,7 +782,11 @@ def step(job):
         transition(job,'verifying',75,ctx)
     elif job['state']=='verifying':
         refresh_file_references(job)
-        if 'expected' not in ctx:ctx['expected']=sorted(media.expected_episodes(media.metadata(identity,job['title']),identity))
+        if 'expected' not in ctx:
+            # Explicit episodes and movies don't consult season metadata for
+            # coverage. Load it at import, after the remote size check.
+            simple=identity.get('media_type') in ('movie','music') or identity.get('episode')
+            ctx['expected']=sorted(media.expected_episodes({} if simple else media.metadata(identity,job['title']),identity))
         for f in ctx['files']:
             if f.get('connector_id'):
                 row=next(x for x in db.connectors('openlist') if str(x['id'])==f['connector_id'])

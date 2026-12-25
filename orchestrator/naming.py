@@ -68,7 +68,14 @@ def collection_folder(value):
 def parse(path):
     path=unicodedata.normalize('NFKC',path)
     parts=list(PurePosixPath(path.replace('\\','/')).parts);filename=parts[-1];stem=PurePosixPath(filename).stem
+    from . import series_release
+    normalized=series_release.clean(stem)
+    if series_release.EPISODE.search(normalized):stem=normalized
     parts=[part for part in parts[:-1] if not collection_folder(part)]+[filename]
+    # A terminal release checksum after a codec block is not a date. Keep
+    # opaque numeric stems and timestamps subject to the normal refusal.
+    if series_release.EPISODE.search(stem):
+        stem=re.sub(r'(?i)(?<=[\]）)])\s*(?:\[[a-f0-9]{8}\]|\([a-f0-9]{8}\))$','',stem)
     if re.search(r'\d{8,}|\d{4}-\d{2}-\d{2}',PROVIDER_TAG.sub('',stem)):return {'manual_reason':'文件名包含采集时间戳或随机编号，需手动指定资料'}
     season_values=[];season_ranges=[]
     for component in parts:
@@ -107,7 +114,7 @@ def parse(path):
         # Season 02 folder or contradictory work names stay manual. The actual
         # provider episode must still exist before recognition commits it.
         from . import title_identity
-        parent=parts[-2] if len(parts)>1 else ''
+        parent=series_release.clean(parts[-2]) if len(parts)>1 else ''
         a,b=clean_title(parent),clean_title(stem)
         if a and b and title_identity.key(a)==title_identity.key(b):
             seasons={explicit[0]};season_override=True
@@ -130,6 +137,7 @@ def parse(path):
         if re.fullmatch(r'시즌\s*\d+|(?:제\s*)?\d+\s*기|第[零一二三四五六七八九十百千\d]+期',part):continue
         if re.fullmatch(r'(?i)(?:(?:19|20)\d{2}年?|最新|热门|经典|新上|新片|高分|高清|4K|1080p|2160p|\s)*(?:电影|剧集|电视剧|合集|影视|资源|movies?|tv|series)(?:合集|资源|更新|\s)*',part):continue
         if part.casefold() in generic or re.fullmatch(r'(?i)Season[ ._-]*\d+|S\d+|第[零一二三四五六七八九十\d]+季|[\d]+[pP]|[48][kK]|[0-9a-f-]{32,36}|(?:115|cloud|drive)[-_].*|(?:\d{6,}|(?:19|20)\d{2}[-_.]\d{1,2}[-_.]\d{1,2})(?:[-_ ]?(?:备份|转存|整理|backup))?',part):continue
+        part=series_release.clean(part) if episode else part
         title=clean_title(part)
         if len(title)>=2:
             parents.append(title)
@@ -138,6 +146,14 @@ def parse(path):
             found=release_year(part)
             parent_years.append(int(found[0]) if found else None)
     tv_categories={key for key,_,kind in libraries.CATALOG if kind=='tvshows'}
+    # Require independent show, date, season and matching title. A year, a
+    # numbered movie or an arbitrary track number cannot supply an episode.
+    index=series_release.INDEX_TITLE.fullmatch(stem)
+    if index and season and episode is None and len(parts)>=4 and series_release.SEASON_DIR.fullmatch(parts[-2]):
+        folder=series_release.DATED.fullmatch(parts[-3])
+        from .title_identity import key
+        if folder and key(clean_title(index[2]))==key(folder[1]) and not media.release_scope(index[2]).get('start'):
+            stem=index[2];episode=int(index[1])
     if episode is None and (season is not None or (parents and category in tv_categories)):
         # Number-only cloud filenames are meaningful when their containing
         # show folder is within a known TV category. The provider still must
@@ -167,6 +183,7 @@ def parse(path):
     result['year_candidates']=list(dict.fromkeys(x for x in [result['year'],*(parent_years[:1])] if x))
     if season_override:result['season_evidence']='同片名完整发布文件夹季标冲突，采用文件明确SxxEyy并继续核实资料源季集'
     if tagged:result.update(source=tagged[-1][0].lower(),media_id=int(tagged[-1][1]))
+    if anchor:=series_release.evidence(parts,result):result['series_anchor']=anchor
     return result
 
 def standard_name(meta,identity,original):

@@ -47,12 +47,23 @@ def identify(resource,options=None):
             return {'state':'matched','identity':identity,'reason':reason} if changed else {'state':'skipped','reason':'识别期间资源已变化'}
     parsed=naming.parse(resource['path'])
     primary=naming.file_evidence(resource['path'])
+    if parsed.get('season')==0 and not options.get('identity'):
+        return mark(resource,'manual','特别篇 S00 的编号需单独核对，不映射到正片季',parsed=parsed)
     from . import metadata_policy
     def match_evidence(evidence):
         source=options.get('source')
         return metadata_policy.match(evidence,source) if source else metadata_policy.match(evidence)
     matched=None;filename_match=False;file_reason=''
-    if primary and not options.get('identity'):
+    anchor=None if options.get('identity') or (primary or {}).get('media_id') else parsed.get('series_anchor')
+    if anchor:
+        # Use the dated directory to choose a candidate, never to erase a
+        # contradictory filename or to infer a different season/episode.
+        year=anchor.get('year') or anchor['season_year']
+        candidate=parsed|{'title':anchor['name'],'year':year,'year_candidates':[year],'file_title':''}
+        matched,reason=match_evidence(candidate)
+        if not matched:return mark(resource,'manual',reason,parsed=parsed)
+        parsed=candidate
+    elif primary and not options.get('identity'):
         if primary.get('media_id'):
             parsed=primary;filename_match=True
         else:
@@ -87,7 +98,11 @@ def identify(resource,options=None):
             else:matched,reason=match_evidence(evidence)
         if not matched:return mark(resource,'manual',reason,parsed=parsed)
         identity.update(matched)
-    try:meta=media.metadata(identity,parsed['title'])
+    # All episodes in a release share the same season evidence, translations
+    # and provider artwork. Fetch episode-specific assets only after approval.
+    proof_identity=identity.copy() if anchor else identity
+    if anchor:proof_identity.pop('episode',None)
+    try:meta=media.metadata(proof_identity,parsed['title'])
     except MetadataIdentityMissing:raise
     except UpstreamError as error:
         if error.status!=404 or identity.get('media_type')!='tv' or not identity.get('season'):raise
@@ -97,7 +112,11 @@ def identify(resource,options=None):
         identity.pop('season')
         meta=media.metadata(identity,parsed['title'])
     leaf=parsed.get('file_evidence') or parsed.get('file_title')
-    if not options.get('identity') and not parsed.get('media_id') and leaf and (filename_match or leaf!=(parsed.get('title_evidence') or parsed['title'])) and not title_identity.compatible(leaf,meta,identity):
+    if anchor:
+        from . import series_release
+        if not series_release.confirms(anchor,leaf,meta,proof_identity):
+            return mark(resource,'manual','剧名、年份、发布别名或季数未能交叉核实，保留原文件待确认',parsed=parsed)
+    elif not options.get('identity') and not parsed.get('media_id') and leaf and (filename_match or leaf!=(parsed.get('title_evidence') or parsed['title'])) and not title_identity.compatible(leaf,meta,identity):
         return mark(resource,'manual','文件夹与文件名片名不一致，需人工选择，不自动格式化',parsed=parsed)
     if identity['media_type']=='tv':
         if parsed.get('episode') is None:return mark(resource,'manual','已识别剧名，但单个文件缺少明确集数；请手动指定季集',parsed=parsed)
