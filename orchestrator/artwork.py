@@ -209,7 +209,7 @@ def provider_image(meta,role,profile,path,previous=None,*,allow_replace=False,re
             from .poster_repair import fingerprint
             replaced=fingerprint(path) if present else ''
             link_image(candidate,path)
-            return {'url':url,'profile':profile,**({'replaced_sha':replaced} if replaced else {})}
+            return {'url':url,'profile':profile,'sha':fingerprint(path),**({'replaced_sha':replaced} if replaced else {})}
         if report_failure:
             from .adapters import UpstreamError
             raise UpstreamError('图片来源暂未返回有效原图，保留现有图片')

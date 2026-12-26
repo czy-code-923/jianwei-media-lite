@@ -660,12 +660,13 @@ class Emby(Adapter):
         self.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':p,'UpdateType':'Created'} for p in paths[:100]]})
 
     def probe(self,item_id,source_id=''):
-        from .background_budget import busy
-        if busy():raise Deferred('主机繁忙，媒体探测稍后继续，优先保障播放',retry_after=60)
+        from .background_budget import busy,playback_active
+        if busy(reclaim_clean_cache=True):raise Deferred('主机繁忙，媒体探测稍后继续，优先保障播放',retry_after=60)
         # STRM streams are probed by PlaybackInfo, not by a metadata refresh.
         # This call emits no Sessions/Playing events or watch-time updates.
         from .probe_guard import permission
         with permission(item_id):
+            if playback_active():raise Deferred('播放优先，等待空闲后继续媒体探测',retry_after=30)
             users=self.api('GET','/Users').json()
             owner=next((u for u in users if u.get('Policy',{}).get('IsAdministrator') and not u.get('Policy',{}).get('IsDisabled')),None)
             if not owner:raise Deferred('缺少可用于媒体探测的 Emby 管理用户',retry_after=600)

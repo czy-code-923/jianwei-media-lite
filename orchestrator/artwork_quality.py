@@ -28,6 +28,11 @@ PROFILES = {
         'poster': Format(1280, 1920, 224), 'backdrop': Format(2560, 1440, 320),
         'episode': Format(1600, 1000, 160),
     },
+    'ultra': {
+        'label': '超清 4K', 'detail': '优先使用原图，背景最高 3840 × 2160，分集最高 1080p。原图不足不放大，复杂画面会按容量缩小。',
+        'poster': Format(1600, 2400, 320), 'backdrop': Format(3840, 2160, 512),
+        'episode': Format(1920, 1080, 216),
+    },
 }
 
 
@@ -47,13 +52,23 @@ def estimate(profile, count, movie_fraction):
     return round(artwork * 1.18 + count * 64 * 1024)
 
 
-def measured_estimate(profile, selected_profile, count, target, usage, cache_budget):
+def effective_sizes(profile, refresh):
+    """Account for mixed profiles while the existing library is being changed."""
+    start=refresh.get('baseline') or {}
+    end=PROFILES.get(refresh.get('profile'),PROFILES[profile])
+    total=refresh.get('total') or 0
+    part=min(1,max(0,refresh.get('checked',0)/total)) if total else 1
+    return {role:start.get(role,end[role].kib)*(1-part)+end[role].kib*part
+            for role in ('poster','backdrop','episode')}
+
+
+def measured_estimate(profile, selected_profile, count, target, usage, cache_budget, baseline=None):
     """Scale observed recurring files; budget expendable cache once per disk."""
     measured=usage['artwork_bytes']
     recurring=usage['allocated']-usage['reclaimable_cache_bytes']
     changed=0
     for role in ('poster','backdrop','episode'):
-        ratio=PROFILES[profile][role].kib/PROFILES[selected_profile][role].kib
+        ratio=PROFILES[profile][role].kib/((baseline or {}).get(role) or PROFILES[selected_profile][role].kib)
         changed+=measured[role]*(ratio-1)
     return round((recurring+changed)*target/count+cache_budget)
 
@@ -111,11 +126,12 @@ def overview(*, display=False):
     cache_budget = max(16,min(1024,int(budget.get('image_cache_mib',128))))*1024**2
     observed=round(usage*target/count) if count else 0
     measured=count>=40
+    baseline=effective_sizes(current_profile,basic['refresh'])
     profiles = {}
     for key, spec in PROFILES.items():
-        forecast = (measured_estimate(key,current_profile,count,target,report,cache_budget)
+        forecast = (measured_estimate(key,current_profile,count,target,report,cache_budget,baseline)
                     if measured else estimate(key,target,fraction)+cache_budget)
-        existing = (measured_estimate(key,current_profile,count,count,report,cache_budget)
+        existing = (measured_estimate(key,current_profile,count,count,report,cache_budget,baseline)
                     if measured else estimate(key,count,fraction)+cache_budget)
         profiles[key] = {'label':spec['label'], 'detail':spec['detail'], 'forecast_bytes':forecast,
                          'projected_fit':forecast<=room, 'fits_installation':forecast<=live_room,

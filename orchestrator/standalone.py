@@ -103,7 +103,7 @@ class StorageBudget(BaseModel):
 
 
 class ArtworkQuality(BaseModel):
-    profile: str = Field(pattern=r'^(compact|tv|large)$')
+    profile: str = Field(pattern=r'^(compact|tv|large|ultra)$')
     refresh_existing: bool = False
     compress_existing: bool = False
 

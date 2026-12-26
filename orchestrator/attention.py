@@ -15,9 +15,9 @@ def snapshot(limit=12,after=0,oldest=False,for_bot=False):
             r.available AS resource_available,r.retired_at AS resource_retired,r.emby_item_id,
             r.labels->'recognition' AS recognition,t.state AS replica_state,t.error AS replica_error
           FROM latest a
-          LEFT JOIN jobs j ON j.id=CASE WHEN a.entity~'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN a.entity::uuid END
-          LEFT JOIN resources r ON r.id=CASE WHEN a.entity~'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN a.entity::uuid END
-          LEFT JOIN replica_tasks t ON t.id=CASE WHEN a.entity~'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN a.entity::uuid END
+          LEFT JOIN jobs j ON a.category='task_error' AND j.id=CASE WHEN a.entity~'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN a.entity::uuid END
+          LEFT JOIN resources r ON a.category IN ('recognition_manual','recognition_error') AND r.id=CASE WHEN a.entity~'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN a.entity::uuid END
+          LEFT JOIN replica_tasks t ON a.category='replica_error' AND t.id=CASE WHEN a.entity~'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN a.entity::uuid END
           ORDER BY a.id DESC""",([v for v in CATEGORIES if not for_bot or v!='gateway_failover'],int(after))).fetchall()
     result=[]
     for row in rows:

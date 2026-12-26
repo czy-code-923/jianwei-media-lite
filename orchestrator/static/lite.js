@@ -251,7 +251,7 @@ function artworkEstimate(d){
       <h3 id="artwork-estimate-title">按 ${esc(resourceCount)} 条资源估算</h3>
       ${meterStatus(d)}
       <p class="muted">${esc(d.mapped)} 条已入库资源占用 ${esc(bytes(d.allocated_bytes))}，其中 ${esc(bytes(d.reclaimable_cache_bytes||0))} 可再生缓存。</p>
-      <p class="muted">${d.basis==='measured'?'按本机实际文件占用、各档单图上限和当前资源构成推算。可再生缓存按磁盘预算计一次。':'入库样本较少，暂按默认媒体构成估算。'} 估算包含图片、资料和映射，视频原文件单独计算。</p>
+      <p class="muted">${d.basis==='measured'?'按本机实际文件占用、各档单图上限和当前资源构成推算。换档期间按已检查比例估算，原图尺寸和实际压缩率会影响结果。可再生缓存按磁盘预算计一次。':'入库样本较少，暂按默认媒体构成估算。'} 估算包含图片、资料和映射，视频原文件单独计算。</p>
       ${cards}
       <p class="muted">用 30 GiB 磁盘作比较，扣除现有其他数据和磁盘保底后，以上内容约有 ${esc(bytes(d.projected_room_bytes))} 可用。</p>
     </section>`;
@@ -416,6 +416,7 @@ function renderQueue(queue){
       ['分项准入','任务 '+(queue.effective?.workflow_concurrency??'—')+' · 识别 '+(queue.effective?.recognition_concurrency??'—')+' · 转存 '+(queue.effective?.transfer_concurrency??'—')],
       ['延后复查',(w.deferred||0)+' 项 · 等待 Emby 识别 '+(w.emby_wait||0)+' 项'],
       ['连接限流等待','任务 '+(w.account_wait||0)+' · 识别 '+(w.recognition_provider_wait||0)],
+      ['入库阶段（含执行中）','文件检验 '+(w.file_pending||0)+' · 整理 '+(w.organize_pending||0)+' · Emby 映射 '+(w.mapping_pending||0)+' · 图片 '+(w.artwork_pending||0)+' · 编码核验 '+(w.codec_pending||0)],
       ['元数据配额等待','入库 '+(queue.waiting?.metadata_wait||0)+' · 识别 '+(queue.waiting?.recognition_metadata_wait||0)]])}</section>`+
     `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],

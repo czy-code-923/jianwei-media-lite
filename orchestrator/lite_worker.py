@@ -54,7 +54,7 @@ def run(stop):
             artwork_refresh.wake.clear()
             if stop.is_set():break
             try:
-                if artwork_refresh.one():delay=7
+                if artwork_refresh.one():delay=3
                 else:
                     state=db.setting('artwork_refresh',{})
                     remaining=int(state.get('retry_at',0)-time.time())

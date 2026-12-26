@@ -101,21 +101,21 @@ def intake_status(cfg, queue):
     allow_disc=disc_mode()=='process'
     allowed_window=in_window(cfg)
     with db.tx() as c:
-        counts=c.execute(f"""WITH pending AS (SELECT ({FILE_CHANGED}) AS changed,({IMPORT_ACTIVE}) AS in_job,
-            ({RETRY_READY}) AS ready,labels?'disc_image' AS disc,labels->'recognition'->>'state' AS recognition,
-            (labels->>'automation_retry_at')::bigint AS retry_at FROM resources WHERE {UNMAPPED}),
+        counts=c.execute("""WITH pending AS (SELECT snapshot_version IS DISTINCT FROM to_jsonb(%s::int) AS changed,
+            linked_job IN (SELECT id::text FROM jobs WHERE NOT cancel_requested
+                AND state NOT IN ('completed','failed','cancelled')) AS in_job,
+            coalesce(retry_at,0)<extract(epoch FROM now()) AS ready,disc,recognition,retry_at FROM intake_readiness),
             available AS (SELECT * FROM pending WHERE %s OR NOT disc)
             SELECT count(*) FILTER (WHERE changed AND NOT in_job AND ready) AS eligible,
                 count(*) FILTER (WHERE NOT changed AND recognition='manual') AS review,
                 count(*) FILTER (WHERE changed AND NOT in_job AND NOT ready) AS waiting,
                 min(retry_at) FILTER (WHERE changed AND NOT in_job AND NOT ready) AS retry_at,
                 (SELECT count(*) FROM pending)-(SELECT count(*) FROM available) AS excluded_discs,
-                (SELECT count(*) FROM jobs WHERE state='blocked' AND archived_at IS NULL AND NOT cancel_requested
-                  AND context->>'automatic_origin'='true') AS blocked,
+                (SELECT count(*) FROM job_workset WHERE state='blocked' AND NOT cancel_requested AND automatic) AS blocked,
                 (SELECT count(*) FROM resource_automation WHERE state IN ('queued','running')
                   AND options->>'automatic'='true') +
-                (SELECT count(*) FROM jobs WHERE state IN ('verifying','scraping','importing') AND archived_at IS NULL
-                  AND NOT cancel_requested AND context->>'automatic_origin'='true') AS queued
+                (SELECT count(*) FROM job_workset WHERE state IN ('verifying','scraping','importing')
+                  AND NOT cancel_requested AND automatic) AS queued
             FROM available""",(recognition.RECOGNITION_VERSION,allow_disc)).fetchone()
         if system['paused']:state='paused'
         elif not cfg['auto_import']:state='disabled'

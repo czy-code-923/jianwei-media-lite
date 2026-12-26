@@ -170,3 +170,50 @@ def test_refresh_recognizes_real_series_and_season_directories(tmp_path,monkeypa
     assert not touched
 
 
+
+
+def test_ultra_roundtrip_reclaims_old_cache_even_when_emby_yields(tmp_path,monkeypatch):
+    import pytest
+    from orchestrator.adapters import Deferred
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    monkeypatch.setattr(artwork_refresh,'confirm_idle',lambda:None)
+    monkeypatch.setattr('orchestrator.lite_storage.admit',lambda *_:True)
+    monkeypatch.setattr(artwork_refresh,'trim_managed_backgrounds',lambda *_:False)
+    original=encoded(3840,2160)
+    def fetch(url,dest,replace=False,variant=None):
+        data=artwork.jpeg(original,variant)
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        dest.write_bytes(data)
+        artwork.link_image(dest,artwork.cache_path(url,variant))
+        return True
+    monkeypatch.setattr(artwork,'fetch',fetch)
+    source=tmp_path/'metadata'/'fixture'/'backdrop.jpg'
+    alias=tmp_path/'library'/'backdrop.jpg'
+    source.parent.mkdir(parents=True)
+    args=(source,'backdrop','backdrop',{'backdrop_path':'/art.jpg'},[('9','Backdrop',[alias])],'test')
+    monkeypatch.setattr(artwork_refresh,'native_role',lambda *_:False)
+    assert artwork_refresh.lift(None,'ultra',*args)
+    artwork.link_image(source,alias)
+    with Image.open(source) as pic:assert pic.size==(3840,2160)
+    cache=artwork.cache_path('https://image.tmdb.org/t/p/original/art.jpg',artwork_quality.PROFILES['ultra']['backdrop'])
+    assert cache.samefile(source)
+    def defer(*args):raise Deferred('busy',retry_after=10)
+    monkeypatch.setattr(artwork_refresh,'native_role',defer)
+    with pytest.raises(Deferred):artwork_refresh.lift(None,'compact',*args,compress_existing=True)
+    assert not cache.exists() and alias.samefile(source)
+    with Image.open(alias) as pic:assert pic.size==(960,540)
+    monkeypatch.setattr(artwork_refresh,'native_role',lambda *_:False)
+    assert artwork_refresh.lift(None,'ultra',*args)
+    assert cache.samefile(source) and alias.samefile(source)
+    with Image.open(alias) as pic:assert pic.size==(3840,2160)
+    source.write_bytes(encoded(900,500))
+    assert not artwork_refresh.lift(None,'compact',*args,compress_existing=True)
+    with Image.open(source) as pic:assert pic.size==(900,500)
+
+
+def test_profile_forecast_interpolates_during_a_refresh():
+    start=artwork_quality.effective_sizes('tv',{})
+    state={'profile':'large','checked':0,'total':100,'baseline':start}
+    assert artwork_quality.effective_sizes('large',state)==start
+    assert artwork_quality.effective_sizes('large',dict(state,checked=50))['backdrop']==252
+    assert artwork_quality.effective_sizes('large',dict(state,checked=100))['backdrop']==320

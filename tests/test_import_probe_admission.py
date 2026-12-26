@@ -31,3 +31,27 @@ def test_outside_probe_slot_honors_expiry():
     assert not workflow.claim('auto',stage_limits=caps)
     with db.tx() as c:c.execute("UPDATE operation_leases SET expires_at=now()-interval '1 minute' WHERE key='probe:global'")
     assert workflow.claim('free',stage_limits=caps)['id']==job['id']
+
+
+def test_projection_prioritizes_open_probe_but_never_over_playback_or_manual(monkeypatch):
+    from orchestrator import background_budget,queue_capacity
+    early,probe,manual=[workflow.create_job(str(n),IDENT|{'media_id':701+n}) for n in range(3)]
+    caps={'import_concurrency':2}
+    with db.tx() as c:
+        c.execute("""UPDATE jobs SET state='importing',progress=80,context='{"automatic_origin":true}',
+                  next_run=now()-interval '2 hours'""")
+        c.execute('UPDATE jobs SET progress=96,next_run=now() WHERE id=%s',(probe['id'],))
+        c.execute("""UPDATE jobs SET context='{"manual_run":true}' WHERE id=%s""",(manual['id'],))
+    monkeypatch.setattr(background_budget,'playback_active',lambda *_:True)
+    assert workflow.claim('playing',stage_limits=caps) is None
+    monkeypatch.setattr(background_budget,'playback_active',lambda *_:False)
+    assert workflow.claim('manual',stage_limits=caps)['id']==manual['id']
+    assert workflow.claim('probe',stage_limits=caps)['id']==probe['id']
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET state='completed' WHERE id=%s",(manual['id'],))
+        c.execute("UPDATE jobs SET archived_at=now() WHERE id=%s",(early['id'],))
+    row=queue_capacity.snapshot({})['waiting']
+    assert row['codec_pending']==1 and row['organize_pending']==0
+    with db.tx() as c:
+        c.execute("DELETE FROM jobs WHERE id=%s",(probe['id'],))
+        assert c.execute("SELECT count(*) n FROM job_workset").fetchone()['n']==0

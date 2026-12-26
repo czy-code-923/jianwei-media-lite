@@ -24,6 +24,9 @@ def configure(profile, refresh, compress_existing=False):
         c.execute("SELECT pg_advisory_xact_lock(67922248)")
         existing=c.execute("SELECT value FROM settings WHERE key='artwork_refresh'").fetchone()
         prior=existing['value'] if existing else {}
+        previous=c.execute("SELECT value FROM settings WHERE key='artwork_quality'").fetchone()
+        current=(previous or {}).get('value',{}).get('profile','compact')
+        baseline=artwork_quality.effective_sizes(current,prior)
         same_run=prior.get('profile')==profile and prior.get('compress_existing',False)==compress_existing
         if refresh and prior.get('status')=='running' and same_run:
             return {'message':'现有图片更新正在进行'}
@@ -37,7 +40,7 @@ def configure(profile, refresh, compress_existing=False):
             first=c.execute(f"SELECT asset_key FROM resources WHERE {WORKSET} ORDER BY verified_at DESC LIMIT 1").fetchone()
             count=c.execute(f"SELECT count(DISTINCT asset_key) AS n FROM resources WHERE {WORKSET}").fetchone()['n']
             state={'id':uuid.uuid4().hex,'status':'running','profile':profile,'compress_existing':compress_existing,
-                   'cursor':'','checked':0,
+                   'cursor':'','checked':0,'baseline':baseline,
                    'updated':0,'kept':0,'errors':0,'total':count,'first':first['asset_key'] if first else ''}
         else:
             state=prior|{'status':'paused'} if prior.get('status')=='running' else prior
@@ -131,14 +134,19 @@ def drop_replaced_cache(prior,role,checksum):
 def compress_owned_image(source,candidate,role,profile,prior):
     """Compress only an already provider-managed image, without fetching it again."""
     from PIL import Image
-    if not prior.get('url') or not source.is_file():return {}
+    if not prior.get('url') or not source.is_file() or not artwork.valid_shape(source,role=='poster'):return {}
+    if prior.get('sha') and fingerprint(source)!=prior['sha']:return {}
     limit=artwork_quality.PROFILES[profile][role]
     old=source.stat().st_size
     if old>8*1024**2:return {}
     with Image.open(source) as image:
         if image.width<=limit.width and image.height<=limit.height and old<=limit.kib*1024:return {}
     encoded=artwork.jpeg(source.read_bytes(),limit)
-    if len(encoded)>=old:return {}
+    if len(encoded)>=old:
+        # An explicit downsize must still respect the pixel ceiling even when
+        # the old JPEG was unusually easy to compress.
+        with Image.open(source) as image:
+            if image.width<=limit.width and image.height<=limit.height:return {}
     media.atomic_write(candidate,encoded)
     return prior|{'profile':profile,'compressed':True}
 
@@ -150,6 +158,7 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title,*,compres
     saved=read_object(manifest)
     prior=saved.get(receipt_key,{})
     old_hash=fingerprint(source)
+    if old_hash and prior.get('sha') and old_hash!=prior['sha']:return False
     if not old_hash and not artwork.provider_images(meta,role,profile):
         return False
     candidate=source.with_name('.'+source.stem+'-'+uuid.uuid4().hex+'.quality.jpg')
@@ -177,15 +186,22 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title,*,compres
                     artwork.link_image(candidate,alias)
         changed=new_hash!=old_hash
         if changed:artwork.link_image(candidate,source)
-        proof={'source':provider}|result
+        proof={'source':provider}|result|{'sha':new_hash}
         if changed and old_hash:proof['replaced_sha']=old_hash
         media.atomic_write(manifest,json.dumps(saved|{receipt_key:proof},ensure_ascii=False,separators=(',',':')).encode())
+        # The new source and its aliases are committed. Even when Emby
+        # defers, the next attempt will see the new receipt, not the old URL.
+        if changed and old_hash:drop_replaced_cache(prior,role,old_hash)
+        elif prior.get('replaced_sha') and prior.get('url') and prior['replaced_sha']!=new_hash:
+            # A previous worker could have stopped between publishing the
+            # receipt and releasing a now orphaned cache entry.
+            for previous in artwork_quality.PROFILES:
+                drop_replaced_cache({'url':prior['url'],'profile':previous},role,prior['replaced_sha'])
         for item_id,native_type,aliases in presentations:
             synced=native_role(emby,item_id,native_type,source,aliases,hashes)
             changed=bool(synced) or changed
             if synced is not None and (native_type=='Backdrop' or role=='episode') and proof.get('source')!='placeholder':
                 changed=trim_managed_backgrounds(emby,item_id,native_type) or changed
-        if old_hash and old_hash!=new_hash:drop_replaced_cache(prior,role,old_hash)
         return changed
     finally:
         storage_meter.unlink(candidate,missing_ok=True)
@@ -323,7 +339,7 @@ def one():
         if rows and refresh_asset(Emby(accounts[0]),rows,state['profile'],
                                   compress_existing=state.get('compress_existing',False)):result='updated'
     except Deferred as error:
-        update_state(state,retry_at=int(time.time())+max(20,error.retry_after),last_error=error.safe_message)
+        update_state(state,retry_at=int(time.time())+max(5,error.retry_after),last_error=error.safe_message)
         return False
     except (OSError,ValueError,GuardError,UpstreamError) as error:
         if state.get('attempt',0)<2:

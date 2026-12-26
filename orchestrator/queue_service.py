@@ -15,7 +15,7 @@ def report(key,error):
 def business_activity():
     with db.tx() as c:
         return {key:c.execute('SELECT count(*) AS n FROM '+table+' WHERE lease_until>now()').fetchone()['n']
-                for key,table in [('workflow_concurrency','jobs'),('recognition_concurrency','resource_automation'),('transfer_concurrency','feed_entries')]}
+                for key,table in [('workflow_concurrency','job_workset'),('recognition_concurrency','resource_automation'),('transfer_concurrency','feed_entries')]}
 
 
 def stage_activity():
@@ -30,17 +30,17 @@ def stage_activity():
             count(*) FILTER (WHERE state='uploading')+(SELECT count(*) FROM feed_entries WHERE lease_until>now()) AS transfer,
             (SELECT count(*) FROM index_cursors WHERE lease_until>now()) AS scanning,
             count(*) FILTER (WHERE state NOT IN ('searching','verifying','importing','scraping','downloading','uploading')) AS other
-            FROM jobs WHERE lease_until>now() AND archived_at IS NULL""").fetchone()
+            FROM job_workset WHERE lease_until>now()""").fetchone()
 
 
 def ready_lanes(manual_only):
     """Avoid assigning an execution slot to a queue with no due work."""
     with db.tx() as c:
         return c.execute("""SELECT
-            (SELECT count(*) FROM (SELECT 1 FROM jobs WHERE archived_at IS NULL AND next_run<=now()
+            (SELECT count(*) FROM (SELECT 1 FROM job_workset WHERE next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (state NOT IN ('completed','failed','cancelled','blocked')
                 OR state='blocked' AND cancel_requested)
-              AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) LIMIT %s) AS due) AS workflow_concurrency,
+              AND (NOT %s OR manual OR cancel_requested) LIMIT %s) AS due) AS workflow_concurrency,
             (SELECT count(*) FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR coalesce(options->>'automatic','false')<>'true')) AS recognition_concurrency,
             (SELECT count(*) FROM feed_entries e JOIN feeds f ON f.id=e.feed_id WHERE f.config->>'deleted' IS DISTINCT FROM 'true'

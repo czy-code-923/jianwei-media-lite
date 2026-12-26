@@ -394,3 +394,99 @@ CREATE INDEX IF NOT EXISTS jobs_intake_counts ON jobs (state)
 -- Current attention items are sparse in a long audit history. Match attention.CATEGORIES.
 CREATE INDEX IF NOT EXISTS audit_attention_recent ON audit (id DESC)
   WHERE category IN ('replica_error','subtitles_error','task_error','channel_notification_error','recognition_manual','recognition_error','worker_error','index_error','source_error','sync_error','gateway_failover','subscription_error');
+
+-- Derived tables use only scalar arguments and trigger cleanup so restoring
+-- a backup from before this migration can still drop the source tables.
+-- Narrow, transactional projections. Only active rows carry derived flags;
+-- worker decisions are validated and locked against the original jobs.
+CREATE TABLE IF NOT EXISTS job_workset (
+ id uuid PRIMARY KEY, state text, progress integer,
+ next_run timestamptz, lease_until timestamptz, created_at timestamptz, cancel_requested boolean,
+ automatic boolean, manual boolean, immediate boolean, foreground boolean,
+ held boolean, omitted boolean, last_error text
+) WITH (fillfactor=78);
+CREATE OR REPLACE FUNCTION jw_work_entry(v_id uuid,
+ v_state text,
+ v_progress integer,
+ v_next_run timestamptz,
+ v_lease_until timestamptz,
+ v_created_at timestamptz,
+ v_cancel_requested boolean,
+ v_context jsonb,
+ v_policy jsonb,
+ v_last_error text) RETURNS job_workset LANGUAGE SQL IMMUTABLE AS $$
+ SELECT v_id,v_state,v_progress,v_next_run,v_lease_until,v_created_at,v_cancel_requested,
+   coalesce(v_context->>'automatic_origin','')='true',coalesce(v_context->>'manual_run','')='true',
+   coalesce(v_context->>'run_now','')='true',
+   (coalesce(v_policy->>'_request_origin','')='true' OR v_policy ? '_subscription_id'
+     OR v_context ? 'search_result_id' OR coalesce(v_context->>'manual_run','')='true'
+     OR coalesce(v_context->>'dedup_dependency','')='true'),
+   coalesce(v_context->>'dispatch_hold','')='true',
+   coalesce(v_context->>'subscription_scope_excluded','')='true',left(v_last_error,160)
+$$;
+CREATE OR REPLACE FUNCTION jw_work_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP='TRUNCATE' THEN TRUNCATE job_workset; RETURN NULL; END IF;
+  IF TG_OP='DELETE' THEN DELETE FROM job_workset WHERE id=OLD.id; RETURN NULL; END IF;
+  IF NEW.archived_at IS NOT NULL OR NEW.state IN ('completed','failed','cancelled') THEN
+    DELETE FROM job_workset WHERE id=NEW.id;
+  ELSE
+    INSERT INTO job_workset SELECT * FROM jw_work_entry(NEW.id,NEW.state,NEW.progress,NEW.next_run,NEW.lease_until,NEW.created_at,NEW.cancel_requested,NEW.context,NEW.policy,NEW.last_error)
+      ON CONFLICT(id) DO UPDATE SET state=excluded.state,progress=excluded.progress,next_run=excluded.next_run,
+        lease_until=excluded.lease_until,created_at=excluded.created_at,cancel_requested=excluded.cancel_requested,
+        automatic=excluded.automatic,manual=excluded.manual,immediate=excluded.immediate,
+        foreground=excluded.foreground,held=excluded.held,omitted=excluded.omitted,last_error=excluded.last_error;
+  END IF;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS jw_work_update ON jobs;
+DROP TRIGGER IF EXISTS jw_work_reset ON jobs;
+CREATE TRIGGER jw_work_reset AFTER TRUNCATE ON jobs EXECUTE FUNCTION jw_work_update();
+CREATE TRIGGER jw_work_update AFTER DELETE OR INSERT OR UPDATE OF archived_at,state,progress,next_run,lease_until,created_at,
+ cancel_requested,context,policy,last_error ON jobs FOR EACH ROW EXECUTE FUNCTION jw_work_update();
+TRUNCATE job_workset;
+INSERT INTO job_workset SELECT w.* FROM jobs j CROSS JOIN LATERAL jw_work_entry(j.id,j.state,j.progress,j.next_run,j.lease_until,j.created_at,j.cancel_requested,j.context,j.policy,j.last_error) w
+ WHERE j.archived_at IS NULL AND j.state NOT IN ('completed','failed','cancelled');
+CREATE INDEX IF NOT EXISTS jw_active_leases ON job_workset(lease_until) WHERE lease_until IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jw_scan_leases ON index_cursors(lease_until) WHERE lease_until IS NOT NULL;
+
+-- Re-evaluate linked job liveness and the recognition version on every read.
+-- File identity and the last snapshot are compared once per changed resource.
+CREATE TABLE IF NOT EXISTS intake_readiness (
+ id uuid PRIMARY KEY, snapshot_version jsonb,
+ linked_job text, retry_at bigint, disc boolean, recognition text
+);
+CREATE OR REPLACE FUNCTION jw_intake_entry(v_id uuid,
+ v_labels jsonb,
+ v_path text,
+ v_size bigint,
+ v_provider_hash text,
+ v_identity jsonb) RETURNS intake_readiness LANGUAGE SQL STABLE AS $$
+ SELECT v_id, CASE WHEN v_labels->'automation_snapshot'=jsonb_build_array(
+   v_path,v_size,v_provider_hash,v_identity,v_labels->'automation_snapshot'->4)
+   THEN v_labels->'automation_snapshot'->4 END,
+   coalesce(v_labels->>'intake_job_id',''),
+   CASE WHEN v_labels->>'automation_retry_at' ~ '^[0-9]{1,18}$' THEN (v_labels->>'automation_retry_at')::bigint END,
+   v_labels?'disc_image',v_labels->'recognition'->>'state'
+$$;
+CREATE OR REPLACE FUNCTION jw_intake_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP='TRUNCATE' THEN TRUNCATE intake_readiness; RETURN NULL; END IF;
+  IF TG_OP='DELETE' THEN DELETE FROM intake_readiness WHERE id=OLD.id; RETURN NULL; END IF;
+  IF NEW.available AND NEW.retired_at IS NULL AND NEW.emby_item_id='' AND NEW.connector_id IS NOT NULL THEN
+    INSERT INTO intake_readiness SELECT * FROM jw_intake_entry(NEW.id,NEW.labels,NEW.path,NEW.size,NEW.provider_hash,NEW.identity)
+      ON CONFLICT(id) DO UPDATE SET snapshot_version=excluded.snapshot_version,linked_job=excluded.linked_job,
+      retry_at=excluded.retry_at,disc=excluded.disc,recognition=excluded.recognition;
+  ELSE
+    DELETE FROM intake_readiness WHERE id=NEW.id;
+  END IF;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS jw_intake_update ON resources;
+DROP TRIGGER IF EXISTS jw_intake_reset ON resources;
+CREATE TRIGGER jw_intake_reset AFTER TRUNCATE ON resources EXECUTE FUNCTION jw_intake_update();
+CREATE TRIGGER jw_intake_update AFTER DELETE OR INSERT OR UPDATE OF available,retired_at,emby_item_id,connector_id,
+ path,size,provider_hash,identity,labels ON resources FOR EACH ROW EXECUTE FUNCTION jw_intake_update();
+TRUNCATE intake_readiness;
+INSERT INTO intake_readiness SELECT w.* FROM resources r CROSS JOIN LATERAL jw_intake_entry(r.id,r.labels,r.path,r.size,r.provider_hash,r.identity) w
+ WHERE r.available AND r.retired_at IS NULL AND r.emby_item_id='' AND r.connector_id IS NOT NULL;
