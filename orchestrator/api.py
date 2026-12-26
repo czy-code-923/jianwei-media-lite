@@ -364,11 +364,41 @@ def test_connector(cid:uuid.UUID):
         db.audit('connection_error',redacted_error(e),cid)
         raise HTTPException(400,redacted_error(e)) from e
 
+def _page_ids(c, table, sort, where, args, page, filtered, size=30):
+    """Page narrow keys before any JSON projection or related-table joins.
+
+    All identifiers and predicate fragments come from server constants.
+    A filtered page and its total share the same matches, even past the end.
+    """
+    offset=(page-1)*size
+    columns='id' if sort=='id' else f'id,{sort}'
+    order='id DESC' if sort=='id' else f'{sort} DESC,id DESC'
+    if filtered:
+        result=c.execute(f"""WITH matches AS MATERIALIZED (
+            SELECT {columns} FROM {table} WHERE {where})
+            SELECT count(*) AS n,ARRAY(SELECT id FROM matches ORDER BY {order}
+              LIMIT %s OFFSET %s) AS ids FROM matches""",(*args,size,offset)).fetchone()
+        return result['n'],result['ids']
+    rows=c.execute(f"SELECT id FROM {table} WHERE {where} ORDER BY {order} LIMIT %s OFFSET %s",
+                   (*args,size,offset)).fetchall()
+    total=c.execute(f"SELECT count(*) AS n FROM {table} WHERE {where}",args).fetchone()['n']
+    return total,[row['id'] for row in rows]
+
+
 @app.get('/api/jobs',dependencies=[Depends(admin)])
 def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
     from .subscription_plan import RESUMABLE_CANCELLED
-    page=max(1,min(page,100000));where="(%s='' OR state=%s) AND (archived_at IS NOT NULL)=%s AND (title ILIKE %s OR asset_key ILIKE %s)";args=(state,state,archived,'%'+q[:200]+'%','%'+q[:200]+'%')
+    page=max(1,min(page,100000))
+    where="archived_at IS NOT NULL" if archived else "archived_at IS NULL"
+    args=[]
+    if state:
+        where+=" AND state=%s"
+        args.append(state)
+    if q:
+        where+=" AND (title ILIKE %s OR asset_key ILIKE %s)"
+        args.extend(['%'+q[:200]+'%']*2)
     with db.tx() as c:
+        total,ids=_page_ids(c,'jobs','created_at',where,args,page,state or q)
         rows=c.execute(f"""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
             context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,
             context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,context->'range_status' AS range_status,next_run,
@@ -381,8 +411,7 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
               AND newer.generation>jobs.generation)) AS can_resume_cancelled,
             source.name AS source_name,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs
             LEFT JOIN LATERAL (SELECT name FROM connectors WHERE id::text=coalesce(jobs.context->'candidate'->>'source',jobs.context->'selected_candidate'->>'source') LIMIT 1) source ON true
-            WHERE """+where+' ORDER BY created_at DESC,id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
-        total=c.execute('SELECT count(*) AS n FROM jobs WHERE '+where,args).fetchone()['n']
+            WHERE jobs.id=ANY(%s) ORDER BY created_at DESC,id DESC""",(ids,)).fetchall() if ids else []
     return {'items':rows,'total':total,'page':page,'page_size':30}
 
 
@@ -516,11 +545,22 @@ IMPORTED_RESOURCE="r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<
 @app.get('/api/resources',dependencies=[Depends(admin)])
 def resources(page:int=1,status:str='all',category:str='',q:str=''):
     page=max(1,min(page,10000))
+    filters={'all':'true','pending':"(r.emby_item_id='' OR r.labels?'invalid_media')",
+             'unmatched':"NOT (r.identity ? 'media_id')",'imported':IMPORTED_RESOURCE}
+    where="r.retired_at IS NULL AND "+filters.get(status,'false')
+    args=[]
+    if category:
+        where+=" AND coalesce(r.identity->>'category',r.labels->>'category')=%s"
+        args.append(category)
+    if q:
+        where+=" AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
+        args.extend(['%'+q[:200]+'%']*3)
     with db.tx() as c:
-        where=f"r.retired_at IS NULL AND (%s='all' OR (%s='pending' AND (r.emby_item_id='' OR r.labels?'invalid_media')) OR (%s='unmatched' AND NOT (r.identity ? 'media_id')) OR (%s='imported' AND {IMPORTED_RESOURCE})) AND (%s='' OR coalesce(r.identity->>'category',r.labels->>'category')=%s) AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
-        args=(status,status,status,status,category,category,*(['%'+q[:200]+'%']*3))
-        rows=c.execute('SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,('+IMPORTED_RESOURCE+') AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id LEFT JOIN subtitle_jobs s ON s.resource_id=r.id WHERE '+where+' ORDER BY r.updated_at DESC,r.id DESC LIMIT 30 OFFSET %s',args+((page-1)*30,)).fetchall()
-        total=c.execute('SELECT count(*) AS n FROM resources r WHERE '+where,args).fetchone()['n']
+        total,ids=_page_ids(c,'resources r','updated_at',where,args,page,status!='all' or category or q)
+        rows=c.execute(f"""SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,
+            ({IMPORTED_RESOURCE}) AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id
+            LEFT JOIN subtitle_jobs s ON s.resource_id=r.id WHERE r.id=ANY(%s) AND r.retired_at IS NULL
+            ORDER BY r.updated_at DESC,r.id DESC""",(ids,)).fetchall() if ids else []
     for row in rows:
         folder=row['labels'].get('metadata_path')
         if folder:
@@ -697,9 +737,9 @@ def subscription_action(sid:uuid.UUID,operation:str):
 def audit(page:int=1,q:str=''):
     page=max(1,min(page,10000));pattern='%'+q[:200]+'%'
     with db.tx() as c:
-        where=' WHERE (category ILIKE %s OR message ILIKE %s)'
-        rows=c.execute('SELECT * FROM audit'+where+' ORDER BY id DESC LIMIT 50 OFFSET %s',(pattern,pattern,(page-1)*50)).fetchall()
-        total=c.execute('SELECT count(*) AS n FROM audit'+where,(pattern,pattern)).fetchone()['n']
+        where='(category ILIKE %s OR message ILIKE %s)' if q else 'true'
+        total,ids=_page_ids(c,'audit','id',where,(pattern,pattern) if q else (),page,q,50)
+        rows=c.execute('SELECT * FROM audit WHERE id=ANY(%s) ORDER BY id DESC',(ids,)).fetchall() if ids else []
     return {'items':rows,'total':total,'page':page,'page_size':50}
 
 @app.get('/api/settings',dependencies=[Depends(admin)])

@@ -110,7 +110,7 @@ def annotate_progress(c,subscriptions,default_quality, *, target_count=1):
     """Read the live library once per page and find the first unresolved episode."""
     if not subscriptions:return
     keys={(x['identity']['source'],str(x['identity']['media_id'])) for x in subscriptions}
-    rows=c.execute("""SELECT r.identity,r.labels FROM resources r
+    rows=c.execute("""SELECT r.identity,jsonb_build_object('resolution',coalesce(r.labels->>'resolution','unknown')) AS labels FROM resources r
         JOIN jsonb_to_recordset(%s) AS w(provider text,media_id text)
           ON r.identity->>'source'=w.provider AND r.identity->>'media_id'=w.media_id
         LEFT JOIN connectors a ON a.id=r.connector_id

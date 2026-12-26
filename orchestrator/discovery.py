@@ -1,4 +1,8 @@
 """Title search combining the viewer's native library and canonical metadata."""
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from threading import BoundedSemaphore
+
 from fastapi import HTTPException
 
 from . import catalog, db
@@ -64,17 +68,21 @@ def recent(viewer):
             'season':item.get('ParentIndexNumber'),'episode':item.get('IndexNumber'),'year':item.get('ProductionYear'),'identity':identity})
     return result
 
-def titles(query,kind,viewer,source='auto'):
-    if kind not in ('all',*KINDS) or not 2<=len(query)<=100:raise HTTPException(400,'请输入 2–100 字的片名并选择类型')
-    kinds=list(KINDS) if kind=='all' else [kind]
-    client,path=native_lookup(viewer)
-    parameters={'IncludeItemTypes':','.join(KINDS[k] for k in kinds),'Recursive':'true',
-                'Fields':'ProviderIds,OriginalTitle','EnableUserData':'false','EnableImages':'false','Limit':24}
-    owned=[];external={};auxiliary=[];catalog_partial=False
-    library_checked=client is not None
-    if client:
-        try:owned=client.api('GET',path,params=parameters|{'SearchTerm':query}).json().get('Items',[])
-        except UpstreamError:library_checked=False
+# One extra native lookup at most, never two concurrent metadata searches
+# against the same provider. A second viewer keeps the normal serial path.
+_native_slot=BoundedSemaphore(1)
+_native_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='library-lookup')
+
+
+def _owned(client,path,parameters,query):
+    try:
+        return client.api('GET',path,params=parameters|{'SearchTerm':query}).json().get('Items',[]),True
+    except UpstreamError:
+        return [],False
+
+
+def _matches(query,kind,source,kinds):
+    external={};auxiliary=[];catalog_partial=False
     for media_type in kinds:
         try:
             matches=(catalog.canonical_search(query,media_type) if source=='auto' else catalog.selection_search(query,media_type,source))['items']
@@ -98,6 +106,28 @@ def titles(query,kind,viewer,source='auto'):
             external.setdefault((result_source,media_type,int(value)),{'title':title,'original':item.get('original_title') or item.get('original_name'),
                 'year':year(item.get('release_date') or item.get('first_air_date') or item.get('year')),
                 'source':result_source,'media_type':media_type,'media_id':int(value),'poster_path':item.get('poster_path') if result_source=='tmdb' else None})
+    return external,auxiliary,catalog_partial
+
+
+def titles(query,kind,viewer,source='auto'):
+    if kind not in ('all',*KINDS) or not 2<=len(query)<=100:raise HTTPException(400,'请输入 2–100 字的片名并选择类型')
+    kinds=list(KINDS) if kind=='all' else [kind]
+    client,path=native_lookup(viewer)
+    parameters={'IncludeItemTypes':','.join(KINDS[k] for k in kinds),'Recursive':'true',
+                'Fields':'ProviderIds,OriginalTitle','EnableUserData':'false','EnableImages':'false','Limit':24}
+    pending=None
+    owned,library_checked=[],False
+    if client and _native_slot.acquire(blocking=False):
+        try:
+            pending=_native_pool.submit(copy_context().run,_owned,client,path,parameters,query)
+        except BaseException:
+            _native_slot.release()
+            raise
+        pending.add_done_callback(lambda _: _native_slot.release())
+    elif client:
+        owned,library_checked=_owned(client,path,parameters,query)
+    external,auxiliary,catalog_partial=_matches(query,kind,source,kinds)
+    if pending is not None:owned,library_checked=pending.result()
     # Translated titles can differ from Emby's display name. Verify candidates
     # using provider identity in the same authorized native library scope.
     ids=set().union(*(provider_ids(item) for item in owned))

@@ -13,8 +13,10 @@ intake_wake=threading.Event()
 
 UNMAPPED="""available AND retired_at IS NULL AND emby_item_id='' AND connector_id IS NOT NULL"""
 FILE_CHANGED="""labels->'automation_snapshot' IS DISTINCT FROM jsonb_build_array(path,size,provider_hash,identity,%s::int)"""
-IMPORT_ACTIVE="""EXISTS (SELECT 1 FROM jobs j WHERE j.id::text=resources.labels->>'intake_job_id'
-    AND NOT j.cancel_requested AND j.state NOT IN ('completed','failed','cancelled'))"""
+# Hash the active identifiers once. Keep stale, missing and malformed links
+# eligible for re-evaluation instead of casting untrusted label text to UUID.
+IMPORT_ACTIVE="""coalesce(resources.labels->>'intake_job_id','') IN
+    (SELECT j.id::text FROM jobs j WHERE NOT j.cancel_requested AND j.state NOT IN ('completed','failed','cancelled'))"""
 RETRY_READY="""coalesce((labels->>'automation_retry_at')::bigint,0)<extract(epoch FROM now())"""
 
 DEFAULTS={'auto_import':False,'scan_enabled':True,'window_enabled':True,'scan_window_start':0,'scan_window_end':24,'scan_spacing_seconds':30,'scan_pages_per_hour':120,'scan_page_size':SCAN_PAGE_DEFAULT,'scan_seconds':21600,'rss_seconds':900,'api_seconds':21600,'max_downloads':1,'people_images':False,'people_budget_mib':32,'media_artwork':True,'rich_metadata':True,'task_retry_minutes':10,'dashboard_thumbnails':True}
@@ -138,20 +140,31 @@ def install(app,admin):
         queue=queue_capacity.snapshot(cfg)
         return queue|{'intake':intake_status(cfg,queue)}
 
+    @app.get('/api/automation/settings',dependencies=[Depends(admin)])
+    def edit_settings():
+        return {'settings':settings()|{'index_max_dirs':db.system()['index_max_dirs']}}
+
+    @app.get('/api/automation/alerts',dependencies=[Depends(admin)])
+    def alerts():
+        from . import attention
+        return attention.snapshot()
+
     @app.get('/api/automation',dependencies=[Depends(admin)])
-    def view():
+    def view(summary:bool=False):
         from . import queue_capacity,people
         cfg=settings()
-        queue=queue_capacity.snapshot(cfg)
         with db.tx() as c:
             cursors=c.execute('SELECT count(*) AS directories,min(last_success) AS oldest_success,max(last_success) AS newest_success,min(next_run) AS next_run,count(*) FILTER (WHERE failures>0) AS failed FROM index_cursors').fetchone()
             accounts=c.execute("""SELECT a.id,a.name,(a.config->'index_limits'->>'directory_limit')::int AS directory_limit,
                 count(i.path) AS directories,min(i.next_run) AS next_run,max(i.last_success) AS last_success,
                 count(*) FILTER (WHERE i.failures>0) AS failed FROM connectors a LEFT JOIN index_cursors i ON i.connector_id=a.id
                 WHERE a.kind='openlist' AND a.enabled GROUP BY a.id ORDER BY a.name""").fetchall()
+        system=db.system()
+        if summary:
+            return {'settings':cfg|{'index_max_dirs':system['index_max_dirs']},'accounts':accounts,'paused':system['paused']}
         from . import attention
         alerts=attention.snapshot()
-        system=db.system()
+        queue=queue_capacity.snapshot(cfg)
         return {'settings':cfg|{'index_max_dirs':system['index_max_dirs']},'queue':queue|{'intake':intake_status(cfg,queue)},'storage':people.capacity(),'index':cursors,'accounts':accounts,'paused':system['paused'],'last_submit':db.setting('automation_last_submit',0),'alert':db.setting('automation_last_alert',{}),'alerts':alerts['items'],'alerts_total':alerts['total']}
     @app.put('/api/automation',dependencies=[Depends(admin)])
     def save(body:Settings):

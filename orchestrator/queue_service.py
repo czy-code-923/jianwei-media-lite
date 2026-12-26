@@ -37,16 +37,16 @@ def ready_lanes(manual_only):
     """Avoid assigning an execution slot to a queue with no due work."""
     with db.tx() as c:
         return c.execute("""SELECT
-            (SELECT count(*) FROM jobs WHERE archived_at IS NULL AND next_run<=now()
+            (SELECT count(*) FROM (SELECT 1 FROM jobs WHERE archived_at IS NULL AND next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (state NOT IN ('completed','failed','cancelled','blocked')
                 OR state='blocked' AND cancel_requested)
-              AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested)) AS workflow_concurrency,
+              AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) LIMIT %s) AS due) AS workflow_concurrency,
             (SELECT count(*) FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR coalesce(options->>'automatic','false')<>'true')) AS recognition_concurrency,
             (SELECT count(*) FROM feed_entries e JOIN feeds f ON f.id=e.feed_id WHERE f.config->>'deleted' IS DISTINCT FROM 'true'
               AND e.state IN ('pending','transferring') AND e.next_run<=now() AND (e.lease_until IS NULL OR e.lease_until<now())
               AND (e.manual_run OR (NOT %s AND (f.enabled OR f.config->>'automatic_intake'='true') AND f.config->>'auto_transfer'='true')))
-              AS transfer_concurrency""",(manual_only,)*3).fetchone()
+              AS transfer_concurrency""",(manual_only,queue_capacity.MAX_TOTAL,manual_only,manual_only)).fetchone()
 
 
 class Lanes:
@@ -69,7 +69,8 @@ class Lanes:
         stages={key:value for key,value in self.capacity.get('stage_limits',{}).items() if cfg.get(key) is not None}
         admission={'stage_limits':stages} if stages else {}
         def job():
-            return workflow.work_once(owner,manual_only=manual,foreground_only=True,**admission) or workflow.work_once(owner,manual_only=manual,**admission)
+            # claim already orders cancellations and foreground work first.
+            return workflow.work_once(owner,manual_only=manual,**admission)
         def transfer():
             return feeds.transfer_one(manual_only=manual,foreground_only=True) or feeds.transfer_one(manual_only=manual)
         actions={'workflow_concurrency':job,
@@ -87,7 +88,7 @@ class Lanes:
         offset=getattr(self,'offset',0)
         self.offset=(offset+1)%len(order)
         total=self.capacity['effective_total']
-        ready=ready_lanes(manual)
+        ready=ready_lanes(manual) if len(self.running)<total else {}
         for slot in range(max(limits.values())):
             for key in order[offset:]+order[:offset]:
                 if len(self.running)>=total:break

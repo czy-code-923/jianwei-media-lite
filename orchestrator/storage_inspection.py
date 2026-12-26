@@ -30,14 +30,19 @@ def usage(folder,seen=None,limit=10000):
     return {'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':False}
 
 def inventory():
+    entries=sorted(p for p in (config.ROOT/'downloads').iterdir() if not p.is_symlink())
+    ids=[]
+    for entry in entries:
+        try:ids.append(uuid.UUID(entry.name))
+        except ValueError:continue
     with db.tx() as c:
-        jobs={str(r['id']):r for r in c.execute('SELECT id,title,state,policy,context FROM jobs').fetchall()}
+        jobs={str(r['id']):r for r in c.execute("SELECT id,title,state,context->'seeding' AS seeding FROM jobs WHERE id=ANY(%s)",(ids,))} if ids else {}
         tasks=c.execute("SELECT t.id,t.state,t.source_id,t.context,r.size,r.emby_item_id FROM replica_tasks t JOIN resources r ON r.id=t.source_id WHERE t.state='failed' ORDER BY t.updated_at DESC LIMIT 30").fetchall()
     groups=[]
-    for p in sorted((config.ROOT/'downloads').iterdir()):
+    for p in entries:
         if p.is_symlink():continue
         j=jobs.get(p.name);detail=usage(p) if p.is_dir() else {'allocated':p.stat().st_blocks*512,'logical':p.stat().st_size,'files':1}
-        reason='已暂停或未完成下载，尚无完整远端凭证' if j and j['state']!='completed' else 'PT下载源保留，与独立上传暂存不同；停止保种不等于删除源文件' if j and j['context'].get('seeding') else '下载源文件；需要核实归属与远端凭证，未自动删除'
+        reason='已暂停或未完成下载，尚无完整远端凭证' if j and j['state']!='completed' else 'PT下载源保留，与独立上传暂存不同；停止保种不等于删除源文件' if j and j['seeding'] else '下载源文件；需要核实归属与远端凭证，未自动删除'
         groups.append({'id':p.name,'title':j['title'] if j else p.name,'state':j['state'] if j else 'untracked','reason':reason,**detail})
     replicas=[]
     for t in tasks:

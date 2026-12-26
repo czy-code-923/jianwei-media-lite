@@ -96,7 +96,7 @@ def snapshot(cfg):
             count(*) FILTER(WHERE state NOT IN ('completed','failed','cancelled') AND next_run>now()) AS deferred,
             count(*) FILTER(WHERE state='blocked' AND context->>'dispatch_hold'='true') AS held,
             count(*) FILTER(WHERE state IN ('verifying','importing') AND last_error=%s) AS metadata_wait
-            FROM jobs WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true'""",(BUDGET_WAIT,)).fetchone()
+            FROM jobs WHERE archived_at IS NULL AND NOT cancel_requested AND state NOT IN ('completed','failed','cancelled') AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true'""",(BUDGET_WAIT,)).fetchone()
         batches=c.execute("""SELECT coalesce(sum(greatest(0,jsonb_array_length(ids)-cursor)),0) AS queued,
              coalesce(sum(greatest(0,jsonb_array_length(ids)-cursor)) FILTER(WHERE last_error=%s),0) AS metadata_wait,
              coalesce(sum(greatest(0,jsonb_array_length(ids)-cursor)) FILTER(WHERE next_run>now() AND

@@ -57,6 +57,15 @@ def measured_estimate(profile, selected_profile, count, target, usage, cache_bud
     return round((recurring+changed)*target/count+cache_budget)
 
 
+def summary():
+    profile=selected()
+    state=db.setting('artwork_refresh',{})
+    if state.get('status')=='running':
+        from .automation import settings
+        if not settings()['media_artwork']:state=state|{'last_error':'片库封面已关闭，队列保留'}
+    return {'profile':profile,'profiles':{key:{'label':v['label']} for key,v in PROFILES.items()},'refresh':state}
+
+
 def overview():
     from .capacity import status
     from .config import ROOT
@@ -75,7 +84,8 @@ def overview():
     usage = report['allocated']
     disk = shutil.disk_usage(ROOT)
     reserve = status()['reserve']
-    current_profile = selected()
+    basic = summary()
+    current_profile = basic['profile']
     target = 30000
     # Use the actual disk, plus a 30 GiB comparison that includes its other data.
     other_used=disk.used-min(disk.used,usage)
@@ -99,12 +109,8 @@ def overview():
                          'projected_fit':forecast<=room, 'fits_installation':forecast<=live_room,
                          'fits_current_library':max(usage,existing)<=live_room,
                          'sizes':{role:spec[role]._asdict() for role in ('poster','backdrop','episode')}}
-    state = db.setting('artwork_refresh', {})
-    if state.get('status')=='running':
-        from .automation import settings
-        if not settings()['media_artwork']:state=state|{'last_error':'片库封面已关闭，队列保留'}
     return {'profile':current_profile, 'profiles':profiles, 'target_count':target, 'mapped':count,
             'allocated_bytes':usage, 'reclaimable_cache_bytes':report['reclaimable_cache_bytes'],
             'linear_bytes':observed, 'basis':'measured' if measured else 'default',
             'projected_room_bytes':room, 'installation_room_bytes':live_room,
-            'refresh':state}
+            'refresh':basic['refresh']}

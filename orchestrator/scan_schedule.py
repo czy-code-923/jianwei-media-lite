@@ -213,7 +213,7 @@ def install(app,admin):
             gate=gates.get(str(row['id']),{})
             rule=limits(row,cfg,system);roots=media_roots(row)
             with db.tx() as c:
-                cursor=c.execute(f"""WITH folders AS NOT MATERIALIZED (
+                cursor=c.execute(f"""WITH folders AS MATERIALIZED (
                     SELECT path,page,last_error,lease_until,manual_until,capacity_blocked,greatest({MEDIA_DUE},lease_until) AS due
                     FROM index_cursors WHERE connector_id=%s AND NOT ('见微副本'=ANY(string_to_array(path,'/')))
                 ), newest AS (

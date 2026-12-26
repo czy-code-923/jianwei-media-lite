@@ -28,7 +28,9 @@ def pool():
     with _lock:
         if _pool is None:
             _pool = ConnectionPool(config.DSN, min_size=1, max_size=max(2,min(12,int(os.environ.get('JW_DB_POOL_MAX','6')))), timeout=8,
-                                   kwargs={'row_factory': dict_row}, open=True)
+                                   # Compiling plans and running parallel scans competes with playback
+                                   # on a fractional CPU. Limit only this application's connections.
+                                   kwargs={'row_factory': dict_row, 'options':'-c jit=off -c max_parallel_workers_per_gather=0'}, open=True)
     return _pool
 
 def owner_instance():

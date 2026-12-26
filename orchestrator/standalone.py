@@ -444,9 +444,9 @@ def install(app, admin):
         return {'ok':True}
 
     @app.get('/api/lite/artwork-quality',dependencies=[Depends(admin)])
-    def artwork_quality_view():
-        from .artwork_quality import overview
-        return overview()
+    def artwork_quality_view(summary:bool=False):
+        from . import artwork_quality
+        return artwork_quality.summary() if summary else artwork_quality.overview()
 
     @app.put('/api/lite/artwork-quality',dependencies=[Depends(admin)])
     def artwork_quality_save(body:ArtworkQuality):

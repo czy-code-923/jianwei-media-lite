@@ -81,13 +81,15 @@ def admit(amount):
     cfg = db.setting('lite_storage', {})
     configured = int(cfg.get('metadata_budget_mib', 0))
     floor = max(5, float((config.DEFAULT_POLICY | db.setting('policy', {}))['min_free_gb'])) * 1024**3
+    # Automatic disk protection is independent of a live dashboard file walk.
+    if not configured:
+        return shutil.disk_usage(config.ROOT).free - amount >= floor
     with _lock:
         if shutil.disk_usage(config.ROOT).free - amount < floor:
             return False
-        if configured:
-            budget=max(64,min(32768,configured))*1024**2
-            if sizes()+amount>budget:return False
-            _usage['size']+=amount
+        budget=max(64,min(32768,configured))*1024**2
+        if sizes()+amount>budget:return False
+        _usage['size']+=amount
         return True
 
 

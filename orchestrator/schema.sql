@@ -298,3 +298,29 @@ retired_failure AS (
   AND sent_at IS NULL AND payload->>'stage'='failed')
 UPDATE requests SET status='accepted',updated_at=now()
 WHERE job_id IN (SELECT id FROM recovered) AND status='failed' AND archived_at IS NULL;
+
+-- Keep dashboard and worker lookups bounded on a shared, low-memory host.
+CREATE INDEX IF NOT EXISTS jobs_page ON jobs ((archived_at IS NOT NULL),created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS jobs_recent ON jobs ((state IN ('cancelled','failed')),updated_at DESC)
+  WHERE archived_at IS NULL AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true';
+CREATE INDEX IF NOT EXISTS jobs_lease ON jobs (lease_until) WHERE lease_until IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_active ON jobs (state,next_run) WHERE archived_at IS NULL
+  AND NOT cancel_requested AND state NOT IN ('completed','failed','cancelled');
+CREATE INDEX IF NOT EXISTS requests_job ON requests (job_id);
+CREATE INDEX IF NOT EXISTS resources_page ON resources (updated_at DESC,id DESC) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS resources_verified_copy ON resources (provider_hash,size)
+  WHERE available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'';
+CREATE INDEX IF NOT EXISTS resources_native_series ON resources ((identity->>'source'),(identity->>'media_id'))
+  WHERE available AND retired_at IS NULL AND emby_item_id<>'';
+CREATE INDEX IF NOT EXISTS resources_thumbnail ON resources ((identity->>'source'),(identity->>'media_id'),verified_at DESC)
+  WHERE available AND retired_at IS NULL AND verified_at IS NOT NULL AND identity->>'media_type'='tv';
+CREATE INDEX IF NOT EXISTS resources_strm_anchor ON resources ((labels->>'strm_anchor'))
+  WHERE available AND retired_at IS NULL AND labels->>'strm_anchor' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS resources_replica_of ON resources ((labels->>'replica_of'))
+  WHERE available AND retired_at IS NULL AND labels->>'replica_of' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS resources_disc ON resources (updated_at) WHERE retired_at IS NULL AND lower(path) LIKE '%.iso';
+CREATE INDEX IF NOT EXISTS resources_versions ON resources (emby_item_id,emby_source_id,expires_at)
+  WHERE available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels?'invalid_media';
+CREATE INDEX IF NOT EXISTS automation_recent ON resource_automation (created_at DESC);
+CREATE INDEX IF NOT EXISTS automation_running ON resource_automation (state,next_run) WHERE state IN ('queued','running');
+CREATE INDEX IF NOT EXISTS audit_errors ON audit (created_at) WHERE category LIKE '%error%';

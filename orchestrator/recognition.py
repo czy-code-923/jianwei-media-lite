@@ -313,7 +313,11 @@ def install(app,admin):
     @app.post('/api/resources/auto-organize',dependencies=[Depends(admin)])
     def create(body:AutoOrganize):return submit(body)
     @app.get('/api/resources/automation',dependencies=[Depends(admin)])
-    def batches():
+    def batches(summary:bool=False):
+        if summary:
+            with db.tx() as c:
+                return {'items':c.execute("""SELECT id,state,cursor,jsonb_array_length(ids) AS total,updated_at
+                    FROM resource_automation ORDER BY created_at DESC LIMIT 8""").fetchall()}
         with db.tx() as c:return {'items':c.execute("SELECT id,state,cursor,jsonb_array_length(ids) AS total,jsonb_array_length(results) AS result_total,(SELECT coalesce(jsonb_agg(value),'[]'::jsonb) FROM (SELECT value FROM jsonb_array_elements(results) WITH ORDINALITY ORDER BY ordinality DESC LIMIT 50) latest) AS results,last_error,updated_at FROM resource_automation ORDER BY created_at DESC LIMIT 8").fetchall()}
     @app.get('/api/resources/automation/{bid}',dependencies=[Depends(admin)])
     def batch_results(bid:uuid.UUID,page:int=1,q:str='',state:str=''):

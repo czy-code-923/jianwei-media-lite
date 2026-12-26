@@ -26,8 +26,11 @@ def one():
     rows=db.connectors('emby')
     if not rows:return False
     checks=db.setting('mapping_checks',{})
-    with db.tx() as c:resources=c.execute("SELECT * FROM resources WHERE available AND retired_at IS NULL AND emby_item_id<>'' AND identity ? 'media_id' ORDER BY updated_at LIMIT 1000").fetchall()
-    resource=next((r for r in resources if time.time()-checks.get(str(r['id']),0)>600),None)
+    with db.tx() as c:
+        candidates=c.execute("SELECT id FROM resources WHERE available AND retired_at IS NULL AND emby_item_id<>'' AND identity ? 'media_id' ORDER BY updated_at,id LIMIT 1000").fetchall()
+        rid=next((r['id'] for r in candidates if time.time()-checks.get(str(r['id']),0)>600),None)
+        if not rid:return False
+        resource=c.execute("SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL AND emby_item_id<>'' AND identity ? 'media_id'",(rid,)).fetchone()
     if not resource:return False
     repair(resource,adapter(rows[0]));checks[str(resource['id'])]=int(time.time());db.save_setting('mapping_checks',checks)
     return True

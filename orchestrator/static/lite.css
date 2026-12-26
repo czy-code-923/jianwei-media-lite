@@ -463,3 +463,9 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
   .playback-address-actions.is-admin>button:only-child,.playback-address-actions.is-admin>button:nth-last-child(2):first-child{grid-column:auto}
   .playback-entry-actions>button,.playback-address-actions>button,.playback-check-link{min-height:40px}
 }
+
+/* Delayed feedback keeps the button width stable on narrow screens. */
+button[aria-busy="true"] { position:relative;cursor:progress; }
+button[aria-busy="true"]::after { content:"";position:absolute;inset:auto 12% 2px;height:2px;background:currentColor;animation:button-wait .9s ease-in-out infinite alternate; }
+@keyframes button-wait { from {transform:scaleX(.25)} to {transform:scaleX(1)} }
+@media (prefers-reduced-motion:reduce) { button[aria-busy="true"]::after {animation:none} }
