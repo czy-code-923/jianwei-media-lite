@@ -414,7 +414,7 @@ asyncio.run(main())
             # Docker cp does not expose tmpfs contents on every daemon.
             raw=manager.compose('exec','-T','collector','python','-c',"import sys;from pathlib import Path;sys.stdout.buffer.write(Path('/tmp/lite-requests-"+str(width)+".png').read_bytes())",capture_output=True).stdout
             (ASSETS/('lite-requests-'+str(width)+'.png')).write_bytes(raw)
-        for name in ('lite-overview-1440.png','lite-browser-settings-1440.png'):
+        for name in ('lite-overview-1440.png','lite-browser-settings-1440.png','lite-household-360.png','lite-household-1440.png'):
             raw=manager.compose('exec','-T','collector','python','-c',"import sys;from pathlib import Path;sys.stdout.buffer.write(Path('/tmp/"+name+"').read_bytes())",capture_output=True).stdout
             (ASSETS/name).write_bytes(raw)
         REPORT['checks']['responsive_ui_and_request_journey']=True

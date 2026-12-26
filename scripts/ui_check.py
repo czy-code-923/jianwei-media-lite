@@ -100,6 +100,12 @@ with sync_playwright() as p:
     page.get_by_role('button',name='关闭浏览器',exact=True).click()
     page.get_by_role('dialog').get_by_text('停止接收新采集。',exact=False).wait_for()
     page.locator('#cancel').click()
+    # Release the admin renderer and snapshots before opening the independent
+    # household session in the same resource-limited collector sandbox.
+    page.close()
+    browser.close()
+    assert not failures,failures
+    browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=BROWSER_ARGS)
     member=browser.new_page(viewport={'width':360,'height':900})
     member.on('pageerror',lambda e:failures.append(str(e)))
     member.goto('http://lite:8080')
@@ -120,13 +126,15 @@ with sync_playwright() as p:
     assert member.locator('.family-metrics').is_visible()
     assert member.locator('.family-metric').first.get_by_text('已入库资源',exact=True).is_visible()
     assert len(set(member.locator('.family-dashboard > .card').evaluate_all('(cards) => cards.map(x => x.offsetHeight)')))==1
+    member.screenshot(path='/tmp/lite-household-360.png',full_page=True)
     member.set_viewport_size({'width':1440,'height':1000})
     assert member.locator('.family-dashboard').evaluate('''grid => {
         const bottom=grid.getBoundingClientRect().bottom;
         const last=grid.closest('main').querySelector('footer').getBoundingClientRect();
         return Math.abs(last.top-bottom)<3 && last.bottom>=window.innerHeight-24;
     }'''), 'desktop panels must reach the footer'
-    member.goto('http://lite:8080/#security')
+    member.screenshot(path='/tmp/lite-household-1440.png',full_page=True)
+    member.locator('#avatar').click()
     member.get_by_role('button',name='查看恢复码',exact=True).click()
     member.locator('#editor [name=password]').fill('isolated-household-test-password')
     member.locator('#save').click()
