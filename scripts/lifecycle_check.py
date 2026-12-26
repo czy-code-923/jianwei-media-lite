@@ -317,15 +317,16 @@ def main():
         PHASE='bounded_frame'
         frame="""import subprocess,time
 from pathlib import Path
-from orchestrator.artwork import _first_frame
+from orchestrator.artwork import _first_frame,usable_frame
 from orchestrator.adapters import Deferred
 from orchestrator.resource_budget import snapshot
 p=Path('/data/staging/isolated-frame.mp4');out=p.with_suffix('.jpg')
 try:
- subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=320x240:r=1','-frames:v','2','-threads','1','-c:v','mpeg4',str(p)],check=True,timeout=20)
+ subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',"testsrc2=s=320x240:r=12,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='lt(n,12)'",'-frames:v','24' ,'-threads','1','-c:v','mpeg4',str(p)],check=True,timeout=20)
  for attempt in range(10):
   try:
    assert _first_frame({'path':str(p)},out) and out.stat().st_size>100
+   assert usable_frame(out.read_bytes()),'black opening was not skipped'
    break
   except Deferred:
    # Startup and the synthetic encoder might still hold temporary memory.
