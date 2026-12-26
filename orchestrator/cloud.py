@@ -4,6 +4,7 @@ The managed OpenList data directory is a tmpfs. Periodic encrypted snapshots
 retain provider token refreshes; no provider credentials are sent to the UI.
 """
 import json
+import time
 import uuid
 import httpx
 from psycopg.types.json import Jsonb
@@ -57,8 +58,23 @@ def snapshot(rows):
     kept=[{k:v for k,v in row.items() if k not in ('modified','status')} for row in rows]
     db.save_setting('cloud_storages',seal({'items':kept}))
 
+# A fresh tmpfs initially rejects the saved service token. Keep the barrier
+# process-local so a crash cannot leave a persistent pause in the database.
+_restore_until=0.0
+
+def begin_restore():
+    global _restore_until
+    _restore_until=time.monotonic()+75
+
+def waiting_for_mount(cfg):
+    return (bool(cfg.get('managed_cloud')) and
+            cfg.get('url','').rstrip('/')=='http://openlist:5244' and
+            time.monotonic()<_restore_until)
+
 def reconcile():
+    global _restore_until
     if not db.setting('openlist_admin'):
+        _restore_until=0.0
         return
     # Prevent simultaneous restore/create and snapshots across API and worker.
     with db.tx() as c:
@@ -82,6 +98,8 @@ def reconcile():
             rows=ctl.storages()
             if rows:
                 snapshot(rows)
+    # A contended lock or failed restore cannot declare the driver ready.
+    _restore_until=0.0
 
 def available():
     from .cloud_login import auth_schema

@@ -232,3 +232,32 @@ def test_scan_waits_for_inflight_call_but_playback_bypasses_fair_turn():
         def play():
             with account_slot(a,'link'):return True
         with scan_schedule.page_turn(a):assert pool.submit(play).result(timeout=3)
+
+
+def test_booting_openlist_yields_automatic_verification_without_account_penalty(monkeypatch):
+    from orchestrator import cloud,adapters
+    monkeypatch.setattr(cloud,'_restore_until',0)
+    monkeypatch.setattr(adapters,'endpoint',lambda url,*_:url)
+    monkeypatch.setattr(workflow,'adapter',lambda row:None)
+    monkeypatch.setattr(adapters.OpenList,'json',lambda *a,**kw:{'code':200,'data':{'size':64}})
+    source('emby')
+    cid=source('openlist',managed_cloud=True,url='http://openlist:5244',root='/drive')
+    job=workflow.create_job('automatic',IDENT)
+    entry={'connector_id':cid,'name':'Fixture.mkv','size':64,'path':'/drive/Fixture.mkv'}
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET state='verifying',context=%s WHERE id=%s",
+                  (Jsonb({'automatic_origin':True,'files':[entry],'expected':[]}),job['id']))
+    cloud.begin_restore()
+    assert workflow.work_once('boot')
+    with db.tx() as c:
+        row=c.execute("SELECT *,next_run>now() AS later FROM jobs WHERE id=%s",(job['id'],)).fetchone()
+        assert row['state']=='verifying' and row['attempt']==0 and row['later']
+        assert row['lease_owner'] is None and '恢复挂载' in row['last_error']
+        assert not c.execute('SELECT 1 FROM account_leases').fetchone()
+        assert not c.execute('SELECT 1 FROM connectors WHERE failures>0 OR circuit_until>now()').fetchone()
+        c.execute('UPDATE jobs SET next_run=now() WHERE id=%s',(job['id'],))
+    monkeypatch.setattr(cloud,'_restore_until',0)
+    assert workflow.work_once('ready')
+    with db.tx() as c:
+        row=c.execute("SELECT state,attempt FROM jobs WHERE id=%s",(job['id'],)).fetchone()
+        assert row['state']=='importing' and row['attempt']==0

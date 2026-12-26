@@ -44,6 +44,7 @@ def run(stop):
             except Exception as error:record_error('index',error)
             stop.wait(5)
 
+    cloud.begin_restore()
     queue_stop,queue_thread=queue_service.start(owner)
     scanner=threading.Thread(target=scan,name='lite-scan',daemon=True)
     scanner.start()
@@ -69,6 +70,7 @@ def run(stop):
         if expedited:automation.intake_wake.clear()
         return automation.one(expedite=expedited)
     actions = [
+        ('cloud', 60, cloud.reconcile, True),
         ('outbox', 3, tracking.dispatch_one, True),
         ('foreground-feed', 5, lambda: feeds.one(manual_only=manual_only(),foreground_only=True), True),
         ('subscription', 15, lambda: indexer.subscriptions(manual_only=manual_only()), True),
@@ -86,7 +88,6 @@ def run(stop):
         ('primary-lifecycle', 120, primary_lifecycle.watch, False),
         ('path-repair', 30, path_repair.one, True),
         ('copy-expiry', 60, replicas.expire_one, False),
-        ('cloud', 60, cloud.reconcile, True),
         ('seeding-policy', 60, workflow.stop_seeding_if_disabled, True),
         ('dian-budget', 600, dianying.reconcile_one, False),
         ('library', 300, libraries.sync_one, False),

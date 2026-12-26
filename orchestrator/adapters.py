@@ -339,6 +339,12 @@ class Adapter:
 
 class OpenList(Adapter):
     def call(self, operation, body,before_send=None):
+        # Only delay file metadata reads on the bundled OpenList. Do this
+        # before acquiring a slot so no 401 can trip the account circuit.
+        if operation in ('get','list') and self.cfg.get('managed_cloud'):
+            from .cloud import waiting_for_mount
+            if waiting_for_mount(self.cfg):
+                raise Deferred('托管网盘正在恢复挂载，稍后继续核验',retry_after=10)
         data = self.json('POST', '/api/fs/'+operation, json=body, headers={'Authorization': self.secret.get('token', '')},**({'before_send':before_send} if before_send else {}))
         if data.get('code') != 200:
             code = int(data.get('code', 500))
