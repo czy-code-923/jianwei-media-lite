@@ -87,7 +87,8 @@ def snapshot(cfg):
     # worker's live admission setting when the worker heartbeat is missing.
     with db.tx() as c:
         from .lite_storage import BUDGET_WAIT
-        waiting=c.execute("""SELECT count(*) FILTER(WHERE state='searching' AND next_run<=now() AND NOT held) AS ready,
+        waiting=c.execute("""SELECT count(*) FILTER(WHERE state='searching' AND next_run<=now() AND NOT held
+            AND (lease_until IS NULL OR lease_until<now())) AS ready,
             count(*) FILTER(WHERE state IN ('verifying','importing') AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS intake_ready,
             count(*) FILTER(WHERE state='verifying' AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS verify_ready,
             count(*) FILTER(WHERE state IN ('importing','scraping') AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS import_ready,

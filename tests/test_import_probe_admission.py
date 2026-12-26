@@ -2,6 +2,23 @@ from orchestrator import db,workflow
 from test_workflow import isolated,IDENT
 
 
+def test_running_search_is_not_also_waiting_for_admission():
+    from orchestrator import queue_capacity
+    running,ready,verify,codec=[workflow.create_job(str(i),IDENT|{'media_id':740+i}) for i in range(4)]
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET next_run=now()-interval '1 minute'")
+        c.execute("UPDATE jobs SET lease_until=now()+interval '1 minute' WHERE id=%s",(running['id'],))
+        c.execute("UPDATE jobs SET state='verifying' WHERE id=%s",(verify['id'],))
+        c.execute("UPDATE jobs SET state='importing', progress=96 WHERE id=%s",(codec['id'],))
+    data=queue_capacity.snapshot({})
+    assert data['stages']['searching']==1 and data['waiting']['ready']==1
+    assert data['waiting']['verify_ready']==1 and data['waiting']['codec_pending']==1
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=%s",(running['id'],))
+    data=queue_capacity.snapshot({})
+    assert data['stages']['searching']==0 and data['waiting']['ready']==2
+
+
 def test_probe_waiters_leave_slots_for_verification_and_preserve_cancellation():
     jobs=[workflow.create_job(str(n),IDENT|{'media_id':500+n}) for n in range(4)]
     caps={'import_concurrency':3,'verify_concurrency':2}

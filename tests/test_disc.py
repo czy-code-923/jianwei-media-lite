@@ -82,7 +82,7 @@ def test_proxy_translates_a_seek_across_two_original_extents(monkeypatch):
     from orchestrator import db,stream_proxy
     original=b'----ABCD------EFGHIJKL----'
     view={'extents':[[4,4],[14,8]],'length':12,'extension':'m2ts','original_size':len(original),'hash':'fixture'}
-    row={'path':'/fixture.iso','size':len(original),'provider_hash':'fixture','config':{},
+    row={'path':'/fixture.iso','size':len(original),'provider_hash':'fixture','config':{},'emby_source_id':'disc-source',
          'labels':{'disc_image':True,'disc_stream':view}}
     ticket={'mode':'proxy','expires':2**40,'viewer':'viewer','ua':'fixture','ip':'127.0.0.1','url':'http://openlist/p/fixture.iso',
             'host':'openlist','allow_private':True,'headers':{},'resource':'r','connector':'c','mapping_version':1}
@@ -101,7 +101,12 @@ def test_proxy_translates_a_seek_across_two_original_extents(monkeypatch):
     client=httpx.Client
     monkeypatch.setattr(stream_proxy.httpx,'Client',lambda **kw:client(transport=httpx.MockTransport(upstream)))
     request=stream_proxy.Request(ticket='0'*40,viewer='viewer',ua='fixture',ip='127.0.0.1',range='bytes=1-8')
-    response=stream_proxy.response(request)
+    admitted=[]
+    def admit(*,drive):
+        admitted.append(drive)
+        return 1,None
+    response=stream_proxy.response(request,admit=admit)
+    assert admitted==[('c','disc-source','proxy')]
     async def consume():return b''.join([chunk async for chunk in response.body_iterator])
     try:assert asyncio.run(consume())==b'BCDEFGHI'
     finally:response.finish()
