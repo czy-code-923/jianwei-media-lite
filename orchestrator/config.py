@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT = Path(os.getenv('JW_DATA', '/data')).absolute()
 DSN = os.getenv('JW_DATABASE_URL', '')
 MODE = os.getenv('JW_MODE', 'api')
-VERSION = '0.1.90'
+VERSION = '0.1.92'
 INDEX_DIRECTORY_DEFAULT = 30000
 INDEX_DIRECTORY_MIN = 100
 INDEX_DIRECTORY_MAX = 100000

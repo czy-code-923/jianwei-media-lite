@@ -35,6 +35,8 @@ def test_remove_drive_with_live_stream_does_not_unmount(monkeypatch):
     finally:app.dependency_overrides.clear()
 
 def test_category_order_and_provider_defaults():
-    assert [x['name'] for x in libraries.definitions()][:6]==['华语电影','国产剧','国漫','欧美电影','欧美剧','韩剧']
+    assert [x['name'] for x in libraries.definitions()]==[
+        '华语电影','国产剧','国漫','欧美电影','欧美剧','日韩电影','日剧','韩剧','日番',
+        '其他电影','其他剧集','其他动画','综艺','纪录片','演唱会','音乐']
     assert scheduling.profile('PikPak')['provider']=='pikpak'
     assert scheduling.defaults({'driver':'GoogleDrive'})['redirect_compatible'] is False

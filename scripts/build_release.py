@@ -42,6 +42,12 @@ def main():
     if DIST.exists() and any(DIST.iterdir()):raise ValueError('发布输出目录不为空，请先归档旧资产再构建；不会混入上一轮二进制')
     DIST.mkdir(exist_ok=True)
     version=(ROOT/'VERSION').read_text().strip()
+    import ast,tomllib
+    project=tomllib.loads((ROOT/'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+    parsed=ast.parse((ROOT/'orchestrator/config.py').read_text(encoding='utf-8'))
+    runtime=[ast.literal_eval(node.value) for node in parsed.body if isinstance(node,ast.Assign)
+             and any(isinstance(target,ast.Name) and target.id=='VERSION' for target in node.targets)]
+    if project!=version or runtime!=[version]:raise ValueError('项目、安装包与后台版本不一致，已停止构建')
     manifest={'repository':'czy-code-923/jianwei-media-lite','version':version,'platform':'linux/amd64',
               'source':'jianwei-media-lite-'+version+'-source.tar.gz','images':{},
               'commit':run(['git','rev-parse','HEAD'],capture_output=True,text=True).stdout.strip()}

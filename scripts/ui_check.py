@@ -4,6 +4,18 @@ import sys
 from playwright.sync_api import sync_playwright
 from orchestrator.resource_budget import BROWSER_ARGS
 
+def verify_refresh(page,name):
+    page.wait_for_function("""name => {
+        const panel=document.querySelector('#content')
+        return panel.dataset.view===name && !panel.hasAttribute('aria-busy')
+    }""",arg=name)
+    page.locator('#refresh').click()
+    page.wait_for_function("""() => !document.querySelector('#refresh').disabled &&
+        !document.querySelector('#content').hasAttribute('aria-busy')""")
+    assert '已刷新' in page.locator('#toast').text_content(),name
+    assert not page.locator('#content [data-panel][aria-busy=true]').count(),name
+
+
 credentials=json.load(sys.stdin)
 with sync_playwright() as p:
     browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,args=BROWSER_ARGS)
@@ -53,11 +65,12 @@ with sync_playwright() as p:
     page.locator('#save').click()
     page.locator('#dialog').wait_for(state='hidden')
     page.get_by_text('界面测试电影',exact=True).wait_for()
-    for name in ('overview','sites','drives','jobs','storage','security','users','automation','emby',
+    assert page.locator('#nav a').evaluate_all('(links)=>new Set(links.map(link=>link.hash)).size===links.length && links.length===21')
+    for name in ('overview','requests','sites','drives','jobs','storage','security','users','automation','emby',
                  'downloaders','feeds','subscriptions','search','resources','shares','metadata','gateway',
                  'libraries','audit','system'):
         page.goto('http://lite:8080/#'+name)
-        page.wait_for_function("() => !document.querySelector('#content').hasAttribute('aria-busy')")
+        verify_refresh(page,name)
         assert '暂未完成' not in page.locator('#content').inner_text(),name
         if name=='overview':
             page.screenshot(path='/tmp/lite-overview-1440.png',full_page=True)
@@ -85,6 +98,10 @@ with sync_playwright() as p:
     member.locator('#login-form [name=password]').fill('isolated-household-test-password')
     member.locator('#login-form button.primary').click()
     member.locator('.family-hero').wait_for()
+    assert member.locator('#nav a').evaluate_all('(links)=>new Set(links.map(link=>link.hash)).size===5 && links.length===5')
+    for name in ('requests','search','gateway','security','overview'):
+        member.goto('http://lite:8080/#'+name)
+        verify_refresh(member,name)
     assert '主机预算' not in member.locator('#description').inner_text()
     assert member.locator('.family-metrics').is_visible()
     assert member.locator('.family-metric').first.get_by_text('已入库资源',exact=True).is_visible()
