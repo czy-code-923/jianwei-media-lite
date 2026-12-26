@@ -15,7 +15,7 @@ class Request(BaseModel):
     method:str=Field(default='GET',pattern='^(GET|HEAD)$')
     range:str=Field(default='',max_length=100)
     if_range:str=Field(default='',max_length=250)
-    viewer:str=Field(default='',max_length=64)
+    viewer:str=Field(default='',max_length=130)
     ua:str=Field(default='',max_length=1000)
     ip:str=Field(default='',max_length=100)
 
@@ -106,7 +106,7 @@ class RelayResponse(StreamingResponse):
 def try_transfer(body,ticket,lease,limit):
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922109)')
-        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path,r.verified_at,r.size,r.provider_hash,r.labels FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
+        row=c.execute("SELECT c.config,c.enabled,r.available,r.retired_at,r.mapping_version,r.expires_at,r.path,r.verified_at,r.size,r.provider_hash,r.labels,r.emby_source_id FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE r.id=%s AND c.id=%s",(ticket['resource'],ticket['connector'])).fetchone()
         if not row or not row['enabled'] or not row['available'] or row['retired_at'] or not row['config'].get('stream_proxy_enabled',False) or row['config'].get('deleting') or row['mapping_version']!=ticket['mapping_version'] or row['expires_at'] and row['expires_at'].timestamp()<=time.time():raise HTTPException(409,'该副本或流式代理已停用，请重新请求播放')
         if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():raise HTTPException(403,'播放租约已失效')
         active=c.execute("""SELECT count(*) AS n,count(*) FILTER (WHERE connector_id=%s) AS account,
@@ -141,6 +141,12 @@ def response(body,admit=None,alternate=False):
     view=disc.projection(row)
     key=None if view else playback_ranges.scope(row,ticket,body)
     capacity=cfg['range_cache_mib']*1024**2
+    def confirm():
+        if ticket.get('system_probe'):return None,None
+        drive=(ticket['connector'],row['emby_source_id'],'proxy')
+        if admit:return admit(drive=drive)
+        with db.tx() as c:
+            return play_capacity.delivered(c,body.viewer,ticket['item'],*drive),None
     def cleanup():
         nonlocal closed
         with lock:
@@ -221,7 +227,7 @@ def response(body,admit=None,alternate=False):
         elif row.get('labels',{}).get('disc_image'):raise HTTPException(409,'ISO 正片尚未核实')
         cached=playback_ranges.get(key,capacity) if key else None
         if cached:
-            if admit:admit()
+            confirm()
             payload,cached_headers=cached
             def cached_chunks():
                 next_byte=time.monotonic()
@@ -271,7 +277,7 @@ def response(body,admit=None,alternate=False):
                 response_headers['X-JW-Source-Length']=total[1]
                 response_headers.pop('content-range',None);status=200
             cleanup();return Response(status_code=status,headers=response_headers)
-        if admit:admit()
+        started,device=confirm()
         if not view and capacity and status==206 and 'content-encoding' not in upstream.headers:
             captured=playback_ranges.capture_scope(row,ticket,body,response_headers)
             capture=playback_ranges.start_capture(captured,response_headers,capacity,cfg['range_cache_seconds'])
@@ -306,7 +312,7 @@ def response(body,admit=None,alternate=False):
                     with db.tx() as c:
                         active=c.execute("SELECT c.enabled,c.config FROM connectors c JOIN resources r ON r.connector_id=c.id WHERE c.id=%s AND r.id=%s AND r.available AND r.retired_at IS NULL AND r.mapping_version=%s AND (r.expires_at IS NULL OR r.expires_at>now())",(ticket['connector'],ticket['resource'],ticket['mapping_version'])).fetchone()
                         if not active or not active['enabled'] or not active['config'].get('stream_proxy_enabled'):break
-                        if not ticket.get('system_probe') and not c.execute('SELECT 1 FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND expires_at>now()',(body.viewer,ticket['item'],ticket['connector'])).fetchone():break
+                        if not ticket.get('system_probe') and not play_capacity.renew_transfer(c,body.viewer,ticket['item'],ticket['connector'],started,device):break
                         c.execute("UPDATE proxy_transfers SET expires_at=now()+interval '60 seconds',bytes=%s WHERE id=%s",(sent,lease))
                     rate=rate_limit(active['config'],settings()['limit_kib'])
                     last=now
@@ -330,7 +336,7 @@ def response(body,admit=None,alternate=False):
             with db.tx() as c:
                 c.execute("UPDATE connectors SET failures=failures+1,circuit_until=now()+interval '120 seconds' WHERE id=%s",(ticket['connector'],))
                 c.execute('DELETE FROM link_cache WHERE connector_id=%s',(ticket['connector'],))
-                if not ticket.get('system_probe'):c.execute("DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND state='reserved'",(body.viewer,ticket['item'],ticket['connector']))
+                if not ticket.get('system_probe'):c.execute("DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND state='reserved' AND delivery=''",(body.viewer,ticket['item'],ticket['connector']))
                 db.audit('proxy_failure','代理上游暂不可用，保留真实播放租约并尝试健康副本',ticket['resource'],conn=c)
         if isinstance(error,HTTPException):raise
         raise HTTPException(503,'网盘流式代理连接未完成') from None

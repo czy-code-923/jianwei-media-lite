@@ -58,7 +58,10 @@ def _reserve(connector,item_id,viewer,media_source_id='',resource_id=None):
         # Switching a player before a start event must not leave its previous
         # unconfirmed URL occupying the only account slot for ninety seconds.
         # Leases backed by actual playback events remain authoritative.
-        c.execute("DELETE FROM playback_leases WHERE connector_id=%s AND viewer=%s AND item_id<>%s AND state='reserved'",(connector,viewer,item_id))
+        c.execute("""DELETE FROM playback_leases l WHERE connector_id=%s AND viewer=%s AND item_id<>%s
+            AND state='reserved' AND (delivery<>'proxy' OR NOT EXISTS(
+                SELECT 1 FROM proxy_transfers t WHERE t.viewer=l.viewer AND t.connector_id=l.connector_id
+                    AND t.expires_at>now()))""",(connector,viewer,item_id))
         starts=c.execute("SELECT count(*) AS n FROM playback_starts WHERE connector_id=%s AND created_at>now()-%s*interval '1 second'",(connector,int(cfg.get('play_window_seconds',60)))).fetchone()['n']
         capacity,play_limit,_=play_capacity.limits(cfg)
         used=play_capacity.usage(c,connector)
@@ -71,7 +74,7 @@ def _reserve(connector,item_id,viewer,media_source_id='',resource_id=None):
                 return None
             return False
         play_capacity.clear(c,connector,viewer,item_id)
-        c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,media_source_id,expires_at) VALUES(%s,%s,%s,%s,now()+interval '90 seconds') ON CONFLICT(viewer,item_id) DO UPDATE SET connector_id=excluded.connector_id,media_source_id=excluded.media_source_id,state='reserved',created_at=now(),updated_at=now(),expires_at=excluded.expires_at",(viewer,item_id,connector,media_source_id))
+        c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,media_source_id,expires_at) VALUES(%s,%s,%s,%s,now()+interval '90 seconds') ON CONFLICT(viewer,item_id) DO UPDATE SET connector_id=excluded.connector_id,media_source_id=excluded.media_source_id,state='reserved',delivery='',created_at=now(),updated_at=now(),expires_at=excluded.expires_at",(viewer,item_id,connector,media_source_id))
         c.execute('INSERT INTO playback_starts(connector_id,item_id) VALUES(%s,%s)',(connector,item_id))
         return True
 
@@ -93,7 +96,7 @@ def release(connector,item_id,viewer):
     with db.tx() as c:
         # A failed new link must not erase a lease backed by real Emby playing
         # events. Existing transfers are released by stop events or expiry.
-        c.execute("DELETE FROM playback_leases WHERE connector_id=%s AND item_id=%s AND viewer=%s AND state='reserved'",(connector,item_id,viewer))
+        c.execute("DELETE FROM playback_leases WHERE connector_id=%s AND item_id=%s AND viewer=%s AND state='reserved' AND delivery=''",(connector,item_id,viewer))
 
 def verified_direct_url(target,ua):
     """Resolve a bounded CDN chain without sending account credentials."""
@@ -130,17 +133,17 @@ def same_playback_file(a,b):
                 and a['emby_source_id']==b['emby_source_id'])
 
 
-def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None,local_proxy='',*,connector_ids=()):
+def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None,local_proxy='',*,connector_ids=(),admit_direct=None):
     from .play_deadline import budget,SlowResolution
     try:
-        with budget(),playback_dns():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay,local_proxy=local_proxy if route_mode=='direct' else '',connector_ids=connector_ids)
+        with budget(),playback_dns():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay,local_proxy=local_proxy if route_mode=='direct' else '',connector_ids=connector_ids,admit_direct=admit_direct)
     except SlowResolution:raise HTTPException(503,'网盘直链签发暂慢，请稍后重试；没有回退到VPS视频代理',headers={'Retry-After':'2'}) from None
 
 def new_ready_mapping(item_id,media_source_id,known):
     with db.tx() as c:
         return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND NOT r.labels ?| array['invalid_media','content_changed','library_detached'] AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
-def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy='',_repair_attempted=False,*,connector_ids=()):
+def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy='',_repair_attempted=False,*,connector_ids=(),admit_direct=None):
     from . import disc
     if source_item_id and not media_source_id:raise HTTPException(400,'指定版本属主时必须包含准确来源ID')
     from .tv_playback import only_proxy
@@ -194,9 +197,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
             # HTTP request. A slow transfer cannot exhaust the playback budget.
             while time.monotonic()<until:
                 if dynamic_mirrors.ready_capacity(rows,viewer):
-                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids)
+                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids,admit_direct=admit_direct)
                 ready=new_ready_mapping(source_item_id or item_id,media_source_id,known)
-                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids)
+                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids,admit_direct=admit_direct)
                 time.sleep(.2)
     available=[]
     for row in rows:
@@ -353,10 +356,18 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                     except Exception:pass
                 prepare_after_link=False
             resolved=result(value)
+            if mode=='redirect' and enforce and method=='GET':
+                drive=(r['connector_id'],r['emby_source_id'],'direct')
+                if admit_direct:admit_direct(drive=drive)
+                else:
+                    with db.tx() as c:play_capacity.delivered(c,viewer,item_id,*drive)
             if mode=='proxy' and open_relay:
-                try:resolved['response']=open_relay(resolved['ticket'],alternate)
+                try:
+                    resolved['response']=open_relay(resolved['ticket'],alternate)
+                    if enforce and resolved['response'].status_code>=400:release(r['connector_id'],item_id,viewer)
                 except HTTPException as error:
                     if error.status_code!=503 or not alternate:raise
+                    if enforce:release(r['connector_id'],item_id,viewer)
                     relay_failed=r
                     continue
             if enforce and method=='GET' and (value.get('source') in ('115-id','115-sichuan') or value.get('native_relay')):
@@ -365,7 +376,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                 except Exception:pass
             return resolved|{'cache_hit':hit} if delivery else resolved
         except Exception as e:
-            if isinstance(e,HTTPException):raise
+            if isinstance(e,HTTPException):
+                if enforce:release(r['connector_id'],item_id,viewer)
+                raise
             from .play_deadline import SlowResolution
             if isinstance(e,httpx.TransportError):e=SlowResolution()
             auto_fallback=mode=='redirect' and delivery and not redirect_only and drive_capabilities.mode(r['config'])=='auto' and r['config'].get('stream_proxy_enabled') and not isinstance(e,Deferred) and getattr(e,'status',0) not in (401,403,429)
@@ -393,13 +406,13 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         try:left=remaining()
         except SlowResolution:left=0
         if (left is None or left>.5) and new_ready_mapping(source_item_id or item_id,media_source_id,[r['id'] for r in rows]):
-            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids)
+            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids,admit_direct=admit_direct)
     if enforce and method=='GET' and not warming and not _repair_attempted and (missing or not rows):
         from . import path_repair
         constraint={'connector_ids':connector_ids} if connector_ids else {}
         if path_repair.playback_repair(source_item_id or item_id,media_source_id,connector_id,**constraint):
             return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,
-                           route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=True,connector_ids=connector_ids)
+                           route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=True,connector_ids=connector_ids,admit_direct=admit_direct)
     if relay_failed:raise HTTPException(503,'原视频取流暂不可用，已尝试同文件的已验证副本',headers={'Retry-After':'2'})
     if slow:raise HTTPException(503,'网盘直链签发暂慢，已保留授权；稍后重试或选择健康等价副本',headers={'Retry-After':'2'})
     if missing:raise HTTPException(409,'网盘原路径不可用，已排队核对移动或删除，请稍后重试播放')
@@ -407,7 +420,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
     if capacity:
         headers={'Retry-After':'2'}
         if method=='GET' and pending_native_copy([r['id'] for r in rows]):headers['X-JW-Replica-Pending']='1'
-        raise HTTPException(429,'共享槽位繁忙，后台已收到让出请求，请重试或选择健康副本',headers=headers)
+        raise HTTPException(429,'网盘同播、共享槽位或起播频率已达限制，请稍后重试或选择可用副本',headers=headers)
     if rows and not candidates:
         if any(row['labels'].get('disc_image') for row in rows):raise HTTPException(409,'ISO 正片需要已启用的流式代理和代理或自动线路')
         raise HTTPException(409,'当前没有可用302副本；全局仅302策略已关闭VPS视频代理' if redirect_only else '当前副本没有已验证302能力，且未开启流式代理；请配置代理或使用兼容副本/本地留存')
@@ -456,10 +469,8 @@ def playback(body:PlaybackEvent,x_jw_resolver:str=Header(default='')):
     if len(secret)<32 or not hmac.compare_digest(secret,x_jw_resolver):
         raise HTTPException(403,'内部网关验证失败')
     with db.tx() as c:
-        if body.event=='stop':
-            c.execute("DELETE FROM playback_leases l WHERE viewer=%s AND (item_id=%s OR media_source_id IN (SELECT emby_source_id FROM resources WHERE emby_item_id=%s AND emby_source_id<>''))",(body.viewer,body.item_id,body.item_id))
-        else:
-            confirmed=c.execute("UPDATE playback_leases SET state='playing',updated_at=now(),expires_at=now()+interval '180 seconds' WHERE viewer=%s AND (item_id=%s OR media_source_id IN (SELECT emby_source_id FROM resources WHERE emby_item_id=%s AND emby_source_id<>'')) AND expires_at>now() RETURNING item_id,media_source_id",(body.viewer,body.item_id,body.item_id)).fetchall()
+        confirmed=play_capacity.event(c,body.viewer,body.item_id,stop=body.event=='stop')
+        if body.event!='stop':
             from . import hot_pool
             for row in confirmed:hot_pool.record(c,body.viewer,row['item_id'],row['media_source_id'])
     return {'ok':True}

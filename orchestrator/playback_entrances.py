@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel,Field
 
-from . import db,household_access,lite_emby,playback_lines,standalone
+from . import db,household_access,lite_emby,playback_address,playback_lines,standalone
 from .adapters import Deferred,UpstreamError
 
 
@@ -76,10 +76,11 @@ def member_key(value):
 
 def entries(cfg=None,routing=None):
     cfg=db.setting('playback_entrances',{}) if cfg is None else cfg
-    routing=playback_lines.routing_settings() if routing is None else routing
+    routing=playback_lines.routing_settings(with_address=True) if routing is None else routing
     domain=routing.get('domain',{})
     records=[]
     if domain.get('enabled'):
+        policies=playback_address.policies(routing)
         primary=domain.get('playback')
         hosts=([{'host':primary,'line':'','name':'主播放域名'}] if primary else [])+[
             {**alias,'name':'独立播放域名'} for alias in domain.get('playback_aliases',[])]
@@ -94,7 +95,7 @@ def entries(cfg=None,routing=None):
                     ('line:'+host+':'+line['key'],line['name'],'/emby/line/'+line['key'],'line')
                     for line in named if not item['line'] or line['key']==item['line']]:
                 override=cfg.get('lines',{}).get(label) if kind=='line' else None
-                records.append({'id':label,'name':title,'kind':kind,'url':origin+path,
+                records.append({'id':label,'name':title,'kind':kind,'url':origin+path,'address_policy':policies[host],
                     'probe':origin+default_probe(path),'visibility':setting if override is None else override,
                     'audience_id':label if override is not None else key,'inherits_visibility':kind=='line' and override is None})
     for item in cfg.get('external',[]):
@@ -116,7 +117,8 @@ def visible(request,admin):
     is_admin,key=permitted(request,admin)
     rows=entries()
     if is_admin:return rows
-    return [{k:item[k] for k in ('id','name','url','kind')} for item in rows if audience(item['visibility'],key)]
+    return [{k:item[k] for k in ('id','name','url','kind','address_policy') if k in item}
+            for item in rows if audience(item['visibility'],key)]
 
 
 def edit(update):

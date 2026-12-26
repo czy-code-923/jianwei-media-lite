@@ -317,16 +317,160 @@ function choiceBoxes(name,options,selected){
     `<label class="settings-toggle"><span>${esc(title)}</span><input name="${esc(name)}" type="checkbox" value="${esc(id)}" ${ids.has(id)?'checked':''}></label>`).join('')+'</div>':'<p class="muted">暂无可选择的记录。</p>';
 }
 const visibilityLabels={all:'全部家庭用户',admin:'仅管理员',allow:'仅可见名单',exclude:'排除指定用户'};
+const addressLabels={dual:'IPv4 / IPv6 均可',ipv4_only:'仅 IPv4',ipv6_only:'仅 IPv6',prefer_ipv4:'双栈 · 优先 IPv4',prefer_ipv6:'双栈 · 优先 IPv6'};
+function addressHelp(mode){
+  if(mode==='dual')return '两种网络都能连接，由播放器选择可用地址。';
+  const family=mode.includes('ipv4')?'IPv4':'IPv6';
+  return mode.startsWith('prefer_')?
+    '两种网络都允许。服务端检测时优先尝试 '+family+'，并向支持此偏好的客户端提供提示。第三方播放器首次连接仍由设备和 DNS 决定。':
+    '只接受来自 '+family+' 的播放请求，其他网络会收到 403。若设备、DNS 或反代不支持 '+family+'，请先保留可用的备用地址。';
+}
 const routeCheck=entry=>entry?.id?`<a class="playback-check-link" href="/playback-check/${encodeURIComponent(entry.id)}" target="_blank" rel="noopener noreferrer">检测线路</a>`:'';
 function playbackAddress(entry,{admin=false,manage='',relative=false}={}){
   const scope=entry.visibility?.mode;
-  const scopeLabel=scope?visibilityLabels[scope]+(entry.inherits_visibility?' · 继承域名':''):'';
-  return `<li class="playback-address-row"><div class="playback-address-value"><code class="playback-url">${esc(entry.url)}</code>${admin&&scopeLabel?`<small>${esc(scopeLabel)}</small>`:''}</div>
+  const scopeLabel=admin&&scope?visibilityLabels[scope]+(entry.inherits_visibility?' · 继承域名':''):'';
+  const notes=[scopeLabel,addressLabels[entry.address_policy]].filter(Boolean).join(' · ');
+  return `<li class="playback-address-row"><div class="playback-address-value"><code class="playback-url">${esc(entry.url)}</code>${notes?`<small>${esc(notes)}</small>`:''}</div>
     ${relative?'':`<div class="playback-address-actions${admin?' is-admin':''}">${btn('复制','copy-playback-line',entry.url)}${routeCheck(entry)}${manage}</div>`}</li>`;
 }
 function playbackGroup(title,summary,addresses,manage=''){
   return `<section class="playback-entry"><header class="playback-entry-header"><div><h3>${esc(title)}</h3>${summary?`<p>${esc(summary)}</p>`:''}</div>${manage?`<div class="playback-entry-actions">${manage}</div>`:''}</header><ul class="playback-address-list">${addresses}</ul></section>`;
 }
+const deliveryLabel={off:'不参与播放',direct:'仅 302 直链',proxy:'仅服务器代理',auto:'双持 · 302 优先'};
+function driveMode(c){
+  if(Object.hasOwn(deliveryLabel,c.delivery_mode))return c.delivery_mode;
+  return c.stream_proxy_enabled?(c.redirect_compatible?'auto':'proxy'):(c.redirect_compatible?'direct':'off');
+}
+const sharedSlots=c=>Math.max(1,(c.play_max_concurrent??2)-(c.play_reserved_slots??0));
+const effectiveLimit=c=>Math.min(sharedSlots(c),Math.max(1,c.playback_limit??sharedSlots(c)));
+function driveSettings(c){
+  return select('delivery_mode','传输方式',Object.entries(deliveryLabel),driveMode(c))+
+    box('单盘共享容量',
+      pair(field('max_concurrent','总名额（1–100）',c.play_max_concurrent??2,'number'),
+        field('playback_limit','同播上限',effectiveLimit(c),'number','302 和代理共用。'))+
+      '<small class="field-help">总名额扣除预留的 '+esc(c.play_reserved_slots??0)+' 路后，供播放与后台共享。降低同播上限不打断当前播放。</small>'+
+      pair(field('background_limit','后台上限',c.background_limit??1,'number'),field('probe_limit','探测上限（0–2）',c.probe_limit??1,'number','计入后台上限。'))) +
+    box('代理传输',
+      pair(field('relay_max_transfers','单盘连接上限（0–64）',c.relay_max_transfers??0,'number','0 沿用同播上限，同时受全局传输上限约束。'),
+        field('relay_limit_mbps','每路限速（Mbps）',rateMbps(c.relay_limit_kib||0),'number','0 沿用全局速率。'))) +
+    box('起播与取链',
+      pair(field('max_starts','起播次数上限',c.play_max_starts??30,'number'),field('window_seconds','起播计数周期（秒）',c.play_window_seconds??60,'number'))+
+      field('link_ttl','网盘链接缓存时间（秒）',c.link_ttl??180,'number','已知签名到期时间优先。')+
+      (c.driver==='115 Cloud'?field('native_id_links','115 稳定编号快速取链',c.native_id_links??false,'checkbox','已有文件身份凭证时优先使用，未就绪时走 OpenList。'):''));
+}
+const playbackCapacityCard=()=>card('网盘实时同播',
+  '<div id="playback-capacity" aria-live="off"><div class="capacity-heading"><div data-capacity-summary></div><small data-capacity-time>正在读取同播数据…</small></div>'+
+  '<div class="drive-capacity-list"></div></div>'+
+  '<p class="capacity-hint">302 和代理共用单盘名额，均含预占。收到播放进度后计入播放中，停止或超时释放。后台无法中途切断已发出的直链。</p>'+
+  '<p class="capacity-hint"><a href="#users">家庭账号设备上限</a> 同时生效。代理还受单盘与全局传输限制，拖动时一个会话可能发起多条连接。</p>',
+  btn('全局传输设置','relay-settings'),'playback-capacity-card');
+function capacityState(x){
+  if(!x.enabled)return ['muted','已停用'];
+  if(!x.playback_enabled||x.delivery_mode==='off')return ['muted','未参与播放'];
+  if(x.backoff_seconds>0)return ['limited','退避 '+x.backoff_seconds+' 秒'];
+  if(x.active>x.limit)return ['limited','等待释放'];
+  if(x.active===x.limit)return ['limited','同播已满'];
+  if(x.starts>=x.max_starts)return ['limited','起播限频'];
+  if(x.active+x.background>=x.total)return ['limited','共享已满'];
+  if(!x.available&&x.delivery_mode==='proxy')return ['limited','传输已满'];
+  if(!x.available)return ['limited','暂无空位'];
+  return ['ready','可用 '+x.available+' 路'];
+}
+function driveMetrics(x){
+  const [state,label]=capacityState(x);
+  const usage=[['播放中',x.playing],['预占',x.reserved],['302 直链',x.direct],['服务器代理',x.proxy]];
+  const notes=[...(x.unknown?['待分流 '+x.unknown]:[]),
+    ...(x.delivery_mode==='auto'&&x.direct_available!==x.proxy_available?['可新开直链 '+x.direct_available+' 路或代理 '+x.proxy_available+' 路，共用名额']:[]),
+    '代理连接 '+x.transfers+' / '+x.transfer_limit,
+    x.window_seconds+' 秒内起播 '+x.starts+' / '+x.max_starts,'共享容量 '+x.total,'后台 '+x.background+'（下载 '+x.downloads+'，探测 '+x.probes+'）'];
+  return `<div class="drive-capacity-body">
+      <div class="drive-slots"><span>同播占用</span><strong>${esc(x.active)} <small>/ ${esc(x.limit)}</small></strong>
+        <span class="drive-slots-state ${state}">${esc(label)}</span></div>
+      <dl>${usage.map(([name,value])=>`<div><dt>${name}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>
+    </div><div class="drive-capacity-notes">${notes.map(text=>`<span>${esc(text)}</span>`).join('')}</div>`;
+}
+function renderCapacity(panel,snapshot){
+  const summary=panel.querySelector('[data-capacity-summary]');
+  const stats=[['活跃设备',snapshot.active_devices],['播放作品',snapshot.groups],['全局传输',snapshot.active_transfers+' / '+snapshot.max_transfers]];
+  const totals=stats.map(([name,value])=>`<span>${name} <b>${esc(value)}</b></span>`).join('');
+  if(summary.innerHTML!==totals)summary.innerHTML=totals;
+  const grid=panel.querySelector('.drive-capacity-list');
+  const ids=JSON.stringify(snapshot.accounts.map(x=>x.id));
+  // Keep all controls mounted while sampling. A poll never replaces a focused button or an open form.
+  if(grid.dataset.ids!==ids){
+    grid.innerHTML=snapshot.accounts.map(x=>`<article class="drive-capacity">
+      <header><div><h3></h3><small></small></div><div class="drive-capacity-actions">
+      ${btn('调整上限','drive-capacity',x.id)}${btn('网盘设置','gateway',x.id)}</div></header>
+      <div data-capacity-stats></div></article>`).join('')||'<p class="muted">还没有可调度的网盘。<a href="#drives">前往网盘连接</a></p>';
+    grid.dataset.ids=ids;
+  }
+  const query=page==='drives'?$('#query').value.trim().toLocaleLowerCase():'';
+  snapshot.accounts.forEach((x,i)=>{
+    const row=grid.children[i];
+    const name=row.querySelector('h3'),mode=row.querySelector('header small'),metrics=row.querySelector('[data-capacity-stats]');
+    const delivery=deliveryLabel[x.delivery_mode]||'未设定';
+    if(name.textContent!==x.name)name.textContent=x.name;
+    if(mode.textContent!==delivery)mode.textContent=delivery;
+    const html=driveMetrics(x);
+    if(metrics.innerHTML!==html)metrics.innerHTML=html;
+    row.hidden=Boolean(query&&!x.name.toLocaleLowerCase().includes(query)&&!windowItems.some(d=>d.id===x.id&&String(d.config?.driver).toLocaleLowerCase().includes(query)));
+  });
+  panel.snapshot=snapshot;
+  panel.dataset.state='live';
+  panel.querySelector('[data-capacity-time]').textContent='每 4 秒更新 · '+new Date(snapshot.sampled_at).toLocaleTimeString('zh-CN',{hour12:false});
+  const hint=$('#dialog[open] [data-limit-usage]');
+  if(hint){
+    const row=snapshot.accounts.find(x=>x.id===hint.dataset.limitUsage);
+    hint.textContent=row?limitUsage(row):'该网盘已移除，请关闭并刷新列表。';
+  }
+}
+const limitUsage=x=>'已占 '+x.active+' / '+x.limit+' 路，含 '+x.reserved+' 路预占';
+let capacityReading=null;
+async function refreshCapacity(){
+  const panel=$('#playback-capacity');
+  if(!panel||!['gateway','drives'].includes(page)||document.hidden||me?.role!=='admin'||$('#shell').hidden)return;
+  if(panel===capacityReading||Date.now()<panel.nextRead)return;
+  const owner=loadController.signal,request=new AbortController();
+  if(owner.aborted)return;
+  capacityReading=panel;
+  const leave=()=>request.abort();
+  owner.addEventListener('abort',leave,{once:true});
+  const timer=setTimeout(leave,7500);
+  try{
+    const snapshot=await api('playback/capacity','GET',undefined,request.signal);
+    if(!panel.isConnected||owner.aborted||document.hidden)return;
+    renderCapacity(panel,snapshot);
+    panel.failures=0;
+    panel.nextRead=0;
+    return true;
+  }catch(error){
+    if(!panel.isConnected||owner.aborted||document.hidden)return;
+    panel.failures=Math.min(4,1+(panel.failures||0));
+    const delay=Math.max(error.retryAfter||0,4*2**(panel.failures-1));
+    panel.nextRead=Date.now()+delay*1000;
+    reportCapacityDelay(panel,error.status===429?'请求受限，稍后自动重试':'数据暂不可用，稍后自动重试');
+    return false;
+  }finally{
+    clearTimeout(timer);
+    owner.removeEventListener('abort',leave);
+    if(capacityReading===panel)capacityReading=null;
+  }
+}
+function reportCapacityDelay(panel,reason){
+  panel.dataset.state='stale';
+  const last=panel.snapshot?.sampled_at;
+  panel.querySelector('[data-capacity-time]').textContent=reason+(last?' · 上次 '+new Date(last).toLocaleTimeString('zh-CN',{hour12:false}):'');
+  const hint=$('#dialog[open] [data-limit-usage]');
+  if(hint)hint.textContent=reason;
+}
+setInterval(refreshCapacity,4000);
+document.addEventListener('visibilitychange',()=>{
+  const panel=$('#playback-capacity');
+  if(panel&&!document.hidden){
+    if(panel.snapshot&&panel.dataset.state==='live')reportCapacityDelay(panel,'正在重新核对占用');
+    void refreshCapacity();
+  }
+});
 const driveIds=line=>line?.connector_ids?.length?line.connector_ids:line?.connector_id?[line.connector_id]:[];
 const driveNames=(line,names)=>driveIds(line).length?driveIds(line).map(id=>names.get(id)||'网盘已移除').join('、'):'所有符合条件的网盘';
 function visibilityFields(value,members,inherit=null){
@@ -701,9 +845,12 @@ async function api(path,method='GET',body,signal){
     confirmSession(revision);
   }
   let d;
-  try{d=await r.json()}catch{throw Error('服务未返回有效响应')}
+  try{d=await r.json()}catch{if(r.status!==429)throw Error('服务未返回有效响应');d={detail:'请求过于频繁，请稍后重试'};}
   if(!r.ok){
     const error=Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'操作未完成'));
+    error.status=r.status;
+    const retry=r.headers?.get('Retry-After');
+    if(retry)error.retryAfter=Number(retry)||Math.max(0,Math.ceil((Date.parse(retry)-Date.now())/1000))||0;
     error.sessionExpired=sessionEndpoint&&r.status===401&&r.headers.get('X-JW-Session')==='expired';
     throw error;
   }
@@ -890,6 +1037,7 @@ function showPage(result,view,keepMarkup=false,manual=false){
   }
   for(const item of node.querySelectorAll('[data-panel]'))pending.push(fillPanel(item,loadController.signal));
   if(view==='automation')pending.push(refreshQueueActivity());
+  if((view==='gateway'||view==='drives')&&me.role==='admin')pending.push(refreshCapacity());
   if(view==='resources')updateScanTimes();
   if(view==='search'){
     const source=$('#title-discovery [name=lookup_source]');
@@ -1032,7 +1180,7 @@ else if(['sites','emby','drives'].includes(view)){
     return [esc(x.name),esc(x.config.driver||labels[x.kind]),dian&&!status?.browser?.enabled?'浏览器已关闭':x.enabled?'已启用':'已停用',primary+more((drive||dian?btn('实时测试','test',x.id):'')+extras)];
   })),btn('添加连接','connector')+(view==='drives'?btn('托管网盘驱动','mount-drive'):'')+
     (view==='emby'?'<a class="row-action-link" href="#users">管理家庭账号</a>'+btn('应用默认转码策略','server-policy'):'')+(view==='sites'?btn('PT 站分享率保护','source-ratios'):''));
-  if(view==='drives')html+=card('授权与能力','<p class="muted">115 优先。其他网盘可通过 OpenList 驱动接入，授权方式以驱动实际支持为准。</p>',btn('扫码 / OAuth','drive-auth'));
+  if(view==='drives')html+=playbackCapacityCard()+card('授权与能力','<p class="muted">115 优先。其他网盘可通过 OpenList 驱动接入，授权方式以驱动实际支持为准。</p>',btn('扫码 / OAuth','drive-auth'));
   if(view==='sites')html+=card('癫影浏览器','<p class="muted">'+(status?.browser?.enabled?'已开启。自动解锁只在账号允许时按独立的次数与积分预算执行。':'已关闭。仍可编辑癫影连接和解锁预算。')+'</p>','<a href="#system">浏览器服务设置</a>');
 }
 else if(view==='jobs'){
@@ -1118,10 +1266,9 @@ else if(view==='gateway'&&me.role!=='admin'){
   }).join('')}</div>`:'<div class="empty">管理员尚未向此账号开放播放地址。</div>');
 }
 else if(view==='gateway'){
-  const [d,r,h,connections,lines,region,startup,replicas,entries]=await Promise.all([read('gateway/status'),read('playback/relay'),read('system/status'),read('connectors'),read('playback/lines'),read('playback/regions'),read('playback/startup'),read('replicas'),read('lite/playback-entrances')]);
+  const [r,h,connections,lines,region,startup,replicas,entries]=await Promise.all([read('playback/relay'),read('system/status'),read('connectors'),read('playback/lines'),read('playback/regions'),read('playback/startup'),read('replicas'),read('lite/playback-entrances')]);
   const names=new Map(connections.items.map(x=>[x.id,x.name]));
   const address=new Map(entries.items.map(x=>[x.id,x]));
-  const titles={...lineModes,auto:'双持 · 302 优先',off:'不参与播放'};
   const host=h.domain?.enabled&&validHost(h.domain?.playback)?h.domain.playback:'';
   const aliases=h.domain?.enabled?h.domain.playback_aliases||[]:[];
   const inheritedLine=lines.items.find(x=>x.key===startup.default_line);
@@ -1135,7 +1282,8 @@ else if(view==='gateway'){
   const domainCards=domainEntries.map(domain=>{
     const entry=address.get('host:'+domain.host)||{url:'https://'+domain.host};
     return playbackGroup(domain.label,[domain.override?'独立规则':'继承规则',lineRule(domain.rule),driveNames(domain.rule,names)].join(' · '),
-      playbackAddress(entry,{admin:true,manage:audienceButton(entry)}),btn('编辑规则','playback-line',domain.editor));
+      playbackAddress({...entry,address_policy:lines.address_policies?.[domain.host]||entry.address_policy},{admin:true,manage:audienceButton(entry)}),
+      btn('IP 连接','address-policy',domain.host)+btn('编辑规则','playback-line',domain.editor));
   });
   const ruleCards=lines.items.map(line=>{
     const path='/emby/line/'+line.key;
@@ -1149,7 +1297,7 @@ else if(view==='gateway'){
   });
   const externalCards=entries.items.filter(entry=>entry.kind==='external').map(entry=>playbackGroup(entry.name,'',
     playbackAddress(entry,{admin:true,manage:audienceButton(entry)}),btn('编辑线路','playback-external',entry.id)+btn('移除','playback-external-remove',entry.id)));
-  html=card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)],['详情页类似作品',toggleLabel(startup.similar_items_enabled)]]),
+  html=playbackCapacityCard()+card('播放入口',domainLinks(h)+list([['只填主播放域名',lineRule(mainLine)],['详情页类似作品',toggleLabel(startup.similar_items_enabled)]]),
     btn('配置播放域名','domain')+btn('验证 HTTPS','domain-test')+routeCheck(address.get('host:'+host))+btn('设置类似作品','playback-similar-items'))+
     card('起播与缓存',list([['播放链接预热',startup.warm_links?'开启 · 最长 '+startup.warm_seconds+' 秒':'已关闭'],
       ['四川本地取链',!startup.sichuan_signing?'已关闭':({ready:'已开启 · 最近由四川取链',fallback:'已开启 · 最近回到 RN 取链'}[startup.sichuan_signing_status?.outcome]||'已开启 · 等待首次播放')],
@@ -1158,20 +1306,15 @@ else if(view==='gateway'){
     card('独立播放线路',`<div class="playback-entry-list">${[...domainCards,...ruleCards].join('')||'<div class="empty">还没有配置播放线路。</div>'}</div>`,btn('新建线路','playback-line'))+
     card('外部反代线路',`<div class="playback-entry-list">${externalCards.join('')||'<div class="empty">还没有登记外部反代地址。</div>'}</div>`,btn('添加外部反代','playback-external'))+
     card('地区分流',list([['状态',toggleLabel(region.settings.enabled)],['允许直链的省份',region.settings.provinces.join('、')||'尚未选择'],['未选省份、境外或未知地区','仅服务器代理'],['适用入口',region.settings.apply_to_default?'默认播放入口与地区线路':'使用地区规则的独立线路'],['离线 IP 数据',region.ipv4&&region.ipv6?'IPv4 与 IPv6 就绪':'待导入'],['IPv4 / IPv6 数据日期',Object.values(region.dataset?.source_dates||{}).map(x=>date(x)).join(' / ')||'安装包内置快照'],['更新状态',region.requested_at>(region.update?.checked_at||0)?'已排队':({current:'已确认最新',failed:'上次检查失败，继续使用当前数据'}[region.update?.status]||'待检查')],['自动更新',region.settings.auto_update?'每 30 天检查':'已关闭']]),btn('编辑地区规则','playback-regions')+btn('检查数据更新','playback-region-update'))+
-    card('传输方式',list([['网盘代理流量','视频原文件经过服务器'],['本地文件传输',toggleLabel(r.local_enabled)],['同时传输',(d.active_transfers||0)+' / '+r.max_transfers+' 路'],['每路传输限速',rateMbps(r.limit_kib)+' Mbps'],['同设备拖动等待',r.seek_wait_seconds+' 秒']]),btn('代理与本地传输','relay-settings'))+
+    card('传输方式',list([['网盘代理流量','视频原文件经过服务器'],['本地文件传输',toggleLabel(r.local_enabled)],['每路传输限速',rateMbps(r.limit_kib)+' Mbps'],['同设备拖动等待',r.seek_wait_seconds+' 秒']]),btn('代理与本地传输','relay-settings'))+
     card('115 CDN 择优',list([['服务器侧自动择优',toggleLabel(r.native_cdn_auto)],['302 播放器直连','客户端 DNS 选择 115 公布的节点'],['样本来源','RN 实际签发校验与代理读取，保留近期 5 分钟']])+
       ((r.native_cdn_peers||[]).length?table(['115 节点','服务端响应','RN 上游读取','状态'],r.native_cdn_peers.slice(0,12).map(x=>[
         esc(x.host)+'<br><small>'+esc(x.address)+'</small>',x.header_ms==null?'—':esc(x.header_ms+' ms'),
         x.upstream_MB_s==null?'—':esc(x.upstream_MB_s+' MB/s'),x.retry_in?'短暂退避 '+esc(x.retry_in)+' 秒':'可用'])):
         '<p class="muted">等待下一次真实播放，不额外请求网盘。</p>'),btn('配置择优','relay-settings'))+
-    card('网盘分配',table(['网盘','取源策略','代理传输','近期启动','后台任务','探测','操作'],d.account_load.map(x=>{
-      const row=connections.items.find(cx=>cx.id===x.id);
-      return [esc(names.get(x.id)||'已移除网盘'),esc(titles[row?.config.delivery_mode||'off']),esc(x.transfers+' / '+(row?.config.relay_max_transfers||row?.config.playback_limit||2)),esc(x.starts),esc(x.downloads),esc(x.probes),btn('调整','gateway',x.id)];
-    })),connections.items.some(x=>x.kind==='openlist')?btn('调整账号预算','gateway'):'')+
     card('播放副本',list([['播放压力分流',toggleLabel(replicas.policy.dynamic_enabled)],['热播副本池',toggleLabel(replicas.policy.hot_pool_enabled)],
       ['每个版本最多盘数',replicas.policy.max_replicas],['副本上限',replicas.policy.mirror_budget_gb+' GiB / 目标盘']])+
-      table(['目标网盘','状态','更新时间'],replicas.items.slice(0,8).map(x=>[esc(x.target),esc(processStates[x.state]||x.state),date(x.updated_at)])),btn('编辑副本策略','replica-policy'))+
-    card('当前播放',d.leases.length?list([['活跃资源组',d.leases.length],['正在播放人数',d.hot.reduce((sum,x)=>sum+Number(x.viewers||0),0)]]):'<p class="muted">当前没有播放会话。</p>');
+      table(['目标网盘','状态','更新时间'],replicas.items.slice(0,8).map(x=>[esc(x.target),esc(processStates[x.state]||x.state),date(x.updated_at)])),btn('编辑副本策略','replica-policy'));
 }
 else if(view==='users'){
   const [household,emby]=await Promise.all([read('lite/users'),read('lite/emby/users').catch(error=>({items:[],error:error.message}))]);
@@ -1899,19 +2042,51 @@ if(a==='playback-cloudflare'){
       return {silent:true};
     }:undefined,{label:'执行检查或保存',pending:'正在查询 Cloudflare 规则，请稍候。'});
 }
+if(a==='address-policy'){
+  const lines=await api('playback/lines');
+  if(!validHost(id)||!Object.hasOwn(lines.address_policies||{},id))throw Error('该播放域名已变更，请刷新后重试。');
+  const mode=lines.address_policies[id];
+  return modal('播放域名的 IP 连接',`<p class="playback-url">${esc(id)}</p>`+
+    select('address_policy','允许的客户端网络',Object.entries(addressLabels),mode)+
+    `<p class="notice" id="address-policy-help" role="status">${esc(addressHelp(mode))}</p>`+
+    '<p class="muted">适用于这个域名的全部播放线路，按服务端识别的客户端地址判断。此设置不会修改 DNS，也不改变 302 后播放器到网盘的连接。</p>',
+    f=>api('playback/address-policy/'+encodeURIComponent(id),'PUT',{mode:f.get('address_policy')}));
+}
+if(a==='drive-capacity'){
+  const panel=$('#playback-capacity');
+  const x=panel?.snapshot?.accounts.find(x=>x.id===id);
+  if(!x||panel.dataset.state!=='live')throw Error('请等同播状态更新后再调整。');
+  return modal('调整单盘同播上限',
+    `<h3 class="limit-drive-name">${esc(x.name)}</h3><p class="muted" data-limit-usage="${esc(id)}">${esc(limitUsage(x))}</p>`+
+    `<label>同时播放上限（1–${esc(x.total)}）<input name="limit" type="number" inputmode="numeric" min="1" max="${esc(x.total)}" step="1" value="${esc(x.limit)}" required>
+      <small class="field-help">302 和代理共同计数。扣除预留后，本盘可供播放和后台共享 ${esc(x.total)} 路。</small></label>`+
+    '<p class="notice">保存后立即限制新起播。若将上限调至当前占用以下，已开始的播放可继续，等空位释放后再接收新会话。</p>'+
+    '<p class="muted">需要更高上限或调整代理连接数，请前往网盘设置。</p>'+btn('网盘设置','gateway',id),
+    async f=>{
+      const limit=Number(f.get('limit'));
+      if(!Number.isInteger(limit)||limit<1||limit>x.total)throw Error('请输入 1 到 '+x.total+' 之间的整数。');
+      const saved=await api('playback/capacity/'+encodeURIComponent(id),'PUT',{limit});
+      return {message:x.name+' 的同播上限已更新为 '+saved.limit+' 路'};
+    },{label:'保存上限',pending:'正在更新单盘同播上限…'});
+}
 if(a==='gateway'){
   gatewayRows=(await api('connectors')).items.filter(x=>x.kind==='openlist'&&!x.config.playback_helper_for);
-  const c=(gatewayRows.find(x=>x.id===id)||gatewayRows[0])?.config||{};
-  return modal('网盘播放与并发',select('gateway_id','网盘',gatewayRows.map(x=>[x.id,x.name]),id||gatewayRows[0]?.id)+
-    pair(field('max_concurrent','总槽位（1–100）',c.play_max_concurrent||2,'number'),field('playback_limit','播放会话上限',c.playback_limit||2,'number'))+
-    pair(field('background_limit','后台上限',c.background_limit||1,'number'),field('probe_limit','探测上限',c.probe_limit??1,'number'))+
-    pair(field('relay_max_transfers','代理连接上限（0–64）',c.relay_max_transfers??0,'number','0 沿用播放会话上限。'),
-      field('relay_limit_mbps','代理每路限速（Mbps）',rateMbps(c.relay_limit_kib||0),'number','0 沿用全局速率。'))+
-    pair(field('max_starts','起播次数上限',c.play_max_starts??10,'number'),field('window_seconds','起播计数周期（秒）',c.play_window_seconds??60,'number'))+
-    field('link_ttl','网盘链接缓存时间（秒）',c.link_ttl??180,'number','已知签名到期时间优先。')+
-    field('native_id_links','115 稳定编号快速取链',c.native_id_links??false,'checkbox','仅适用于 115 Cloud。已有文件身份凭证时优先使用，未就绪时走 OpenList。')+
-    select('delivery_mode','传输方式',[['off','不参与播放'],['direct','仅 302 直链'],['proxy','仅服务器代理'],['auto','双持 · 302 优先，代理备选']],c.delivery_mode||'off'),f=>{
+  const selected=id?gatewayRows.find(x=>x.id===id):gatewayRows[0];
+  if(!selected)throw Error('网盘已移除或由主账号管理，请刷新后选择主网盘。');
+  return modal('网盘播放与并发',select('gateway_id','网盘',gatewayRows.map(x=>[x.id,x.name]),selected.id)+
+    '<div id="drive-play-settings">'+driveSettings(selected.config)+'</div>',f=>{
       const current=gatewayRows.find(x=>x.id===f.get('gateway_id'))?.config||{};
+      const room=Number(f.get('max_concurrent'))-(current.play_reserved_slots??0);
+      for(const k of ['max_concurrent','playback_limit','background_limit','probe_limit','relay_max_transfers','max_starts','window_seconds','link_ttl']){
+        if(!f.get(k)||!Number.isInteger(Number(f.get(k))))throw Error('名额、上限和时间请填整数。');
+      }
+      if(room<1||Number(f.get('max_concurrent'))>100)throw Error('总名额需大于预留数量且不超过 100。');
+      if(['playback_limit','background_limit'].some(k=>Number(f.get(k))<1||Number(f.get(k))>room))throw Error('同播上限和后台上限应在 1 到 '+room+' 之间。');
+      if(Number(f.get('probe_limit'))<0||Number(f.get('probe_limit'))>Math.min(2,Number(f.get('background_limit'))))throw Error('探测上限应在 0 到 2 之间，且不超过后台上限。');
+      if(Number(f.get('relay_max_transfers'))<0||Number(f.get('relay_max_transfers'))>64)throw Error('单盘代理连接上限应在 0 到 64 之间。');
+      if(Number(f.get('max_starts'))<1||Number(f.get('max_starts'))>1000)throw Error('起播次数上限应在 1 到 1000 之间。');
+      if(Number(f.get('window_seconds'))<10||Number(f.get('window_seconds'))>3600)throw Error('起播计数周期应在 10 到 3600 秒之间。');
+      if(Number(f.get('link_ttl'))<5||Number(f.get('link_ttl'))>600)throw Error('网盘链接缓存时间应在 5 到 600 秒之间。');
       return api('gateway/accounts/'+f.get('gateway_id'),'PUT',{
         ...Object.fromEntries(['max_concurrent','playback_limit','background_limit','probe_limit','relay_max_transfers','max_starts','window_seconds','link_ttl'].map(k=>[k,Number(f.get(k))])),
         reserved_slots:current.play_reserved_slots??0,background_reserved_slots:current.background_reserved_slots??1,
@@ -2053,7 +2228,9 @@ if(a==='domain-alias-add'){
 }
 if(a==='domain-test'){
   const d=await api('system/domain-check');
-  return modal('公网 HTTPS 验证',table(['入口','域名','连接方式','公网证书到期','结果'],d.items.map(x=>[x.role==='admin'?'管理后台':'播放',esc(x.domain),
+  return modal('公网 HTTPS 验证','<p class="muted">这里检测服务器到域名的连接。请在播放设备上使用「检测线路」核对设备实际使用的网络。</p>'+
+    table(['入口','域名','连接方式','公网证书到期','结果'],d.items.map(x=>[x.role==='admin'?'管理后台':'播放',esc(x.domain)+
+      (x.role==='playback'&&addressLabels[x.address_policy]?'<br><small>'+esc(addressLabels[x.address_policy])+'</small>':''),
     x.connection==='cloudflare'?'Cloudflare 橙云'+(x.edge_location?' · '+esc(x.edge_location):'')+(x.http3_advertised?' · 提供 HTTP/3':''):x.connection==='origin'?'直达反代':'未验证',
     x.expires_epoch?esc(expiry(x)):'—',esc(x.message)])));
 }
@@ -2082,7 +2259,16 @@ if(a==='backup-policy'){
 }
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }
-document.addEventListener('change',e=>{if(['kind','source_mode','subscription_mode','follow_schedule','window_end_mode','media_type','mode','regional','regional_source','inherit_primary','show_household_password','all_accounts','visibility_mode'].includes(e.target.name))refreshFields();if(e.target.name==='gateway_id'){const c=gatewayRows.find(x=>x.id===e.target.value)?.config||{};for(const [name,value] of Object.entries({max_concurrent:c.play_max_concurrent||2,playback_limit:c.playback_limit||2,background_limit:c.background_limit||1,probe_limit:c.probe_limit??1,relay_max_transfers:c.relay_max_transfers??0,relay_limit_mbps:rateMbps(c.relay_limit_kib||0),max_starts:c.play_max_starts??10,window_seconds:c.play_window_seconds??60,link_ttl:c.link_ttl??180,delivery_mode:c.delivery_mode||'off'})){const input=$('#editor [name='+name+']');if(input)input.value=value;}$('#editor [name=native_id_links]').checked=Boolean(c.native_id_links);}if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value)});
+document.addEventListener('change',e=>{
+  if(['kind','source_mode','subscription_mode','follow_schedule','window_end_mode','media_type','mode','regional','regional_source','inherit_primary','show_household_password','all_accounts','visibility_mode'].includes(e.target.name))refreshFields();
+  if(e.target.name==='gateway_id'){
+    const drive=gatewayRows.find(x=>x.id===e.target.value);
+    if(drive)$('#drive-play-settings').innerHTML=driveSettings(drive.config);
+  }
+  if(e.target.name==='address_policy')$('#address-policy-help').textContent=addressHelp(e.target.value);
+  if(e.target.name==='driver'&&$('#driver-fields'))$('#driver-fields').innerHTML=driverFields(e.target.value);
+  if(e.target.name==='auth_method'&&$('#auth-fields'))$('#auth-fields').innerHTML=authFields(e.target.value);
+});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;
   const pending=setTimeout(()=>b.setAttribute('aria-busy','true'),180);
   try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{clearTimeout(pending);b.removeAttribute('aria-busy');b.disabled=false}});

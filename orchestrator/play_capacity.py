@@ -1,5 +1,6 @@
 """One account pool, foreground demand and cooperative background yielding."""
 import uuid
+from fastapi import HTTPException
 from . import db
 
 def limits(cfg):
@@ -11,6 +12,49 @@ def probe_limit(cfg):return min(limits(cfg)[2],max(0,int(cfg.get('probe_limit',1
 
 def usage(c,cid):
     return c.execute("SELECT (SELECT count(*) FROM playback_leases WHERE connector_id=%s AND expires_at>now()) AS playing,(SELECT count(*) FROM account_leases WHERE connector_id=%s AND (scope='download' OR scope LIKE 'probe:%%') AND expires_at>now()) AS background,(SELECT count(*) FROM account_leases WHERE connector_id=%s AND scope LIKE 'probe:%%' AND expires_at>now()) AS probes,EXISTS(SELECT 1 FROM playback_demands WHERE connector_id=%s AND expires_at>now()) AS demand",(cid,cid,cid,cid)).fetchone()
+
+
+def delivered(c,viewer,item,connector,source,mode):
+    """Commit the real transport only after identity, origin and user admission."""
+    row=c.execute("""UPDATE playback_leases SET delivery=%s,updated_at=now(),
+        expires_at=greatest(expires_at,now()+interval '180 seconds')
+        WHERE viewer=%s AND item_id=%s AND connector_id=%s AND media_source_id=%s
+        AND expires_at>now() RETURNING created_at""",(mode,viewer,item,connector,source)).fetchone()
+    if not row:
+        raise HTTPException(409,'播放预留已释放或版本已切换，请重新播放')
+    return row['created_at']
+
+
+def event(c,viewer,item,stop=False):
+    """Emby reports either a grouped item or the owner of its selected version."""
+    scope=""" WHERE viewer=%s AND (item_id=%s OR media_source_id IN
+        (SELECT emby_source_id FROM resources WHERE emby_item_id=%s AND emby_source_id<>''))"""
+    if stop:
+        statement="DELETE FROM playback_leases"+scope
+    else:
+        # Delayed progress cannot reacquire a slot after another viewer was admitted.
+        statement="""UPDATE playback_leases SET state='playing',updated_at=now(),
+            expires_at=now()+interval '180 seconds'"""+scope+" AND expires_at>now() AND (delivery<>'' OR state='playing')"
+    return c.execute(statement+' RETURNING item_id,media_source_id',(viewer,item,item)).fetchall()
+
+
+def renew_transfer(c,viewer,item,connector,created_at,device):
+    """Only bytes on the current relay may keep a slot alive without Emby events."""
+    if device:
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,56))',(str(device[0])+':'+device[1],))
+        if not c.execute("""SELECT 1 FROM emby_active_devices WHERE connector_id=%s
+                AND user_id=%s AND device_key=%s AND item_id=%s AND expires_at>now() FOR UPDATE""",
+                (*device,item)).fetchone():
+            return False
+    updated=c.execute("""UPDATE playback_leases SET updated_at=now(),expires_at=now()+interval '180 seconds'
+        WHERE viewer=%s AND item_id=%s AND connector_id=%s AND created_at=%s
+        AND delivery='proxy' AND expires_at>now() RETURNING item_id""",(viewer,item,connector,created_at)).fetchone()
+    if not updated:return False
+    if device:
+        c.execute("""UPDATE emby_active_devices SET expires_at=now()+interval '180 seconds'
+            WHERE connector_id=%s AND user_id=%s AND device_key=%s AND item_id=%s AND expires_at>now()""",
+            (*device,item))
+    return True
 
 def demand_id(cid,viewer,item):return uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-play:'+str(cid)+':'+viewer+':'+item)
 

@@ -6,7 +6,7 @@ from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
 
-from . import db
+from . import db, playback_address
 
 
 class Line(BaseModel):
@@ -27,8 +27,9 @@ def allowed_accounts(line):
         ([value['connector_id']] if value.get('connector_id') else []))))
 
 
-def routing_settings():
+def routing_settings(*,with_address=False):
     keys=['domain','playback_lines','playback_primary_line','playback_domain_defaults','playback_startup']
+    if with_address:keys.append(playback_address.KEY)
     with db.tx() as conn:
         return {row['key']:row['value'] for row in conn.execute('SELECT key,value FROM settings WHERE key=ANY(%s)',(keys,))}
 
@@ -62,11 +63,12 @@ def match(path,host=None):
 def install(app,admin):
     @app.get('/api/playback/lines',dependencies=[Depends(admin)])
     def view():
-        values=routing_settings()
+        values=routing_settings(with_address=True)
         domain=values.get('domain',{})
         aliases=domain.get('playback_aliases',[]) if domain.get('enabled') else []
         overrides=values.get('playback_domain_defaults',{})
         return {'items':values.get('playback_lines',[]),'primary':values.get('playback_primary_line'),
+                'address_policies':playback_address.policies(values),
                 'domain_defaults':{alias['host']:overrides.get(alias['host']) for alias in aliases}}
 
     def select_locked(conn):

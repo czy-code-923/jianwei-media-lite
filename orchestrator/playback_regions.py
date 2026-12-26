@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel,Field
 from starlette.concurrency import run_in_threadpool
 
-from . import config,db
+from . import config,db,playback_address
 from .region_format import MAGIC
 
 PROVINCES=tuple(json.loads(Path(__file__).with_name('playback_provinces.json').read_text(encoding='utf-8')))
@@ -121,23 +121,19 @@ def install(app, admin):
     async def probe(request:Request,line:str=''):
         # No IP value or credentials are returned. This is diagnostic only;
         # media access still requires Emby authorization on every route.
-        ip=request.client.host
+        ip=request.client.host if request.client else ''
         province=await run_in_threadpool(identify,ip)
         from .playback_lines import match
         route,_,_=await run_in_threadpool(match,'line/'+line+'/route-status' if line else 'route-status',request.url.hostname)
         decision=await run_in_threadpool(mode_for,route['mode'] if route else 'auto',route,ip,province=province)
-        address=public_address(ip)
+        decision_ip=getattr(request.state,'playback_address',None) or playback_address.diagnostic('dual',request.scope.get('client'))
         source=('line' if route.get('provinces') is not None else 'global') if route and route.get('regional') else None
         if not route:
             global_policy=await run_in_threadpool(policy)
             if global_policy['enabled'] and global_policy['apply_to_default']:source='global'
-        from os import getenv
-        origin=request.headers.get('origin','')
-        headers={'Cache-Control':'private, no-store','Vary':'Origin'}
-        if origin and origin in getenv('JW_ORIGINS','').split(','):
-            headers['Access-Control-Allow-Origin']=origin
+        headers=playback_address.probe_headers(request.headers.get('origin',''))
         return JSONResponse({'province':province,'regional_mode':decision,'line':route['key'] if route else '',
                 'region_policy':source,
-                'address_family':f'IPv{address.version}' if address else '',
+                **decision_ip,
                 'dataset':VERSION,'description':{'direct':'仅302直链','proxy':'仅服务器代理','auto':'302优先，允许已启用的代理兜底'}[decision]},
                 headers=headers)

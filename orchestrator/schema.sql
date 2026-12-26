@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS playback_leases(
  PRIMARY KEY(viewer,item_id));
 CREATE INDEX IF NOT EXISTS playback_account ON playback_leases(connector_id,expires_at);
 ALTER TABLE playback_leases ADD COLUMN IF NOT EXISTS media_source_id text NOT NULL DEFAULT '';
+ALTER TABLE playback_leases ADD COLUMN IF NOT EXISTS delivery text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS playback_starts(
  id bigserial PRIMARY KEY,connector_id uuid NOT NULL REFERENCES connectors(id),item_id text NOT NULL,
  created_at timestamptz NOT NULL DEFAULT now());

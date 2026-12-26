@@ -12,7 +12,7 @@ from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel, Field
 from fastapi.responses import Response, RedirectResponse, StreamingResponse, FileResponse
 from starlette.background import BackgroundTask
-from . import db, emby_images, emby_streams, gateway, stream_proxy
+from . import db, emby_images, emby_streams, gateway, play_capacity, stream_proxy
 from .adapters import Deferred,Emby
 
 
@@ -195,26 +195,57 @@ def remember_session(connector_id, body):
                   (connector_id, hashlib.sha256(token.encode()).hexdigest(), user_id,device_key,name))
 
 
-def active_device(connector, user, session, item, *, stop=False, refresh=False, check=False):
+def playback_event_item(params, body):
+    """Support query-only clients without accepting conflicting item identities."""
+    try:
+        event=json.loads(body) if body else {}
+    except (UnicodeError,ValueError):
+        return ''
+    if not isinstance(event,dict):return ''
+    values={str(value) for key,value in [*params,*event.items()]
+            if key.lower()=='itemid' and value not in (None,'')}
+    if len(values)!=1:return ''
+    item=values.pop()
+    return item if re.fullmatch(emby_streams.ITEM,item) else ''
+
+
+def active_device(connector, user, session, item, *, stop=False, refresh=False, check=False, drive=None):
     args=(connector,user['Id'],session['device_key'])
+    viewer='emby:'+user['Id']+':'+session['device_key'][:24]
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,56))',(str(connector)+':'+user['Id'],))
-        if stop:
-            c.execute("DELETE FROM emby_active_devices WHERE connector_id=%s AND user_id=%s AND device_key=%s AND (%s='' OR item_id=%s)",(*args,item,item))
-            return
-        if refresh:
-            c.execute("UPDATE emby_active_devices SET expires_at=now()+interval '3 minutes' WHERE connector_id=%s AND user_id=%s AND device_key=%s AND item_id=%s AND expires_at>now()",(*args,item))
+        if stop or refresh:
+            items=[item]
+            if item:
+                matched=play_capacity.event(c,viewer,item,stop=stop)
+                items.extend(r['item_id'] for r in matched)
+                if not stop:
+                    from . import hot_pool
+                    for r in matched:hot_pool.record(c,viewer,r['item_id'],r['media_source_id'])
+            elif stop:
+                c.execute('DELETE FROM playback_leases WHERE viewer=%s',(viewer,))
+            if stop:
+                c.execute("DELETE FROM emby_active_devices WHERE connector_id=%s AND user_id=%s AND device_key=%s AND (%s='' OR item_id=ANY(%s))",(*args,item,items))
+            else:
+                c.execute("UPDATE emby_active_devices SET expires_at=now()+interval '3 minutes' WHERE connector_id=%s AND user_id=%s AND device_key=%s AND item_id=ANY(%s) AND expires_at>now()",(*args,items))
             return
         c.execute('DELETE FROM emby_active_devices WHERE connector_id=%s AND user_id=%s AND expires_at<=now()',args[:2])
         limit=int(user.get('Policy',{}).get('SimultaneousStreamLimit') or 0)
-        others=c.execute('SELECT count(*) AS n FROM emby_active_devices WHERE connector_id=%s AND user_id=%s AND device_key<>%s',args).fetchone()['n']
-        if limit>0 and others>=limit:
+        slots=c.execute("""SELECT count(*) FILTER (WHERE device_key<>%s) AS others,
+            bool_or(device_key=%s AND item_id=%s) AS continuing
+            FROM emby_active_devices WHERE connector_id=%s AND user_id=%s""",
+            (session['device_key'],session['device_key'],item,connector,user['Id'])).fetchone()
+        if limit>0 and slots['others']>=limit and not slots['continuing']:
             raise HTTPException(429,'这个账号已达同时播放设备上限，请先停止另一台设备',headers={'Retry-After':'15'})
         if check:return
+        # One transaction for final device admission and the exact drive actually
+        # selected by failover. A simultaneous login cannot take the last slot twice.
+        if drive:created=play_capacity.delivered(c,viewer,item,*drive)
         c.execute("""INSERT INTO emby_active_devices(connector_id,user_id,device_key,device_name,item_id,expires_at)
                      VALUES(%s,%s,%s,%s,%s,now()+interval '3 minutes') ON CONFLICT(connector_id,user_id,device_key)
                      DO UPDATE SET item_id=excluded.item_id,device_name=excluded.device_name,expires_at=excluded.expires_at""",
                   (*args,session['device_name'] or 'Emby 客户端',item))
+        if drive:return created,args
 
 
 def apply_policy(values):
@@ -283,6 +314,10 @@ def forget_password(connector,uid):
 def clear_user_sessions(connector,uid,name=None):
     from .household_access import revoke
     with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,56))',(str(connector)+':'+uid,))
+        c.execute("""DELETE FROM playback_leases l USING emby_active_devices d
+            WHERE d.connector_id=%s AND d.user_id=%s AND l.viewer='emby:'||d.user_id||':'||left(d.device_key,24)""",
+            (connector,uid))
         for table in ('emby_playback_sessions','emby_active_devices'):
             c.execute('DELETE FROM '+table+' WHERE connector_id=%s AND user_id=%s',(connector,uid))
         revoke(c,connector,uid,name)
@@ -690,7 +725,7 @@ def install(app, admin):
                     result = await run_in_threadpool(gateway.choose, item_id, media_ua, request.client.host,
                         viewer=viewer, enforce=request.method=='GET', media_source_id=source_id, delivery=True, method=request.method,
                         source_item_id=mapped['emby_item_id'] if mapped['emby_item_id']!=item_id else '',
-                        connector_id=connectors[0] if len(connectors)==1 else None,route_mode=route_mode,open_relay=open_relay,
+                        connector_id=connectors[0] if len(connectors)==1 else None,route_mode=route_mode,open_relay=open_relay,admit_direct=admit,
                         **({'connector_ids':connectors} if len(connectors)>1 else {}),
                         **({'local_proxy':proxy} if proxy else {}))
                 phase_header=''.join(f', {key};dur={value:.1f}' for key,value in phases.items())
@@ -708,7 +743,6 @@ def install(app, admin):
                 if result['mode']=='metadata':
                     return Response(headers={'Content-Length':str(result['size']),'Content-Type':result['content_type'],'Accept-Ranges':'bytes','Cache-Control':'private, no-store'})
                 if admit:
-                    await run_in_threadpool(admit)
                     remember_media_agent(media_entry,media_ua)
                 elapsed=(time.monotonic()-resolve_started)*1000
                 cached='hit' if result.get('cache_hit') else 'miss'
@@ -805,16 +839,11 @@ def install(app, admin):
                     data=emby_streams.project(data,request,stream_prefix,token,requested=item,playback=True,facts_by_item=facts)
                     return Response(json.dumps(data).encode(),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'},background=background)
-                if path.lower().startswith('sessions/playing') and upstream.status_code < 300 and user:
-                    event = json.loads(await request.body())
-                    item_id = str(event.get('ItemId', ''))
+                if (path_lower.rstrip('/') in ('sessions/playing','sessions/playing/progress','sessions/playing/stopped')
+                        and upstream.status_code < 300 and user):
+                    item_id=playback_event_item(params,request_body)
                     if item_id:
-                        stopped=path_lower.endswith('/stopped')
+                        stopped=path_lower.rstrip('/').endswith('/stopped')
                         await run_in_threadpool(active_device,row['id'],user,session,item_id,stop=stopped,refresh=not stopped)
-                    with db.tx() as c:
-                        if path.lower().endswith('/stopped'):
-                            c.execute('DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s', (viewer, item_id))
-                        else:
-                            c.execute("UPDATE playback_leases SET state='playing',updated_at=now(),expires_at=now()+interval '120 seconds' WHERE viewer=%s AND item_id=%s", (viewer, item_id))
                 cache={'Cache-Control':'private, no-store'} if user and read_only else None
                 return Response(bytes(body), status_code=upstream.status_code, media_type=kind or 'application/json',headers=cache)

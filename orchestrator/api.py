@@ -823,51 +823,7 @@ def host_status():
 
 @app.get('/api/system/domain-check',dependencies=[Depends(admin)])
 def domain_check():
-    import http.client
-    import ipaddress
-    import socket
-    import ssl
-    settings=control('status')['domain']
-    from concurrent.futures import ThreadPoolExecutor
-    if not settings.get('enabled'):return {'items':[]}
-    def verify(role,host):
-        try:
-            addresses=[ipaddress.ip_address(entry[4][0]) for entry in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)]
-            if not addresses or not all(ip.is_global for ip in addresses):raise ValueError('需要公网地址')
-            ip=next((address for address in addresses if address.version==4),addresses[0])
-            ctx=ssl.create_default_context()
-            def fetch(path, peek=False):
-                # Use the verified DNS answer for the connection, while keeping
-                # the requested host for TLS validation, SNI and HTTP routing.
-                with socket.create_connection((str(ip),443),timeout=4) as raw:
-                    with ctx.wrap_socket(raw,server_hostname=host) as tls:
-                        tls.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\nAccept: application/json\r\n\r\n').encode('ascii'))
-                        with http.client.HTTPResponse(tls) as reply:
-                            reply.begin()
-                            return (reply.status,reply.read(4096) if peek else b'',tls.getpeercert(),
-                                    reply.getheader('CF-Ray'),reply.getheader('Alt-Svc',''))
-            status,first,cert,edge,alt_svc=fetch('/health',True)
-            healthy=status==200 and json.loads(first)=={'ok':True,'version':config.VERSION}
-            root_status,root,_,_,_=fetch('/',role=='playback')
-            if role=='playback':
-                # Some reverse proxies expose Emby public info at / and some
-                # return 404. The actual client API must respond on both.
-                probe_status,body,_,_,_=fetch('/emby/System/Info/Public',True)
-                public_info=json.loads(body) if probe_status==200 else {}
-                root_info=json.loads(root) if root_status==200 else {}
-                healthy=healthy and bool(public_info.get('Id')) and (root_status==404 or root_info.get('Id')==public_info['Id'])
-            else:
-                healthy=healthy and root_status==200
-            return {'role':role,'domain':host,'ok':healthy,'connection':'cloudflare' if edge else 'origin',
-                    'edge_location':edge.rpartition('-')[-1] if edge else '',
-                    'http3_advertised':'h3=' in alt_svc,
-                    'expires_epoch':int(ssl.cert_time_to_seconds(cert['notAfter'])),
-                    'message':'证书受信任，入口响应通过' if healthy else '证书可用，入口路由响应不符'}
-        except Exception:
-            return {'role':role,'domain':host,'ok':False,'message':'未验证通过，请检查 DNS、证书和反代路由'}
-    hosts=[('admin',settings.get('domain')),('playback',settings.get('playback'))]+[('playback',r['host']) for r in settings.get('playback_aliases',[])]
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        return {'items':list(pool.map(lambda item:verify(*item),[item for item in hosts if item[1]]))}
+    return playback_address.check_domains(control('status')['domain'])
 
 class HostAction(BaseModel):
     action:str
@@ -889,6 +845,8 @@ def host_action(body:HostAction):
     elif body.action=='domain_disable':
         value=db.setting('domain',{}) | {'enabled':False}
         db.save_setting('domain',value)
+    if body.action in ('domain_apply','domain_disable'):
+        app.state.playback_address_cache.invalidate()
     return result
 
 from . import management
@@ -913,6 +871,10 @@ playback_settings.install(app,admin)
 playback_edge.install(app,admin,control)
 playback_lines.install(app,admin)
 playback_regions.install(app,admin)
+from . import playback_address
+playback_address.install(app,admin)
+from . import playback_capacity
+playback_capacity.install(app,admin)
 from . import drive_capabilities
 drive_capabilities.install(app,admin)
 from . import site_catalog
