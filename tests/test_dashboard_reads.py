@@ -58,6 +58,21 @@ def test_search_names_follow_backfill_and_resource_changes(isolated):
         assert not c.execute('SELECT 1 FROM resource_search_names WHERE id=%s',(rid,)).fetchone()
 
 
+def test_projection_keeps_expiry_category_and_invalid_status(isolated):
+    with db.tx() as c:
+        c.execute("""INSERT INTO resources(id,asset_key,path,size,labels,identity,available,verified_at,emby_item_id,expires_at)
+            SELECT gen_random_uuid(),'media'||n,'/source/'||n,n+10,'{"category":"fallback"}','{"category":"Film","media_id":"8"}',
+            true,now(),'item'||n,now()+interval '1 day'*n FROM generate_series(-1,2) n""")
+    assert api.resources(status='imported',category='Film')['total']==2
+    assert api.resources(status='imported',category='fallback')['total']==0
+    with db.tx() as c:
+        c.execute("UPDATE resources SET labels=labels||'{\"invalid_media\":true}'::jsonb WHERE size=11")
+        c.execute("UPDATE resources SET available=false WHERE size=12")
+    assert api.resources(status='imported')['total']==0
+    assert api.resources(status='pending')['total']==1
+    assert api.resources(status='unmatched')['total']==0
+
+
 def test_activity_preserves_manual_unlinked_and_active_states(isolated):
     connector=uuid.uuid4()
     with db.tx() as c:
@@ -84,6 +99,7 @@ def test_edit_panels_avoid_full_inventory_and_preserve_admin_scope(isolated,monk
     with TestClient(api.app) as client:
         paths=['automation/settings','automation?summary=true','lite/artwork-quality?summary=true',
                'resources/automation?summary=true','automation/alerts']
+        assert client.get('/api/lite/storage-usage').status_code==401
         for path in paths:
             assert client.get('/api/'+path).status_code==401
         api.app.dependency_overrides[api.admin]=lambda:None

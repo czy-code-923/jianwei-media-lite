@@ -4,6 +4,7 @@ import os
 import stat
 import threading
 import time
+from . import storage_meter
 from . import config, db
 
 _usage = {'at': 0, 'size': 0, 'root': '', 'report': {}}
@@ -25,6 +26,14 @@ def measured_files(root, exclude_cache=False):
         pass
 
 
+def file_info(entry):
+    # Windows enumeration can omit the file ID and number of hard links.
+    info=entry.stat(follow_symlinks=False)
+    if not info.st_ino or not info.st_nlink:
+        info=os.stat(entry.path,follow_symlinks=False)
+    return info
+
+
 def artwork_role(name):
     stem, _ = os.path.splitext(name.casefold())
     if stem.endswith(('backdrop', '-landscape', '-fanart')):
@@ -37,6 +46,9 @@ def artwork_role(name):
 
 
 def inventory(*, display=False):
+    if display:
+        current=storage_meter.snapshot()
+        if current is not None:return current
     with _lock:
         # Only a read-only display can reuse a five-minute measurement.
         # Disk admission and settings validation keep their shorter interval.
@@ -52,7 +64,7 @@ def inventory(*, display=False):
                     suffix=os.path.splitext(entry.name)[1].lower()
                     if suffix in VIDEO|DISC_IMAGES:continue
                     try:
-                        info=entry.stat(follow_symlinks=False)
+                        info=file_info(entry)
                     except FileNotFoundError:continue
                     if not stat.S_ISREG(info.st_mode):continue
                     logical+=info.st_size;count+=1
@@ -123,7 +135,7 @@ def maintain():
             info=p.stat()
             if p.is_symlink() or (info.st_dev,info.st_ino,info.st_mtime_ns,info.st_nlink)!=(
                     previous.st_dev,previous.st_ino,previous.st_mtime_ns,1):continue
-            p.unlink();total-=info.st_size;freed+=info.st_size
+            storage_meter.unlink(p);total-=info.st_size;freed+=info.st_size
         except FileNotFoundError:continue
     with db.tx() as c:
         if freed>=1024**2:wake_metadata_waits(c)

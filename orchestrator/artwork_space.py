@@ -5,6 +5,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import storage_meter
 from . import artwork, background_budget, config
 
 
@@ -54,6 +55,7 @@ def replace(info,paths):
             target=path.with_name('.'+uuid.uuid4().hex+'.compact')
             try:
                 os.link(temp,target);os.replace(target,path)
+                storage_meter.changed(path)
             finally:target.unlink(missing_ok=True)
         current=temp.stat()
         return max(0,getattr(info,'st_blocks',(info.st_size+511)//512)*512-

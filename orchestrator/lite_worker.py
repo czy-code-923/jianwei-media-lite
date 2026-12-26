@@ -17,6 +17,8 @@ def activity():
 
 def start():
     stop = threading.Event()
+    from . import storage_meter
+    storage_meter.start(stop)
     thread = threading.Thread(target=run, args=(stop,), name='lite-worker', daemon=True)
     thread.start()
     return stop, thread

@@ -3,6 +3,7 @@ import base64,io,json,os,re,shutil,subprocess,sys,tempfile,threading,time,uuid
 from pathlib import Path
 import httpx
 from PIL import Image,ImageDraw,ImageFont,ImageOps,ImageStat
+from . import storage_meter
 from . import artwork_quality,config,db
 from .security import digest,endpoint,local_path
 
@@ -24,6 +25,8 @@ def link_image(source,target):
         try:os.link(source,temp)
         except OSError:atomic_write(target,source.read_bytes());return
         os.replace(temp,target)
+        storage_meter.changed(target)
+        storage_meter.changed(source)
     finally:temp.unlink(missing_ok=True)
 
 def jpeg(raw,variant=None):
@@ -92,7 +95,7 @@ def fetch(url,path,replace=False,*,variant=None):
                     for part in response.iter_bytes():
                         raw.extend(part)
                         if len(raw)>8*1024**2:raise ValueError('image exceeds budget')
-                    content=jpeg(raw,variant);atomic_write(path,content);link_image(path,cache);failure.unlink(missing_ok=True);return True
+                    content=jpeg(raw,variant);atomic_write(path,content);link_image(path,cache);storage_meter.unlink(failure,missing_ok=True);return True
     except Deferred:raise
     except Exception as error:
         try:atomic_write(failure,json.dumps({'after':int(time.time())+(120 if variant else 1800),'error':type(error).__name__}).encode())
@@ -162,7 +165,7 @@ def fetch_shaped(url,path,*,portrait,replace=False,variant=None):
         if not fetch(url,candidate,replace=True,**options) or not valid_shape(candidate,portrait):return False
         link_image(candidate,path)
         return True
-    finally:candidate.unlink(missing_ok=True)
+    finally:storage_meter.unlink(candidate,missing_ok=True)
 
 
 def provider_images(meta,role,profile):
@@ -211,7 +214,7 @@ def provider_image(meta,role,profile,path,previous=None,*,allow_replace=False,re
             from .adapters import UpstreamError
             raise UpstreamError('图片来源暂未返回有效原图，保留现有图片')
         return {}
-    finally:candidate.unlink(missing_ok=True)
+    finally:storage_meter.unlink(candidate,missing_ok=True)
 
 
 def season_metadata(meta,number):

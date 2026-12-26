@@ -8,6 +8,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
+from . import storage_meter
 from . import config, db
 from .adapters import Adapter, UpstreamError, Deferred
 from .security import digest, local_path, safe_name
@@ -175,6 +176,7 @@ def atomic_write(path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(temp,path)
+    storage_meter.changed(path)
 
 class TMDB(Adapter):
     def get(self,path,language='zh-CN',**query):

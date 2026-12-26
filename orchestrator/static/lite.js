@@ -217,7 +217,22 @@ const select=(name,label,options,value)=>`<label>${esc(label)}<select name="${es
 const backupModes={database:'仅数据库',core:'精简 · 核心资料',full:'完整 · 包含封面'};
 const backupScope=(policy)=>policy?.scope||(policy?.include_artwork===false?'core':'full');
 const backupMode=(policy)=>backupModes[backupScope(policy)]||backupModes.full;
+function meterStatus(d){
+  if(!d?.incremental)return '';
+  const text=d.failed?'统计暂缓，后台将自动重试':d.checking?
+    (d.pending_initial?'正在首次统计':'正在核对上次统计')+' · 已检查 '+Number(d.processed||0).toLocaleString('zh-CN')+' 个文件':
+    d.pending?'正在同步 '+Number(d.pending)+' 项变动':'入库、换图和删除后自动更新';
+  return `<p class="meter-status" role="status"><span>${esc(text)}</span>${d.measured_at?`<time>${esc(date(d.measured_at*1000))}</time>`:''}</p>`;
+}
+function mediaUsage(d){
+  if(!d)return '';
+  return (d.pending_initial?'':`<dl class="meter-values">
+    <div><dt>图片、资料与映射</dt><dd>${esc(bytes(d.allocated))}</dd></div>
+    <div><dt>其中可再生缓存</dt><dd>${esc(bytes(d.reclaimable_cache_bytes||0))}</dd></div>
+    <div><dt>去重后文件</dt><dd>${Number(d.unique_files??d.files).toLocaleString('zh-CN')}</dd></div></dl>`)+meterStatus(d);
+}
 function artworkEstimate(d){
+  if(d.pending_initial)return meterStatus(d)+'<p class="muted">完成后自动显示空间估算。播放期间暂停盘点，可先选择新入库档次。</p>';
   const roles=[['poster','海报 / 季封面'],['backdrop','背景'],['episode','分集横图']];
   const cards=Object.values(d.profiles).map(entry=>`
     <article class="artwork-profile-card">
@@ -234,7 +249,8 @@ function artworkEstimate(d){
   const resourceCount=Number(d.target_count||30000).toLocaleString('zh-CN');
   return `<section class="artwork-profile-comparison" aria-labelledby="artwork-estimate-title">
       <h3 id="artwork-estimate-title">按 ${esc(resourceCount)} 条资源估算</h3>
-      <p class="muted">${d.measured_at?'统计于 '+esc(date(d.measured_at*1000))+' · ':''}${esc(d.mapped)} 条已入库资源占用 ${esc(bytes(d.allocated_bytes))}，其中 ${esc(bytes(d.reclaimable_cache_bytes||0))} 可再生缓存。</p>
+      ${meterStatus(d)}
+      <p class="muted">${esc(d.mapped)} 条已入库资源占用 ${esc(bytes(d.allocated_bytes))}，其中 ${esc(bytes(d.reclaimable_cache_bytes||0))} 可再生缓存。</p>
       <p class="muted">${d.basis==='measured'?'按本机实际文件占用、各档单图上限和当前资源构成推算。可再生缓存按磁盘预算计一次。':'入库样本较少，暂按默认媒体构成估算。'} 估算包含图片、资料和映射，视频原文件单独计算。</p>
       ${cards}
       <p class="muted">用 30 GiB 磁盘作比较，扣除现有其他数据和磁盘保底后，以上内容约有 ${esc(bytes(d.projected_room_bytes))} 可用。</p>
@@ -759,8 +775,8 @@ const panels={
   alerts:['automation/alerts',d=>table(['事项','说明'],d.items.map(x=>[esc(x.title||x.kind),esc(x.message||x.reason)]))],
   batches:['resources/automation?summary=true',b=>card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))],
   deletions:['resources/deletions/list',removals=>card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error||(x.origin==='iso'?'网盘 ISO 自动处理':''))])))],
-  inventory:['storage/inventory',i=>card('实际占用',list(Object.entries(i.areas).map(([key,value])=>[({downloads:'下载源',staging:'上传暂存',metadata:'图片、元数据与本地映射'})[key]||key,`${bytes(value.allocated)} · ${value.unique_files??value.files} 个独立文件${value.bounded?'（部分统计）':''}`]))+
-      (i.areas.metadata?.measured_at?`<p class="muted">元数据统计于 ${esc(date(i.areas.metadata.measured_at*1000))} · 5 分钟内复用</p>`:'')+
+  inventory:['storage/inventory',i=>card('实际占用',`<div id="media-usage">${mediaUsage(i.areas.metadata)}</div>`+
+      list(Object.entries(i.areas).filter(([key])=>key!=='metadata').map(([key,value])=>[({downloads:'下载源',staging:'上传暂存'})[key]||key,`${bytes(value.allocated)} · ${value.unique_files??value.files} 个独立文件${value.bounded?'（部分统计）':''}`]))+
       table(['内容','状态','已占用','保留原因'],i.downloads.map(x=>[esc(x.title),esc(stateNames[x.state]||x.state),bytes(x.allocated),esc(x.reason)])))+
     card('失败副本的暂存',table(['内容','大小','检查结果','操作'],i.failed_replicas.map(x=>[esc(x.media_id),bytes(x.bytes),esc(x.reason),x.complete?btn('核验并清理','storage-replica-clean',x.id):'保留断点'])))],
   estimate:['lite/artwork-quality',artworkEstimate],
@@ -772,12 +788,33 @@ async function fillPanel(node,signal){
     const data=await api(path,'GET',undefined,signal);
     if(!node.isConnected||signal?.aborted)return;
     node.innerHTML=render(data);
+    if(key==='estimate')node.dataset.measured=String(data.measured_at||0);
     compactActions(node);
     if(key==='scan')updateScanTimes(data);
   }catch(error){
     if(node.isConnected&&!signal?.aborted)node.innerHTML=`<p role="alert">${panelNames[key]}读取失败 · ${esc(error.message)} ${btn('重试','retry-panel',key)}</p>`;
   }finally{node.removeAttribute('aria-busy')}
 }
+let readingUsage=false;
+async function refreshUsage(){
+  if(readingUsage||me?.role!=='admin'||document.hidden||$('#shell').hidden)return;
+  const usage=page==='storage'&&$('#media-usage');
+  const estimate=$('#dialog').open&&$('#fields [data-panel="estimate"]');
+  if(!usage&&!estimate)return;
+  readingUsage=true;
+  try{
+    const d=await api('lite/storage-usage');
+    if(!d.incremental)return;
+    if(usage?.isConnected&&page==='storage')usage.innerHTML=mediaUsage(d);
+    if(estimate?.isConnected&&$('#dialog').open&&!estimate.hasAttribute('aria-busy')){
+      if(d.pending_initial)estimate.innerHTML=artworkEstimate(d);
+      else if(estimate.dataset.measured!==String(d.measured_at))await fillPanel(estimate);
+      else if(estimate.querySelector('.meter-status'))estimate.querySelector('.meter-status').outerHTML=meterStatus(d);
+    }
+  }catch{ /* Keep the previous timestamp and retry only while the panel is visible. */ }
+  finally{readingUsage=false}
+}
+setInterval(refreshUsage,15000);
 function showPage(result,view,keepMarkup=false){
   const node=$('#content');
   node.dataset.view=view;
@@ -978,8 +1015,8 @@ else if(view==='storage'){
   const [d,s,c]=await Promise.all([read('settings'),read('storage/status'),read('connectors')]);
   const names=new Map(c.items.map(x=>[x.id,x.name])), p=d.policy;
   html=card('存储与空间',list([['可用于新任务',bytes(s.usable)],['磁盘保底',bytes(s.reserve)],['入库方式',storageModes[p.mode]],['主盘',names.get(p.primary_account||p.account_ids?.[0])||'未指定'],['副盘',p.secondary_accounts?.map(x=>(names.get(x.account_id)||'已移除')+' · '+(x.retention_days?x.retention_days+' 天':'永久')).join('、')||'未设置'],['本地单文件上限',p.local_max_file_gb+' GiB'],['继续保种',toggleLabel(p.seed_enabled)],['保留下载源',toggleLabel(p.retain_seeding)]]),btn('修改存储策略','storage')+btn('海报与缓存预算','storage-budget')+btn('图片档次','artwork-profile'))+
-    card('文件保存位置',list([['索引、STRM、NFO 与封面','本机持久存储'],['新视频原文件',p.mode==='local'?'本机保留':p.mode==='upload_then_delete'?'先下载，再写入主盘并按保留源规则处理本机文件':'通过已授权的云端转存接口保存到主盘']]))+
-    panel('inventory');
+    panel('inventory')+
+    card('文件保存位置',list([['索引、STRM、NFO 与封面','本机持久存储'],['新视频原文件',p.mode==='local'?'本机保留':p.mode==='upload_then_delete'?'先下载，再写入主盘并按保留源规则处理本机文件':'通过已授权的云端转存接口保存到主盘']]));
 }
 else if(view==='automation'){
   const d=await read('automation?summary=true'), a=d.settings;
@@ -1071,16 +1108,16 @@ else if(view==='users'){
     (items.length?card('原有 Lite 账号',table(['账号','状态','密码','操作'],items.map(x=>[esc(x.username),toggleLabel(x.enabled),'已设置',btn('编辑账号','user',x.username)])),'','account-panel'):'');
 }
 else if(view==='security'){
-  const r=await read('lite/account-recovery');
+  const [r,d]=await Promise.all([read('lite/account-recovery'),read(me.role==='admin'?'security':'lite/member-password')]);
   html=card('恢复码',list([['当前账号',r.username],['状态',r.configured?'已设置':'尚未生成'],['更新时间',r.configured?date(r.updated_at):'—']])+'<p class="muted">可自行设定恢复码或由系统随机生成。查看或更新时需验证密码，使用后自动轮换。</p>',(r.configured?btn('查看恢复码','recovery-view'):'')+btn(r.configured?'重新生成':'生成恢复码','recovery-rotate')+btn('自设恢复码','recovery-custom'));
   if(me.role==='admin'){
-    const d=await read('security'), sync=d.emby_password_sync;
+    const sync=d.emby_password_sync;
     const state=sync?(sync.pending?'待确认，请用相同的新密码重试':sync.enabled?'已开启':'已关闭'):'';
     html+=card('独立管理员',list([['当前账号',d.username],['动态验证码',d.totp_enabled?'已启用':'未启用'],
       ...(sync?[['Emby 管理员密码同步',state]]:[])]),btn('修改密码','password')+btn('设置动态验证码','totp')+
       (sync?btn('Emby 密码同步','emby-admin-sync'):''));
   }
-  else{const d=await read('lite/member-password');html=card('登录密码',list([['加密保存',d.saved?'已开启':'未开启']])+`<p class="muted">${d.shared?'Lite 与 Emby 共用此密码。':'此账号使用 Lite 独立密码。'}${d.saved?'本人验证当前密码后可查看。':'可选择加密保存，之后可在这里查看。'}</p>`,(d.saved?btn('查看密码','member-password-view'):'')+btn('修改密码','member-password-change',d.saved?'saved':'')+btn(d.saved?'停止保存':'保存当前密码','member-password-storage',d.saved?'remove':'keep'))+html;}
+  else{html=card('登录密码',list([['加密保存',d.saved?'已开启':'未开启']])+`<p class="muted">${d.shared?'Lite 与 Emby 共用此密码。':'此账号使用 Lite 独立密码。'}${d.saved?'本人验证当前密码后可查看。':'可选择加密保存，之后可在这里查看。'}</p>`,(d.saved?btn('查看密码','member-password-view'):'')+btn('修改密码','member-password-change',d.saved?'saved':'')+btn(d.saved?'停止保存':'保存当前密码','member-password-storage',d.saved?'remove':'keep'))+html;}
 }
 else if(view==='system'){
   const d=await read('system/status');

@@ -307,8 +307,17 @@ def install(app, admin):
         info = me(request)
         if status not in ('','accepted','downloading','completed','failed','cancelled'):raise HTTPException(400,'未知求片状态')
         page=max(1,min(10000,page))
-        where=" WHERE r.archived_at IS NULL AND (%s OR r.requester=%s) AND r.payload->>'title' ILIKE %s AND (%s='' OR r.status=%s)"
-        args=(info['role']=='admin',info.get('owner_key',info['username']),'%'+q[:100]+'%',status,status)
+        where=" WHERE r.archived_at IS NULL"
+        args=()
+        if info['role']!='admin':
+            where+=" AND r.requester=%s"
+            args+=(info.get('owner_key',info['username']),)
+        if q:
+            where+=" AND r.payload->>'title' ILIKE %s"
+            args+=('%'+q[:100]+'%',)
+        if status:
+            where+=" AND r.status=%s"
+            args+=(status,)
         with db.tx() as c:
             items=c.execute(f"""SELECT r.require_key,coalesce(m.username,r.requester) AS requester,r.status,r.payload,r.job_id,
                 greatest(r.updated_at,j.updated_at) AS updated_at,r.completed_at,j.state,CASE WHEN r.status='completed' THEN 100 ELSE j.progress END AS progress,j.last_error,j.policy->>'mode' AS storage_mode,
@@ -432,6 +441,11 @@ def install(app, admin):
     @app.get('/api/lite/storage',dependencies=[Depends(admin)])
     def storage_budget():return StorageBudget().model_dump()|db.setting('lite_storage',{})
 
+    @app.get('/api/lite/storage-usage',dependencies=[Depends(admin)])
+    def storage_usage():
+        from .storage_meter import snapshot
+        return snapshot() or {'incremental':False}
+
     @app.put('/api/lite/storage',dependencies=[Depends(admin)])
     def storage_budget_save(body:StorageBudget):
         from .lite_storage import wake_metadata_waits
@@ -451,8 +465,12 @@ def install(app, admin):
     @app.put('/api/lite/artwork-quality',dependencies=[Depends(admin)])
     def artwork_quality_save(body:ArtworkQuality):
         from . import artwork_quality,artwork_refresh
-        if body.refresh_existing and not artwork_quality.overview()['profiles'][body.profile]['fits_current_library']:
-            raise HTTPException(409,'按三万条资源估算，此档超过本机磁盘预算。请选择可用档次更新现有图片。')
+        if body.refresh_existing:
+            estimate=artwork_quality.overview(display=True)
+            if estimate.get('pending_initial') or estimate.get('failed') or estimate.get('checking') or estimate.get('pending'):
+                raise HTTPException(409,'正在核对空间占用，请稍后再更新已有图片。新入库的档次可单独保存。')
+            if not estimate['profiles'][body.profile]['fits_current_library']:
+                raise HTTPException(409,'更新现有图片预计超过本机磁盘预算，请选择占用更少的档次。')
         return {'ok':True}|artwork_refresh.configure(body.profile,body.refresh_existing,
                                                     body.refresh_existing and body.compress_existing)
 

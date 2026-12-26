@@ -5,6 +5,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import storage_meter
 from . import artwork, artwork_quality, background_budget, config, db, media
 from .adapters import Emby, UpstreamError, Deferred
 from .security import digest, local_path
@@ -81,7 +82,7 @@ def repair_movie(resource):
             media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False,indent=2).encode())
             db.audit('poster_repair','已用真实资料源竖版封面替换旧备用图',resource['id'])
             return True
-        finally:candidate.unlink(missing_ok=True)
+        finally:storage_meter.unlink(candidate,missing_ok=True)
 
 
 def same_movie(item,identity):
@@ -187,7 +188,7 @@ def repair_landscape(resource,emby,item,*,recheck=False):
                 drop_replaced_cache(prior,'backdrop',old_hash)
             if changed:db.audit('poster_repair','已核验并补齐电影横版封面',resource['id'])
             return changed
-        finally:candidate.unlink(missing_ok=True)
+        finally:storage_meter.unlink(candidate,missing_ok=True)
 
 
 def one():

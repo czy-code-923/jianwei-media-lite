@@ -334,6 +334,18 @@ CREATE TABLE IF NOT EXISTS resource_search_names (
   id uuid PRIMARY KEY REFERENCES resources(id) ON UPDATE CASCADE ON DELETE CASCADE,
   path text NOT NULL, identity_text text NOT NULL, title text
 );
+
+-- Keep status predicates in the same transaction as source changes. Expiry is
+-- evaluated by readers, so an expiring copy does not require a timer or write.
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS category text;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS pending boolean;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS unmatched boolean;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS mapped boolean;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS item text;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS source text;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS media_type text;
 CREATE OR REPLACE FUNCTION jw_resource_search_name() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.retired_at IS NOT NULL THEN
@@ -342,20 +354,29 @@ BEGIN
     END IF;
     RETURN NULL;
   END IF;
-  IF TG_OP='UPDATE' AND OLD.retired_at IS NULL AND OLD.path=NEW.path
-      AND OLD.identity::text=NEW.identity::text
-      AND (OLD.labels->>'title') IS NOT DISTINCT FROM (NEW.labels->>'title') THEN
-    RETURN NULL;
-  END IF;
-  INSERT INTO resource_search_names(id,path,identity_text,title)
-    VALUES(NEW.id,NEW.path,NEW.identity::text,NEW.labels->>'title')
-    ON CONFLICT(id) DO UPDATE SET path=excluded.path,identity_text=excluded.identity_text,title=excluded.title;
+  INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type)
+    VALUES(NEW.id,NEW.path,NEW.identity::text,NEW.labels->>'title',NEW.updated_at,coalesce(NEW.identity->>'category',NEW.labels->>'category'),
+      NEW.emby_item_id='' OR NEW.labels?'invalid_media',NOT NEW.identity?'media_id',
+      NEW.available AND NEW.verified_at IS NOT NULL AND NEW.emby_item_id<>'' AND NOT NEW.labels?'invalid_media',
+      NEW.expires_at,NEW.emby_item_id,NEW.emby_source_id,NEW.identity->>'media_type')
+    ON CONFLICT(id) DO UPDATE SET path=excluded.path,identity_text=excluded.identity_text,title=excluded.title,
+      updated_at=excluded.updated_at,category=excluded.category,pending=excluded.pending,unmatched=excluded.unmatched,
+      mapped=excluded.mapped,expires_at=excluded.expires_at,item=excluded.item,source=excluded.source,media_type=excluded.media_type;
   RETURN NULL;
 END $$;
 DROP TRIGGER IF EXISTS jw_search_name ON resources;
-CREATE TRIGGER jw_search_name AFTER INSERT OR UPDATE OF path,identity,labels,retired_at ON resources
-  FOR EACH ROW EXECUTE FUNCTION jw_resource_search_name();
-INSERT INTO resource_search_names(id,path,identity_text,title)
-  SELECT id,path,identity::text,labels->>'title' FROM resources r
-  WHERE retired_at IS NULL AND NOT EXISTS (SELECT 1 FROM resource_search_names n WHERE n.id=r.id)
-  ON CONFLICT(id) DO NOTHING;
+CREATE TRIGGER jw_search_name AFTER INSERT OR UPDATE OF path,identity,labels,retired_at,updated_at,available,verified_at,
+  emby_item_id,emby_source_id,expires_at ON resources FOR EACH ROW EXECUTE FUNCTION jw_resource_search_name();
+INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type)
+  SELECT id,path,identity::text,labels->>'title',updated_at,coalesce(identity->>'category',labels->>'category'),
+    emby_item_id='' OR labels?'invalid_media',NOT identity?'media_id',
+    available AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels?'invalid_media',
+    expires_at,emby_item_id,emby_source_id,identity->>'media_type' FROM resources r
+  WHERE retired_at IS NULL AND NOT EXISTS (SELECT 1 FROM resource_search_names n WHERE n.id=r.id AND n.updated_at IS NOT NULL)
+  ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,category=excluded.category,pending=excluded.pending,
+    unmatched=excluded.unmatched,mapped=excluded.mapped,expires_at=excluded.expires_at,item=excluded.item,
+    source=excluded.source,media_type=excluded.media_type,path=excluded.path,title=excluded.title,identity_text=excluded.identity_text;
+CREATE INDEX IF NOT EXISTS search_names_page ON resource_search_names(updated_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS search_versions ON resource_search_names(item,source,expires_at) INCLUDE (media_type) WHERE mapped;
+CREATE INDEX IF NOT EXISTS download_history ON jobs(updated_at DESC)
+  WHERE context?'downloader_seen' OR context?'accounting' OR (policy->>'mode' IN ('local','upload_then_delete') AND state='downloading');

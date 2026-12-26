@@ -70,10 +70,9 @@ def summary():
 def _media_mix():
     with db.tx() as c:
         return c.execute("""SELECT count(*) AS total, count(*) FILTER (WHERE movie) AS movies FROM (
-            SELECT bool_or(identity->>'media_type'='movie') AS movie
-            FROM resources WHERE available AND retired_at IS NULL AND verified_at IS NOT NULL
-              AND emby_item_id<>'' AND NOT labels?'invalid_media' AND identity->>'media_type' IN ('movie','tv')
-            GROUP BY emby_item_id,emby_source_id) AS mapped""").fetchone()
+            SELECT bool_or(media_type='movie') AS movie FROM resource_search_names
+            WHERE mapped AND media_type IN ('movie','tv')
+            GROUP BY item,source) AS mapped""").fetchone()
 
 
 @lru_cache(maxsize=1)
@@ -89,7 +88,9 @@ def overview(*, display=False):
     import shutil
 
     report = inventory(display=display)
-    mix = _measured_mix(ROOT,report['measured_at']) if display else _media_mix()
+    if report.get('pending_initial'):
+        return summary()|report
+    mix = _measured_mix(ROOT,int(report['measured_at']//30)) if display else _media_mix()
     count = mix['total']
     fraction = mix['movies'] / count if count else 0.65
     usage = report['allocated']
@@ -121,6 +122,7 @@ def overview(*, display=False):
                          'fits_current_library':max(usage,existing)<=live_room,
                          'sizes':{role:spec[role]._asdict() for role in ('poster','backdrop','episode')}}
     return {'profile':current_profile, 'profiles':profiles, 'target_count':target, 'mapped':count,
+            **{k:report[k] for k in ('checking','failed','pending','processed','incremental','checked_at') if k in report},
             'allocated_bytes':usage, 'reclaimable_cache_bytes':report['reclaimable_cache_bytes'],'measured_at':report['measured_at'],
             'linear_bytes':observed, 'basis':'measured' if measured else 'default',
             'projected_room_bytes':room, 'installation_room_bytes':live_room,

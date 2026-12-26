@@ -8,6 +8,7 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
+from . import storage_meter
 from . import artwork, artwork_quality, background_budget, config, db, media
 from .adapters import Deferred, Emby, UpstreamError
 from .poster_repair import fingerprint
@@ -122,7 +123,7 @@ def drop_replaced_cache(prior,role,checksum):
         if path.is_symlink() or not path.is_file() or before.st_nlink!=1 or fingerprint(path)!=checksum:return
         after=path.lstat()
         if (before.st_dev,before.st_ino,before.st_mtime_ns)==(after.st_dev,after.st_ino,after.st_mtime_ns) and after.st_nlink==1:
-            path.unlink()
+            storage_meter.unlink(path)
     except (FileNotFoundError,GuardError):
         return
 
@@ -187,7 +188,7 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title,*,compres
         if old_hash and old_hash!=new_hash:drop_replaced_cache(prior,role,old_hash)
         return changed
     finally:
-        candidate.unlink(missing_ok=True)
+        storage_meter.unlink(candidate,missing_ok=True)
 
 
 def trim_managed_backgrounds(emby,item_id,native_type):

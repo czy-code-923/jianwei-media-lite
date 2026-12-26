@@ -4,6 +4,7 @@ from itertools import islice
 from pathlib import Path
 import httpx
 from psycopg.types.json import Jsonb
+from . import storage_meter
 from . import db,config
 from .adapters import OpenList,UpstreamError,Deferred,CloudObjectMissing
 from .security import cloud_path,local_path,redacted_error
@@ -146,7 +147,7 @@ def relocate_mapping(source,target):
     target.parent.mkdir(parents=True,exist_ok=True)
     if not target.exists():atomic_write(target,content)
     if target.read_bytes()!=content or source.read_bytes()!=content:raise UpstreamError('映射复制期间内容变化，保留两侧等待核对',permanent=True)
-    source.unlink()
+    storage_meter.unlink(source)
 
 
 def hide_mapping(task,resource):

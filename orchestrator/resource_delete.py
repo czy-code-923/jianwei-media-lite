@@ -4,6 +4,7 @@ from pathlib import Path
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel
 from psycopg.types.json import Jsonb
+from . import storage_meter
 from . import db,config,media
 from .adapters import CloudObjectMissing,Deferred,OpenList,UpstreamError
 from .security import seal,unseal,digest,local_path,cloud_path,redacted_error
@@ -57,11 +58,11 @@ def remove_exclusive_sidecars(mapping):
     for record in records:
         for item in (record['sidecars'] or {}).values():
             p=Path(item['local_path'])
-            if p.parent==path.parent and p.is_file():local_path(p,[config.ROOT/'library']).unlink();removed.append(p.name)
+            if p.parent==path.parent and p.is_file():storage_meter.unlink(local_path(p,[config.ROOT/'library']));removed.append(p.name)
     for suffix in ('.jpg','.jpeg','.png','.webp','-thumb.jpg','-thumb.png','-landscape.jpg','-poster.jpg'):
         image=path.with_name(path.stem+suffix)
         if image.is_file():
-            local_path(image,[config.ROOT/'library']).unlink();removed.append(image.name)
+            storage_meter.unlink(local_path(image,[config.ROOT/'library']));removed.append(image.name)
     return removed
 
 def retire_iso(task, resource, account):
@@ -194,7 +195,7 @@ def perform(task):
                 q=local_path(quarantined,[config.ROOT/'quarantine'],exists=False)
                 if q.is_file():q.unlink()
             for path in (Path(mapping),Path(mapping).with_suffix('.nfo')):
-                if path.exists():local_path(path,[config.ROOT/'library']).unlink()
+                if path.exists():storage_meter.unlink(local_path(path,[config.ROOT/'library']))
             folder=Path(mapping).parent
             for parent in ((folder,folder.parent) if folder.name.startswith('Season ') else (folder,)):
                 if not parent.is_relative_to(config.ROOT/'library') or parent==config.ROOT/'library':continue
@@ -202,11 +203,11 @@ def perform(task):
                 if manifest.is_file():
                     data=json.loads(manifest.read_text(encoding='utf-8'));data['files']=[f for f in data.get('files',[]) if f.get('id') not in {r['id'] for r in rows}]
                     if data['files']:media.atomic_write(manifest,json.dumps(data,ensure_ascii=False).encode())
-                    else:manifest.unlink()
+                    else:storage_meter.unlink(manifest)
                 if not any(p.suffix.lower() in media.VIDEO|{'.strm'} for p in parent.rglob('*') if p.is_file()):
                     # Only metadata in this known organized media folder.
                     for path in list(parent.rglob('*')):
-                        if path.is_file() and path.suffix.lower() in ('.jpg','.png','.nfo','.json'):local_path(path,[config.ROOT/'library']).unlink()
+                        if path.is_file() and path.suffix.lower() in ('.jpg','.png','.nfo','.json'):storage_meter.unlink(local_path(path,[config.ROOT/'library']))
                     title=parent.parent if parent.name.startswith('Season ') else parent
                     if re.search(r'\[(?:tmdb|tvdb|musicbrainz|local_music)id=[A-Za-z0-9_-]+\]$',title.name,re.I):
                         try:
@@ -219,7 +220,10 @@ def perform(task):
             shared=c.execute('SELECT 1 FROM resources WHERE asset_key=%s AND NOT(id=ANY(%s)) LIMIT 1',(resource['asset_key'],ids)).fetchone()
         if not shared:
             directory=config.ROOT/'metadata'/digest(media.asset_key(resource['identity']))
-            if directory.is_dir():shutil.rmtree(local_path(directory,[config.ROOT/'metadata'],exists=False))
+            if directory.is_dir():
+                owned=local_path(directory,[config.ROOT/'metadata'],exists=False)
+                try:shutil.rmtree(owned)
+                finally:storage_meter.removed_tree(owned)
     emby_rows=db.connectors('emby')
     if emby_rows and automatic:
         from .path_repair import notify

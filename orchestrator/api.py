@@ -168,8 +168,9 @@ def overview():
     with db.tx() as c:
         states=c.execute('SELECT state,count(*) AS count FROM jobs WHERE archived_at IS NULL GROUP BY state').fetchall()
         counts={x['state']:x['count'] for x in states}
-        resources=c.execute("""SELECT count(DISTINCT (r.emby_item_id,r.emby_source_id)) AS count
-          FROM resources r WHERE r.retired_at IS NULL AND """+IMPORTED_RESOURCE).fetchone()['count']
+        resources=c.execute("""SELECT count(*) AS count FROM (
+            SELECT DISTINCT item,source FROM resource_search_names
+            WHERE mapped AND (expires_at IS NULL OR expires_at>now())) versions""").fetchone()['count']
         outbox=c.execute('SELECT count(*) AS count FROM outbox WHERE sent_at IS NULL').fetchone()['count']
         errors=c.execute("SELECT count(*) AS count FROM audit WHERE created_at>now()-interval '24 hours' AND category LIKE '%error%'").fetchone()['count']
         audit=c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 12').fetchall()
@@ -545,23 +546,20 @@ IMPORTED_RESOURCE="r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<
 @app.get('/api/resources',dependencies=[Depends(admin)])
 def resources(page:int=1,status:str='all',category:str='',q:str=''):
     page=max(1,min(page,10000))
-    filters={'all':'true','pending':"(r.emby_item_id='' OR r.labels?'invalid_media')",
-             'unmatched':"NOT (r.identity ? 'media_id')",'imported':IMPORTED_RESOURCE}
-    where="r.retired_at IS NULL AND "+filters.get(status,'false')
+    filters={'all':'true','pending':'pending','unmatched':'unmatched',
+             'imported':'mapped AND (expires_at IS NULL OR expires_at>now())'}
+    where=filters.get(status,'false')
     args=[]
     if category:
-        where+=" AND coalesce(r.identity->>'category',r.labels->>'category')=%s"
+        where+=" AND category=%s"
         args.append(category)
     if q:
         term=q[:200]
-        # Plain Chinese has no case distinction. Keep ILIKE for general
-        # patterns, including wildcards, mixed scripts and English names.
         op='LIKE' if all('\u4e00'<=ch<='\u9fff' for ch in term) else 'ILIKE'
-        where+=f""" AND r.id IN (SELECT n.id FROM resource_search_names n
-           WHERE n.path {op} %s OR n.identity_text {op} %s OR n.title {op} %s)"""
+        where+=f" AND (path {op} %s OR identity_text {op} %s OR title {op} %s)"
         args.extend(['%'+term+'%']*3)
     with db.tx() as c:
-        total,ids=_page_ids(c,'resources r','updated_at',where,args,page,status!='all' or category or q)
+        total,ids=_page_ids(c,'resource_search_names','updated_at',where,args,page,status!='all' or category or q)
         rows=c.execute(f"""SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,
             ({IMPORTED_RESOURCE}) AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id
             LEFT JOIN subtitle_jobs s ON s.resource_id=r.id WHERE r.id=ANY(%s) AND r.retired_at IS NULL
