@@ -574,6 +574,10 @@ def install(app, admin):
                     raise HTTPException(403, 'Emby 账号已停用')
                 if path_lower == 'users/me' and read_only:
                     return Response(verified.content, media_type='application/json', headers={'Cache-Control': 'no-store'})
+                if emby_streams.USER_RESUME.fullmatch(path):
+                    if not read_only:raise HTTPException(405,'续播列表仅支持读取')
+                    # Keep trailing-slash variants in the normal item-list response filtering.
+                    path=path.rstrip('/')
                 details=emby_streams.ITEM_DETAILS.fullmatch(path)
                 playback_info=emby_streams.PLAYBACK_INFO.fullmatch(path)
                 protected_id=(media[2] or media[4] or media[5]) if media else subtitle[1] if subtitle else image[1] if image else playback_info[1] if playback_info else details[1] if details else None
@@ -770,7 +774,7 @@ def install(app, admin):
                     detail=emby_streams.ITEM_DETAILS.fullmatch(path)
                     if detail and str(item)==detail[1] and data.get('Type') in ('Movie','Episode','Video','Audio'):
                         versions=[s for s in (data.get('MediaSources') or []) if s.get('Id')]
-                        media_ua=known_media_agent(media_entry)
+                        media_ua=playback_media_agent(media_entry,request.headers.get('user-agent',''))
                         if media_ua and len(versions)==1 and (emby_streams.private_path(data.get('Path')) or emby_streams.private_path(versions[0].get('Path'))):
                             startup=await run_in_threadpool(db.setting,'playback_startup',{})
                             if startup.get('warm_links',True) and startup.get('warm_on_details',True):

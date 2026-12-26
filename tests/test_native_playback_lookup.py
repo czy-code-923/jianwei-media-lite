@@ -50,6 +50,10 @@ def test_prepared_direct_proof_is_bound_to_current_mapping_and_credential(monkey
     assert cloud_links.prepare_hint(resource,row)
     assert cloud_links.prepared(resource,row,'player')=='verified'
     assert cloud_links.prepared(resource|{'mapping_version':resource['mapping_version']+1},row,'player') is None
+    assert cloud_links.prepared(resource|{'provider_file_id':'124'},row,'player') is None
+    assert cloud_links.prepared(resource|{'provider_file_id':''},row,'player') is None
+    assert cloud_links.prepared(resource|{'connector_id':uuid.uuid4()},row,'player') is None
+    assert cloud_links.prepared(resource,row|{'config':row['config']|{'root':'/moved'}},'player') is None
     assert cloud_links.prepared(resource,row|{'secret':seal({'something':'different'})},'player') is None
     cloud_links.queue_hint(resource,row,invalidate=True)
     assert cloud_links.prepared(resource,row,'player') is None
@@ -87,3 +91,94 @@ def test_due_native_receipt_refresh_only_for_recently_played_media(monkeypatch):
     with db.tx() as c:
         saved=c.execute("SELECT labels FROM resources WHERE emby_item_id='played'").fetchone()['labels']
     assert saved[cloud_links.REFRESH_DUE]>int(time.time())+4*3600
+
+
+def test_replica_reuses_only_fresh_native_identity_and_same_ua_range_proof(monkeypatch):
+    from orchestrator import mirror_runtime,replicas
+    from test_dec07_features import mapped
+    from test_automation import row
+    a,b=account('A'),account('B');rid=mapped(a);source=row(rid)
+    task={'id':uuid.uuid4(),'source_id':rid,'target_id':b['id'],'state':'verifying','context':{'method':'share115','cloud_received':True,'target_cid':'123','remote_fid':'456','retention_days':1}}
+    remote='/B/见微副本/'+str(task['id'])+'/'+source['path'].rsplit('/',1)[1]
+    task['context']['native_copy_proof']=mirror_runtime.save_copy_proof(task,source,b,remote,'456')
+    with db.tx() as c:c.execute("INSERT INTO replica_tasks(id,source_id,target_id,state) VALUES(%s,%s,%s,'verifying')",(task['id'],rid,b['id']))
+    class Cloud:
+        def __init__(self,*a):pass
+        def stat(self,*a):pytest.fail('Fresh native hash/size receipt must avoid a duplicate stat')
+        def link(self,path,ua):return adapters.VerifiedMediaURL('https://cdn.example.test/movie',source['size'],ua)
+    monkeypatch.setattr(replicas,'OpenList',Cloud);monkeypatch.setattr(replicas,'endpoint',lambda *a:None)
+    monkeypatch.setattr(replicas.httpx,'Client',lambda **kw:pytest.fail('Same-UA exact range proof already read the media byte'))
+    replicas.step(task)
+    with db.tx() as c:
+        copy=c.execute('SELECT * FROM resources WHERE connector_id=%s AND path=%s',(b['id'],remote)).fetchone()
+    assert copy['available'] and copy['provider_hash']==source['provider_hash'] and copy['verified_at']
+
+
+@pytest.mark.parametrize('change',['none','credential','mapping','occupied','disabled'])
+def test_native_replica_commits_only_to_current_target_and_gateway_version(monkeypatch,change):
+    import time
+    from orchestrator import mirror_runtime,replicas,gateway
+    from orchestrator.security import seal,unseal
+    from test_dec07_features import mapped
+    from test_automation import row
+
+    a,b=account('A'),account('B')
+    rid=mapped(a);tid=uuid.uuid4();size=80*1024**3
+    remote='/B/见微副本/'+str(tid)+'/Movie.mkv'
+    client={'ua':'Player','viewer':'a'*64,'ip':'192.0.2.1','item_id':'native','at':int(time.time())}
+    with db.tx() as c:
+        c.execute('UPDATE resources SET size=%s,labels=%s WHERE id=%s',
+                  (size,Jsonb({cloud_links.PENDING:1,cloud_links.REFRESH_DUE:2}),rid))
+        b=c.execute('UPDATE connectors SET config=config||%s WHERE id=%s RETURNING *',
+                    (Jsonb({'native_id_links':change!='disabled'}),b['id'])).fetchone()
+        task=c.execute('INSERT INTO replica_tasks(id,source_id,target_id) VALUES(%s,%s,%s) RETURNING *',
+                       (tid,rid,b['id'])).fetchone()
+        if change=='occupied':
+            c.execute("INSERT INTO resources(id,asset_key,connector_id,path,size) VALUES(%s,'other',%s,%s,%s)",
+                      (uuid.uuid4(),b['id'],remote,size))
+    source=row(rid)
+    ctx=task['context']
+    ctx.update(method='share115',remote=remote,cloud_received=True,target_cid='123',remote_fid='456',
+               remote_pickcode='abcdefghijklm123',playback_client=seal(client))
+    ctx['native_copy_proof']=mirror_runtime.save_copy_proof(task,source,b,remote,'456')
+    replicas.update(task,'verifying',ctx)
+    with db.tx() as c:
+        task=c.execute('SELECT * FROM replica_tasks WHERE id=%s',(tid,)).fetchone()
+    assert 'abcdefghijklm123' not in str(task['context'])
+    calls=[]
+    def download(account,fid,pc,name,total,ua,*,priority,**kwargs):
+        assert (account['id'],fid,pc,name,total,priority)==(b['id'],'456','abcdefghijklm123','Movie.mkv',size,True)
+        calls.append(ua)
+        with db.tx() as c:
+            if change=='credential':c.execute('UPDATE connectors SET secret=%s WHERE id=%s',(seal({}),b['id']))
+            if change=='mapping':c.execute('UPDATE resources SET mapping_version=mapping_version+1 WHERE id=%s',(rid,))
+        return adapters.VerifiedMediaURL('https://cdn.example.test/'+ua,total,ua)
+    monkeypatch.setattr(cloud_links,'download',download)
+    monkeypatch.setattr(replicas,'OpenList',lambda *_:None)
+    monkeypatch.setattr(replicas,'endpoint',lambda *_:None)
+    monkeypatch.setattr(gateway,'OpenList',lambda *_:pytest.fail('no OpenList fallback for verified copy'))
+    if change in ('credential','mapping','occupied'):
+        with pytest.raises(adapters.UpstreamError if change=='occupied' else adapters.Deferred):
+            replicas.step(task)
+    else:replicas.step(task)
+    with db.tx() as c:
+        assert not c.execute('SELECT 1 FROM lite_disk_reservations').fetchone()
+        copy=c.execute('SELECT * FROM resources WHERE connector_id=%s',(b['id'],)).fetchone()
+        hint=c.execute("SELECT key,value FROM source_search_cache WHERE key LIKE 'native-proof:%'").fetchone()
+        if change!='none':
+            assert not hint and not c.execute('SELECT 1 FROM link_cache').fetchone()
+            if change=='occupied':assert copy['asset_key']=='other' and not copy['labels'] and not copy['verified_at']
+            elif change=='disabled':assert copy['available'] and copy['verified_at']
+            else:assert not copy
+            return
+    assert copy['provider_file_id']=='456' and copy['mapping_version']>1
+    assert cloud_links.PENDING not in copy['labels'] and copy['labels'][cloud_links.REFRESH_DUE]>time.time()
+    assert hint['key']=='native-proof:'+cloud_links.hint_scope(copy,b)
+    assert 'abcdefghijklm123' not in hint['value'] and unseal(hint['value'])['pickcode']=='abcdefghijklm123'
+    def play(ua):
+        return gateway.choose('native',ua,client['ip'],client['viewer'],media_source_id='version',
+                              delivery=True,route_mode='direct',connector_id=b['id'])
+    first=play('Player')
+    assert first['cache_hit'] and first['link_source']=='115-id' and calls==['Player']
+    second=play('Other')
+    assert not second['cache_hit'] and second['url'].endswith('/Other') and calls==['Player','Other']

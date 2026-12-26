@@ -14,10 +14,10 @@ ORIGINAL=re.compile(r'(Videos?|Audio)/('+ITEM+r')/(?:stream|original)(?:\.('+'|'
 SUBTITLE=re.compile(r'(?:Videos?|Items)/('+ITEM+r')/('+ITEM+r')/Subtitles/(\d{1,5})(?:/\d{1,19})?/Stream\.(srt|vtt|ass|ssa|sub|idx|sup|ttml|smi)',re.I)
 SUBTITLE_EXT={'subrip':'srt','srt':'srt','webvtt':'vtt','vtt':'vtt','ass':'ass','ssa':'ssa','vobsub':'sub','pgssub':'sup','microdvd':'sub'}
 PLAYBACK_INFO=re.compile(r'Items/('+ITEM+r')/PlaybackInfo',re.I)
-ITEM_DETAILS=re.compile(r'(?:Users/'+ITEM+r'/)?Items/('+ITEM+r')',re.I)
+ITEM_DETAILS=re.compile(r'(?:Users/'+ITEM+r'/)?Items/(?!Resume\Z)('+ITEM+r')',re.I)
 NATIVE_ITEM_ID=r'(?:[0-9]{1,20}|[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})'
-USER_ITEM_ALIAS=re.compile(r'Items/(Resume|'+NATIVE_ITEM_ID+r')',re.I)
-USER_RESUME=re.compile(r'Users/('+ITEM+r')/Items/Resume',re.I)
+USER_ITEM_ALIAS=re.compile(r'Items/('+NATIVE_ITEM_ID+r')',re.I)
+USER_RESUME=re.compile(r'(?:Users/('+ITEM+r')/)?Items/Resume/*',re.I)
 SIMILAR_ITEMS=re.compile(r'(?:(?:Items|Shows|Movies|Trailers)/'+ITEM+r'|Users/('+ITEM+r')/Items/('+ITEM+r'))/Similar/?',re.I)
 MOVIE_RECOMMENDATIONS=re.compile(r'Movies/Recommendations/?',re.I)
 APPENDED_URL=re.compile(r'(?:emby)?(https?):/{1,2}([^/]+)(/.*)',re.I)
@@ -310,17 +310,17 @@ def personal_read(path,params,user_id):
     resume=USER_RESUME.fullmatch(path)
     if not alias and not resume:
         return path,params
-    expected=user_id if alias else resume[1]
-    if any(k.casefold()=='userid' and v and v!=expected for k,v in params):
+    if resume and resume[1] and resume[1]!=user_id:
+        raise HTTPException(403,'媒体进度请求的账号不一致')
+    if any(k.casefold()=='userid' and v and v!=user_id for k,v in params):
         raise HTTPException(403,'媒体进度请求的账号不一致')
     params=[(k,v) for k,v in params if k.casefold()!='userid']
-    if alias:
-        path='Users/'+user_id+'/'+path
-    if path.casefold().endswith('/resume'):
+    if resume:
+        path='Items/Resume'
         supplied={k.casefold() for k,_ in params}
         defaults=(('Recursive','true'),('EnableUserData','true'),('MediaTypes','Video,Audio'))
         params.extend((key,value) for key,value in defaults if key.casefold() not in supplied)
-    return path,params
+    return 'Users/'+user_id+'/'+path,params
 
 
 def project(data,request,prefix,token,requested='',playback=False,facts_by_item=None):

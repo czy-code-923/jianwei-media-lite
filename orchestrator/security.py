@@ -1,4 +1,6 @@
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import hmac
 import ipaddress
@@ -81,19 +83,42 @@ def account_path(value,root='/'):
     path=PurePosixPath(value)
     return cloud_path(str(path if path.is_relative_to(base) else base.joinpath(value.lstrip('/'))),str(base))
 
+_playback_dns=ContextVar('playback_dns',default=None)
+
+@contextmanager
+def playback_dns():
+    """Keep validated TCP peers only until this playback resolution finishes."""
+    token=_playback_dns.set({})
+    try:yield
+    finally:_playback_dns.reset(token)
+
+def checked_cdn_peers(host):
+    state=_playback_dns.get()
+    return state.get(host) if state is not None else None
+
 def endpoint(value, allow_private=False, hosts=None):
     u = urlsplit(value)
     if u.scheme not in ('https', 'http') or not u.hostname or u.username or u.password or u.fragment:
         raise GuardError('只允许无凭据的 HTTP(S) 地址')
     if hosts and u.hostname.lower() not in hosts:
         raise GuardError('出站域名不在允许列表中')
+    dns=_playback_dns.get()
+    share=(dns is not None and not allow_private and u.scheme=='https' and u.port in (None,443)
+           and u.hostname.endswith('.115cdn.net'))
     try:
-        addresses = {ipaddress.ip_address(v[4][0]) for v in socket.getaddrinfo(u.hostname, u.port or 443)}
+        if share and u.hostname in dns:return value.rstrip("/")
+        if share:
+            records=socket.getaddrinfo(u.hostname,443,type=socket.SOCK_STREAM)
+            addresses=tuple(dict.fromkeys(ipaddress.ip_address(v[4][0]) for v in records))
+            if not addresses:raise EndpointUnavailable('域名解析失败')
+        else:
+            addresses = {ipaddress.ip_address(v[4][0]) for v in socket.getaddrinfo(u.hostname, u.port or 443)}
     except OSError as e:
         raise EndpointUnavailable('域名解析失败') from e
     for a in addresses:
         if a.is_link_local or a.is_multicast or a.is_unspecified or (not allow_private and not a.is_global):
             raise GuardError('出站地址被安全规则阻止')
+    if share:dns[u.hostname]=tuple(str(a) for a in addresses[:8])
     return value.rstrip('/')
 
 def safe_name(value):

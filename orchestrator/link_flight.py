@@ -2,9 +2,14 @@
 import time,uuid
 from . import db
 from .adapters import Deferred
-from .security import unseal,seal
+from .security import digest,unseal,seal
 
 class LinkWait(Deferred):shared_wait=True
+
+def cache_key(resource_id,version,mode,viewer,ua,ip,local_proxy=''):
+    """Only server-side proxy references can be shared between viewers."""
+    scope=(ua,) if mode=='proxy' else (viewer,ua,ip,local_proxy) if local_proxy else (viewer,ua,ip)
+    return digest('\0'.join((str(resource_id),str(version),mode,*scope)))
 
 def cache_seconds(value,requested,now=None):
     """Never outlive a signed expiry; unknown formats stay at two minutes."""
@@ -22,15 +27,25 @@ def cache_seconds(value,requested,now=None):
             except (ValueError,OverflowError):pass
     return max(0,min(ttl,int(min(deadlines)-now-30))) if deadlines else min(ttl,120)
 
-def cached(c,key):
-    r=c.execute('SELECT ciphertext FROM link_cache WHERE cache_key=%s AND expires_at>now()',(key,)).fetchone()
+def cached(c,key,connector=None,version=None):
+    r=c.execute('SELECT ciphertext,connector_id,mapping_version FROM link_cache WHERE cache_key=%s AND expires_at>now()',(key,)).fetchone()
+    if r and connector is not None and str(r['connector_id'])!=str(connector):return None
+    if r and version is not None and r['mapping_version']!=version:return None
     return unseal(r['ciphertext']) if r else None
+
+def publish(c,key,connector,version,value,ttl):
+    seconds=cache_seconds(value,ttl)
+    if seconds<=0:return
+    c.execute("""INSERT INTO link_cache VALUES(%s,%s,%s,now()+%s*interval '1 second',%s)
+        ON CONFLICT(cache_key) DO UPDATE SET connector_id=excluded.connector_id,
+        ciphertext=excluded.ciphertext,expires_at=excluded.expires_at,mapping_version=excluded.mapping_version""",
+        (key,connector,seal(value),seconds,version))
 
 def get(key,connector,version,ttl,build):
     owner=db.owner_instance()+':'+str(uuid.uuid4());operation='link:'+key;deadline=time.monotonic()+16
     while True:
         with db.tx() as c:
-            value=cached(c,key)
+            value=cached(c,key,connector,version)
             if value is not None:return value,True
             won=c.execute("INSERT INTO operation_leases VALUES(%s,%s,now()+interval '40 seconds') ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at WHERE operation_leases.expires_at<now() RETURNING owner",(operation,owner)).fetchone()
         if won:break
@@ -41,14 +56,13 @@ def get(key,connector,version,ttl,build):
         # A waiter may read the cache before the prior owner commits, then win
         # its insert just after that owner publishes and releases the lease.
         # Recheck after ownership: otherwise the same link is resolved twice.
-        with db.tx() as c:value=cached(c,key)
+        with db.tx() as c:value=cached(c,key,connector,version)
         if value is not None:return value,True
         value=build()
         with db.tx() as c:
             own=c.execute('SELECT 1 FROM operation_leases WHERE key=%s AND owner=%s AND expires_at>now() FOR UPDATE',(operation,owner)).fetchone()
             if not own:raise LinkWait('直链解析租约已过期，请重试',retry_after=2)
-            seconds=cache_seconds(value,ttl)
-            c.execute("INSERT INTO link_cache VALUES(%s,%s,%s,now()+%s*interval '1 second',%s) ON CONFLICT(cache_key) DO UPDATE SET ciphertext=excluded.ciphertext,expires_at=excluded.expires_at,mapping_version=excluded.mapping_version",(key,connector,seal(value),seconds,version))
+            publish(c,key,connector,version,value,ttl)
         return value,False
     finally:
         with db.tx() as c:c.execute('DELETE FROM operation_leases WHERE key=%s AND owner=%s',(operation,owner))

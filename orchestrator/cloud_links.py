@@ -23,9 +23,11 @@ def cache_key(resource,account):
     return 'native-file:'+digest(json.dumps(signature)),signature
 
 
-def remember(resource,account,fid,pc):
-    key,signature=cache_key(resource,account)
-    db.save_setting(key,seal({'signature':signature,'fid':fid,'pc':pc,'at':time.time()}))
+def signing_timeout(bounded):
+    # The optional native signer shares the startup budget with the exact
+    # byte check. HTTPX timeouts are per phase, not a total elapsed timeout.
+    return httpx.Timeout(connect=min(1.5,bounded.connect),read=min(2.4,bounded.read),
+                         write=min(1,bounded.write),pool=min(.4,bounded.pool))
 
 
 def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=False,tunnel=None):
@@ -43,6 +45,8 @@ def download(account,file_id,pickcode,name,size,ua,priority=False, *, relay=Fals
     with account_slot(account,'link' if priority else 'api'),(nullcontext(tunnel) if tunnel is not None else provider_client()) as client:
         record('115-wait',started)
         bounded=timeout()
+        if bounded is not None and priority and tunnel is None:
+            bounded=signing_timeout(bounded)
         kwargs={'timeout':bounded} if bounded is not None else {'timeout':httpx.Timeout(6,connect=3,write=6,pool=2)} if urgent.get() else {}
         started=time.monotonic()
         try:
@@ -101,14 +105,19 @@ def hint_scope(resource,account):
 
 
 def prepared(resource,account,ua,priority=True, *, relay=False,local_proxy=''):
-    if account['config'].get('driver')!='115 Cloud' or not resource.get('provider_hash'):
+    if (account['config'].get('driver')!='115 Cloud' or not resource.get('provider_hash')
+            or str(resource.get('connector_id',account['id']))!=str(account['id'])):
         return None
+    scope=hint_scope(resource,account)
     with db.tx() as c:
         cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',
-            ('native-proof:'+hint_scope(resource,account),)).fetchone()
+            ('native-proof:'+scope,)).fetchone()
     try:hint=unseal(cached['value']) if cached else {}
     except (InvalidToken,ValueError):return None
-    if not hint or str(resource.get('provider_file_id') or hint['file'])!=hint['file']:
+    # Older encrypted hints are still usable under their original scoped key.
+    if (not isinstance(hint,dict) or hint.get('scope',scope)!=scope
+            or not hint.get('file') or str(resource.get('provider_file_id') or '')!=hint['file']
+            or not hint.get('pickcode')):
         return None
     args=account,hint['file'],hint['pickcode'],posixpath.basename(resource['path']),resource['size'],ua
     if local_proxy and not relay:
@@ -132,21 +141,30 @@ def prepare_hint(resource,account):
     from .cloud_mirrors import file_info
     _,file_id,value=file_info(resource,account,details=True)
     pickcode=value.get('pc') or value.get('pick_code') or value.get('pickcode')
-    if not isinstance(pickcode,str) or not re.fullmatch(r'[a-zA-Z0-9]{10,30}',pickcode):
-        return False
-    hint=seal({'file':file_id,'pickcode':pickcode})
     with db.tx() as c:
-        due=int(time.time())+PROOF_HOURS*3600-REFRESH_AHEAD_SECONDS
-        matched=c.execute("""UPDATE resources SET labels=(labels-%s)||%s
-            WHERE id=%s AND mapping_version=%s AND available AND retired_at IS NULL AND path=%s
-                AND size=%s AND provider_hash=%s AND provider_file_id=%s RETURNING id""",
-            (PENDING,Jsonb({REFRESH_DUE:due}),resource['id'],resource['mapping_version'],resource['path'],
-             resource['size'],resource['provider_hash'],file_id)).fetchone()
-        if not matched:return False
-        c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 hour')
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at""",
-            ('native-proof:'+hint_scope(resource,account),hint,PROOF_HOURS))
-        return True
+        return save_hint(c,resource,account,file_id,pickcode)
+
+
+def save_hint(c,resource,account,file_id,pickcode):
+    """Store an already verified 115 identity with its exact resource mapping."""
+    if (account['config'].get('driver')!='115 Cloud' or not resource.get('provider_hash')
+            or not isinstance(file_id,str) or not file_id.isdigit()
+            or not isinstance(pickcode,str) or not re.fullmatch(r'[a-zA-Z0-9]{10,30}',pickcode)):
+        return False
+    due=int(time.time())+PROOF_HOURS*3600-REFRESH_AHEAD_SECONDS
+    matched=c.execute("""UPDATE resources SET labels=(labels-%s)||%s
+        WHERE id=%s AND mapping_version=%s AND available AND retired_at IS NULL AND path=%s
+            AND size=%s AND provider_hash=%s AND provider_file_id=%s AND connector_id=%s
+            AND (expires_at IS NULL OR expires_at>now()) RETURNING id""",
+        (PENDING,Jsonb({REFRESH_DUE:due}),resource['id'],resource['mapping_version'],resource['path'],
+         resource['size'],resource['provider_hash'],file_id,account['id'])).fetchone()
+    if not matched:return False
+    scope=hint_scope(resource,account)
+    hint=seal({'file':file_id,'pickcode':pickcode,'scope':scope})
+    c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 hour')
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at""",
+        ('native-proof:'+scope,hint,PROOF_HOURS))
+    return True
 
 
 def prepare_one():

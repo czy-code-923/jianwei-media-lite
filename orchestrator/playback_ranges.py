@@ -11,14 +11,26 @@ _pending=0
 MAX_RANGE=512*1024
 
 
+def byte_span(value,size):
+    # Container indexes are often requested as a suffix instead of an
+    # absolute offset. Both forms must address the exact same verified bytes.
+    match=re.fullmatch(r'bytes=(\d{0,18})-(\d{0,18})',value)
+    if not match or size<=0:return None
+    if not match[1]:
+        if not match[2] or not int(match[2]):return None
+        return max(0,size-int(match[2])),size-1
+    start=int(match[1])
+    end=min(int(match[2]),size-1) if match[2] else size-1
+    return (start,end) if start<=end else None
+
+
 def scope(row,ticket,body):
     if body.if_range or body.method!='GET' or ticket.get('system_probe') or not row['verified_at'] or not row['provider_hash']:
         return None
-    span=re.fullmatch(r'bytes=(\d{1,18})-(\d{0,18})',body.range)
-    if not span:return None
     size=row['size']
-    start=int(span[1])
-    end=min(int(span[2]),size-1) if span[2] else size-1
+    span=byte_span(body.range,size)
+    if not span:return None
+    start,end=span
     length=end-start+1
     if not 0<length<=MAX_RANGE:return None
     # Repeat seeks also reuse short exact spans. The same global byte cap
@@ -30,12 +42,11 @@ def capture_scope(row,ticket,body,headers):
     """Keep the verified first part of real large or open-ended Range reads."""
     if body.if_range or body.method!='GET' or ticket.get('system_probe') or not row['verified_at'] or not row['provider_hash']:
         return None
-    span=re.fullmatch(r'bytes=(\d{1,18})-(\d{0,18})',body.range)
+    span=byte_span(body.range,row['size'])
     actual=re.fullmatch(r'bytes (\d{1,18})-(\d{1,18})/(\d{1,18})',headers.get('content-range',''))
     if not span or not actual:return None
     size=row['size']
-    start=int(span[1])
-    end=min(int(span[2]),size-1) if span[2] else size-1
+    start,end=span
     if tuple(map(int,actual.groups()))!=(start,end,size) or not 0<=start<=end:return None
     return (ticket['resource'],ticket['mapping_version'],row['provider_hash'],size,start,min(end,start+MAX_RANGE-1))
 
@@ -46,7 +57,8 @@ def _trim(capacity,now):
         if expiry<=now:
             _entries.pop(key)
             _used-=len(payload)
-    while _used>capacity:
+    # Small metadata probes must not turn a byte cap into millions of keys.
+    while _used>capacity or len(_entries)>256:
         _used-=len(_entries.popitem(last=False)[1][1])
 
 

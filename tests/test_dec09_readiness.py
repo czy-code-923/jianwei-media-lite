@@ -2,7 +2,7 @@ import importlib.util,json,time,uuid
 from pathlib import Path
 import pytest
 from orchestrator import db,naming,metadata_policy,mirror_runtime,link_flight,adapters,feeds
-from orchestrator.security import digest,seal
+from orchestrator.security import seal
 from test_workflow import isolated
 from test_dec07_features import account
 
@@ -53,10 +53,16 @@ def test_filename_independently_disambiguates_equal_translated_titles():
 
 def test_verified_copy_url_primes_only_exact_client_and_mapping():
     a=account();rid=uuid.uuid4();client={'ua':'ExactPlayer','ip':'192.0.2.1','viewer':'v','at':int(time.time())}
-    with db.tx() as c:mirror_runtime.prime_link(c,rid,a,7,'https://cdn.example/video',client)
-    key=lambda ua,ip,viewer,version:digest(str(rid)+'\0'+viewer+'\0'+ua+'\0'+ip+'\0'+str(version)+'\0redirect')
+    link=adapters.VerifiedMediaURL('https://cdn.example/video',100,client['ua'])
+    with db.tx() as c:mirror_runtime.prime_link(c,rid,a,7,link,client,size=100)
+    key=lambda ua,ip,viewer,version:link_flight.cache_key(rid,version,'redirect',viewer,ua,ip)
     with db.tx() as c:
-        assert link_flight.cached(c,key('ExactPlayer','192.0.2.1','v',7))
+        k=key('ExactPlayer','192.0.2.1','v',7)
+        assert link_flight.cached(c,k,a['id'],7)=={'url':str(link),'source':'openlist'}
+        assert not link_flight.cached(c,k,uuid.uuid4(),7)
+        assert not link_flight.cached(c,k,a['id'],8)
+        assert not link_flight.cached(c,link_flight.cache_key(rid,7,'redirect','v','ExactPlayer','192.0.2.1','local-node'))
+        assert not link_flight.cached(c,link_flight.cache_key(rid,7,'proxy','v','ExactPlayer','192.0.2.1'))
         for args in [('Other','192.0.2.1','v',7),('ExactPlayer','192.0.2.2','v',7),('ExactPlayer','192.0.2.1','other',7),('ExactPlayer','192.0.2.1','v',8)]:assert link_flight.cached(c,key(*args)) is None
     assert mirror_runtime.playback_client({'playback_client':seal(client)})==client
     assert mirror_runtime.playback_client({'playback_client':seal(client|{'at':int(time.time())-91})})=={}

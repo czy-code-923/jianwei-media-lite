@@ -8,8 +8,8 @@ import time
 import uuid
 from contextlib import contextmanager
 from typing import Literal
-from pathlib import Path
-from urllib.parse import urljoin
+from pathlib import PurePosixPath
+from urllib.parse import urljoin,urlsplit
 import httpx
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
@@ -101,6 +101,14 @@ def enqueue(source_id,target_id,retention_days=0,dynamic=False,purpose='manual')
 
 def update(task,state,context,wait=3):
     if wait==3 and context.get('method') in ('cloud115','share115'):wait=0
+    if state=='verifying' and context.get('method')=='share115':
+        # Persist the pickcode and the verified destination together, including
+        # while a provider retry or worker restart keeps this task pending.
+        from .security import seal
+        context=context.copy()
+        pickcode=context.pop('remote_pickcode',None)
+        proof=context.get('native_copy_proof')
+        if isinstance(proof,dict):context['native_copy_proof']=seal(proof|{'pickcode':pickcode})
     with db.tx() as c:
         c.execute("UPDATE replica_tasks SET state=%s,context=%s,error='',updated_at=now(),next_run=now()+%s*interval '1 second' WHERE id=%s",(state,Jsonb(context),wait,task['id']))
         if state=='completed':c.execute('DELETE FROM lite_disk_reservations WHERE key=%s',('replica:'+str(task['id']),))
@@ -180,16 +188,22 @@ def step(task):
             share_mirrors.step(task,source,source_account,target_account);return
         from . import cloud_mirrors
         cloud_mirrors.step(task,source,source_account,target_account);return
-    path=config.ROOT/'staging'/'replicas'/str(task['id'])/'payload.part'
-    from .lite_storage import reserve_transfer
-    occupied=path.stat().st_size if path.is_file() and not path.is_symlink() else 0
-    reserve_transfer('replica:'+str(task['id']),source['size'],occupied)
+    # Only confirmed cloud copies can finish without touching local payloads.
+    # Server downloads/uploads and any local resume still use the SSD budget.
+    cloud_only=(ctx.get('method') in ('cloud115','share115') and ctx.get('cloud_received') is True
+                and task['state'] in ('verifying','cleaning'))
+    path=None
+    if not cloud_only:
+        path=config.ROOT/'staging'/'replicas'/str(task['id'])/'payload.part'
+        from .lite_storage import reserve_transfer
+        occupied=path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+        reserve_transfer('replica:'+str(task['id']),source['size'],occupied)
     target=OpenList(target_account)
     from .mirror_directories import folder as owned_folder
     folder=owned_folder(task,target_account)
-    remote=ctx.get('remote') or folder+'/'+safe_name(Path(source['path']).name)
+    remote=ctx.get('remote') or folder+'/'+safe_name(PurePosixPath(source['path']).name)
     cloud_path(remote,target_account['config']['root'])
-    if str(Path(remote).parent)!=folder:raise UpstreamError('副本回执目录越界，未读取或清理其他目录',permanent=True)
+    if str(PurePosixPath(remote).parent)!=folder:raise UpstreamError('副本回执目录越界，未读取或清理其他目录',permanent=True)
     if task['state'] in ('queued','downloading'):
         if task['state']=='queued':update(task,'downloading',ctx)
         if path.exists() and path.stat().st_size==source['size']:download(source,source_account,path,int(cfg['copy_limit_kib']))
@@ -214,6 +228,7 @@ def step(task):
         ctx['remote']=remote;ctx['size']=source['size']
         update(task,'verifying',ctx,30);return
     if task['state']=='verifying':
+        from . import cloud_links
         from .mirror_runtime import copy_proof
         proof=copy_proof(task,source,target_account,remote) if ctx.get('method')=='share115' else None
         info={'size':source['size'],'is_dir':False} if proof else target.stat(remote)
@@ -221,15 +236,20 @@ def step(task):
         from .reconcile import fingerprint
         fid,sha=fingerprint(info)
         if ctx.get('method') in ('cloud115','share115') and sha and sha.lower()!=source['provider_hash'].lower():raise UpstreamError('云端副本强散列不一致',permanent=True)
+        if ctx.get('remote_fid') and fid.isdigit() and fid!=ctx['remote_fid']:raise UpstreamError('云端副本文件编号已改变，未复用旧回执',permanent=True)
         from .mirror_runtime import playback_client,prime_link
-        play_client=playback_client(ctx);verify_ua=play_client.get('ua') or 'JianweiReplica/1'
-        if proof and ctx.get('remote_pickcode'):
-            from .cloud_links import download
-            link=download(target_account,ctx['remote_fid'],ctx['remote_pickcode'],Path(remote).name,source['size'],verify_ua,priority=bool(play_client))
+        play_client=playback_client(ctx)
+        if play_client.get('item_id') and play_client['item_id']!=source['emby_item_id']:play_client={}
+        verify_ua=play_client.get('ua') or 'JianweiReplica/1'
+        pickcode=proof.get('pickcode',ctx.get('remote_pickcode')) if proof else None
+        native=bool(pickcode)
+        if native:
+            link=cloud_links.download(target_account,proof['fid'],pickcode,PurePosixPath(remote).name,source['size'],verify_ua,priority=bool(play_client))
         else:link=target.link(remote,verify_ua)
         endpoint(link)
         from .adapters import VerifiedMediaURL
-        already_proven=isinstance(link,VerifiedMediaURL) and link.verified_ua==verify_ua and link.verified_total_size==source['size']
+        already_proven=(isinstance(link,VerifiedMediaURL) and urlsplit(link).scheme=='https'
+                        and link.verified_ua==verify_ua and link.verified_total_size==source['size'])
         if not already_proven:
             with httpx.Client(timeout=20,trust_env=False,follow_redirects=False) as client:
                 with client.stream('GET',link,headers={'User-Agent':verify_ua,'Range':'bytes=0-0'}) as response:
@@ -238,28 +258,55 @@ def step(task):
                     if not next(response.iter_bytes(chunk_size=1),b''):raise UpstreamError('副本直链返回空内容')
         resource_id=uuid.uuid4()
         with db.tx() as c:
-            labels={k:v for k,v in source['labels'].items() if k not in ('owned_replica','replica_task','replica_of','replica_verified_at','retention_days')}|{'replica_of':str(source['id']),'strm_anchor':source['labels'].get('strm_anchor') or str(source['id'])}
-            saved=c.execute('INSERT INTO resources(id,asset_key,connector_id,path,size,identity,labels,emby_item_id,emby_source_id,verified_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,now()) ON CONFLICT(COALESCE(connector_id,\'00000000-0000-0000-0000-000000000000\'::uuid),path) DO UPDATE SET available=true,verified_at=now() RETURNING id',
-                            (resource_id,source['asset_key'],target_account['id'],remote,source['size'],Jsonb(source['identity']),Jsonb(labels),source['emby_item_id'],source['emby_source_id'])).fetchone()
-            c.execute('UPDATE resources SET provider_hash=%s,provider_file_id=%s WHERE id=%s',(source['provider_hash'],ctx.get('remote_fid') or fid or '',saved['id']))
-            if proof and ctx.get('remote_pickcode'):
-                from .cloud_links import remember
-                remember({'path':remote,'size':source['size'],'provider_hash':source['provider_hash'],'provider_file_id':ctx['remote_fid']},target_account,ctx['remote_fid'],ctx['remote_pickcode'])
-            ctx['resource_id']=str(saved['id']);ctx['verified']=True
+            # Do not publish a URL or receipt from a replaced mount. Lock the
+            # account before the resource, in the same order as admission.
+            if not c.execute("""SELECT 1 FROM connectors WHERE id=%s AND enabled AND secret=%s
+                    AND config=%s FOR SHARE""",(target_account['id'],target_account['secret'],Jsonb(target_account['config']))).fetchone():
+                raise Deferred('副本挂载配置已改变，等待重新核验',retry_after=30)
+            if not c.execute("""SELECT 1 FROM resources WHERE id=%s AND available AND retired_at IS NULL
+                    AND verified_at IS NOT NULL AND mapping_version=%s AND connector_id=%s AND path=%s
+                    AND provider_hash=%s AND size=%s AND asset_key=%s AND emby_item_id=%s AND emby_source_id=%s
+                    FOR SHARE""",(source['id'],source['mapping_version'],source['connector_id'],source['path'],
+                    source['provider_hash'],source['size'],source['asset_key'],source['emby_item_id'],source['emby_source_id'])).fetchone():
+                raise Deferred('副本来源映射已改变，等待重新核验',retry_after=30)
+            labels={k:v for k,v in source['labels'].items() if k not in ('owned_replica','replica_task','replica_of','replica_verified_at','retention_days',cloud_links.PENDING,cloud_links.REFRESH_DUE)}|{'replica_of':str(source['id']),'strm_anchor':source['labels'].get('strm_anchor') or str(source['id'])}
+            saved=c.execute("""INSERT INTO resources(id,asset_key,connector_id,path,size,identity,labels,emby_item_id,emby_source_id,verified_at,provider_hash,provider_file_id)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,now(),%s,%s)
+                ON CONFLICT(COALESCE(connector_id,'00000000-0000-0000-0000-000000000000'::uuid),path)
+                DO UPDATE SET available=true,verified_at=now(),provider_hash=excluded.provider_hash,provider_file_id=excluded.provider_file_id
+                WHERE resources.labels->>'replica_task'=%s AND resources.labels->>'owned_replica'='true'
+                    AND resources.asset_key=excluded.asset_key AND resources.emby_item_id=excluded.emby_item_id
+                    AND resources.emby_source_id=excluded.emby_source_id AND resources.size=excluded.size
+                    AND (resources.provider_hash='' OR resources.provider_hash=excluded.provider_hash)
+                RETURNING id,retired_at,labels""",
+                (resource_id,source['asset_key'],target_account['id'],remote,source['size'],Jsonb(source['identity']),Jsonb(labels),
+                 source['emby_item_id'],source['emby_source_id'],source['provider_hash'],ctx.get('remote_fid') or fid or '',str(task['id']))).fetchone()
+            if not saved:raise UpstreamError('副本路径已绑定其他资源，未覆盖或接管',permanent=True)
             days=int(ctx.get('retention_days',0))
             # Replaying verification after a crash must not extend an already
             # committed retention deadline.
-            prior=c.execute('SELECT expires_at,retired_at,labels FROM resources WHERE id=%s FOR UPDATE',(saved['id'],)).fetchone()
-            first=bool(prior['retired_at']) or not prior['labels'].get('replica_verified_at')
-            c.execute("UPDATE resources SET available=true,retired_at=NULL,expires_at=CASE WHEN %s THEN CASE WHEN %s>0 THEN now()+%s*interval '1 day' ELSE NULL END ELSE expires_at END,labels=labels||%s,mapping_version=mapping_version+1 WHERE id=%s",(first,days,days,Jsonb({'owned_replica':True,'replica_task':str(task['id']),'replica_of':str(source['id']),'retention_days':days,'dynamic_mirror':bool(ctx.get('dynamic')),'replica_method':ctx.get('method','server'),'replica_verified_at':prior['labels'].get('replica_verified_at') or int(time.time())}),saved['id']))
+            first=bool(saved['retired_at']) or not saved['labels'].get('replica_verified_at')
+            copy=c.execute("""UPDATE resources SET available=true,retired_at=NULL,
+                expires_at=CASE WHEN %s THEN CASE WHEN %s>0 THEN now()+%s*interval '1 day' ELSE NULL END ELSE expires_at END,
+                labels=((labels-%s)-%s)||%s,mapping_version=mapping_version+1 WHERE id=%s
+                RETURNING id,path,size,provider_hash,mapping_version,expires_at IS NULL OR expires_at>now() AS current_copy""",
+                (first,days,days,cloud_links.PENDING,cloud_links.REFRESH_DUE,Jsonb({'owned_replica':True,'replica_task':str(task['id']),'replica_of':str(source['id']),'retention_days':days,'dynamic_mirror':bool(ctx.get('dynamic')),'replica_method':ctx.get('method','server'),'replica_verified_at':saved['labels'].get('replica_verified_at') or int(time.time())}),saved['id'])).fetchone()
             c.execute('DELETE FROM remote_delete_receipts WHERE resource_id=%s',(saved['id'],))
-            if play_client:
-                version=c.execute('SELECT mapping_version FROM resources WHERE id=%s',(saved['id'],)).fetchone()['mapping_version']
-                prime_link(c,saved['id'],target_account,version,link,play_client)
+            # The destination's identity and the requester's URL have separate
+            # lifetimes. Publish both only after assigning the final version.
+            if already_proven and copy['current_copy']:
+                ready=not native or (target_account['config'].get('native_id_links') and copy_proof(task,source,target_account,remote)
+                    and cloud_links.save_hint(c,copy,target_account,proof['fid'],pickcode))
+                if ready and play_client:
+                    prime_link(c,copy['id'],target_account,copy['mapping_version'],link,play_client,
+                               size=copy['size'],source='115-id' if native else 'openlist')
+        ctx['resource_id']=str(saved['id']);ctx['verified']=True
+        ctx.pop('native_copy_proof',None)
+        ctx.pop('remote_pickcode',None)
         update(task,'cleaning',ctx);return
     if task['state']=='cleaning':
         if not ctx.get('verified') or not ctx.get('resource_id'):raise UpstreamError('副本缺少持久化校验凭证，保留暂存',permanent=True)
-        if path.exists():
+        if path is not None and path.exists():
             p=local_path(path,[config.ROOT/'staging'/'replicas']);st=p.stat()
             if st.st_nlink!=1 or st.st_size!=source['size'] or time.time()-st.st_mtime<30:raise Deferred('副本暂存尚不满足安全清理条件',retry_after=30)
             ctx['cleanup_proof']={'size':st.st_size,'inode':st.st_ino,'mtime_ns':st.st_mtime_ns,'sha256':ctx['local_sha256'],'remote':remote,'resource_id':ctx['resource_id']}

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from psycopg.types.json import Jsonb
 from . import config, db, play_capacity
 from .adapters import OpenList, UpstreamError, Deferred,DirectFileDenied,CloudObjectMissing
-from .security import digest, endpoint, seal, unseal
+from .security import digest, endpoint, seal, unseal, playback_dns
 from . import stream_proxy,drive_capabilities
 from .network_pool import range_client
 
@@ -133,7 +133,7 @@ def same_playback_file(a,b):
 def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',route_mode='auto',warming=False,open_relay=None,local_proxy='',*,connector_ids=()):
     from .play_deadline import budget,SlowResolution
     try:
-        with budget():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay,local_proxy=local_proxy if route_mode=='direct' else '',connector_ids=connector_ids)
+        with budget(),playback_dns():return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,route_mode=route_mode,warming=warming,open_relay=open_relay,local_proxy=local_proxy if route_mode=='direct' else '',connector_ids=connector_ids)
     except SlowResolution:raise HTTPException(503,'网盘直链签发暂慢，请稍后重试；没有回退到VPS视频代理',headers={'Retry-After':'2'}) from None
 
 def new_ready_mapping(item_id,media_source_id,known):
@@ -263,14 +263,13 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         # 缓存隔离至账号、资源、UA、客户端 IP 和映射版本。
         # OpenList proxy references are server-side and never leave Lite. The
         # viewer still receives a separate bound ticket after normal admission.
-        scope=(ua,) if mode=='proxy' else (viewer,ua,ip,local_proxy) if local_proxy else (viewer,ua,ip)
-        key=digest('\0'.join((str(r['id']),str(r['mapping_version']),mode,*scope)))
+        from . import link_flight
+        key=link_flight.cache_key(r['id'],r['mapping_version'],mode,viewer,ua,ip,local_proxy)
         def result(value):
             if not delivery:return value['url']
             if mode=='redirect':return {'mode':'redirect','url':value['url'],'ttl':30,'link_source':value.get('source','openlist')}
             ticket=value|{'mode':'proxy','expires':int(time.time())+180,'viewer':viewer,'ua':ua,'ip':ip,'resource':str(r['id']),'connector':str(r['connector_id']),'mapping_version':r['mapping_version'],'item':item_id,'system_probe':not enforce,'cache_key':key,'recovery_scope':recovery_scope if alternate else ''}
             return {'mode':'proxy','ticket':seal(ticket),'ttl':30}
-        from . import link_flight
         connector={'id':r['connector_id'],'kind':'openlist','config':r['config'],'secret':r['secret']}
         def build():
             try:

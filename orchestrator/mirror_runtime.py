@@ -3,6 +3,7 @@ import time,uuid,threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
+from cryptography.fernet import InvalidToken
 from psycopg.types.json import Jsonb
 from . import db
 from .adapters import UpstreamError,Deferred
@@ -44,14 +45,26 @@ def phase(task,name):
 def timed(task,name,fn,*args,**kwargs):
     with phase(task,name):return fn(*args,**kwargs)
 
+def copy_signature(task,source,target,remote,fid):
+    from .security import digest
+    cfg=target.get('config',{})
+    return [str(task['id']),str(target['id']),remote,source['size'],source['provider_hash'],
+            task['context'].get('target_cid'),cfg.get('root'),cfg.get('driver'),digest(target.get('secret','')),
+            str(fid),str(source.get('id','')),source.get('mapping_version'),task['context'].get('share_generation')]
+
 def copy_proof(task,source,target,remote):
+    from .security import unseal
     proof=task['context'].get('native_copy_proof',{})
-    signature=[str(task['id']),str(target['id']),remote,source['size'],source['provider_hash'],task['context'].get('target_cid')]
-    return proof if proof.get('signature')==signature and 0<=time.time()-proof.get('at',0)<30 and str(proof.get('fid','')).isdigit() else None
+    if isinstance(proof,str):
+        try:proof=unseal(proof)
+        except (InvalidToken,ValueError):return None
+    if not isinstance(proof,dict) or not isinstance(proof.get('at'),(int,float)):return None
+    fid=str(proof.get('fid',''))
+    if not fid.isdigit() or fid!=task['context'].get('remote_fid'):return None
+    return proof if proof.get('signature')==copy_signature(task,source,target,remote,fid) and 0<=time.time()-proof['at']<30 else None
 
 def save_copy_proof(task,source,target,remote,fid):
-    return {'signature':[str(task['id']),str(target['id']),remote,source['size'],source['provider_hash'],task['context'].get('target_cid')],
-            'fid':str(fid),'at':time.time()}
+    return {'signature':copy_signature(task,source,target,remote,fid),'fid':str(fid),'at':time.time()}
 
 def prepare(task,source,target,api):
     from . import cloud_mirrors
@@ -106,11 +119,13 @@ def playback_urgent(ctx):
     return True
 
 
-def prime_link(c,rid,account,version,link,client):
+def prime_link(c,rid,account,version,link,client,*,size,source='openlist'):
     """Publish already-byte-verified URL only to its exact requester scope."""
-    from .security import digest,seal
-    from .link_flight import cache_seconds
-    key=digest(str(rid)+'\0'+client['viewer']+'\0'+client['ua']+'\0'+client['ip']+'\0'+str(version)+'\0redirect')
-    value={'url':str(link)};ttl=cache_seconds(value,int(account['config'].get('link_ttl',180)))
-    if ttl<=0:return
-    c.execute("INSERT INTO link_cache VALUES(%s,%s,%s,now()+%s*interval '1 second',%s) ON CONFLICT(cache_key) DO UPDATE SET ciphertext=excluded.ciphertext,expires_at=excluded.expires_at,mapping_version=excluded.mapping_version",(key,account['id'],seal(value),ttl,version))
+    from urllib.parse import urlsplit
+    from .adapters import VerifiedMediaURL
+    from .link_flight import cache_key,publish
+    if (not isinstance(link,VerifiedMediaURL) or urlsplit(link).scheme!='https'
+            or link.verified_total_size!=size or link.verified_ua!=client['ua']
+            or not 0<=time.time()-client.get('at',0)<90):return
+    key=cache_key(rid,version,'redirect',client['viewer'],client['ua'],client['ip'])
+    publish(c,key,account['id'],version,{'url':str(link),'source':source},account['config'].get('link_ttl',180))

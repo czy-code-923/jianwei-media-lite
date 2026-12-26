@@ -1,10 +1,8 @@
 import threading,time,uuid
+from contextlib import nullcontext
 from types import SimpleNamespace
 import pytest,httpx
-from orchestrator import share_mirrors,mirror_runtime,cloud_mirrors,adapters,replicas,db
-from test_workflow import isolated
-from test_dec07_features import account,mapped
-from test_automation import row
+from orchestrator import share_mirrors,mirror_runtime,cloud_mirrors,adapters,replicas,db,link_flight,security
 
 def test_origin_and_target_prepare_overlap_and_keep_playback_priority(monkeypatch):
     barrier=threading.Barrier(2);seen=[];task={'id':uuid.uuid4(),'context':{}}
@@ -88,15 +86,95 @@ def test_source_restriction_reuses_same_thread_and_overlaps_destination_check(mo
     assert share_mirrors.destination_listing(task,{}, {},Target())=={'data':[]}
     assert len(threads)==2 and threads[0]==threads[1]
 
-def test_native_proof_is_bound_to_account_hash_path_and_short_expiry(monkeypatch):
-    task={'id':uuid.uuid4(),'context':{'target_cid':'123'}};source={'size':10,'provider_hash':'a'*40};target={'id':uuid.uuid4()}
+def test_native_proof_is_bound_to_account_hash_path_and_short_expiry():
+    task={'id':uuid.uuid4(),'context':{'target_cid':'123','remote_fid':'456','share_generation':'one'}}
+    source={'id':uuid.uuid4(),'size':10,'provider_hash':'a'*40,'mapping_version':2}
+    target={'id':uuid.uuid4(),'config':{'root':'/B','driver':'115 Cloud'},'secret':'fixture'}
     task['context']['native_copy_proof']=mirror_runtime.save_copy_proof(task,source,target,'/B/dir/file','456')
     assert mirror_runtime.copy_proof(task,source,target,'/B/dir/file')
-    assert not mirror_runtime.copy_proof(task,source,target|{'id':uuid.uuid4()},'/B/dir/file')
-    assert not mirror_runtime.copy_proof(task,source|{'provider_hash':'b'*40},target,'/B/dir/file')
+    for changed in ({'target_cid':'789'},{'remote_fid':'457'},{'remote_fid':''},{'share_generation':'two'}):
+        assert not mirror_runtime.copy_proof(task|{'context':task['context']|changed},source,target,'/B/dir/file')
+    for changed in ({'id':uuid.uuid4()},{'secret':'rotated'},{'config':target['config']|{'root':'/C'}},
+                    {'config':target['config']|{'driver':'other'}}):
+        assert not mirror_runtime.copy_proof(task,source,target|changed,'/B/dir/file')
+    for changed in ({'id':uuid.uuid4()},{'size':11},{'provider_hash':'b'*40},{'mapping_version':3}):
+        assert not mirror_runtime.copy_proof(task,source|changed,target,'/B/dir/file')
     assert not mirror_runtime.copy_proof(task,source,target,'/B/other/file')
     task['context']['native_copy_proof']['at']-=31
     assert not mirror_runtime.copy_proof(task,source,target,'/B/dir/file')
+
+
+def test_copy_checkpoint_encrypts_pickcode_with_its_receipt(monkeypatch,tmp_path):
+    monkeypatch.setattr(security,'ROOT',tmp_path)
+    writes=[]
+    conn=SimpleNamespace(execute=lambda sql,args:writes.append(args[1].obj))
+    monkeypatch.setattr(db,'tx',lambda:nullcontext(conn))
+    task={'id':uuid.uuid4(),'context':{'method':'share115','target_cid':'123','remote_fid':'456','remote_pickcode':'abcdefghijkl'}}
+    source={'size':10,'provider_hash':'a'*40}
+    target={'id':uuid.uuid4(),'config':{'root':'/B','driver':'115 Cloud'},'secret':'fixture'}
+    task['context']['native_copy_proof']=mirror_runtime.save_copy_proof(task,source,target,'/B/dir/file','456')
+    replicas.update(task,'verifying',task['context'])
+    task['context']=writes[0]
+    assert 'remote_pickcode' not in writes[0] and 'abcdefghijkl' not in str(writes[0])
+    assert mirror_runtime.copy_proof(task,source,target,'/B/dir/file')['pickcode']=='abcdefghijkl'
+    task['context']['native_copy_proof']='broken'
+    assert not mirror_runtime.copy_proof(task,source,target,'/B/dir/file')
+
+
+def test_prime_only_verified_https_link_with_exact_size_ua_and_fresh_client(monkeypatch,tmp_path):
+    monkeypatch.setattr(security,'ROOT',tmp_path)
+    writes=[]
+    c=SimpleNamespace(execute=lambda sql,args:writes.append(args))
+    a={'id':uuid.uuid4(),'config':{}}
+    rid=uuid.uuid4()
+    client={'ua':'Player','viewer':'viewer','ip':'192.0.2.1','at':time.time()}
+    url='https://example.test/movie'
+    link=adapters.VerifiedMediaURL(url,10,'Player')
+    for invalid in (url,adapters.VerifiedMediaURL(url,11,'Player'),adapters.VerifiedMediaURL(url,10,'other'),
+                    adapters.VerifiedMediaURL('http://example.test/movie',10,'Player'),
+                    adapters.VerifiedMediaURL(url+'?exp='+str(int(time.time())+12),10,'Player')):
+        mirror_runtime.prime_link(c,rid,a,7,invalid,client,size=10)
+    for stamp in (time.time()-91,time.time()+91):
+        mirror_runtime.prime_link(c,rid,a,7,link,client|{'at':stamp},size=10)
+    assert not writes
+    mirror_runtime.prime_link(c,rid,a,7,link,client,size=10,source='115-id')
+    (key,connector,ciphertext,ttl,version),=writes
+    assert key==link_flight.cache_key(rid,7,'redirect','viewer','Player','192.0.2.1')
+    assert connector==a['id'] and version==7 and 0<ttl<=120 and url not in ciphertext
+    assert security.unseal(ciphertext)=={'url':url,'source':'115-id'}
+    # Existing gateway entries keep their key layout through an upgrade.
+    assert key==security.digest(chr(0).join((str(rid),'7','redirect','viewer','Player','192.0.2.1')))
+
+
+@pytest.mark.parametrize('method',['cloud115','share115'])
+def test_cloud_only_verification_preserves_rate_limit_and_never_uses_local_payload(monkeypatch,tmp_path,method):
+    from orchestrator import lite_storage
+    a={'id':uuid.uuid4()};b={'id':uuid.uuid4(),'config':{'root':'/B'}}
+    source={'connector_id':a['id'],'size':80*1024**3,'path':'/A/movie.mkv'}
+    ctx={'method':method,'cloud_received':True,'remote_fid':'123'}
+    task={'id':uuid.uuid4(),'state':'verifying','target_id':b['id'],'source_id':uuid.uuid4(),'context':ctx}
+    conn=SimpleNamespace(execute=lambda *_:SimpleNamespace(fetchone=lambda:source))
+    monkeypatch.setattr(replicas,'policy',lambda:{})
+    monkeypatch.setattr(replicas.config,'ROOT',tmp_path)
+    monkeypatch.setattr(db,'tx',lambda:nullcontext(conn))
+    monkeypatch.setattr(db,'connectors',lambda _:[a,b])
+    monkeypatch.setattr(db,'audit',lambda *_:None)
+    monkeypatch.setattr(replicas,'download',lambda *_:pytest.fail('no payload download'))
+    def reserve(*_):raise adapters.Deferred('local limit',retry_after=600)
+    def stat(path):raise adapters.UpstreamError('provider throttle',429,120)
+    monkeypatch.setattr(lite_storage,'reserve_transfer',reserve)
+    monkeypatch.setattr(replicas,'OpenList',lambda _:SimpleNamespace(stat=stat))
+    with pytest.raises(adapters.UpstreamError,match='provider throttle') as throttled:replicas.step(task)
+    assert throttled.value.status==429 and throttled.value.retry_after==120
+    for change in ({'cloud_received':False},{'method':'server'}):
+        with pytest.raises(adapters.Deferred,match='local limit'):replicas.step(task|{'context':ctx|change})
+    with pytest.raises(adapters.Deferred,match='local limit'):replicas.step(task|{'state':'uploading'})
+    assert not (tmp_path/'staging').exists()
+    # A payload remaining from an unrelated local attempt must not be removed.
+    path=tmp_path/'staging'/'replicas'/str(task['id'])/'payload.part'
+    path.parent.mkdir(parents=True);path.write_bytes(b'keep')
+    replicas.step(task|{'state':'cleaning','context':ctx|{'resource_id':'r','verified':True}})
+    assert path.read_bytes()==b'keep'
 
 def test_anonymous_range_proof_carries_size_and_exact_ua(monkeypatch):
     from contextlib import contextmanager
@@ -107,20 +185,3 @@ def test_anonymous_range_proof_carries_size_and_exact_ua(monkeypatch):
     monkeypatch.setattr(network_pool,'range_client',client);monkeypatch.setattr(adapters,'endpoint',lambda *a:None)
     value=adapters.anonymous_media_link('https://cdn.example.test/movie','specific-ua')
     assert value.verified_total_size==1234 and value.verified_ua=='specific-ua'
-
-def test_replica_reuses_only_fresh_native_identity_and_same_ua_range_proof(monkeypatch):
-    a,b=account('A'),account('B');rid=mapped(a);source=row(rid)
-    task={'id':uuid.uuid4(),'source_id':rid,'target_id':b['id'],'state':'verifying','context':{'method':'share115','target_cid':'123','remote_fid':'456','retention_days':1}}
-    remote='/B/见微副本/'+str(task['id'])+'/'+source['path'].rsplit('/',1)[1]
-    task['context']['native_copy_proof']=mirror_runtime.save_copy_proof(task,source,b,remote,'456')
-    with db.tx() as c:c.execute("INSERT INTO replica_tasks(id,source_id,target_id,state) VALUES(%s,%s,%s,'verifying')",(task['id'],rid,b['id']))
-    class Cloud:
-        def __init__(self,*a):pass
-        def stat(self,*a):pytest.fail('Fresh native hash/size receipt must avoid a duplicate stat')
-        def link(self,path,ua):return adapters.VerifiedMediaURL('https://cdn.example.test/movie',source['size'],ua)
-    monkeypatch.setattr(replicas,'OpenList',Cloud);monkeypatch.setattr(replicas,'endpoint',lambda *a:None)
-    monkeypatch.setattr(replicas.httpx,'Client',lambda **kw:pytest.fail('Same-UA exact range proof already read the media byte'))
-    replicas.step(task)
-    with db.tx() as c:
-        copy=c.execute('SELECT * FROM resources WHERE connector_id=%s AND path=%s',(b['id'],remote)).fetchone()
-    assert copy['available'] and copy['provider_hash']==source['provider_hash'] and copy['verified_at']

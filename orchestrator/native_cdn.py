@@ -17,6 +17,26 @@ MAX_NODES = 64
 MAX_POOLS = 12
 FRESH_SECONDS = 300
 TARGET_BPS = 32_000_000
+MIN_RETRY_SECONDS = .3
+
+
+def _can_retry(request):
+    if any(key in request.headers for key in ('Authorization', 'Proxy-Authorization', 'Cookie', 'Transfer-Encoding')):
+        return False
+    try:
+        return not request.content and request.headers.get('Content-Length', '0') == '0'
+    except httpx.RequestNotRead:
+        # Never read or rewind a caller's stream to decide if it can be replayed.
+        return False
+
+
+def _limit_retry(timeouts, remaining):
+    # httpcore uses the connect allowance twice (TCP and TLS). Share the
+    # original window with the pool, request write and response headers.
+    for phase, share in (('connect', .25), ('pool', .05), ('write', .05), ('read', .4)):
+        limit = remaining * share
+        current = timeouts.get(phase)
+        timeouts[phase] = limit if current is None else min(current, limit)
 
 
 def supported(url):
@@ -25,12 +45,15 @@ def supported(url):
 
 
 def addresses(host):
+    from .security import checked_cdn_peers
+    if checked:=checked_cdn_peers(host):
+        return list(checked)
     try:
         values = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(
             host, 443, type=socket.SOCK_STREAM)))
     except OSError:
         raise httpx.ConnectError('115 CDN DNS resolution failed') from None
-    if not values or any(not ipaddress.ip_address(value).is_global for value in values):
+    if not values or any(not (ip:=ipaddress.ip_address(value)).is_global or ip.is_multicast for value in values):
         raise httpx.ConnectError('115 CDN DNS did not return public addresses')
     return values[:8]
 
@@ -151,8 +174,9 @@ class Router:
             if failed:
                 peer.failed_until = now + 25
                 return
-            peer.failed_until = 0
             if latency:
+                # Finishing an older stream cannot clear a newer failure.
+                peer.failed_until = 0
                 peer.latency = (peer.latency * .65 + latency * .35
                                 if peer.seen and now - peer.seen < FRESH_SECONDS else latency)
                 peer.seen = now
@@ -169,37 +193,51 @@ class Router:
             return fallback.handle_request(request)
         host = request.url.host
         ranked = self.rank(host, addresses(host), kind, time.monotonic(), explore)
-        original_timeout = request.extensions.get('timeout', {})
-        total = original_timeout.get('connect') or 4
+        timeouts = request.extensions.get('timeout', {})
+        original_timeout = timeouts.copy()
+        total = timeouts.get('connect')
+        if total is None:
+            total = 4
         deadline = time.monotonic() + total
+        retryable = len(ranked) > 1 and _can_retry(request)
+        previous = None
         for index, address in enumerate(ranked[:2]):
             key = (host, address)
             pool = self.acquire(key)
             if pool is None:
+                if previous is not None:
+                    raise previous
                 return fallback.handle_request(request)
+            remaining = max(0, deadline - time.monotonic())
+            if previous is not None and remaining < MIN_RETRY_SECONDS:
+                self.release(key, pool)
+                raise previous
             with self.lock:
                 if kind == 'relay':
                     self.peer(key).tried = time.monotonic()
             # Separate connection pools for each (host, IP) ensure a TLS
             # session cannot be accidentally reused for a different hostname.
-            remaining = max(.1, deadline - time.monotonic())
-            extensions = request.extensions | {'sni_hostname': host, 'timeout': original_timeout}
-            original_connect = original_timeout.get('connect')
-            had_connect = 'connect' in original_timeout
-            original_timeout['connect'] = (min(remaining, max(.1, total / 2))
-                                           if index == 0 and len(ranked)>1 else remaining)
+            extensions = request.extensions | {'sni_hostname': host, 'timeout': timeouts}
             headers = request.headers.copy()
             headers['Host'] = host
             pinned = httpx.Request(request.method, request.url.copy_with(host=address),
                                    headers=headers, stream=request.stream, extensions=extensions)
             begun = time.monotonic()
             try:
+                if index:
+                    _limit_retry(timeouts, remaining)
+                else:
+                    timeouts['connect'] = min(remaining, total / 2) if retryable else remaining
                 response = pool.transport.handle_request(pinned)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError,
+                    httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+                # No HTTP response has arrived. Never replay an HTTP status or
+                # reopen a response once its body has been handed to the relay.
                 self.release(key, pool)
                 self.observe(key, kind, 0, failed=True)
-                if index or len(ranked) == 1 or time.monotonic() >= deadline:
+                if index or not retryable or deadline - time.monotonic() < MIN_RETRY_SECONDS:
                     raise
+                previous = exc
                 continue
             except BaseException:
                 self.release(key, pool)
@@ -207,10 +245,8 @@ class Router:
             finally:
                 # The relay extends its read timeout after successful headers.
                 # Keep the original mutable timeout dict attached to the stream.
-                if had_connect:
-                    original_timeout['connect'] = original_connect
-                else:
-                    original_timeout.pop('connect', None)
+                timeouts.clear()
+                timeouts.update(original_timeout)
             if response.status_code in (200, 206):
                 self.observe(key, kind, time.monotonic() - begun)
             def finish(received, elapsed, failed, key=key, pool=pool, response=response):
