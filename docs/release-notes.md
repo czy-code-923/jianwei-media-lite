@@ -6,7 +6,7 @@
 
 ### v0.1.89 发布后的在线索引补充
 
-- 普通任务分页、活动任务编号和自动入库计数增加三个局部索引。归档、取消、过期和用户可见性规则保持不变。
+- 普通任务分页、活动任务编号和自动入库计数和自动化提醒增加四个局部索引。归档、取消、过期和用户可见性规则保持不变。
 - 原发布包及其校验值保持不变。后续从当前源码安装或升级会自动补齐索引。已有 v0.1.89 可在空闲时使用 PostgreSQL 的 psql 逐条执行下方语句，无需停止服务。避免在事务块内运行，若中断先检查索引有效性。
 
 ```sql
@@ -17,6 +17,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_active_ids ON jobs (id)
 CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_intake_counts ON jobs (state)
   WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'automatic_origin'='true'
     AND state IN ('blocked','verifying','scraping','importing');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_attention_recent ON audit (id DESC)
+  WHERE category IN ('replica_error','subtitles_error','task_error','channel_notification_error','recognition_manual','recognition_error','worker_error','index_error','source_error','sync_error','gateway_failover','subscription_error');
 ```
 
 # v0.1.88 · 见微媒体管家 Lite

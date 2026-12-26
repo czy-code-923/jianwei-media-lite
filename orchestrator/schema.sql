@@ -390,3 +390,7 @@ CREATE INDEX IF NOT EXISTS jobs_active_ids ON jobs (id)
 CREATE INDEX IF NOT EXISTS jobs_intake_counts ON jobs (state)
   WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'automatic_origin'='true'
     AND state IN ('blocked','verifying','scraping','importing');
+
+-- Current attention items are sparse in a long audit history. Match attention.CATEGORIES.
+CREATE INDEX IF NOT EXISTS audit_attention_recent ON audit (id DESC)
+  WHERE category IN ('replica_error','subtitles_error','task_error','channel_notification_error','recognition_manual','recognition_error','worker_error','index_error','source_error','sync_error','gateway_failover','subscription_error');
