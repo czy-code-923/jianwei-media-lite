@@ -380,3 +380,13 @@ CREATE INDEX IF NOT EXISTS search_names_page ON resource_search_names(updated_at
 CREATE INDEX IF NOT EXISTS search_versions ON resource_search_names(item,source,expires_at) INCLUDE (media_type) WHERE mapped;
 CREATE INDEX IF NOT EXISTS download_history ON jobs(updated_at DESC)
   WHERE context?'downloader_seen' OR context?'accounting' OR (policy->>'mode' IN ('local','upload_then_delete') AND state='downloading');
+
+-- The ordinary queue tests archived_at IS NULL. PostgreSQL does not match
+-- that predicate to the archived_at IS NOT NULL expression in jobs_page.
+CREATE INDEX IF NOT EXISTS jobs_live_page ON jobs (created_at DESC,id DESC)
+  WHERE archived_at IS NULL;
+CREATE INDEX IF NOT EXISTS jobs_active_ids ON jobs (id)
+  WHERE NOT cancel_requested AND state NOT IN ('completed','failed','cancelled');
+CREATE INDEX IF NOT EXISTS jobs_intake_counts ON jobs (state)
+  WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'automatic_origin'='true'
+    AND state IN ('blocked','verifying','scraping','importing');

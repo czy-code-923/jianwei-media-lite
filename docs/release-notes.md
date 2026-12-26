@@ -4,6 +4,21 @@
 - 加速按入库状态、分类和片名筛选资源，减少总览、求片、下载历史和图片估算读取的资料，保留过期判断和家庭账号隔离。
 - 收紧手机搜索区与批量操作条，修复长标题遮挡选择框，提前展示实际占用。首次统计期间可调整新图档次，已有图片的批量更新仍需核验可用空间。
 
+### v0.1.89 发布后的在线索引补充
+
+- 普通任务分页、活动任务编号和自动入库计数增加三个局部索引。归档、取消、过期和用户可见性规则保持不变。
+- 原发布包及其校验值保持不变。后续从当前源码安装或升级会自动补齐索引。已有 v0.1.89 可在空闲时使用 PostgreSQL 的 psql 逐条执行下方语句，无需停止服务。避免在事务块内运行，若中断先检查索引有效性。
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_live_page ON jobs (created_at DESC,id DESC)
+  WHERE archived_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_active_ids ON jobs (id)
+  WHERE NOT cancel_requested AND state NOT IN ('completed','failed','cancelled');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_intake_counts ON jobs (state)
+  WHERE archived_at IS NULL AND NOT cancel_requested AND context->>'automatic_origin'='true'
+    AND state IN ('blocked','verifying','scraping','importing');
+```
+
 # v0.1.88 · 见微媒体管家 Lite
 
 - 资源搜索只读取路径、资料标识和标题，按原来的状态、分类和排序返回结果。升级自动补齐搜索数据，后续改名、移动、移除和恢复与原记录在同一事务中生效。
