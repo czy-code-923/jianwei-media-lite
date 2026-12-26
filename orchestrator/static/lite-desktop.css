@@ -1,0 +1,87 @@
+/* Desktop workspace. Keep the same content gutter when the sidebar folds. */
+@media (min-width: 901px) {
+  .modern-ui:not(.sidebar-collapsed) { --sidebar-width: clamp(208px, 17vw, 242px); }
+  #workspace { --gutter: clamp(20px, 2.5vw, 36px); }
+  #workspace main, #workspace .global-bar { padding-inline: var(--gutter); }
+  #workspace .page-header > button { flex: none; }
+  #workspace .page-header h1 { letter-spacing: -.015em; }
+  #workspace #section-label { font-weight: 600; }
+  #workspace .global-label:first-of-type { overflow: hidden; text-overflow: ellipsis; }
+  #workspace a#avatar:hover { outline: 1px solid var(--accent); outline-offset: 3px; }
+  #workspace .filters { padding-block: 14px; gap: 14px; }
+  #workspace .filters label { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; }
+  #workspace #state-label { flex-basis: 220px; }
+
+  /* Position the marker independently so icons stay aligned between routes. */
+  #sidebar #nav .nav-group-title { font-size: .8rem; letter-spacing: .04em; }
+  #sidebar #nav .nav-group:has([aria-current=page]) > summary { color: var(--accent); }
+  #sidebar #nav a { position: relative; font-size: .94rem; outline-offset: -2px; }
+  #sidebar #nav a[aria-current=page]::before {
+    display: block;
+    position: absolute;
+    inset-inline-start: 0;
+    height: 55%;
+    background: currentColor;
+  }
+  .modern-ui.sidebar-collapsed #nav { scrollbar-gutter: stable both-edges; padding-inline: 0; }
+  .modern-ui.sidebar-collapsed #nav .nav-group::details-content { content-visibility: visible; }
+  .modern-ui #sidebar .aside-foot a { padding: 5px 3px; font-size: .85rem; }
+  .modern-ui:not(.sidebar-collapsed) .aside-foot a svg:last-child { margin-inline-start: auto; }
+
+  /* Shared alignment for ordinary tables and media tables, including bulk selection. */
+  #content .table-wrap :is(th, td) { padding-inline: clamp(9px, 1vw, 14px); }
+  #content .table-wrap th { font-size: .84rem; font-weight: 600; }
+  #content .table-wrap td { font-size: .92rem; }
+  #content .table-wrap .selection-cell input { vertical-align: middle; }
+  #content .selection-bar { padding-inline: 15px; }
+  #content .selectable-row:has([data-row-select]:checked) { background: var(--accent-bg); }
+  #content .row-more:is([open], :hover) summary { border-color: var(--accent); color: var(--accent); }
+  #content .row-more-actions button { justify-content: flex-start; }
+  #content .record-content small, #content .media-cell-text small { font-size: .84rem; }
+
+  /* Keep the count and label baselines consistent across both dashboards. */
+  #content :is(.overview-metric, .family-metric) { padding: 16px clamp(14px, 1.45vw, 21px); }
+  #content :is(.overview-metric, .family-metric) > span { font-size: .87rem; }
+  #content :is(.overview-metric, .family-metric) > strong {
+    font-size: clamp(1.35rem, 2vw, 1.8rem);
+    line-height: 1.25;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+  }
+  #content .overview-metric:is(:hover, :focus-visible) .metric-arrow { color: var(--accent); }
+  #content .overview-capacity > strong small { font-weight: 500; font-size: .92rem; }
+  #content .overview-list .card-header { margin-bottom: 10px; }
+  #content .overview-list li { padding-block: 10px; font-size: .91rem; }
+  #content .overview-list .connection-reading small { word-break: keep-all; }
+
+  #content .family-hero > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+  #content .family-hero-actions { flex: none; }
+  #content .family-primary:hover { text-decoration: underline; text-underline-offset: 3px; }
+  #content .family-panel-body { scrollbar-color: var(--control) transparent; }
+  #content .family-panel-body > .empty { display: grid; place-items: center; min-height: 100%; }
+  #content .family-requests { gap: 0; }
+  #content .family-request { padding: 12px 0; border: 0; border-radius: 0; }
+  #content .family-request:first-child { padding-top: 0; }
+  #content .family-request + .family-request { border-top: 1px solid var(--line); }
+}
+
+/* The fixed-layout subscription table needs room for three actions and the open menu. */
+@media (min-width: 1101px) {
+  #content[data-view=subscriptions] .media-table th.action-column { width: 236px; }
+  #content[data-view=subscriptions] .row-actions { max-width: 100%; flex-wrap: wrap; }
+}
+
+@media (min-width: 901px) and (max-width: 1100px) {
+  #workspace #identity { max-width: 85px; }
+  #workspace .global-actions { gap: 6px; }
+  #workspace .filters { gap: 9px; }
+  #workspace #state-label { flex-basis: 195px; }
+  #workspace .card { padding: 14px; }
+  #content .media-table-compact td.media-main-cell { min-width: 170px; }
+  #content .media-table .media-cell { gap: 9px; }
+  #content:not([data-view=subscriptions]) .media-table .row-actions { flex-wrap: wrap; max-width: 225px; }
+  #content .overview-metric > span { gap: 4px; }
+  #content .queue-chart { grid-template-columns: repeat(6, minmax(36px, 1fr)) minmax(54px, 1fr); gap: 4px; }
+  #content .overview-list:last-of-type { grid-column: 1 / -1; }
+  #content .family-dashboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -6,6 +6,7 @@ import './styles.css'
 const nav = [
   ['overview', '总览', LayoutDashboard], ['requests', '求片', Clapperboard], ['search', '检索', Search],
   ['subscriptions', '追新', Tv], ['jobs', '任务', ListTodo],
+  ['gateway', '线路', Route], ['security', '安全', Shield],
 ] as const
 
 const pageIcons = {
@@ -65,7 +66,7 @@ function Workspace() {
           <div className="global-actions">
             <form id="global-search" role="search" aria-label="全局片名检索" className="global-search"><Search size={16}/><input aria-label="搜索片名" name="title" placeholder="全局搜索片名" type="search" required maxLength={180}/></form>
             <button type="button" id="theme-toggle" className="icon-button" aria-label="切换为深色模式" title="切换主题"><Sun size={17}/><Moon size={17}/></button>
-            <div className="account"><span id="avatar" aria-hidden="true"/><span id="identity"/><button className="quiet" id="logout">退出</button></div>
+            <div className="account"><a href="#security" id="avatar" aria-label="账号安全" title="账号安全"/><span id="identity"/><button className="quiet" id="logout">退出</button></div>
           </div>
         </header>
         <main>
@@ -74,6 +75,7 @@ function Workspace() {
             <label>搜索<input id="query" type="search" placeholder="按名称查找"/></label>
             <button type="submit" id="search"><Search size={15}/>查找</button>
             <label id="state-label" hidden>状态筛选<select id="state"/></label>
+            <button type="button" id="clear-filters" hidden>清空筛选</button>
           </form>
           <div id="content" aria-live="polite" tabIndex={-1}/>
           <footer><span>见微 · 媒体管家 Lite <span id="version"/></span><span>AGPL-3.0</span></footer>

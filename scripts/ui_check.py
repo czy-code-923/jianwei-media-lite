@@ -33,6 +33,8 @@ with sync_playwright() as p:
         page.get_by_role('button',name='提交求片',exact=True).wait_for()
         assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth'),f'horizontal overflow {width}'
         if width<=900:
+            assert page.locator('#mobile-nav a:visible').count()==5
+            assert not page.locator('#mobile-nav a[href="#security"]').is_visible()
             menu=page.locator('#menu-toggle')
             assert menu.get_attribute('aria-label')=='打开导航'
             menu.click()
@@ -73,7 +75,14 @@ with sync_playwright() as p:
         verify_refresh(page,name)
         assert '暂未完成' not in page.locator('#content').inner_text(),name
         if name=='overview':
+            page.locator('#page-title').click()
+            page.keyboard.press('/')
+            assert page.locator('#global-search input').evaluate("el=>el===document.activeElement")
             page.screenshot(path='/tmp/lite-overview-1440.png',full_page=True)
+        if name=='requests':
+            page.locator('#query').fill('工作台筛选测试')
+            page.locator('#clear-filters').click()
+            assert page.locator('#query').input_value()==''
         if name=='security':
             page.get_by_role('button',name='生成恢复码',exact=True).click()
             page.locator('#editor [name=password]').fill(credentials['password'])
@@ -99,9 +108,14 @@ with sync_playwright() as p:
     member.locator('#login-form button.primary').click()
     member.locator('.family-hero').wait_for()
     assert member.locator('#nav a').evaluate_all('(links)=>new Set(links.map(link=>link.hash)).size===5 && links.length===5')
+    assert member.locator('#mobile-nav a:visible').count()==5
+    assert member.locator('#mobile-nav a[href="#gateway"]').is_visible()
+    assert not member.locator('#mobile-nav a[href="#jobs"]').is_visible()
+    assert member.locator('#avatar').get_attribute('href')=='#security'
     for name in ('requests','search','gateway','security','overview'):
         member.goto('http://lite:8080/#'+name)
         verify_refresh(member,name)
+        assert member.evaluate('document.documentElement.scrollWidth<=window.innerWidth'),name
     assert '主机预算' not in member.locator('#description').inner_text()
     assert member.locator('.family-metrics').is_visible()
     assert member.locator('.family-metric').first.get_by_text('已入库资源',exact=True).is_visible()

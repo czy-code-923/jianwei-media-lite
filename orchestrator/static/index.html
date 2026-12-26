@@ -6,6 +6,8 @@
 <meta name="theme-color" content="#fafafa">
   <title>见微 · 媒体管家 Lite</title>
   <link rel="stylesheet" href="/static/lite.css">
+  <link rel="stylesheet" href="/static/lite-desktop.css" media="(min-width: 901px)">
+  <link rel="stylesheet" href="/static/lite-mobile.css" media="(max-width: 900px)">
 </head>
 <body>
 <div id="app">
@@ -39,7 +41,7 @@
         <span aria-hidden="true" class="global-label">/</span>
         <span id="section-label">总览</span>
       </div>
-      <div class="account"><span id="avatar" aria-hidden="true"></span><span id="identity"></span><button class="quiet" id="logout">退出</button></div>
+      <div class="account"><a href="#security" id="avatar" aria-label="账号安全" title="账号安全"></a><span id="identity"></span><button class="quiet" id="logout">退出</button></div>
     </div>
     <main>
       <header class="page-header">
@@ -50,6 +52,7 @@
         <label>搜索<input id="query" type="search" placeholder="按名称查找"></label>
         <button type="submit" id="search">查找</button>
         <label id="state-label" hidden>状态筛选<select id="state"></select></label>
+        <button type="button" id="clear-filters" hidden>清空筛选</button>
       </form>
       <div id="content" aria-live="polite" tabindex="-1"></div>
       <footer><span>见微 · 媒体管家 Lite <span id="version"></span></span><span>AGPL-3.0</span></footer>

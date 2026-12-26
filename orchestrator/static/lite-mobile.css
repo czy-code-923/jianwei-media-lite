@@ -1,0 +1,248 @@
+/* Shared by the bundled workspace and the source-only fallback. Keep the
+   breakpoint in sync with setNav() so a hidden sidebar never takes focus. */
+@media (max-width: 900px) {
+  #app {
+    --touch: 44px;
+    --gutter: clamp(12px, 3.3vw, 24px);
+  }
+  #app #login { min-height: 100dvh; padding: var(--gutter); }
+  #app .login-card { padding: clamp(20px, 5vw, 28px); min-width: 0; }
+  #app :is(.login-card, #editor, .filters, .title-discovery) :is(input:not([type=checkbox], [type=radio]), select, textarea),
+  #app #global-search input {
+    font-size: 16px;
+  }
+  #app :is(.login-card, #editor, .filters, .title-discovery) :is(input:not([type=checkbox], [type=radio]), select),
+  #app :is(.login-card, #editor, .filters, .title-discovery) button,
+  #app :is(.settings-toggle, .select-page, .family-primary, .row-action-link),
+  #app #content :is(.actions, .row-actions, .record-pager, .family-hero-actions, .playback-entry-actions, .playback-address-actions) :is(button, summary, a),
+  #app #refresh, #app #logout { min-height: var(--touch); }
+  #app :is(.login-card, #fields, .overview-example) summary {
+    min-height: var(--touch);
+    padding-block: 10px;
+    touch-action: manipulation;
+  }
+  #app :is(#fields, #content, .login-card) { overflow-wrap: anywhere; }
+  #app #fields { grid-template-columns: minmax(0, 1fr); gap: 13px; }
+  #app #fields > img { max-width: 100%; height: auto; justify-self: center; }
+  #app #dialog { --dialog-gutter: var(--gutter); }
+  #app #dialog-title { font-size: 1.2rem; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  #app .dialog-body { scroll-padding-block: 14px; }
+  #app #editor :is(.field-box, .field-pair, .source-options) { min-width: 0; }
+
+  /* The sticky header and floating shortcuts share the viewport with forms. */
+  html:has(#mobile-nav) { scroll-padding-block: 68px calc(88px + env(safe-area-inset-bottom)); }
+  #app #sidebar { padding-block: max(14px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-bottom)); }
+  #app #sidebar .brand { padding-bottom: 16px; }
+  #app #nav { scroll-padding-block: 10px; }
+  #app #nav a, #app #sidebar .aside-foot a { min-height: var(--touch); font-size: .95rem; }
+  #app #nav summary { min-height: 40px; font-size: .82rem; }
+  #app #sidebar .aside-foot { padding-block: 4px 0; }
+  #app #nav-backdrop { background: rgb(9 9 11 / .38); }
+  #app .global-bar { padding-inline: var(--gutter); }
+  #app .global-path, #app .account { gap: 6px; }
+  #app .global-actions { min-width: 0; gap: 6px; }
+  #app .icon-button { flex: 0 0 var(--touch); width: var(--touch); min-height: var(--touch); }
+  #app #logout { padding-inline: 8px; flex-shrink: 0; }
+  #app a#avatar {
+    position: relative;
+    width: 38px;
+    height: 38px;
+    flex-basis: 38px;
+    color: var(--accent);
+    background: var(--accent-bg);
+  }
+  #app a#avatar::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; }
+  #app #section-label { overflow: hidden; text-overflow: ellipsis; }
+  #app #global-search { min-height: 40px; min-width: 0; background: var(--soft); border-radius: 10px; }
+  #app #global-search input { min-width: 0; }
+  #app #global-search svg { flex-shrink: 0; }
+  #app #mobile-nav {
+    padding: 5px;
+    border-radius: 16px;
+    box-shadow: 0 4px 18px rgb(9 9 11 / .09);
+  }
+  #app #mobile-nav :is(a, button) { min-height: 46px; font-size: .76rem; line-height: 1.35; gap: 3px; }
+  #app #mobile-nav:not(:has(a[aria-current=page])) #more-nav {
+    color: var(--accent);
+    background: var(--accent-bg);
+    font-weight: 650;
+  }
+  #app.modern-ui #toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
+  #app main { padding-inline: var(--gutter); padding-top: 18px; }
+  #app .page-header { margin-bottom: 16px; }
+  #app #refresh { flex-shrink: 0; }
+  #app .card-header { margin-bottom: 12px; }
+  #app .card-header > a, #app .card-header .actions a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+  }
+  #app .card-header :is(h2, .actions), #app .cell-value { min-width: 0; }
+  #app .media-cell-text strong { font-size: .98rem; line-height: 1.45; }
+  #app .media-thumbnail { border-radius: 7px; }
+  #app .media-thumbnail img { min-width: 0; min-height: 0; }
+  #app .mobile-record-detail { color: var(--accent); line-height: 1.55; }
+  #app .row-actions { max-width: 100%; }
+  #app .row-actions :is(button, .row-action-link, summary) {
+    white-space: normal;
+    justify-content: center;
+    text-align: center;
+    margin: 0;
+    max-width: 100%;
+  }
+  #app .row-actions > .row-action-link { border-radius: 8px; background: var(--accent-bg); }
+  #app .selection-bar { padding: 5px 9px; gap: 4px 9px; }
+  #app .select-page input, #app [data-row-select] { width: 20px; height: 20px; margin: 0; }
+  #app .table-wrap tr:has([data-row-select]:checked) { background: var(--accent-bg); border-color: var(--accent); }
+  #app .family-hero > div, #app .family-metric { min-width: 0; }
+  #app .family-hero-actions { flex-shrink: 0; }
+  #app .family-dashboard > .card { margin: 0; }
+  #app .family-dashboard .card-header { min-height: var(--touch); margin-bottom: 4px; }
+  #app .family-panel-body { scroll-padding: 8px; scrollbar-color: var(--control, var(--line)) transparent; }
+  #app .family-panel-body > .empty { display: grid; place-items: center; height: 100%; }
+  #app :is(.family-recent, .family-requests) { gap: 0; }
+  #app :is(.family-media, .family-request) {
+    padding: 11px 2px;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+}
+
+@media (min-width: 741px) and (max-width: 900px) {
+  #app .family-dashboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #app .overview-list:last-of-type { grid-column: 1 / -1; }
+  #app .overview-grid .queue-chart { gap: 4px; }
+  /* Use the existing mobile summary to keep actions and covers on screen. */
+  #app .media-table-compact thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #app .media-table-compact :is(td.desktop-data, .desktop-detail) { display: none; }
+  #app .media-table-compact .mobile-record-detail { display: block; }
+  #app .media-table-compact td.media-main-cell { width: auto; min-width: 0; }
+  #app .media-table-compact td.action-cell { width: 42%; }
+  #app #content[data-view=subscriptions] .media-table td.action-cell { width: 100%; }
+  #app .media-table-compact .row-actions { display: flex; flex-wrap: wrap; }
+  #app .media-table-compact .row-actions > :is(button, a, details) { flex-shrink: 0; }
+}
+
+@media (max-width: 740px) {
+  #app .global-label { display: none; }
+  #app .global-actions, #app .account { gap: 4px; }
+  #app #identity { max-width: 82px; }
+  #app .page-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 10px;
+  }
+  #app .page-header > div { display: contents; }
+  #app #refresh { grid-area: 1 / 2; }
+  #app #description { grid-column: 1 / -1; margin: 0; line-height: 1.6; }
+  #app .card-header > .actions:has(> button + button) { justify-content: flex-start; }
+  #app .filters:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 9px; }
+  #app .filters #state-label:not([hidden]) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    min-width: 0;
+    gap: 8px;
+  }
+  #app .filters:not(:has(#clear-filters:not([hidden]))) #state-label { grid-column: 1 / -1; }
+  #app .filters:has(#state-label[hidden]) { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 0; }
+  #app .filters:has(#state-label[hidden]) button { margin-inline-start: 8px; }
+  #app .filters #clear-filters { color: var(--muted); background: var(--soft); }
+  #app .filters #state { min-height: var(--touch); }
+  #app .overview-grid { gap: 10px; }
+  #app .overview-grid .overview-metric { grid-column: span 6; padding: 13px; }
+  #app .overview-metric > span { gap: 5px; }
+  #app .overview-metric strong { font-size: 1.45rem; line-height: 1.25; }
+  #app .overview-grid :is(.overview-queue, .overview-capacity, .overview-list) { grid-column: 1 / -1; }
+  #app .overview-status { gap: 12px; }
+  #app .overview-status p { font-size: .85rem; }
+  #app .overview-grid .queue-chart {
+    min-width: 0;
+    padding-inline: 0;
+    grid-template-columns: minmax(0, 1.35fr) repeat(5, minmax(0, 1fr)) minmax(0, 1.7fr);
+    gap: 2px;
+  }
+  #app .queue-chart li { grid-template-rows: auto 68px auto; text-align: center; }
+  #app .queue-chart .chart-track { height: 68px; width: 20px; }
+  #app .queue-chart small { font-size: .77rem; text-wrap: balance; }
+  #app .family-dashboard { gap: 12px; }
+  #app .family-dashboard > .card { height: clamp(250px, 33dvh, 320px); padding-block: 8px 12px; }
+  #app .family-hero { gap: 16px; padding: 16px; }
+  #app .family-hero h2 { margin-block: 6px; }
+  #app .family-hero-actions button { font-size: .95rem; }
+  #app .family-metric { padding: 12px 8px; }
+  #app .family-metric span { font-size: .79rem; }
+
+  #app .table-wrap tbody tr { grid-template-columns: minmax(0, 1fr); padding: 11px 12px; }
+  #app .table-wrap tbody td { min-width: 0; }
+  #app .media-table tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px;
+  }
+  #app .account-panel .table-wrap tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #app .media-table .media-cell { align-items: center; gap: 12px; }
+  #app :is(.media-table, .family-dashboard, .overview-list) .media-thumbnail {
+    flex-basis: 52px;
+    width: 52px;
+    height: 78px;
+  }
+  #app #content .media-table-compact td.media-main-cell { border-bottom: 0; padding-bottom: 0; }
+  #app .media-table .record-content { gap: 3px; }
+  #app .media-table .mobile-record-detail time { display: inline-block; }
+  #app .media-table td.selection-cell .cell-value { display: grid; justify-items: end; }
+  #app .table-wrap .row-actions { display: flex; flex-wrap: wrap; gap: 7px; justify-content: flex-start; }
+  #app .table-wrap .row-actions > :is(a, button, .row-more) { flex: 1 0 auto; min-width: 0; max-width: 100%; }
+  #app .table-wrap .row-actions > :only-child { flex-grow: 0; min-width: min(100%, 6rem); }
+  #app .table-wrap .row-actions > .row-more[open] { flex-basis: 100%; }
+  #app .row-more-actions {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    gap: 7px;
+    margin-top: 7px;
+  }
+  #app .record-pager {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px;
+    text-align: center;
+  }
+  #app .record-pager button { padding-inline: 9px; }
+  #app .record-pager span { text-wrap: balance; }
+}
+
+@media (max-width: 520px) {
+  #app.modern-ui #section-label { display: none; }
+  #app .global-bar { padding-inline: 6px; }
+  #app .global-actions { flex: 1; }
+  #app #global-search { flex: 1; padding-inline: 8px; gap: 5px; }
+  #app .global-actions .account { flex-shrink: 0; }
+  #app .global-search svg { display: block; }
+  #app .card-header > .actions:has(> button + button) > button,
+  #app .overview-status .actions > button { flex: 1 0 auto; max-width: 100%; }
+  #app .overview-status .actions { width: 100%; }
+  #app .card-header > .actions > button { padding-inline: 10px; }
+  #app .card-header > .actions:has(> a:only-child) { width: auto; }
+  #app .card-header > .actions:empty { display: none; }
+  #app .settings-list { grid-template-columns: minmax(0, 35%) minmax(0, 1fr); gap: 10px; font-size: .91rem; }
+  #app .province-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #app .playback-entry-header { align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+  #app .playback-entry-actions { max-width: 100%; flex-wrap: wrap; }
+  #app .playback-entry-header > div:first-child { flex: 1 1 125px; }
+}
+
+@media (max-width: 350px) {
+  #app .global-search svg { display: none; }
+}
+
+@media (max-width: 900px) and (max-height: 480px) {
+  #app.modern-ui #dialog { --dialog-limit: 97dvh; }
+  #app #dialog-title { padding-block: 9px; font-size: 1.08rem; }
+  #app .dialog-actions { padding-block: 7px calc(7px + env(safe-area-inset-bottom)); }
+}

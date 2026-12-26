@@ -26,14 +26,24 @@ const descriptions = {
   audit: '查看站点失败、任务错误和后台操作。',
 };
 const mobileNav = matchMedia('(max-width: 900px)');
+let navOpener=null;
 function setNav(open, restoreFocus = true) {
   const expanded = mobileNav.matches && open;
   document.body.classList.toggle('nav-open', expanded);
+  if(expanded)navOpener=document.activeElement;
   $('#menu-toggle').setAttribute('aria-expanded', String(expanded));
+  $('#more-nav')?.setAttribute('aria-expanded',String(expanded));
+  $('#sidebar').inert=mobileNav.matches&&!expanded;
   $('#nav-backdrop').hidden = !expanded;
   $('#workspace').inert = expanded;
-  if (expanded) ($('#nav a[aria-current=page]') || $('#nav a'))?.focus();
-  else if (restoreFocus && mobileNav.matches) $('#menu-toggle').focus();
+  if (expanded){
+    const current=$('#nav a[aria-current=page]')||$('#nav a');
+    const group=current?.closest('details');
+    if(group)group.open=true;
+    current?.focus();
+  }else if(restoreFocus&&mobileNav.matches){
+    (navOpener?.id==='more-nav'?navOpener:$('#menu-toggle'))?.focus();
+  }
 }
 $('#menu-toggle').onclick = () => setNav(true);
 $('#more-nav')?.addEventListener('click', () => setNav(true));
@@ -42,9 +52,32 @@ $('#sidebar').addEventListener('click', event => {
   if (event.target.closest('a') && document.body.classList.contains('nav-open')) setNav(false);
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && document.body.classList.contains('nav-open')) setNav(false);
+  if(event.isComposing||!me||$('#dialog').open)return;
+  if(document.body.classList.contains('nav-open')){
+    if(event.key==='Escape')setNav(false);
+    return;
+  }
+  if(event.key==='Escape'){
+    const expanded=document.querySelector('.row-more[open]');
+    if(expanded){expanded.open=false;expanded.querySelector('summary')?.focus();}
+    else if(event.target.id==='query'&&(!$('#clear-filters').hidden||event.target.value)){
+      event.preventDefault();$('#clear-filters').click();
+    }
+    return;
+  }
+  if(event.target.closest('input,textarea,select,[contenteditable]')||event.altKey)return;
+  if(event.key==='/'&&!event.ctrlKey&&!event.metaKey){
+    const input=$('#global-search input');
+    if(input&&input.getClientRects().length){event.preventDefault();input.focus();input.select();}
+  }
 });
 mobileNav.addEventListener('change', () => setNav(false, false));
+document.addEventListener('click',event=>{
+  for(const menu of document.querySelectorAll('.row-more[open]')){
+    if(!menu.contains(event.target)||event.target.closest('button,a'))menu.open=false;
+  }
+});
+$('#global-search input')?.setAttribute('title','全局搜索片名 · 按 / 聚焦');
 function renderNav(role) {
   if(window.JianweiUI){
     const groups=navGroups.map(([name,keys])=>({name,items:keys.filter(key=>role==='admin'||familyViews.has(key)).map(key=>({key,label:pageLabel(key,role)}))}));
@@ -54,12 +87,20 @@ function renderNav(role) {
     return visible.length ? '<div class="nav-group"><div class="nav-group-title">' + esc(label) + '</div>' +
       visible.map(key => '<a href="#' + key + '" aria-label="' + esc(pageLabel(key,role)) + '" title="' + esc(pageLabel(key,role)) + '"><span class="nav-icon" aria-hidden="true"></span><span>' + esc(pageLabel(key,role)) + '</span></a>').join('') + '</div>' : '';
   }).join('');
-  document.querySelectorAll('#mobile-nav a').forEach(a=>a.hidden=role!=='admin'&&!familyViews.has(a.hash.slice(1)));
+  const shortcuts=role==='admin'?new Set(['overview','requests','search','subscriptions','jobs']):familyViews;
+  document.querySelectorAll('#mobile-nav a').forEach(a=>a.hidden=!shortcuts.has(a.hash.slice(1)));
+  $('#app').dataset.role=role;
+  $('#more-nav')?.setAttribute('aria-controls','sidebar');
+  setNav(false,false);
 }
 function syncPageControls(view){
   document.querySelectorAll('#mobile-nav a').forEach(a=>{
     if(a.hash==='#'+view)a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
   });
+  const more=$('#more-nav');
+  if(more)more.classList.toggle('section-active',!$('#mobile-nav a[aria-current=page]:not([hidden])'));
+  const section=$('.global-path .global-label');
+  if(section)section.textContent=navGroups.find(([,keys])=>keys.includes(view))?.[0]||'工作台';
   const link=$('#nav a[aria-current="page"]');
   if(link?.closest('details'))link.closest('details').open=true;
 }
@@ -646,7 +687,12 @@ function jobDetails(job){
       table(['文件名','大小'],job.files.map(x=>[esc(x.name),bytes(x.size)]))):'')+
     (job.history?.length?box('近期执行记录',`<ol class="job-history">${job.history.map(x=>`<li><time>${esc(date(x.created_at))}</time><span>${esc(x.message)}</span></li>`).join('')}</ol>`):'');
 }
-function toast(msg){$('#toast').textContent=msg;$('#toast').hidden=false;setTimeout(()=>$('#toast').hidden=true,7000)}
+let toastTimer;
+function toast(msg,duration=6000){
+  const node=$('#toast');
+  clearTimeout(toastTimer);node.textContent=msg;node.hidden=false;
+  toastTimer=setTimeout(()=>node.hidden=true,duration);
+}
 async function api(path,method='GET',body,signal){
   const revision=sessionRevision;
   const r=await fetch('/api/'+path,{signal,method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-JW-Intent':'admin'},body:body===undefined?undefined:JSON.stringify(body)});
@@ -677,12 +723,20 @@ function showLogin(message=''){
   me=null;
   loading++;
   loadController?.abort();
+  titleController?.abort();
+  setNav(false,false);
+  titleResults=[];titleQuery=queuedTitle=lookupQuery='';titleKind='all';titleSource='auto';
+  statePage='';pageNo=1;archivedList=false;selectedRows.clear();
+  windowItems=[];windowConnectors=[];gatewayRows=[];domainLines=[];torrentRows=[];
+  searchItems=[];metadataItems=[];lookupSources=[];lookupReturn=null;callback=null;
+  driveSchemas={};authSchema=null;searchOptions={};resourceQuery=null;
+  $('#fields').replaceChildren();$('#global-search')?.reset();$('.filters').reset();
   pageSnapshots.clear();
   clearOverview();
   $('#content').replaceChildren();
   delete $('#content').dataset.view;
   $('#dialog').close();
-  $('#toast').hidden=true;
+  $('#toast').hidden=true;$('#toast').textContent='';
   $('#shell').hidden=true;
   sessionConnectionPanel.hidden=true;
   $('#login-form').hidden=false;
@@ -850,7 +904,15 @@ function showPage(result,view,keepMarkup=false,manual=false){
     }
   }
   const query=$('#query').value.trim().toLocaleLowerCase();
-  if(query&&!pagedViews.has(view))node.querySelectorAll('tbody tr').forEach(row=>row.hidden=!row.textContent.toLocaleLowerCase().includes(query));
+  if(!keepMarkup&&query&&!pagedViews.has(view)){
+    let visible=0;
+    const rows=node.querySelectorAll('tbody tr');
+    for(const row of rows){
+      row.hidden=!row.textContent.toLocaleLowerCase().includes(query);
+      if(!row.hidden)visible++;
+    }
+    if(rows.length&&!visible)node.insertAdjacentHTML('afterbegin','<p class="filter-empty" role="status">当前页面没有匹配的记录，请更换关键词或清空筛选。</p>');
+  }
   if(manual)return Promise.allSettled(pending).then(done=>done.every(x=>x.status==='fulfilled'&&x.value!==false));
 }
 async function load({navigate=false,passive=false,manual=false}={}){
@@ -878,6 +940,8 @@ const controller=new AbortController();
 loadController=controller;
 const read=resource=>api(resource,'GET',undefined,controller.signal);
 syncPageControls(view);
+content.dataset.filtered=($('#query').value.trim()||$('#state').value)?'yes':'no';
+syncFilterButton();
 const previous=pageSnapshots.get(key);
 if(navigate&&previous&&!(view==='gateway'&&me.role!=='admin')){
   showPage(previous,view);
@@ -967,7 +1031,7 @@ else if(['sites','emby','drives'].includes(view)){
     const primary=btn('设置','connector',x.id)+(drive?btn('浏览目录','browse',x.id):dian?btn('解锁预算','dian-budget',x.id):btn('实时测试','test',x.id));
     return [esc(x.name),esc(x.config.driver||labels[x.kind]),dian&&!status?.browser?.enabled?'浏览器已关闭':x.enabled?'已启用':'已停用',primary+more((drive||dian?btn('实时测试','test',x.id):'')+extras)];
   })),btn('添加连接','connector')+(view==='drives'?btn('托管网盘驱动','mount-drive'):'')+
-    (view==='emby'?btn('家庭 Emby 账号','emby-users')+btn('应用默认转码策略','server-policy'):'')+(view==='sites'?btn('PT 站分享率保护','source-ratios'):''));
+    (view==='emby'?'<a class="row-action-link" href="#users">管理家庭账号</a>'+btn('应用默认转码策略','server-policy'):'')+(view==='sites'?btn('PT 站分享率保护','source-ratios'):''));
   if(view==='drives')html+=card('授权与能力','<p class="muted">115 优先。其他网盘可通过 OpenList 驱动接入，授权方式以驱动实际支持为准。</p>',btn('扫码 / OAuth','drive-auth'));
   if(view==='sites')html+=card('癫影浏览器','<p class="muted">'+(status?.browser?.enabled?'已开启。自动解锁只在账号允许时按独立的次数与积分预算执行。':'已关闭。仍可编辑癫影连接和解锁预算。')+'</p>','<a href="#system">浏览器服务设置</a>');
 }
@@ -1938,7 +2002,6 @@ if(a==='emby-admin-sync'){
     f=>api('security/emby-admin-sync','PUT',{enabled:f.has('enabled'),password:f.get('password'),otp:f.get('otp')||''}));
 }
 if(a==='totp')return modal('准备动态验证码',field('password','当前密码','','password'),async f=>{const d=await api('security/totp/prepare','POST',{password:f.get('password')});setTimeout(()=>modal('绑定验证器',detail(d)+field('password','当前密码','','password')+field('otp','验证器中的验证码'),f=>api('security/totp/enable','POST',{password:f.get('password'),otp:f.get('otp')})),0)});
-if(a==='emby-users'){const d=await api('lite/emby/users');return modal('家庭 Emby 账号',embyUsers(d.items)+btn('创建 Emby 账号','emby-user','new'))}
 if(a==='emby-native-admin')return modal('维护 Emby 原生管理员','<p>请使用 SSH 隧道打开 Emby 原生管理台。进入「设置 → 用户」，选择原生管理员，在「个人资料」修改名称，在「密码」修改密码。</p><p>若按 Lite 的默认端口映射，可在本机打开 <a href="http://127.0.0.1:13296/web/index.html" target="_blank" rel="noopener noreferrer">Emby 原生管理台</a>。</p>');
 if(a==='emby-user'){
   const [d,libraries]=await Promise.all([api('lite/emby/users'),api('libraries')]);
@@ -2050,6 +2113,16 @@ $('#content').addEventListener('change',event=>{
   if(input.matches('[data-row-select]'))selectRows([input],input.checked);
   if(input.matches('[data-select-page]'))selectRows([...$('#content').querySelectorAll('[data-row-select]')],input.checked);
 });
+function syncFilterButton(){
+  $('#clear-filters').hidden=!($('#query').value.trim()||$('#state').value||$('#content').dataset.filtered==='yes');
+}
+$('#query').oninput=syncFilterButton;
+$('#query').addEventListener('search',()=>{
+  if(!$('#query').value&&$('#content').dataset.filtered==='yes')void resetPage();
+});
+$('#clear-filters').onclick=()=>{
+  $('#query').value='';$('#state').value='';$('#query').focus();void resetPage();
+};
 $('#state').onchange=resetPage;
 $('#refresh').onclick=async()=>{
   const button=$('#refresh');
@@ -2060,12 +2133,18 @@ $('#refresh').onclick=async()=>{
     const reading=load({manual:true}),revision=loading;
     const ok=await reading;
     if(me&&revision===loading&&view===page&&ok!==undefined){
-      toast(ok?pageLabel(view,me.role)+'已刷新 · '+new Date().toLocaleTimeString('zh-CN'):'部分内容暂未更新，请查看本页提示。');
+      toast(ok?pageLabel(view,me.role)+'已刷新 · '+new Date().toLocaleTimeString('zh-CN'):'部分内容暂未更新，请查看本页提示。',ok?2400:6000);
     }
   }finally{button.disabled=false;button.removeAttribute('aria-busy');button.innerHTML=original;}
 };
 $('.filters').onsubmit=event=>{event.preventDefault();resetPage()};
-window.onhashchange=()=>{titleController?.abort();archivedList=false;$('#query').value='';pageNo=1;selectedRows.clear();void load({navigate:true})};
+window.onhashchange=()=>{
+  titleController?.abort();archivedList=false;$('#query').value='';pageNo=1;selectedRows.clear();
+  if(!me)return;
+  if(document.body.classList.contains('nav-open'))setNav(false,false);
+  window.scrollTo({top:0,behavior:'instant'});
+  void load({navigate:true});
+};
 let titleController=null;
 let queuedTitle='',titleSource='auto',titleKind='all';
 const discoveryAvailability=x=>x.available===true?'已入库':x.available===false?'可见库未入库':'馆藏暂未核对';

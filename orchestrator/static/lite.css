@@ -497,3 +497,15 @@ button[aria-busy="true"]::after { content:"";position:absolute;inset:auto 12% 2p
     row-gap:12px;
   }
 }
+
+/* Shared controls use the same semantics in both rendered shells. */
+#app #avatar { text-decoration:none; flex-shrink:0; }
+#app #refresh { min-width:5.25rem; white-space:nowrap; flex-shrink:0; }
+#app #more-nav.section-active { color:var(--accent); background:var(--accent-bg,var(--soft)); }
+#app #content tbody tr[hidden],#app #mobile-nav a[hidden],#app #clear-filters[hidden] { display:none; }
+#app .filter-empty { padding:1rem; color:var(--muted); border:1px dashed var(--line); border-radius:10px; margin:0 0 1rem; }
+#app button[aria-busy=true] { cursor:progress; }
+#app :is(button,summary,a):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media (prefers-reduced-motion: reduce) {
+  #app :is(button,summary,a,.card,#sidebar,.workspace) { transition:none; animation:none; }
+}
