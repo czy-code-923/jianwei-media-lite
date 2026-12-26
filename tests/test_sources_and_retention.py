@@ -110,17 +110,21 @@ def test_expired_mapping_snapshot_cannot_reserve_even_if_account_is_healthy():
     assert gateway.reserve(uuid.UUID(sid),'native','viewer','version',rid)
 
 
-@pytest.mark.parametrize('changed_during_probe',[False,True])
-def test_expiry_cloud_slots_run_outside_locks_and_revalidate_paths(monkeypatch,changed_during_probe):
-    from contextlib import contextmanager
-    from orchestrator.adapters import account_slot
+def expired_replica_claim():
     main=source('openlist',root='/main',interval_seconds=1);second=source('openlist',root='/second',interval_seconds=1)
     sid=uuid.uuid4();rid=uuid.uuid4();tid=uuid.uuid4();path='/second/见微副本/'+str(tid)+'/file.bin'
     with db.tx() as c:
         c.execute("INSERT INTO resources(id,connector_id,asset_key,path,size,emby_item_id,emby_source_id,verified_at) VALUES(%s,%s,'expiry','/main/file.bin',100,'native','version',now())",(sid,uuid.UUID(main)))
         c.execute("INSERT INTO resources(id,connector_id,asset_key,path,size,emby_item_id,emby_source_id,verified_at,expires_at,labels) VALUES(%s,%s,'expiry',%s,100,'native','version',now(),now()-interval '11 minutes',%s)",(rid,uuid.UUID(second),path,Jsonb({'owned_replica':True})))
         c.execute("INSERT INTO replica_tasks(id,source_id,target_id,state,context) VALUES(%s,%s,%s,'completed',%s)",(tid,sid,uuid.UUID(second),Jsonb({'resource_id':str(rid)})))
-        row=c.execute('SELECT r.*,%s::uuid AS source_id,%s::uuid AS task_id FROM resources r WHERE id=%s',(sid,tid,rid)).fetchone()
+        return c.execute('SELECT r.*,%s::uuid AS source_id,%s::uuid AS task_id FROM resources r WHERE id=%s',(sid,tid,rid)).fetchone()
+
+@pytest.mark.parametrize('changed_during_probe',[False,True])
+def test_expiry_cloud_slots_run_outside_locks_and_revalidate_paths(monkeypatch,changed_during_probe):
+    from contextlib import contextmanager
+    from orchestrator.adapters import account_slot
+    row=expired_replica_claim()
+    rid=row['id'];path=row['path']
     original_tx=db.tx
     @contextmanager
     def bounded_tx():
@@ -145,6 +149,37 @@ def test_expiry_cloud_slots_run_outside_locks_and_revalidate_paths(monkeypatch,c
         assert current['available'] is changed_during_probe
         assert bool(current['retired_at']) is (not changed_during_probe)
     assert bool(removed) is (not changed_during_probe)
+
+@pytest.mark.parametrize('changed_copy',['primary','replica'])
+@pytest.mark.parametrize('changed_field',['id','sha1'])
+def test_expiry_rechecks_same_size_cloud_identity_before_remove(monkeypatch,changed_copy,changed_field):
+    from orchestrator.adapters import UpstreamError
+    row=expired_replica_claim()
+    main='/main/file.bin';copy=row['path'];sha='a'*40
+    ids={main:'101',copy:'202'}
+    with db.tx() as c:
+        c.execute('UPDATE resources SET provider_file_id=%s,provider_hash=%s WHERE id=%s',(ids[main],sha,row['source_id']))
+        c.execute('UPDATE resources SET provider_file_id=%s,provider_hash=%s WHERE id=%s',(ids[copy],sha,row['id']))
+    row.update(provider_file_id=ids[copy],provider_hash=sha)
+    changed=main if changed_copy=='primary' else copy
+    probes={main:0,copy:0};removed=[]
+    class Cloud:
+        def __init__(self,account):pass
+        def stat(self,path):
+            probes[path]+=1
+            info={'size':100,'id':ids[path],'sha1':sha}
+            if path==changed and probes[path]>1:
+                info[changed_field]='303' if changed_field=='id' else 'b'*40
+            return info
+        def call(self,method,body):
+            if method=='remove':removed.append(body)
+    monkeypatch.setattr(replicas,'OpenList',Cloud)
+    try:assert replicas._expire_claim(row) is False
+    except UpstreamError:pass
+    assert probes[changed]>=2 and probes[main] and probes[copy]
+    assert not removed
+    with db.tx() as c:
+        assert c.execute('SELECT retired_at FROM resources WHERE id=%s',(row['id'],)).fetchone()['retired_at'] is None
 
 def test_verification_replay_preserves_committed_replica_expiry(monkeypatch):
     main=source('openlist',root='/main',redirect_compatible=True);second=source('openlist',root='/second',redirect_compatible=True)

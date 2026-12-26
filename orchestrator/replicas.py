@@ -174,6 +174,37 @@ def download(source,row,path,limit,check=None):
                 return
     raise UpstreamError('副本源重定向次数过多',permanent=True)
 
+def _cloud_identity(account,source,path,receipt_id,fid,sha):
+    """An expired receipt cannot be renewed from a size-only OpenList stat."""
+    if not receipt_id.isdigit() or not source['provider_hash']:
+        raise UpstreamError('云端副本缺少文件编号或强散列，保留待核验')
+    if sha and sha!=source['provider_hash'].lower() or fid.isdigit() and fid!=receipt_id:
+        raise UpstreamError('云端副本身份已改变，未复用旧回执',permanent=True)
+    if sha and fid==receipt_id:return
+    # Verify the actual destination, including the parent and mount boundary.
+    # No new receive, download, or source resource mutation on a retry.
+    from .cloud_mirrors import file_info
+    expected={'path':path,'size':source['size'],'provider_hash':source['provider_hash'],
+              'provider_file_id':receipt_id}
+    _,confirmed=file_info(expected,account,persist_file_id=False,verify_root_path=True)
+    if confirmed!=receipt_id:
+        raise UpstreamError('副本文件编号已改变，停止核验',permanent=True)
+
+
+def _verify_byte(response,size):
+    headers=response.headers
+    if response.status_code!=206 or headers.get('content-range')!=f'bytes 0-0/{size}':
+        raise UpstreamError('副本直链未返回精确的单字节范围',response.status_code)
+    kind=headers.get('content-type','').lower()
+    if (any(value in kind for value in ('text/','json','mpegurl','xml'))
+            or headers.get('content-length','1')!='1'
+            or headers.get('content-encoding','identity').lower()!='identity'):
+        raise UpstreamError('副本直链未返回原媒体字节')
+    stream=response.iter_bytes(chunk_size=1)
+    if len(next(stream,b''))!=1 or next(stream,b''):
+        raise UpstreamError('副本直链响应长度不符')
+
+
 def step(task):
     cfg=policy();ctx=task['context']
     with db.tx() as c:
@@ -235,8 +266,8 @@ def step(task):
         if int(info.get('size',-1))!=source['size'] or info.get('is_dir'):raise UpstreamError('副本远端大小尚未通过校验')
         from .reconcile import fingerprint
         fid,sha=fingerprint(info)
-        if ctx.get('method') in ('cloud115','share115') and sha and sha.lower()!=source['provider_hash'].lower():raise UpstreamError('云端副本强散列不一致',permanent=True)
-        if ctx.get('remote_fid') and fid.isdigit() and fid!=ctx['remote_fid']:raise UpstreamError('云端副本文件编号已改变，未复用旧回执',permanent=True)
+        if not proof and ctx.get('method') in ('cloud115','share115'):
+            _cloud_identity(target_account,source,remote,str(ctx.get('remote_fid') or ''),fid,sha)
         from .mirror_runtime import playback_client,prime_link
         play_client=playback_client(ctx)
         if play_client.get('item_id') and play_client['item_id']!=source['emby_item_id']:play_client={}
@@ -252,10 +283,10 @@ def step(task):
                         and link.verified_ua==verify_ua and link.verified_total_size==source['size'])
         if not already_proven:
             with httpx.Client(timeout=20,trust_env=False,follow_redirects=False) as client:
-                with client.stream('GET',link,headers={'User-Agent':verify_ua,'Range':'bytes=0-0'}) as response:
-                    if response.status_code not in (200,206):raise UpstreamError('副本直链可用性尚未确认',response.status_code)
-                    if response.status_code==206 and not response.headers.get('content-range','').endswith('/'+str(source['size'])):raise UpstreamError('副本直链大小与源不一致')
-                    if not next(response.iter_bytes(chunk_size=1),b''):raise UpstreamError('副本直链返回空内容')
+                with client.stream('GET',link,headers={'User-Agent':verify_ua,'Range':'bytes=0-0','Accept-Encoding':'identity'}) as response:
+                    _verify_byte(response,source['size'])
+            link=VerifiedMediaURL(str(link),source['size'],verify_ua)
+            already_proven=True
         resource_id=uuid.uuid4()
         with db.tx() as c:
             # Do not publish a URL or receipt from a replaced mount. Lock the
@@ -485,6 +516,20 @@ def expire_one():
     finally:
         with db.tx() as c:c.execute('UPDATE replica_tasks SET lease_until=NULL WHERE id=%s',(row['task_id'],))
 
+def _expiry_identity(row,info,prior=None):
+    from .reconcile import fingerprint
+    if info.get('is_dir') or int(info.get('size',-1))!=row['size']:
+        raise UpstreamError('副本或主盘文件大小已变更，停止自动删除',permanent=True)
+    fid,sha=fingerprint(info)
+    # Never weaken the evidence on a later check or after a worker restart.
+    observed={'provider_file_id':fid,'provider_hash':sha}
+    for expected in (row,prior or {}):
+        for key,value in observed.items():
+            if expected.get(key) and expected[key]!=value:
+                raise UpstreamError('副本或主盘文件身份变化或未能核实，已保留',permanent=True)
+    return observed
+
+
 def _expire_claim(row):
     # Provider calls acquire their own account-slot transaction. Never make
     # network requests while holding connector/resource locks: that self-blocks
@@ -504,8 +549,12 @@ def _expire_claim(row):
     from .mirror_directories import folder as owned_folder
     root=owned_folder(task,accounts[row['connector_id']])+'/'
     if not row['path'].startswith(root) or '/' in row['path'][len(root):] or row['connector_id']==source['connector_id']:raise UpstreamError('副本清理路径未通过所有权核验',permanent=True)
-    if int(primary.stat(source['path']).get('size',-1))!=source['size']:return False
-    if not prior and int(remote.stat(row['path']).get('size',-1))!=row['size']:return False
+    if source['size']!=row['size'] or (source['provider_hash'] and row['provider_hash'] and source['provider_hash']!=row['provider_hash']):return False
+    proof={'path':row['path'],'size':row['size'],'primary_id':str(source['id']),'task_id':str(row['task_id'])}
+    if prior and any(prior['proof'].get(k)!=v for k,v in proof.items()):return False
+    old=prior['proof'] if prior else {}
+    proof['primary']=_expiry_identity(source,primary.stat(source['path']),old.get('primary'))
+    proof['target']=old.get('target',{}) if prior else _expiry_identity(row,remote.stat(row['path']))
     with db.tx() as c:
         # Same order as reserve(): account then resource. A stale candidate
         # cannot acquire a new playback slot after this transaction retires it.
@@ -515,18 +564,18 @@ def _expire_claim(row):
         current=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(row['id'],)).fetchone()
         if not current or current['retired_at'] or not current['expires_at'] or current['expires_at'].timestamp()>time.time():return False
         if not current['labels'].get('owned_replica'):return False
-        if any(current[k]!=row[k] for k in ('path','size','connector_id','emby_item_id','emby_source_id')):return False
+        if any(current[k]!=row[k] for k in ('path','size','connector_id','emby_item_id','emby_source_id','provider_hash','provider_file_id','mapping_version')):return False
         current_source=c.execute('SELECT * FROM resources WHERE id=%s AND available AND verified_at IS NOT NULL AND retired_at IS NULL',(row['source_id'],)).fetchone()
-        if not current_source or any(current_source[k]!=source[k] for k in ('path','size','connector_id','emby_item_id','emby_source_id')):return False
+        if not current_source or any(current_source[k]!=source[k] for k in ('path','size','connector_id','emby_item_id','emby_source_id','provider_hash','provider_file_id','mapping_version')):return False
         active=c.execute('SELECT 1 FROM playback_leases WHERE item_id=%s AND connector_id=%s AND expires_at>now() LIMIT 1',(row['emby_item_id'],row['connector_id'])).fetchone()
         if active or time.time()-row['expires_at'].timestamp()<600:return False
-        proof={'path':row['path'],'size':row['size'],'primary_id':str(source['id']),'task_id':str(row['task_id'])}
-        prior=c.execute('SELECT * FROM remote_delete_receipts WHERE resource_id=%s',(row['id'],)).fetchone()
+        if prior!=c.execute('SELECT * FROM remote_delete_receipts WHERE resource_id=%s',(row['id'],)).fetchone():return False
         if not prior:
             c.execute('INSERT INTO remote_delete_receipts(resource_id,proof) VALUES(%s,%s)',(row['id'],Jsonb(proof)))
         c.execute('UPDATE resources SET available=false,mapping_version=mapping_version+1 WHERE id=%s',(row['id'],))
         c.execute('DELETE FROM link_cache WHERE connector_id=%s',(row['connector_id'],))
     try:
+        _expiry_identity(source,primary.stat(source['path']),proof['primary'])
         try:info=remote.stat(row['path'])
         except UpstreamError as e:
             if e.status==404:info=None
@@ -538,7 +587,21 @@ def _expire_claim(row):
                 info=None
             else:raise
         if info is not None:
-            if int(info.get('size',-1))!=row['size']:raise UpstreamError('副本大小已变更，停止自动删除',permanent=True)
+            _expiry_identity(row,info,proof['target'])
+            with db.tx() as c:
+                # A new mount or mapping may have arrived while awaiting the
+                # final two network probes. Never issue remove on a stale plan.
+                if not c.execute('''SELECT 1 FROM resources r JOIN resources s ON s.id=%s
+                    JOIN connectors a ON a.id=r.connector_id JOIN connectors b ON b.id=s.connector_id
+                    WHERE r.id=%s AND NOT r.available AND r.retired_at IS NULL AND r.expires_at<now()
+                      AND r.mapping_version=%s AND r.path=%s AND r.connector_id=%s
+                      AND s.available AND s.retired_at IS NULL AND s.verified_at IS NOT NULL
+                      AND s.mapping_version=%s AND s.path=%s AND s.connector_id=%s
+                      AND a.enabled AND b.enabled AND a.config=%s AND b.config=%s AND a.secret=%s AND b.secret=%s''',
+                    (source['id'],row['id'],row['mapping_version']+1,row['path'],row['connector_id'],
+                     source['mapping_version'],source['path'],source['connector_id'],
+                     Jsonb(accounts[row['connector_id']]['config']),Jsonb(accounts[source['connector_id']]['config']),
+                     accounts[row['connector_id']]['secret'],accounts[source['connector_id']]['secret'])).fetchone():return False
             remote.call('remove',{'dir':row['path'].rsplit('/',1)[0],'names':[row['path'].rsplit('/',1)[1]]})
         with db.tx() as c:
             c.execute('UPDATE resources SET retired_at=now(),mapping_version=mapping_version+1 WHERE id=%s',(row['id'],))
