@@ -138,7 +138,7 @@ def choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fals
 
 def new_ready_mapping(item_id,media_source_id,known):
     with db.tx() as c:
-        return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
+        return bool(c.execute("SELECT 1 FROM resources r JOIN connectors a ON a.id=r.connector_id WHERE r.emby_item_id=%s AND (%s='' OR r.emby_source_id=%s) AND NOT(r.id=ANY(%s)) AND r.available AND r.retired_at IS NULL AND NOT r.labels ?| array['invalid_media','content_changed','library_detached'] AND r.verified_at IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND a.enabled AND a.config->>'playback_enabled' IS DISTINCT FROM 'false' AND a.config->>'redirect_compatible'='true' AND (a.circuit_until IS NULL OR a.circuit_until<now()) LIMIT 1",(item_id,media_source_id,media_source_id,known)).fetchone())
 
 def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=False,method='GET',connector_id=None,source_item_id='',_spillover_waited=False,_mapping_refreshed=False,route_mode='auto',warming=False,open_relay=None,local_proxy='',_repair_attempted=False,*,connector_ids=()):
     from . import disc
@@ -152,7 +152,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         rows=c.execute("""SELECT r.*,c.config,c.secret,c.health,c.failures,c.enabled,c.circuit_until
             FROM resources r JOIN connectors c ON c.id=r.connector_id WHERE r.emby_item_id=%s
             AND (%s='' OR r.emby_source_id=%s) AND (%s::uuid[] IS NULL OR r.connector_id=ANY(%s::uuid[]))
-            AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now())
+            AND r.available AND r.retired_at IS NULL AND NOT r.labels ?| array['invalid_media','content_changed','library_detached'] AND (r.expires_at IS NULL OR r.expires_at>now())
             AND c.enabled AND (c.circuit_until IS NULL OR c.circuit_until<now())
             ORDER BY c.failures,r.mapping_version DESC LIMIT 20""",(source_item_id or item_id,media_source_id,media_source_id,allowed,allowed)).fetchall()
     if not media_source_id and any(r['labels'].get('primary_source') for r in rows):
@@ -194,9 +194,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
             # HTTP request. A slow transfer cannot exhaust the playback budget.
             while time.monotonic()<until:
                 if dynamic_mirrors.ready_capacity(rows,viewer):
-                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted)
+                    return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids)
                 ready=new_ready_mapping(source_item_id or item_id,media_source_id,known)
-                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted)
+                if ready:return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids)
                 time.sleep(.2)
     available=[]
     for row in rows:
@@ -394,7 +394,7 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
         try:left=remaining()
         except SlowResolution:left=0
         if (left is None or left>.5) and new_ready_mapping(source_item_id or item_id,media_source_id,[r['id'] for r in rows]):
-            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted)
+            return _choose(item_id,ua,ip,viewer,enforce,media_source_id,delivery,method,connector_id,source_item_id,True,True,route_mode=route_mode,open_relay=open_relay,local_proxy=local_proxy,_repair_attempted=_repair_attempted,connector_ids=connector_ids)
     if enforce and method=='GET' and not warming and not _repair_attempted and (missing or not rows):
         from . import path_repair
         constraint={'connector_ids':connector_ids} if connector_ids else {}

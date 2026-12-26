@@ -54,11 +54,11 @@ def run(stop):
             artwork_refresh.wake.clear()
             if stop.is_set():break
             try:
-                if artwork_refresh.one():delay=3
+                if artwork_refresh.one():delay=1
                 else:
                     state=db.setting('artwork_refresh',{})
                     remaining=int(state.get('retry_at',0)-time.time())
-                    delay=max(7,min(60,remaining)) if state.get('status')=='running' else 60
+                    delay=max(3,min(60,remaining)) if state.get('status')=='running' else 60
             except Exception as error:
                 record_error('artwork-refresh',error)
                 delay=30

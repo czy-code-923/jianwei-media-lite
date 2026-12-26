@@ -23,6 +23,8 @@ def test_same_content_queued_before_ingest_has_one_leader_then_reuses_native(mon
     with db.tx() as c:
         c.execute("UPDATE resources SET emby_item_id='same-native',emby_source_id='same-version',verified_at=now(),labels=%s WHERE id=%s",(Jsonb({'library_path':'/data/library/one.strm','metadata_path':'/data/metadata/one'}),ids[0]))
     assert recognition.equivalent(row(ids[1])) is None
+    with pytest.raises(recognition.PendingOriginal):
+        recognition.queue_resource(ids[1],merge_only=True,automatic=True)
     with db.tx() as c:c.execute("UPDATE jobs SET state='completed' WHERE id=%s",(jobs[0]['id'],))
     monkeypatch.setattr(recognition.OpenList,'__init__',lambda self,*args:None)
     monkeypatch.setattr(recognition.OpenList,'stat',lambda self,path:{'size':100,'hash_info':{'sha1':sha}})

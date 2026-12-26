@@ -7,10 +7,10 @@ from .adapters import adapter
 
 CATALOG=[
  ('chinese_movies','华语电影','movies'),('chinese_tv','国产剧','tvshows'),('chinese_animation','国漫','tvshows'),
- ('western_movies','欧美电影','movies'),('western_tv','欧美剧','tvshows'),('korean_tv','韩剧','tvshows'),
- ('asian_movies','日韩电影','movies'),('japanese_tv','日剧','tvshows'),('japanese_animation','日番','tvshows'),
+ ('western_movies','欧美电影','movies'),('western_tv','欧美剧','tvshows'),
+ ('asian_movies','日韩电影','movies'),('japanese_tv','日剧','tvshows'),('korean_tv','韩剧','tvshows'),('japanese_animation','日番','tvshows'),
  ('other_movies','其他电影','movies'),('other_tv','其他剧集','tvshows'),('other_animation','其他动画','tvshows'),
- ('documentary','纪录片',''),('variety','综艺','tvshows'),('concerts','演唱会','movies'),('music','音乐','music')]
+ ('variety','综艺','tvshows'),('documentary','纪录片',''),('concerts','演唱会','movies'),('music','音乐','music')]
 
 def concert(meta):
     import re
@@ -54,7 +54,7 @@ BASIC_LIBRARIES=[
     ('movies','电影','movies',('chinese_movies','western_movies','asian_movies','other_movies','concerts')),
     ('tv','剧集','tvshows',('chinese_tv','western_tv','korean_tv','japanese_tv','other_tv')),
     ('animation','动画','tvshows',('chinese_animation','japanese_animation','other_animation')),
-    ('documentary','纪录片','',('documentary',)),('variety','综艺','tvshows',('variety',)),
+    ('variety','综艺','tvshows',('variety',)),('documentary','纪录片','',('documentary',)),
     ('music','音乐','music',('music',))]
 
 def classify(identity,meta=None):
@@ -234,21 +234,49 @@ def definitions():
 
 def ordered(items):
     order={name:i for i,(_,name,_) in enumerate(CATALOG)}
-    return sorted(items,key=lambda x:(order.get(x.get('Name',x.get('name')),len(order)),x.get('Name',x.get('name',''))))
+    # Keep custom folders in their relative order before the four specialty views.
+    keys={key:i for i,(key,_,_) in enumerate(CATALOG)}
+    def rank(row):
+        if not isinstance(row,dict):return len(order)-4.5
+        name=row.get('Name',row.get('name',''))
+        if name in order:return order[name]
+        paths=row.get('Locations') or row.get('paths') or []
+        if isinstance(paths,(list,tuple)) and len(paths)==1 and str(paths[0]).rstrip('/').rsplit('/',1)[0] in ('/media/jianwei/catalog','/media/jianwei/basic'):
+            return keys.get(str(paths[0]).rstrip('/').split('/')[-1],len(order)-4.5)
+        return len(order)-4.5
+    return sorted(items,key=rank)
 
 def apply_order(emby):
     """Keep library IDs, names, paths and user exclusions; order presentation only."""
     native=emby.api('GET','/Library/VirtualFolders').json()
-    ids=[str(x['ItemId']) for x in ordered(native)]
-    for user in emby.api('GET','/Users').json():
-        options=dict(user.get('Configuration') or {})
-        previous=options.get('OrderedViews') or []
-        options['OrderedViews']=ids+[x for x in previous if x not in ids]
-        if options['OrderedViews']!=previous:
-            emby.api('POST','/Users/'+user['Id']+'/Configuration',json=options)
+    from .adapters import Deferred
     record_catalog(native)
-    db.audit('library_order','已按国内到国外同步显示顺序；没有改名、移动文件或扩大库权限')
-    return {'ok':True,'order':[x['Name'] for x in ordered(native)]}
+    if not native:raise HTTPException(409,'Emby 媒体库为空，已保留账号原顺序')
+    ids=[str(x['ItemId']) for x in ordered(native)]
+    checked=0
+    for user in emby.api('GET','/Users').json():
+        path='/Users/'+user['Id']
+        # Emby folder policy keys can be GUIDs rather than item IDs. Use only
+        # the native views returned for this account; never post a policy.
+        def read_views():
+            return [str(v['Id']) for v in emby.api('GET',path+'/Views').json()['Items']]
+        visible=read_views()
+        desired=[i for i in ids if i in visible]
+        if not desired:continue
+        account=emby.api('GET',path).json()
+        if not isinstance(account.get('Configuration'),dict):
+            raise HTTPException(409,'Emby 未返回账号配置，未覆盖该账号')
+        options=dict(account['Configuration'])
+        previous=options.get('OrderedViews') or []
+        options['OrderedViews']=desired+[x for x in previous if str(x) not in ids]
+        if options['OrderedViews']!=previous:
+            emby.api('POST',path+'/Configuration',json=options)
+        if [x for x in read_views() if x in ids]!=desired:
+            raise Deferred('Emby 原生媒体库顺序尚未生效，请稍后重新同步',retry_after=30)
+        checked+=1
+    message=f'已核对 {checked} 个账号的 Emby 服务端媒体库顺序，保留原有权限'
+    db.audit('library_order',message)
+    return {'ok':True,'order':[x['Name'] for x in ordered(native)],'message':message}
 
 def create_native(emby,item,existing):
     from .security import local_path

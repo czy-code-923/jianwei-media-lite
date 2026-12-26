@@ -71,6 +71,29 @@ def read_object(path):
     return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
 
 
+class RefreshClient:
+    """Keep item reads local to a single asset and yield to foreground calls."""
+    def __init__(self,client):
+        self.client=client
+        self.reads={}
+
+    def api(self,method,path,**kwargs):
+        confirm_idle()
+        key=(path,json.dumps(kwargs.get('params'),sort_keys=True))
+        if method=='GET' and key in self.reads:return self.reads[key]
+        if method!='GET':self.reads.clear()
+        for attempt in range(3):
+            try:
+                response=self.client.api(method,path,**kwargs)
+                if method=='GET' and len(self.reads)<12:self.reads[key]=response
+                return response
+            except Deferred as error:
+                # Only local slot contention before a request is sent.
+                if attempt==2 or error.safe_message not in ('账号并发已满','账号限速队列繁忙','手动订阅或路径核对优先，自动化任务稍后继续'):raise
+                time.sleep(.35*(attempt+1))
+                confirm_idle()
+
+
 def confirmed_item(emby,item_id,local,media_type):
     base=config.ROOT/'library'
     native='/media/jianwei/'+local.relative_to(base).as_posix()
@@ -92,6 +115,7 @@ def native_role(emby,item_id,role,source,aliases,known):
     current=next((row for row in infos if row.get('ImageType')==role and
                   (role!='Backdrop' or int(row.get('ImageIndex') or 0)==0)),None)
     native_file=False
+    item=None
     if current:
         path=current.get('Path') or ''
         if path.startswith('/media/jianwei/'):
@@ -105,13 +129,14 @@ def native_role(emby,item_id,role,source,aliases,known):
             receipt=db.setting('artwork_sync:'+str(item_id),{})
             items=emby.api('GET','/Items',params={'Ids':str(item_id),'Fields':'ImageTags','Limit':1}).json().get('Items',[])
             if len(items)!=1:return None
+            item=items[0]
             tags=items[0].get('BackdropImageTags') or []
             tag=tags[0] if role=='Backdrop' and tags else items[0].get('ImageTags',{}).get(role)
             if not tag or receipt.get(role+':tag')!=tag:return None
     if not native_file:
         from .lite_storage import admit,BUDGET_WAIT
         if not admit(source.stat().st_size):raise Deferred(BUDGET_WAIT,retry_after=600)
-    return bool(artwork.sync_item(emby,item_id,{role:source},force=True))
+    return bool(artwork.sync_item(emby,item_id,{role:source},force=True,infos=infos,item=item))
 
 
 def drop_replaced_cache(prior,role,checksum):
@@ -175,6 +200,13 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title,*,compres
         if not result and role=='poster' and prior.get('source')=='local_frame_or_placeholder' and not prior.get('distinct_placeholder'):
             artwork.placeholder_poster(candidate,title)
             result={'source':'local_frame_or_placeholder','profile':profile,'distinct_placeholder':True}
+        if (not result and old_hash and prior.get('source') and artwork.valid_shape(candidate,role=='poster')
+                and any((not alias.exists() and len(aliases)==1) or prior.get('replaced_sha') and
+                        alias.is_file() and fingerprint(alias)==prior['replaced_sha']
+                        for _,_,aliases in presentations for alias in aliases)):
+            # No replacement at the provider. Reuse our known file to repair
+            # broken aliases without inventing a successful profile change.
+            result=prior
         if not result or not candidate.is_file():return False
         confirm_idle()
         new_hash=fingerprint(candidate)
@@ -182,13 +214,17 @@ def lift(emby,profile,source,role,receipt_key,meta,presentations,title,*,compres
         for item_id,_,aliases in presentations:
             for alias in aliases:
                 confirm_idle()
-                if alias.is_file() and fingerprint(alias) in hashes:
+                if alias.is_symlink():continue
+                if not alias.exists() and len(aliases)==1 and alias.parent.is_dir():
+                    artwork.link_image(candidate,alias)
+                elif alias.is_file() and not alias.samefile(candidate) and fingerprint(alias) in hashes:
                     artwork.link_image(candidate,alias)
         changed=new_hash!=old_hash
         if changed:artwork.link_image(candidate,source)
         proof={'source':provider}|result|{'sha':new_hash}
         if changed and old_hash:proof['replaced_sha']=old_hash
-        media.atomic_write(manifest,json.dumps(saved|{receipt_key:proof},ensure_ascii=False,separators=(',',':')).encode())
+        if proof!=prior:
+            media.atomic_write(manifest,json.dumps(saved|{receipt_key:proof},ensure_ascii=False,separators=(',',':')).encode())
         # The new source and its aliases are committed. Even when Emby
         # defers, the next attempt will see the new receipt, not the old URL.
         if changed and old_hash:drop_replaced_cache(prior,role,old_hash)
@@ -245,7 +281,7 @@ def refresh_asset(emby,rows,profile,*,compress_existing=False):
             posters.append((item_id,'Primary',[file.parent/'poster.jpg',file.with_name(file.stem+'-poster.jpg')]))
             wide.append((item_id,'Thumb',[file.with_name(file.stem+artwork.MOVIE_ART_SUFFIXES['Thumb'])]))
             backdrop=artwork.movie_backdrop_path(file,identity)
-            if backdrop and backdrop.is_file():wide.append((item_id,'Backdrop',[backdrop]))
+            if backdrop and (backdrop.is_file() or data.get('backdrop_path')):wide.append((item_id,'Backdrop',[backdrop]))
         if not posters:return False
         with media.metadata_guard(identity):
             poster=lift(emby,profile,directory/'poster.jpg','poster','poster',data,posters,title,compress_existing=compress_existing)
@@ -279,8 +315,9 @@ def refresh_series(emby,profile,identity,item,file,data,season_data,title,*,comp
     root=config.ROOT/'library'
     confirmed=read_object(metadata_dir(season_identity)/'quality-refresh.json')
     proof={'profile':profile,'compress_existing':compress_existing}
-    if confirmed==proof:return False
     series_id,season_id=item.get('SeriesId'),item.get('SeasonId')
+    proof.update(series=str(series_id),season=str(season_id))
+    if confirmed==proof:return False
     if not series_id:return False
     ids=[str(value) for value in (series_id,season_id) if value]
     parents=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'Path,ProviderIds','Limit':len(ids)}).json().get('Items',[])
@@ -336,7 +373,7 @@ def one():
         return False
     result='kept'
     try:
-        if rows and refresh_asset(Emby(accounts[0]),rows,state['profile'],
+        if rows and refresh_asset(RefreshClient(Emby(accounts[0])),rows,state['profile'],
                                   compress_existing=state.get('compress_existing',False)):result='updated'
     except Deferred as error:
         update_state(state,retry_at=int(time.time())+max(5,error.retry_after),last_error=error.safe_message)

@@ -142,16 +142,27 @@ def identify(resource,options=None):
     if not changed:return {'state':'skipped','reason':'匹配过程中记录被手动修改，未覆盖新设置'}
     return {'state':'matched','identity':identity,'proposed_name':proposed,'reason':'影视身份与季集已确认'}
 
-def equivalent(resource):
+class PendingOriginal(UpstreamError):
+    pass
+
+
+def equivalent(resource,*,report_pending=False):
     if not resource.get('provider_hash'):return None
     with db.tx() as c:
-        rows=c.execute("""SELECT r.* FROM resources r WHERE id<>%s AND provider_hash=%s AND size=%s AND asset_key=%s
+        rows=c.execute("""SELECT r.*,EXISTS(SELECT 1 FROM jobs j WHERE j.state NOT IN ('completed','cancelled')
+            AND j.context->'files' @> jsonb_build_array(jsonb_build_object('id',r.id::text))) AS pending_original
+          FROM resources r WHERE id<>%s AND provider_hash=%s AND size=%s AND asset_key=%s
           AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels?'invalid_media' AND (expires_at IS NULL OR expires_at>now())
-          AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.state NOT IN ('completed','cancelled')
-            AND j.context->'files' @> jsonb_build_array(jsonb_build_object('id',r.id::text)))
-          ORDER BY (labels ? 'owned_replica'),updated_at LIMIT 100""",(resource['id'],resource['provider_hash'],resource['size'],resource['asset_key'])).fetchall()
+          AND NOT labels ?| array['content_changed','library_detached']
+          ORDER BY (labels ? 'owned_replica'),updated_at LIMIT 101""",(resource['id'],resource['provider_hash'],resource['size'],resource['asset_key'])).fetchall()
+    if len(rows)>100:return None
     rows=[r for r in rows if r['identity'].get('library_id')==resource['identity'].get('library_id')]
-    return rows[0] if rows and len({(x['emby_item_id'],x['emby_source_id']) for x in rows})==1 else None
+    if len({(x['emby_item_id'],x['emby_source_id']) for x in rows})!=1:return None
+    for row in rows:
+        if not row['pending_original']:return row
+    if report_pending:
+        raise PendingOriginal('原件入库尚未完成核验，等待复用同一媒体和播放记录',retry_after=600)
+    return None
 
 def verified_copy(resource,conn=None):
     """Only the exact file and one existing Emby version in the same library."""
@@ -187,6 +198,9 @@ def alias_one():
         changed=c.execute('UPDATE resources SET identity=%s,asset_key=%s WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s AND identity=%s AND emby_item_id=\'\' RETURNING id',(Jsonb(canonical['identity']),canonical['asset_key'],row['id'],row['path'],row['size'],row['provider_hash'],Jsonb(row['identity']))).fetchone()
     if not changed:return True
     try:queue_resource(row['id'],merge_only=True)
+    except PendingOriginal:
+        with db.tx() as c:
+            c.execute("UPDATE resources SET labels=labels||%s WHERE id=%s AND emby_item_id='' AND path=%s AND provider_hash=%s",(Jsonb({'alias_retry_at':int(time.time())+600}),row['id'],row['path'],row['provider_hash']))
     except Exception as error:
         with db.tx() as c:c.execute("UPDATE resources SET identity=%s,asset_key=%s WHERE id=%s AND emby_item_id='' AND identity=%s AND path=%s AND provider_hash=%s",(Jsonb(row['identity']),row['asset_key'],row['id'],Jsonb(canonical['identity']),row['path'],row['provider_hash']))
         db.audit('resource_alias_retry',redacted_error(error),row['id'])
@@ -223,7 +237,7 @@ def queue_resource(rid,merge_only=False,automatic=False):
             if automatic:return {'ok':True,'review':True,'message':str(error)}
             raise HTTPException(409,str(error)) from None
         resource['labels']=resource['labels']|{'disc_image':True,'disc_stream':disc_view}
-    other=None if local or is_disc else equivalent(resource)
+    other=None if local or is_disc else equivalent(resource,report_pending=merge_only)
     if other:
         from .reconcile import fingerprint
         account=next((x for x in db.connectors('openlist') if x['id']==resource['connector_id']),None)
@@ -241,9 +255,13 @@ def queue_resource(rid,merge_only=False,automatic=False):
             c.execute('SELECT id FROM resources WHERE id=ANY(%s) ORDER BY id FOR UPDATE',([rid,other['id']],))
             fresh=c.execute('SELECT * FROM resources WHERE id=%s',(rid,)).fetchone()
             primary=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(other['id'],)).fetchone()
-            if not fresh or not primary or any(fresh[k]!=resource[k] for k in ('path','size','provider_hash','identity')) or any(primary[k]!=other[k] for k in ('provider_hash','emby_item_id','emby_source_id')):raise HTTPException(409,'资源映射已变化，未归并')
+            fields=('connector_id','path','size','provider_hash','asset_key','identity','emby_item_id','emby_source_id','mapping_version')
+            if (not fresh or not primary or not fresh['available'] or fresh['retired_at'] or not primary['verified_at']
+                    or any(fresh[k]!=resource[k] or primary[k]!=other[k] for k in fields)
+                    or any(set(row['labels'])&{'invalid_media','content_changed','library_detached'} for row in (primary,fresh))):
+                raise HTTPException(409,'资源映射已变化，未归并')
             c.execute('UPDATE resources SET emby_item_id=%s,emby_source_id=%s,verified_at=now(),labels=labels||%s,mapping_version=mapping_version+1 WHERE id=%s',(other['emby_item_id'],other['emby_source_id'],Jsonb(labels),rid))
-            c.execute('DELETE FROM link_cache WHERE connector_id=%s',(resource['connector_id'],))
+            # The cache key includes resource ID and mapping_version. Other streams stay warm.
             db.audit('resource_equivalent','按相同资料身份、强散列及容量归并多盘等价副本；复用原生媒体与STRM',rid,conn=c)
         return {'ok':True,'merged':True,'message':'等价副本已加入调度；复用现有STRM和观看记录'}
     if merge_only:raise HTTPException(409,'等价源已变化，等待下一次低频核对，不创建下载任务')
@@ -398,10 +416,13 @@ def one(manual_only=False):
         if isinstance(error,UpstreamError) and not error.permanent:
             # One unavailable metadata source must not hold all later files at
             # the head of a batch. Retry this resource in a later bounded pass.
-            delay=min(21600,max(1800,error.retry_after))
+            delay=error.retry_after if isinstance(error,PendingOriginal) else min(21600,max(1800,error.retry_after))
             result={'id':str(rid),'path':resource['path'] if resource else '', 'state':'waiting','reason':redacted_error(error)+'；此项延后重试，其他资源继续处理'}
             with db.tx() as c:
-                if resource:c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({'automation_retry_at':int(time.time())+delay,'recognition':{'state':'waiting','reason':result['reason']}}),rid))
+                if resource:
+                    detail={'state':'waiting','reason':result['reason']}
+                    if isinstance(error,PendingOriginal):detail['merge_only']=True
+                    c.execute("UPDATE resources SET labels=(labels-'automation_snapshot')||%s WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s AND emby_item_id=''",(Jsonb({'automation_retry_at':int(time.time())+delay,'recognition':detail}),rid,resource['path'],resource['size'],resource['provider_hash']))
                 c.execute("UPDATE resource_automation SET cursor=cursor+1,results=results||%s,state=%s,lease_until=NULL,attempts=0,last_error='',updated_at=now() WHERE id=%s AND cursor=%s",(Jsonb([result]),'completed' if batch['cursor']+1==len(batch['ids']) else 'running',batch['id'],batch['cursor']))
                 db.audit('recognition_wait',result['reason'],rid,conn=c)
             return True

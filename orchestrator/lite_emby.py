@@ -534,10 +534,17 @@ def install(app, admin):
                     if k.lower() in ('width','height','maxwidth','maxheight','quality') and re.fullmatch(r'[1-9]\d{0,4}',v)]
         aliased_thumb=bool(image and image[2].lower()=='backdrop' and int(image[3] or 0)==0
                            and native_tag and native_tag.startswith(emby_images.THUMB_ALIAS))
-        if aliased_thumb and token:
+        aliased_wide=bool(image and image[2].lower()=='thumb' and int(image[3] or 0)==0
+                          and native_tag and native_tag.startswith(emby_images.WIDE_ALIAS))
+        aliased_still=bool(image and image[2].lower()=='thumb' and int(image[3] or 0)==0
+                            and native_tag and native_tag.startswith(emby_images.STILL_ALIAS))
+        if (aliased_thumb or aliased_wide or aliased_still) and token:
             secret=await run_in_threadpool(gateway.shared_secret)
             image_secret=secret+':cast-off' if secret and not expose_people else secret
-            aliased_thumb=bool(await run_in_threadpool(emby_images.claim,image_secret,row['id'],image,tag))
+            if not await run_in_threadpool(emby_images.claim,image_secret,row['id'],image,tag):
+                aliased_thumb=aliased_wide=aliased_still=False
+        if aliased_still:native_tag=native_tag.removeprefix(emby_images.STILL_ALIAS)
+        if aliased_wide:native_tag=native_tag.removeprefix(emby_images.WIDE_ALIAS)
         if aliased_thumb:native_tag=native_tag.removeprefix(emby_images.THUMB_ALIAS)
         if native_tag is not None:params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',native_tag)]
         pool=getattr(request.app.state,'emby_transport',None)
@@ -585,6 +592,14 @@ def install(app, admin):
                             and not allowed_item.get('BackdropImageTags') and allowed_item.get('ImageTags',{}).get('Thumb')):
                         aliased_thumb=True
                         params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',allowed_item['ImageTags']['Thumb'])]
+                    elif (image[2].lower()=='thumb' and int(image[3] or 0)==0 and allowed_item.get('Type') in ('Movie','Series')
+                          and not (allowed_item.get('ImageTags') or {}).get('Thumb') and allowed_item.get('BackdropImageTags')):
+                        aliased_wide=True
+                        params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',allowed_item['BackdropImageTags'][0])]
+                    elif (image[2].lower()=='thumb' and int(image[3] or 0)==0 and allowed_item.get('Type')=='Episode'
+                          and not (allowed_item.get('ImageTags') or {}).get('Thumb') and (allowed_item.get('ImageTags') or {}).get('Primary')):
+                        aliased_still=True
+                        params=[(k,v) for k,v in params if k.lower()!='tag']+[('tag',allowed_item['ImageTags']['Primary'])]
                 if not session['device_key']:
                     session['device_key']=hashlib.sha256(token.encode()).hexdigest()
             elif login:
@@ -716,6 +731,8 @@ def install(app, admin):
                 upstream_path,params=emby_streams.personal_read(path,params,user['Id'])
                 if similar and not await run_in_threadpool(db.setting,'playback_similar_items',True):
                     return Response(b'{"Items":[],"TotalRecordCount":0,"StartIndex":0}',media_type='application/json',headers={'Cache-Control':'private, no-store'})
+            if aliased_still:upstream_path=f'Items/{image[1]}/Images/Primary'
+            if aliased_wide:upstream_path=f'Items/{image[1]}/Images/Backdrop/0'
             if aliased_thumb:upstream_path=f'Items/{image[1]}/Images/Thumb'
             async with client.stream(request.method, base + '/' + upstream_path, params=params, headers=headers, content=request_body) as upstream:
                 if playback_info and upstream.status_code in (404,500):

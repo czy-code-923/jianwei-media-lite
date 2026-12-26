@@ -1031,7 +1031,8 @@ def finish_import(job,emby,meta,known_sources=None):
             if not changed:raise Deferred('媒体版本在探测期间变化，请重新确认',retry_after=30)
             if new_source!=resource['emby_source_id']:
                 c.execute("UPDATE resources SET emby_source_id=%s,mapping_version=mapping_version+1 WHERE labels->>'replica_of'=%s AND emby_item_id=%s AND emby_source_id=%s",(new_source,f['id'],resource['emby_item_id'],resource['emby_source_id']))
-                c.execute('DELETE FROM link_cache')
+                # The changed mappings have new versioned link keys; unrelated
+                # streams must not lose their cached links during imports.
         completed.append(f['id'])
     cleanup_uploaded(job)
     from . import replicas

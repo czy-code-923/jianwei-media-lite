@@ -35,7 +35,9 @@ def enqueue(source_id,target_id,retention_days=0,dynamic=False,purpose='manual')
     cfg=policy()
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(67922111)')
-        source=c.execute('SELECT * FROM resources WHERE id=%s AND available AND verified_at IS NOT NULL',(source_id,)).fetchone()
+        source=c.execute("""SELECT * FROM resources WHERE id=%s AND available AND verified_at IS NOT NULL
+            AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
+            AND NOT labels ?| array['invalid_media','content_changed','library_detached']""",(source_id,)).fetchone()
         if source and source['labels'].get('owned_replica'):
             anchor=source['labels'].get('strm_anchor') or source['labels'].get('replica_of')
             try:anchor=uuid.UUID(str(anchor))
@@ -58,7 +60,9 @@ def enqueue(source_id,target_id,retention_days=0,dynamic=False,purpose='manual')
         if dynamic and method=='server' and not cfg.get('allow_server_copy'):raise HTTPException(409,'来源暂不支持已验证的同类云端转存；服务器复制未启用')
         context={'retention_days':retention_days,'dynamic':dynamic,'method':method,'purpose':purpose,'share_generation':str(uuid.uuid4())}
         if method=='share115':context['share_receive_protocol']=cfg.get('cloud_share_protocol','web')
-        existing=c.execute('SELECT id FROM resources WHERE emby_item_id=%s AND emby_source_id=%s AND connector_id=%s AND available AND verified_at IS NOT NULL',(source['emby_item_id'],source['emby_source_id'],target_id)).fetchone()
+        existing=c.execute("""SELECT id FROM resources WHERE emby_item_id=%s AND emby_source_id=%s AND connector_id=%s
+          AND available AND verified_at IS NOT NULL AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
+          AND NOT labels ?| array['invalid_media','content_changed','library_detached']""",(source['emby_item_id'],source['emby_source_id'],target_id)).fetchone()
         if existing:return {'skipped':True,'resource_id':str(existing['id'])}
         old=c.execute('SELECT * FROM replica_tasks WHERE source_id=%s AND target_id=%s',(source_id,target_id)).fetchone()
         if old and old['state'] not in ('failed','expired'):
@@ -397,11 +401,25 @@ def install(app,admin):
 
 
 def plan_job(job):
+    seen=set()
+    blocked=None
     for target in job['policy'].get('secondary_accounts',[]):
         if not target.get('account_id'):continue
         for entry in job['context'].get('files',[]):
-            if entry.get('id') and entry.get('connector_id') and entry['connector_id']!=target['account_id'] and not str(entry.get('path','')).lower().endswith('.iso'):
-                enqueue(uuid.UUID(entry['id']),uuid.UUID(target['account_id']),int(target.get('retention_days',0)))
+            if entry.get('id') and entry.get('connector_id') and str(entry['connector_id'])!=str(target['account_id']) and not str(entry.get('path','')).lower().endswith('.iso'):
+                pair=uuid.UUID(str(entry['id'])),uuid.UUID(str(target['account_id']))
+                if pair in seen:continue
+                seen.add(pair)
+                try:enqueue(*pair,int(target.get('retention_days',0)))
+                except HTTPException as error:
+                    if error.status_code!=409:raise
+                    # Queue other healthy destinations first. Keep unresolved
+                    # receipt checks, budget limits and primary errors visible.
+                    if error.detail not in ('目标账号需可上传并通过 302 直链能力验证','目标账号已关闭播放或接收副本'):
+                        blocked=error
+                        continue
+                    db.audit('replica_skipped','主盘已入库，未安排此副盘：'+str(error.detail)[:120],pair[0],{'target':str(pair[1])})
+    if blocked:raise blocked
 
 
 def expire_one():

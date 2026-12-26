@@ -12,6 +12,8 @@ TAG=re.compile(r'([A-Za-z0-9_-]{1,128})\.jw(\d{1,10})\.([0-9a-f]{64})\.([0-9a-f]
 ITEM_READ=re.compile(r'(?:Items(?:/[^/]+)?|Users/'+ITEM_ID+r'/(?:Views|Items(?:/[^/]+)*)|Shows/(?:NextUp|'+ITEM_ID+r'/(?:Seasons|Episodes))|Persons(?:/[^/]+)?|Search/Hints)',re.I)
 LIFETIME=6*3600
 THUMB_ALIAS='jw-thumb-'
+WIDE_ALIAS='jw-wide-'
+STILL_ALIAS='jw-still-'
 
 
 def user_secret(secret,uid):
@@ -64,6 +66,14 @@ def image_tags(data,secret,connector,session):
             # Some clients only request Backdrop. Sign an alias to the
             # already stored landscape so Emby needs no second image file.
             row['BackdropImageTags']=[THUMB_ALIAS+tags['Thumb']]
+        elif (row.get('Type') in ('Movie','Series') and isinstance(tags,dict) and not tags.get('Thumb')
+                and isinstance(row.get('BackdropImageTags'),list) and row['BackdropImageTags']
+                and isinstance(row['BackdropImageTags'][0],str)
+                and re.fullmatch(r'[A-Za-z0-9_-]{1,110}',row['BackdropImageTags'][0])):
+            tags['Thumb']=WIDE_ALIAS+row['BackdropImageTags'][0]
+        elif (row.get('Type')=='Episode' and isinstance(tags,dict) and not tags.get('Thumb')
+                and isinstance(tags.get('Primary'),str) and re.fullmatch(r'[A-Za-z0-9_-]{1,110}',tags['Primary'])):
+            tags['Thumb']=STILL_ALIAS+tags['Primary']
         if isinstance(tags,dict):
             for role,tag in tags.items():tags[role]=mark(item,role,0,tag)
         for field,owner in (('BackdropImageTags',item),('ParentBackdropImageTags',str(row.get('ParentBackdropItemId','')))):

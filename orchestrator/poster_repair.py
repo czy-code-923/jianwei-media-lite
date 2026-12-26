@@ -17,7 +17,7 @@ def fingerprint(path):
     with path.open('rb') as image:return hashlib.file_digest(image,'sha256').hexdigest()
 
 
-def repair_movie(resource):
+def repair_movie(resource,*,client=None):
     identity=resource['identity']
     if identity.get('media_type')!='movie' or not media.valid_identity(identity):return False
     directory=config.ROOT/'metadata'/digest(media.asset_key(identity))
@@ -25,22 +25,33 @@ def repair_movie(resource):
     if not manifest.is_file() or not metadata.is_file() or not poster.is_file():return False
     with media.metadata_guard(identity):
         saved=json.loads(manifest.read_text());old=saved.get('poster',{})
-        if old.get('source')!='local_frame_or_placeholder' and not old.get('aspect_adjusted'):return False
+        if old.get('source') not in ('local_frame_or_placeholder','frame_poster') and not old.get('aspect_adjusted'):return False
+        if old.get('lookup_at',0)>time.time()-7*86400 and old.get('source')=='frame_poster':return False
         data=json.loads(metadata.read_text())
         if str(data.get('id'))!=str(identity['media_id']):return False
         profile=artwork_quality.selected()
         variant=artwork_quality.PROFILES[profile]['poster'] if profile!='compact' else None
         urls=artwork.provider_images(data,'poster',profile)
-        if not urls:return False
+        frame=directory/'backdrop.jpg'
+        from_frame=(saved.get('backdrop',{}).get('source')=='first_frame'
+                    and old.get('source')=='local_frame_or_placeholder' and artwork.valid_shape(frame,False))
+        if not urls and old.get('lookup_at',0)<time.time()-7*86400:
+            urls=artwork.provider_images(artwork.movie_image_metadata(identity,data),'poster',profile)
+            if not urls:
+                saved['poster']=old|{'lookup_at':int(time.time())}
+                media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False).encode())
+        if not urls and not from_frame:return False
         rows=db.connectors('emby')
         if not rows:return False
-        emby=Emby(rows[0]);root=config.ROOT/'library'
+        emby=client or Emby(rows[0]);root=config.ROOT/'library'
         old_hash=fingerprint(poster)
         candidate=directory/('.poster-repair-'+uuid.uuid4().hex+'.jpg')
         try:
             for url in urls:
                 if artwork.fetch_portrait(url,candidate,replace=True,variant=variant):break
-            else:return False
+            else:
+                if not from_frame or not artwork.frame_poster(frame,candidate,data.get('_title') or data.get('title') or '影片'):return False
+                url=None
             new_hash=fingerprint(candidate)
             with db.tx() as c:
                 resources=c.execute("""SELECT * FROM resources WHERE asset_key=%s AND available AND retired_at IS NULL
@@ -78,9 +89,10 @@ def repair_movie(resource):
                 changed=True
             if not changed:return False
             artwork.link_image(candidate,poster)
-            saved['poster']={'source':data.get('_provider',identity['source']),'url':url,'profile':profile}
+            saved['poster']={'source':data.get('_provider',identity['source']) if url else 'frame_poster',
+                             'url':url,'profile':profile,'sha':new_hash,'replaced_sha':old_hash,'lookup_at':int(time.time())}
             media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False,indent=2).encode())
-            db.audit('poster_repair','已用真实资料源竖版封面替换旧备用图',resource['id'])
+            db.audit('poster_repair','已用真实资料源竖版封面替换旧备用图' if url else '已用同一影片画面制作本地封面',resource['id'])
             return True
         finally:storage_meter.unlink(candidate,missing_ok=True)
 
@@ -179,7 +191,7 @@ def repair_landscape(resource,emby,item,*,recheck=False):
             if not checked:return False
             if replacement==candidate:
                 artwork.link_image(replacement,image)
-                proof['replaced_sha']=old_hash
+                proof.update(replaced_sha=old_hash,sha=new_hash)
             if proof!=prior:
                 saved['backdrop']=proof
                 media.atomic_write(manifest,json.dumps(saved,ensure_ascii=False,indent=2).encode())
@@ -202,7 +214,8 @@ def one():
            AND asset_key>%s ORDER BY asset_key,id LIMIT 24""",(state.get('cursor',''),)).fetchall()
     accounts=db.connectors('emby')
     if not accounts:return False
-    emby=Emby(accounts[0]);native={}
+    from .artwork_refresh import RefreshClient
+    emby=RefreshClient(Emby(accounts[0]));native={}
     if rows:
         ids=list(dict.fromkeys(str(row['emby_item_id']) for row in rows))
         items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'ProviderIds,ImageTags','Limit':len(ids)}).json().get('Items',[])
@@ -212,9 +225,8 @@ def one():
         item=native.get(str(row['emby_item_id']))
         has_wide=bool(item and item.get('ImageTags',{}).get('Thumb') and item.get('BackdropImageTags'))
         try:
-            changed=repair_movie(row)
-            if item:
-                changed=repair_landscape(row,emby,item) or changed
+            changed=repair_landscape(row,emby,item) if item else False
+            changed=repair_movie(row,client=emby) or changed
         except Deferred:return False
         except (OSError,ValueError,UpstreamError):changed=False
         db.save_setting('poster_repair_scan',{'cursor':row['asset_key']})

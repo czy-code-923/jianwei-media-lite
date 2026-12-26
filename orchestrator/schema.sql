@@ -194,6 +194,7 @@ CREATE INDEX IF NOT EXISTS pt_download_reservations_day ON pt_download_reservati
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS inventory_next_run timestamptz NOT NULL DEFAULT now();
 CREATE INDEX IF NOT EXISTS jobs_request_inventory ON jobs(inventory_next_run) WHERE state='blocked' AND context->>'dispatch_hold'='true' AND archived_at IS NULL;
 CREATE INDEX IF NOT EXISTS resources_request_inventory ON resources((identity->>'source'),(identity->>'media_id'),(identity->>'media_type')) WHERE available AND verified_at IS NOT NULL AND emby_item_id<>'' AND retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS jobs_pending_files ON jobs USING gin((context->'files') jsonb_path_ops) WHERE state NOT IN ('completed','cancelled');
 CREATE INDEX IF NOT EXISTS jobs_inventory_files ON jobs USING gin((context->'files') jsonb_path_ops) WHERE state='completed';
 CREATE TABLE IF NOT EXISTS resource_repairs(
  resource_id uuid PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,

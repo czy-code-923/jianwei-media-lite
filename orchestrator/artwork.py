@@ -120,11 +120,16 @@ def movie_image_metadata(identity, meta):
     def from_tmdb(movie_id):
         accounts=db.connectors('tmdb')
         if not accounts:return meta
-        result=media.TMDB(accounts[0]).get(f'movie/{movie_id}/images',language='',include_image_language='null,zh,en')
+        result=media.TMDB(accounts[0]).get(f'movie/{movie_id}/images',language='')
         if str(result.get('id'))!=str(movie_id):return meta
         rows=sorted((image for image in result.get('backdrops',[]) if image.get('width',0)>image.get('height',0)),
                     key=lambda image:(image.get('iso_639_1') is None,image.get('vote_count',0),image.get('width',0)),reverse=True)
-        return meta|{'_backdrop_paths':[image['file_path'] for image in rows if tmdb_image(image.get('file_path'))][:3]}
+        result_meta=meta|{'_backdrop_paths':[image['file_path'] for image in rows if tmdb_image(image.get('file_path'))][:3]}
+        posters=sorted((image for image in result.get('posters',[]) if image.get('height',0)>image.get('width',0)
+                        and tmdb_image(image.get('file_path'))),
+                       key=lambda image:(image.get('iso_639_1')=='zh',image.get('vote_count',0),image.get('height',0)),reverse=True)
+        if posters and not meta.get('poster_path'):result_meta['poster_path']=posters[0]['file_path']
+        return result_meta
     if identity.get('source')=='tmdb':return from_tmdb(int(identity['media_id']))
     if identity.get('source')=='tvdb':
         accounts=db.connectors('tvdb')
@@ -301,6 +306,38 @@ def _first_frame(entry,target):
     except ResourceBusy as error:raise Deferred(str(error),retry_after=60) from None
 
 
+def usable_frame(raw):
+    with Image.open(io.BytesIO(raw)) as image:
+        if image.width<=image.height:return False
+        stats=ImageStat.Stat(image.convert('L'))
+        return 11<stats.mean[0]<245 and stats.stddev[0]>9
+
+
+def frame_poster(frame,target,title):
+    """A clearly labelled local cover when no provider portrait exists."""
+    from .media import atomic_write
+    font_path=Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
+    if not font_path.is_file():return False
+    with Image.open(frame) as image:
+        shot=ImageOps.fit(image.convert('RGB'),(720,745),method=Image.Resampling.LANCZOS)
+    canvas=Image.new('RGB',(720,1080),'#18181b')
+    canvas.paste(shot)
+    text=ImageDraw.Draw(canvas)
+    font=ImageFont.truetype(str(font_path),48)
+    lines=['']
+    for char in title[:50]:
+        if text.textlength(lines[-1]+char,font)>620:
+            if len(lines)==2:break
+            lines.append('')
+        lines[-1]+=char
+    text.multiline_text((48,790),'\n'.join(lines),font=font,fill='#fafafa',spacing=10)
+    text.text((50,979),'影片画面  /  本地封面',font=ImageFont.truetype(str(font_path),24),fill='#a1a1aa')
+    output=io.BytesIO()
+    canvas.save(output,'JPEG',quality=85,optimize=True)
+    atomic_write(target,output.getvalue())
+    return True
+
+
 def _decode_frame(entry,target):
     """Decode one frame from at most 24 MiB; no video encoding or remux output."""
     from .adapters import OpenList,account_slot
@@ -337,15 +374,16 @@ def _decode_frame(entry,target):
                 if os.getenv('JW_FRAME_DIAGNOSTICS')=='1':raise RuntimeError('frame decoder '+str(result.returncode)+': '+result.stderr.decode(errors='replace')[-3000:])
                 return False
             raw=jpeg(result.stdout)
-            with Image.open(io.BytesIO(raw)) as image:
-                black=max(ImageStat.Stat(image).mean)<8
-            if black:
-                retry=args.copy();retry[retry.index('-i'):retry.index('-i')]=['-ss','1']
+            if not usable_frame(raw):
+                # Seek on decoded output. A bounded MKV fragment rarely has a
+                # valid seek table and a concert can open on several black frames.
+                retry=args.copy()
+                retry[retry.index('-vf')+1]=(r'select=not(mod(n\,12)),scale=960:-2,blackframe=amount=0:threshold=24,'
+                                             'metadata=mode=select:key=lavfi.blackframe.pblack:value=88:function=less')
                 result=subprocess.run(retry,capture_output=True,timeout=30)
                 if result.returncode or not result.stdout or len(result.stdout)>8*1024**2:return False
                 raw=jpeg(result.stdout)
-                with Image.open(io.BytesIO(raw)) as image:
-                    if max(ImageStat.Stat(image).mean)<8:return False
+                if not usable_frame(raw):return False
             atomic_write(target,raw);return True
     except Exception:
         if os.getenv('JW_FRAME_DIAGNOSTICS')=='1':raise
@@ -444,11 +482,29 @@ def movie_backdrop_path(file, identity):
     return None
 
 
-def sync_item(emby,item_id,roles,force=False):
-    item=emby.api('GET','/Items',params={'Ids':str(item_id),'Fields':'ImageTags','Limit':1}).json().get('Items',[])
-    if not item:return 0
-    item=item[0];known=db.setting('artwork_sync:'+str(item_id),{});changed=0;refresh=False
-    infos=emby.api('GET','/Items/'+str(item_id)+'/Images').json()
+def replaced_sidecar(source,owned):
+    """Only advance a previously managed alias. Never replace a custom poster."""
+    source=Path(source)
+    if source==owned or not source.is_relative_to(config.ROOT/'metadata'):return False
+    manifest=source.with_name('artwork.json')
+    if not manifest.is_file():return False
+    from .poster_repair import fingerprint
+    try:receipts=json.loads(manifest.read_text())
+    except (OSError,ValueError):return False
+    if not isinstance(receipts,dict):return False
+    candidates=[r for r in receipts.values() if isinstance(r,dict) and r.get('sha') and r.get('replaced_sha')]
+    if not candidates:return False
+    current=fingerprint(source)
+    return any(r['sha']==current and r['replaced_sha']!=current and fingerprint(owned)==r['replaced_sha'] for r in candidates)
+
+
+def sync_item(emby,item_id,roles,force=False,*,infos=None,item=None):
+    if item is None:
+        items=emby.api('GET','/Items',params={'Ids':str(item_id),'Fields':'ImageTags','Limit':1}).json().get('Items',[])
+        if not items:return 0
+        item=items[0]
+    known=db.setting('artwork_sync:'+str(item_id),{});changed=0;refresh=False
+    if infos is None:infos=emby.api('GET','/Items/'+str(item_id)+'/Images').json()
     for role,path in roles.items():
         if not path or not Path(path).is_file():continue
         exists=bool(item.get('BackdropImageTags')) if role=='Backdrop' else bool(item.get('ImageTags',{}).get(role))
@@ -460,7 +516,9 @@ def sync_item(emby,item_id,roles,force=False):
         if native.startswith('/media/jianwei/'):
             owned=local_path(config.ROOT/'library'/native.removeprefix('/media/jianwei/'),[config.ROOT/'library'],exists=False)
             if owned.suffix.lower() not in ('.jpg','.jpeg','.png','.webp'):raise ValueError('invalid owned artwork path')
-        if exists and image and (owned is None or owned.is_file()) and (not force or known.get(role)==sha and known.get(role+':tag')==tag):continue
+        if exists and image and (owned is None or owned.is_file()) and (not force or known.get(role)==sha and known.get(role+':tag')==tag):
+            if not owned or not replaced_sidecar(path,owned):continue
+            if owned.is_symlink():continue
         if owned:
             # Emby reads the SSD mount. Lite repairs a missing sidecar at the
             # existing path before asking Emby to refresh its image tag.

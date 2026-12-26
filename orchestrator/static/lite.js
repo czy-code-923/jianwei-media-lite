@@ -3,11 +3,12 @@ function uuid(){const b=crypto.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15
 const $=s=>document.querySelector(s), esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pages={overview:'总览',requests:'求片',search:'资源检索',subscriptions:'追新入库',shares:'分享入库',feeds:'RSS',resources:'资源与映射',libraries:'媒体库与目录',drives:'网盘连接',sites:'下载来源',emby:'Emby',downloaders:'下载与保种',jobs:'任务',storage:'存储策略',automation:'自动化',metadata:'刮削资料源',gateway:'播放调度',users:'家庭账号',security:'账号安全',system:'域名与维护',audit:'错误与记录'};
 const navGroups = [
-  ['工作台', ['overview']],
-  ['发现与获取', ['requests', 'search', 'subscriptions', 'shares', 'feeds', 'sites', 'downloaders']],
-  ['媒体管理', ['resources', 'libraries', 'emby', 'metadata', 'drives', 'storage', 'gateway']],
-  ['自动任务', ['automation', 'jobs', 'audit']],
-  ['系统', ['users', 'security', 'system']],
+  ['工作台', ['overview', 'jobs']],
+  ['发现与获取', ['search', 'requests', 'subscriptions', 'shares', 'feeds']],
+  ['媒体管理', ['resources', 'libraries', 'metadata', 'automation']],
+  ['下载与存储', ['sites', 'downloaders', 'drives', 'storage']],
+  ['播放与家庭', ['emby', 'gateway', 'users']],
+  ['系统', ['audit', 'security', 'system']],
 ];
 const familyViews=new Set(['overview','requests','search','gateway','security']);
 const pageLabel=(view,role)=>view==='gateway'&&role!=='admin'?'播放线路':pages[view];
@@ -352,7 +353,7 @@ function scanSummary(scan){
   </article>`).join('');
   return `<section class="card scan-overview" aria-label="下次网盘扫描">
     <div class="card-header"><div><h2>下次网盘扫描</h2><p class="muted">${esc(zone)} · 自动入库${scan.auto_import?'已开启':'已关闭'}</p></div>
-    <div class="actions">${btn('刷新状态','resource-scan-refresh')}</div></div>
+    <div class="actions">${btn('刷新扫描计划','resource-scan-refresh')}</div></div>
     ${cells?'<div class="scan-grid">'+cells+'</div>':'<p class="muted">接入可扫描网盘后，这里会显示目录计划。</p>'}
   </section>`;
 }
@@ -396,7 +397,7 @@ async function refreshScanTimes(){
 setInterval(()=>{if(!document.hidden)updateScanTimes()},1000);
 setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
-let queueRefreshing=false;
+let queueRefreshing=null;
 function renderQueue(queue){
   const n=queue.stages||{},w=queue.waiting||{},s=queue.stage_limits||{};
   const stages=[['检索',n.searching,w.ready,s.search_concurrency],['识别',n.identifying??n.recognition,w.recognition_queued,queue.effective?.recognition_concurrency],
@@ -427,18 +428,17 @@ function renderQueue(queue){
       ['异常与复查',Number(intake.blocked)+' 项阻塞 · '+Number(intake.waiting)+' 项待复查'],['下次上游复查',intake.retry_at?date(intake.retry_at*1000):'—']])}</section></section>`:'');
 }
 async function refreshQueueActivity(){
-  if(me?.role!=='admin'||page!=='automation'||document.hidden||queueRefreshing)return;
+  if(me?.role!=='admin'||page!=='automation'||document.hidden)return;
   const region=$('#queue-live');
-  if(!region)return;
-  queueRefreshing=true;
+  if(!region||queueRefreshing===region)return;
+  queueRefreshing=region;
   try{
     const data=await api('automation/activity','GET',undefined,loadController.signal);
     if(region.isConnected&&page==='automation')region.innerHTML=renderQueue(data);
-  }catch{if(region.isConnected)region.innerHTML='暂未获取执行数，稍后自动重试。'}
-  finally{
-    queueRefreshing=false;
-    if(!region.isConnected&&page==='automation'&&$('#queue-live'))void refreshQueueActivity();
-  }
+  }catch{
+    if(region.isConnected)region.innerHTML='暂未获取执行数，稍后自动重试。';
+    return false;
+  }finally{if(queueRefreshing===region)queueRefreshing=null;}
 }
 setInterval(refreshQueueActivity,10000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshQueueActivity()});
@@ -759,13 +759,13 @@ function identity(f,seasonRange=false){
 function payload(path){const state=$('#state').value;let extra=page==='jobs'?'&state='+encodeURIComponent(state):page==='requests'?'&status='+encodeURIComponent(state):page==='resources'?'&status='+encodeURIComponent(state||'all'):'';return path+(path.includes('?')?'&':'?')+'page='+pageNo+'&q='+encodeURIComponent($('#query').value)+extra+(['jobs','subscriptions'].includes(page)&&archivedList?'&archived=true':'')}
 const pageSnapshots=new Map();
 let loadController=null;
-function rememberPage(key,result,view,keepMarkup=false){
+function rememberPage(key,result,view,keepMarkup=false,manual=false){
   if(!['users','security'].includes(view)){
     pageSnapshots.delete(key);
     pageSnapshots.set(key,{...result,at:performance.now()});
     if(pageSnapshots.size>8)pageSnapshots.delete(pageSnapshots.keys().next().value);
   }
-  showPage(result,view,keepMarkup);
+  return showPage(result,view,keepMarkup,manual);
 }
 // Keep secondary reads off the critical path. A response belongs to a
 // single mounted panel and must never replace a newer page or edit form.
@@ -794,6 +794,7 @@ async function fillPanel(node,signal){
     if(key==='scan')updateScanTimes(data);
   }catch(error){
     if(node.isConnected&&!signal?.aborted)node.innerHTML=`<p role="alert">${panelNames[key]}读取失败 · ${esc(error.message)} ${btn('重试','retry-panel',key)}</p>`;
+    return false;
   }finally{node.removeAttribute('aria-busy')}
 }
 let readingUsage=false;
@@ -816,7 +817,8 @@ async function refreshUsage(){
   finally{readingUsage=false}
 }
 setInterval(refreshUsage,15000);
-function showPage(result,view,keepMarkup=false){
+function showPage(result,view,keepMarkup=false,manual=false){
+  const pending=[];
   const node=$('#content');
   node.dataset.view=view;
   windowItems=result.items;windowConnectors=result.connectors;torrentRows=result.downloads;
@@ -832,22 +834,27 @@ function showPage(result,view,keepMarkup=false){
     node.innerHTML=result.html;
     compactActions(node);syncSelection();
   }
-  for(const item of node.querySelectorAll('[data-panel]'))void fillPanel(item,loadController.signal);
-  if(view==='automation')void refreshQueueActivity();
+  for(const item of node.querySelectorAll('[data-panel]'))pending.push(fillPanel(item,loadController.signal));
+  if(view==='automation')pending.push(refreshQueueActivity());
   if(view==='resources')updateScanTimes();
   if(view==='search'){
     const source=$('#title-discovery [name=lookup_source]');
     if(source)source.value=titleSource;
     if(queuedTitle){
       const q=queuedTitle;queuedTitle='';$('#title-discovery [name=q]').value=q;
-      void findTitles(q);
-    }else if(titleQuery){$('#title-discovery [name=q]').value=titleQuery;showTitleResults();}
+      pending.push(findTitles(q));
+    }else if(titleQuery){
+      $('#title-discovery [name=q]').value=titleQuery;
+      if(manual)pending.push(findTitles(titleQuery,titleKind,titleSource));
+      else showTitleResults();
+    }
   }
   const query=$('#query').value.trim().toLocaleLowerCase();
   if(query&&!pagedViews.has(view))node.querySelectorAll('tbody tr').forEach(row=>row.hidden=!row.textContent.toLocaleLowerCase().includes(query));
+  if(manual)return Promise.allSettled(pending).then(done=>done.every(x=>x.status==='fulfilled'&&x.value!==false));
 }
-async function load({navigate=false,passive=false}={}){
-if(!me)return;
+async function load({navigate=false,passive=false,manual=false}={}){
+if(!me||(passive&&$('#refresh').disabled))return;
 const n=++loading;
 page=location.hash.slice(1)||'overview';
 if(!pages[page]||me.role!=='admin'&&!familyViews.has(page)){
@@ -898,7 +905,7 @@ else if(view==='overview'){
       connections:links,
     };
     rememberPage(key,{model,connectors,items,downloads},view);
-    return;
+    return true;
   }
   html=`<section class="dashboard-banner"><div><small>媒体工作台</small><h2>媒体库与入库进度</h2><p>${d.system.paused?'自动调度已暂停，仍可手动处理。':'自动调度正在运行。'}<span>工作器 ${d.worker_seen?date(d.worker_seen*1000):'等待启动'}</span></p></div><div class="actions">${btn('创建求片','request')}${btn(d.system.paused?'恢复自动任务':'暂停自动任务','pause')}</div></section>`+
     `<div class="stats">${[['已入库资源',d.resources],['可用空间',d.free_gb+' GiB'],['今日完成',d.completed_today],['自动任务',d.system.paused?'已暂停':'运行中']].map(([k,v])=>`<div class="stat card"><span>${k}</span><strong>${esc(v)}</strong></div>`).join('')}</div>`+
@@ -1006,7 +1013,7 @@ else if(view==='libraries'){
   const d=await read('libraries');items=d.items;
   const tracking=d.tracking||{};
   html=card('Emby 原生库',table(['名称','类型','目录','封面状态','操作'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排',btn('观看权限','library-viewers',x.id)])),
-    btn('新建媒体库','library-new')+btn('创建媒体库组','provision')+btn('补齐封面','library-covers')+btn('同步显示顺序','library-order')+
+    btn('新建媒体库','library-new')+btn('创建媒体库组','provision')+btn('补齐封面','library-covers')+btn('同步 Emby 排序','library-order')+
     (d.complete_catalog&&d.emby.some(x=>x.paths.some(p=>/^\/media\/jianwei\/basic\/(movies|tv|animation)$/.test(p)))?btn('收起重复空库','library-retire'):''))+
     card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),x.compatible?esc(x.library_name):'待核对绑定'])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'))+
     card('网盘分类目录',`<p class="muted">${esc(tracking.message||'可写网盘接入后会逐步建立分类目录，并按网盘限流扫描。已有文件保留。')}</p>`+
@@ -1134,8 +1141,8 @@ else if(view==='system'){
 }
 else if(view==='audit'){const d=await read(payload('audit'));items=d.items;listPaging=paging(d);html=card('错误与审计',table(['时间','类别','信息'],items.map(x=>[date(x.created_at),esc(x.category),esc(x.message)]))+listPaging.html)}
 if(n===loading){
-  if(listPaging&&pageNo>listPaging.max){pageNo=listPaging.max;return load();}
-  rememberPage(key,{html,items,connectors,listPaging,downloads},view,passive&&previous?.html===html);
+  if(listPaging&&pageNo>listPaging.max){pageNo=listPaging.max;return load({manual});}
+  return await rememberPage(key,{html,items,connectors,listPaging,downloads},view,passive&&previous?.html===html,manual);
 }
 }catch(err){
   if(n===loading&&err.name!=='AbortError'){
@@ -1673,7 +1680,10 @@ if(a==='library-viewers'){
 if(a==='library-viewers-all'||a==='library-viewers-none'){
   document.querySelectorAll('#editor [name=library_viewers]').forEach(input=>input.checked=a==='library-viewers-all');return;
 }
-if(a==='library-sync'||a==='library-order')return api('libraries/'+(a==='library-sync'?'tracking':'order'),'POST',{});
+if(a==='library-sync')return api('libraries/tracking','POST',{});
+if(a==='library-order'){
+  return modal('同步 Emby 服务端排序','<p>按地区排列电影、剧集和动画，最后依次为综艺、纪录片、演唱会、音乐。</p><p class="muted">将覆盖各账号现有的媒体库顺序，仅调整该账号可见的库。保留权限、观看记录和媒体文件。</p>',()=>api('libraries/order','POST',{}));
+}
 if(a==='bindings'){const d=await api('libraries');return modal('分类绑定到原生库',select('category','分类',d.items.map(x=>[x.key||x.category,x.name]),d.items[0]?.key||d.items[0]?.category)+select('library_id','Emby媒体库',[['','解除绑定'],...d.emby.map(x=>[x.id,x.name])],''),f=>api('libraries/bindings','PUT',{category:f.get('category'),library_id:f.get('library_id')}))}
 if(a==='folder-routes'){const d=await api('libraries/folder-routes'),c=(await api('connectors')).items.filter(x=>x.kind==='openlist');return modal('添加专属目录绑定',select('account_id','网盘',c.map(x=>[x.id,x.name]),c[0]?.id)+field('path','网盘目录','/')+select('library_id','目标专属媒体库',d.libraries.map(x=>[x.id,x.name]),d.libraries[0]?.id)+field('prepare','为目标库添加独占SSD目录',false,'checkbox')+'<p>旧规则保留；同一网盘目录不能重复。不会扩大该库的观看权限。</p>',async f=>{if(f.has('prepare'))await api('libraries/'+f.get('library_id')+'/ssd-directory','POST',{});return api('libraries/folder-routes','PUT',{items:[...d.items,{account_id:f.get('account_id'),path:f.get('path'),library_id:f.get('library_id'),enabled:true}]})})}
 
@@ -2041,7 +2051,19 @@ $('#content').addEventListener('change',event=>{
   if(input.matches('[data-select-page]'))selectRows([...$('#content').querySelectorAll('[data-row-select]')],input.checked);
 });
 $('#state').onchange=resetPage;
-$('#refresh').onclick=load;
+$('#refresh').onclick=async()=>{
+  const button=$('#refresh');
+  if(button.disabled||!me)return;
+  const original=button.innerHTML,view=page;
+  button.disabled=true;button.setAttribute('aria-busy','true');button.textContent='刷新中…';
+  try{
+    const reading=load({manual:true}),revision=loading;
+    const ok=await reading;
+    if(me&&revision===loading&&view===page&&ok!==undefined){
+      toast(ok?pageLabel(view,me.role)+'已刷新 · '+new Date().toLocaleTimeString('zh-CN'):'部分内容暂未更新，请查看本页提示。');
+    }
+  }finally{button.disabled=false;button.removeAttribute('aria-busy');button.innerHTML=original;}
+};
 $('.filters').onsubmit=event=>{event.preventDefault();resetPage()};
 window.onhashchange=()=>{titleController?.abort();archivedList=false;$('#query').value='';pageNo=1;selectedRows.clear();void load({navigate:true})};
 let titleController=null;
@@ -2070,7 +2092,8 @@ async function findTitles(q,kind='all',source='auto'){
     titleResults=d.items;
     node.textContent=d.catalog_partial?'部分资料源暂时不可用，已显示查到的结果。':'';
     showTitleResults();
-  }catch(error){if(!controller.signal.aborted&&node===$('#title-search-status'))node.textContent=error.message}
+    return !d.catalog_partial;
+  }catch(error){if(!controller.signal.aborted&&node===$('#title-search-status'))node.textContent=error.message;return false;}
 }
 $('#content').addEventListener('submit',event=>{
   if(event.target.id!=='title-discovery')return;
