@@ -171,7 +171,7 @@ def overview():
         resources=c.execute("""SELECT count(DISTINCT (r.emby_item_id,r.emby_source_id)) AS count
           FROM resources r WHERE r.retired_at IS NULL AND """+IMPORTED_RESOURCE).fetchone()['count']
         outbox=c.execute('SELECT count(*) AS count FROM outbox WHERE sent_at IS NULL').fetchone()['count']
-        errors=c.execute("SELECT count(*) AS count FROM audit WHERE created_at>now()-interval '24 hours' AND category LIKE '%%error%%'").fetchone()['count']
+        errors=c.execute("SELECT count(*) AS count FROM audit WHERE created_at>now()-interval '24 hours' AND category LIKE '%error%'").fetchone()['count']
         audit=c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 12').fetchall()
         recent=c.execute("SELECT id,title,state,progress,identity,policy,last_error,updated_at,coalesce(context->>'dispatch_hold','false')='true' AS awaiting_dispatch FROM jobs WHERE archived_at IS NULL AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true' ORDER BY (state IN ('cancelled','failed')),updated_at DESC LIMIT 5").fetchall()
         subscriptions=overview_subscriptions(c)
@@ -553,8 +553,13 @@ def resources(page:int=1,status:str='all',category:str='',q:str=''):
         where+=" AND coalesce(r.identity->>'category',r.labels->>'category')=%s"
         args.append(category)
     if q:
-        where+=" AND (r.path ILIKE %s OR r.identity::text ILIKE %s OR r.labels->>'title' ILIKE %s)"
-        args.extend(['%'+q[:200]+'%']*3)
+        term=q[:200]
+        # Plain Chinese has no case distinction. Keep ILIKE for general
+        # patterns, including wildcards, mixed scripts and English names.
+        op='LIKE' if all('\u4e00'<=ch<='\u9fff' for ch in term) else 'ILIKE'
+        where+=f""" AND r.id IN (SELECT n.id FROM resource_search_names n
+           WHERE n.path {op} %s OR n.identity_text {op} %s OR n.title {op} %s)"""
+        args.extend(['%'+term+'%']*3)
     with db.tx() as c:
         total,ids=_page_ids(c,'resources r','updated_at',where,args,page,status!='all' or category or q)
         rows=c.execute(f"""SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,

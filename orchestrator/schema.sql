@@ -324,3 +324,38 @@ CREATE INDEX IF NOT EXISTS resources_versions ON resources (emby_item_id,emby_so
 CREATE INDEX IF NOT EXISTS automation_recent ON resource_automation (created_at DESC);
 CREATE INDEX IF NOT EXISTS automation_running ON resource_automation (state,next_run) WHERE state IN ('queued','running');
 CREATE INDEX IF NOT EXISTS audit_errors ON audit (created_at) WHERE category LIKE '%error%';
+CREATE INDEX IF NOT EXISTS jobs_dashboard_pipeline ON jobs (state,updated_at) INCLUDE (archived_at,lease_until,next_run)
+  WHERE NOT cancel_requested AND NOT context?'duplicate_of'
+    AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true';
+
+-- Substring search must also work for one/two-character names and arbitrary
+-- paths. Keep the three searchable values together, away from large labels.
+CREATE TABLE IF NOT EXISTS resource_search_names (
+  id uuid PRIMARY KEY REFERENCES resources(id) ON UPDATE CASCADE ON DELETE CASCADE,
+  path text NOT NULL, identity_text text NOT NULL, title text
+);
+CREATE OR REPLACE FUNCTION jw_resource_search_name() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.retired_at IS NOT NULL THEN
+    IF TG_OP='UPDATE' AND OLD.retired_at IS NULL THEN
+      DELETE FROM resource_search_names WHERE id=NEW.id;
+    END IF;
+    RETURN NULL;
+  END IF;
+  IF TG_OP='UPDATE' AND OLD.retired_at IS NULL AND OLD.path=NEW.path
+      AND OLD.identity::text=NEW.identity::text
+      AND (OLD.labels->>'title') IS NOT DISTINCT FROM (NEW.labels->>'title') THEN
+    RETURN NULL;
+  END IF;
+  INSERT INTO resource_search_names(id,path,identity_text,title)
+    VALUES(NEW.id,NEW.path,NEW.identity::text,NEW.labels->>'title')
+    ON CONFLICT(id) DO UPDATE SET path=excluded.path,identity_text=excluded.identity_text,title=excluded.title;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS jw_search_name ON resources;
+CREATE TRIGGER jw_search_name AFTER INSERT OR UPDATE OF path,identity,labels,retired_at ON resources
+  FOR EACH ROW EXECUTE FUNCTION jw_resource_search_name();
+INSERT INTO resource_search_names(id,path,identity_text,title)
+  SELECT id,path,identity::text,labels->>'title' FROM resources r
+  WHERE retired_at IS NULL AND NOT EXISTS (SELECT 1 FROM resource_search_names n WHERE n.id=r.id)
+  ON CONFLICT(id) DO NOTHING;

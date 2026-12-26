@@ -234,7 +234,7 @@ function artworkEstimate(d){
   const resourceCount=Number(d.target_count||30000).toLocaleString('zh-CN');
   return `<section class="artwork-profile-comparison" aria-labelledby="artwork-estimate-title">
       <h3 id="artwork-estimate-title">按 ${esc(resourceCount)} 条资源估算</h3>
-      <p class="muted">当前 ${esc(d.mapped)} 条已入库资源实际占用 ${esc(bytes(d.allocated_bytes))}，其中 ${esc(bytes(d.reclaimable_cache_bytes||0))} 可再生缓存。</p>
+      <p class="muted">${d.measured_at?'统计于 '+esc(date(d.measured_at*1000))+' · ':''}${esc(d.mapped)} 条已入库资源占用 ${esc(bytes(d.allocated_bytes))}，其中 ${esc(bytes(d.reclaimable_cache_bytes||0))} 可再生缓存。</p>
       <p class="muted">${d.basis==='measured'?'按本机实际文件占用、各档单图上限和当前资源构成推算。可再生缓存按磁盘预算计一次。':'入库样本较少，暂按默认媒体构成估算。'} 估算包含图片、资料和映射，视频原文件单独计算。</p>
       ${cards}
       <p class="muted">用 30 GiB 磁盘作比较，扣除现有其他数据和磁盘保底后，以上内容约有 ${esc(bytes(d.projected_room_bytes))} 可用。</p>
@@ -760,6 +760,7 @@ const panels={
   batches:['resources/automation?summary=true',b=>card('自动识别批次',table(['状态','进度','最近更新','操作'],b.items.map(x=>[esc(processStates[x.state]||x.state),`${x.cursor}/${x.total}`,date(x.updated_at),btn('查看结果','resource-batch-result',x.id)+(['queued','running'].includes(x.state)?btn('取消剩余识别','resource-batch-cancel',x.id):'')])))],
   deletions:['resources/deletions/list',removals=>card('删除记录',table(['编号','状态','更新时间','说明'],removals.items.map(x=>[esc(x.resource_id),esc(processStates[x.state]||x.state),date(x.updated_at),esc(x.error||(x.origin==='iso'?'网盘 ISO 自动处理':''))])))],
   inventory:['storage/inventory',i=>card('实际占用',list(Object.entries(i.areas).map(([key,value])=>[({downloads:'下载源',staging:'上传暂存',metadata:'图片、元数据与本地映射'})[key]||key,`${bytes(value.allocated)} · ${value.unique_files??value.files} 个独立文件${value.bounded?'（部分统计）':''}`]))+
+      (i.areas.metadata?.measured_at?`<p class="muted">元数据统计于 ${esc(date(i.areas.metadata.measured_at*1000))} · 5 分钟内复用</p>`:'')+
       table(['内容','状态','已占用','保留原因'],i.downloads.map(x=>[esc(x.title),esc(stateNames[x.state]||x.state),bytes(x.allocated),esc(x.reason)])))+
     card('失败副本的暂存',table(['内容','大小','检查结果','操作'],i.failed_replicas.map(x=>[esc(x.media_id),bytes(x.bytes),esc(x.reason),x.complete?btn('核验并清理','storage-replica-clean',x.id):'保留断点'])))],
   estimate:['lite/artwork-quality',artworkEstimate],

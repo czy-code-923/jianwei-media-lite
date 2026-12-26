@@ -49,7 +49,7 @@ def inventory():
         p=config.ROOT/'staging'/'replicas'/str(t['id'])/'payload.part'
         if p.is_file() and not p.is_symlink():replicas.append({'id':str(t['id']),'bytes':p.stat().st_size,'complete':p.stat().st_size==t['size'],'media_id':t['emby_item_id'],'reason':'失败副本断点；可在重新核实主盘文件后丢弃暂存，保留原下载源'})
     from .lite_storage import inventory as metadata_inventory
-    return {'areas':{name:usage(config.ROOT/name) for name in ['downloads','staging']}|{'metadata':metadata_inventory()},'downloads':groups,'failed_replicas':replicas,'policy':config.DEFAULT_POLICY|db.setting('policy',{})}
+    return {'areas':{name:usage(config.ROOT/name) for name in ['downloads','staging']}|{'metadata':metadata_inventory(display=True)},'downloads':groups,'failed_replicas':replicas,'policy':config.DEFAULT_POLICY|db.setting('policy',{})}
 
 def discard_failed(task_id):
     with db.tx() as c:

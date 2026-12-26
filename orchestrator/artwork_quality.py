@@ -1,5 +1,6 @@
 """Artwork profiles and storage estimates for a mixed movie/episode library."""
 
+from functools import lru_cache
 from typing import NamedTuple
 
 from . import db
@@ -66,21 +67,31 @@ def summary():
     return {'profile':profile,'profiles':{key:{'label':v['label']} for key,v in PROFILES.items()},'refresh':state}
 
 
-def overview():
+def _media_mix():
+    with db.tx() as c:
+        return c.execute("""SELECT count(*) AS total, count(*) FILTER (WHERE movie) AS movies FROM (
+            SELECT bool_or(identity->>'media_type'='movie') AS movie
+            FROM resources WHERE available AND retired_at IS NULL AND verified_at IS NOT NULL
+              AND emby_item_id<>'' AND NOT labels?'invalid_media' AND identity->>'media_type' IN ('movie','tv')
+            GROUP BY emby_item_id,emby_source_id) AS mapped""").fetchone()
+
+
+@lru_cache(maxsize=1)
+def _measured_mix(root, measured_at):
+    """Keep two counts for the lifetime of one displayed disk measurement."""
+    return _media_mix()
+
+
+def overview(*, display=False):
     from .capacity import status
     from .config import ROOT
     from .lite_storage import inventory
     import shutil
 
-    with db.tx() as c:
-        mix = c.execute("""SELECT count(*) AS total, count(*) FILTER (WHERE movie) AS movies FROM (
-            SELECT bool_or(identity->>'media_type'='movie') AS movie
-            FROM resources WHERE available AND retired_at IS NULL AND verified_at IS NOT NULL
-              AND emby_item_id<>'' AND NOT labels?'invalid_media' AND identity->>'media_type' IN ('movie','tv')
-            GROUP BY emby_item_id,emby_source_id) AS mapped""").fetchone()
+    report = inventory(display=display)
+    mix = _measured_mix(ROOT,report['measured_at']) if display else _media_mix()
     count = mix['total']
     fraction = mix['movies'] / count if count else 0.65
-    report = inventory()
     usage = report['allocated']
     disk = shutil.disk_usage(ROOT)
     reserve = status()['reserve']
@@ -110,7 +121,7 @@ def overview():
                          'fits_current_library':max(usage,existing)<=live_room,
                          'sizes':{role:spec[role]._asdict() for role in ('poster','backdrop','episode')}}
     return {'profile':current_profile, 'profiles':profiles, 'target_count':target, 'mapped':count,
-            'allocated_bytes':usage, 'reclaimable_cache_bytes':report['reclaimable_cache_bytes'],
+            'allocated_bytes':usage, 'reclaimable_cache_bytes':report['reclaimable_cache_bytes'],'measured_at':report['measured_at'],
             'linear_bytes':observed, 'basis':'measured' if measured else 'default',
             'projected_room_bytes':room, 'installation_room_bytes':live_room,
             'refresh':basic['refresh']}

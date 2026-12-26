@@ -37,3 +37,19 @@ def test_new_landscape_has_full_aspect_and_reduced_transfer_size():
     with Image.open(io.BytesIO(result)) as image:
         assert image.size==(960,540)
         image.verify()
+
+
+def test_display_measurement_does_not_extend_budget_cache(tmp_path,monkeypatch):
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    monkeypatch.setattr(lite_storage,'_usage',dict(at=0,size=0,root='',report={}))
+    files=tmp_path/'metadata'
+    files.mkdir()
+    assert lite_storage.inventory(display=True)['files']==0
+    (files/'a.nfo').write_text('data')
+    lite_storage._usage['at']-=80
+    assert lite_storage.inventory(display=True)['files']==0
+    assert lite_storage.sizes()==4
+    assert lite_storage.inventory(display=True)['files']==1
+    (files/'b.nfo').write_text('more')
+    lite_storage._usage['at']-=301
+    assert lite_storage.inventory(display=True)['files']==2

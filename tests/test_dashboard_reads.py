@@ -30,6 +30,34 @@ def test_lists_search_and_count_before_enrichment(isolated):
     assert api.resources(category='missing')['total']==0
 
 
+def test_search_names_follow_backfill_and_resource_changes(isolated):
+    rid=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("""INSERT INTO resources(id,asset_key,path,size,labels,identity) VALUES
+          (%s,'item','/before/movie.mkv',1,'{"title":"仙逆"}','{"source":"tmdb"}')""",(rid,))
+        c.execute('DELETE FROM resource_search_names WHERE id=%s',(rid,))
+        c.execute("DELETE FROM settings WHERE key='database_schema_hash'")
+    db.migrate()
+    def count(term):
+        return api.resources(q=term)['total']
+    assert count('仙逆')==count('TMDB')==count('Before')==1
+    with db.tx() as c:
+        c.execute("""UPDATE resources SET path='/after/movie.mkv',labels='{"title":"新片"}',
+                    identity='{"source":"tvdb"}' WHERE id=%s""",(rid,))
+    assert count('仙逆')==count('tmdb')==count('before')==0
+    assert count('新片')==count('TVDB')==count('AFTER')==1
+    with db.tx() as c:
+        c.execute("UPDATE resources SET retired_at=now() WHERE id=%s",(rid,))
+        assert not c.execute('SELECT 1 FROM resource_search_names WHERE id=%s',(rid,)).fetchone()
+    assert count('新片')==0
+    with db.tx() as c:
+        c.execute("UPDATE resources SET retired_at=NULL WHERE id=%s",(rid,))
+    assert count('新片')==1
+    with db.tx() as c:
+        c.execute("DELETE FROM resources WHERE id=%s",(rid,))
+        assert not c.execute('SELECT 1 FROM resource_search_names WHERE id=%s',(rid,)).fetchone()
+
+
 def test_activity_preserves_manual_unlinked_and_active_states(isolated):
     connector=uuid.uuid4()
     with db.tx() as c:

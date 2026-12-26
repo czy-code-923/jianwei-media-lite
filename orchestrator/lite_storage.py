@@ -36,9 +36,11 @@ def artwork_role(name):
     return 'other'
 
 
-def inventory():
+def inventory(*, display=False):
     with _lock:
-        if _usage['root'] != str(config.ROOT) or time.monotonic() - _usage['at'] > 60:
+        # Only a read-only display can reuse a five-minute measurement.
+        # Disk admission and settings validation keep their shorter interval.
+        if not _usage['at'] or _usage['root'] != str(config.ROOT) or time.monotonic() - _usage['at'] > (300 if display else 60):
             total=allocated=logical=count=unique=0
             linked=set()
             image_bytes=dict.fromkeys(('poster', 'backdrop', 'episode', 'other'), 0)
@@ -65,7 +67,7 @@ def inventory():
                         spare_cache+=used
                     elif suffix in IMAGE_EXTENSIONS:
                         image_bytes[artwork_role(entry.name)]+=used
-            report={'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':False,
+            report={'allocated':allocated,'logical':logical,'files':count,'unique_files':unique,'bounded':False,'measured_at':time.time(),
                     'artwork_bytes':image_bytes,'reclaimable_cache_bytes':spare_cache}
             _usage.update(at=time.monotonic(), size=total, root=str(config.ROOT),report=report)
         return dict(_usage['report'])
