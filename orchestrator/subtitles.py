@@ -12,6 +12,13 @@ EXT={'.srt','.ass','.ssa','.vtt','.sub','.idx'}
 MAX_BYTES=8*1024*1024
 FOLDERS={'subs','sub','subtitles','subtitle','字幕','外挂字幕','外掛字幕'}
 
+# Import queues work before Emby supplies its ID. Keep already queued jobs
+# dormant during a path check so they can resume when the mapping returns.
+SOURCE_READY="""r.available AND r.retired_at IS NULL AND r.missing_since IS NULL
+    AND (r.expires_at IS NULL OR r.expires_at>now()) AND NOT r.labels?'owned_replica'
+    AND NOT r.labels?'primary_deleted' AND NOT r.labels?'mapping_quarantine'"""
+CHECKABLE=SOURCE_READY+" AND r.emby_item_id<>'' AND r.labels?'library_path'"
+
 
 def observe(c,account,path,entry):
     size=int(entry.get('size') or 0)
@@ -24,8 +31,8 @@ def observe(c,account,path,entry):
     parent=Path(path).parent
     if parent.name.casefold() in FOLDERS:parent=parent.parent
     prefix=parent.as_posix().rstrip('/')+'/'
-    resources=c.execute("""SELECT id,path,identity,labels FROM resources WHERE connector_id=%s
-        AND available AND retired_at IS NULL AND emby_item_id<>'' AND NOT labels?'owned_replica'
+    resources=c.execute(f"""SELECT id,path,identity,labels FROM resources r WHERE connector_id=%s
+        AND {SOURCE_READY} AND emby_item_id<>''
         AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0
         ORDER BY id LIMIT 1000""",(account['id'],prefix,prefix)).fetchall()
     matched=[r['id'] for r in resources if matches(r,path)]
@@ -37,7 +44,10 @@ def observe(c,account,path,entry):
 
 
 def enqueue(rid):
-    with db.tx() as c:c.execute("INSERT INTO subtitle_jobs(resource_id) SELECT id FROM resources WHERE id=%s ON CONFLICT(resource_id) DO UPDATE SET state='queued',next_run=now(),error='',attempts=0 WHERE subtitle_jobs.state IN ('completed','failed')",(rid,))
+    with db.tx() as c:
+        c.execute(f"""INSERT INTO subtitle_jobs(resource_id) SELECT id FROM resources r WHERE id=%s AND {SOURCE_READY}
+            ON CONFLICT(resource_id) DO UPDATE SET state='queued',next_run=now(),error='',attempts=0
+            WHERE subtitle_jobs.state IN ('completed','failed')""",(rid,))
 
 
 def discover(account,folder):
@@ -126,10 +136,20 @@ def read(account,path,size):
     raise UpstreamError('字幕重定向过多',permanent=True)
 
 
+def check_mapping(c,resource):
+    # Never hold this row lock over cloud/Emby I/O. A network read may have
+    # raced a move or quarantine since the worker leased the subtitle job.
+    if not c.execute(f"""SELECT 1 FROM resources r WHERE r.id=%s AND {CHECKABLE}
+        AND r.mapping_version=%s AND r.labels->>'library_path'=%s FOR UPDATE""",
+        (resource['id'],resource['mapping_version'],resource['labels']['library_path'])).fetchone():
+        raise Deferred('源文件或映射已变化，暂停外挂字幕检查',retry_after=60)
+
+
 def process(resource,discover_missing=True):
     if resource['labels'].get('owned_replica'):return 0
     mapping=resource['labels'].get('library_path')
     if not mapping:return 0
+    with db.tx() as c:check_mapping(c,resource)
     target=local_path(mapping,[config.ROOT/'library']);cid=resource['connector_id'];folder=posixpath.dirname(resource['path'])
     account=next((a for a in db.connectors('openlist') if a['id']==cid),None) if cid else None
     if cid and not account:raise Deferred('字幕来源账号已停用，保留待处理记录',retry_after=600)
@@ -166,10 +186,15 @@ def process(resource,discover_missing=True):
             dialogue=' '.join(line.split(',',9)[-1] for line in text.splitlines() if line.casefold().startswith('dialogue:')) if suffix in ('.ass','.ssa') else text
             if not any(t in tags for t in ('chi','eng','jpn','kor','rus')) and re.search(r'[\u3400-\u9fff]',dialogue):
                 tags=['chi',*tags];dest=target.with_name(target.stem+'.'+'.'.join([track,*tags])+suffix)
-        media.atomic_write(dest,raw);saved[key]={'fingerprint':f['fingerprint'],'local_path':str(dest),'source_path':f['path'],'bytes':len(raw)};changed+=1
+        with db.tx() as c:
+            check_mapping(c,resource)
+            media.atomic_write(dest,raw)
+        saved[key]={'fingerprint':f['fingerprint'],'local_path':str(dest),'source_path':f['path'],'bytes':len(raw)};changed+=1
     patch={'subtitles':saved,'subtitles_checked_at':int(time.time())}
     if changed:patch['subtitles_notified_at']=0
-    with db.tx() as c:c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb(patch),resource['id']))
+    with db.tx() as c:
+        check_mapping(c,resource)
+        c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb(patch),resource['id']))
     if (changed or saved and not resource['labels'].get('subtitles_notified_at')) and resource['emby_item_id']:
         rows=db.connectors('emby')
         if rows:
@@ -190,7 +215,10 @@ def one():
     if busy():return False
     with db.tx() as c:
         if playback_active(c):return False
-        row=c.execute("SELECT s.*,r.id,r.path,r.identity,r.connector_id,r.emby_item_id,r.labels FROM subtitle_jobs s JOIN resources r ON r.id=s.resource_id WHERE s.state='queued' AND s.next_run<=now() AND (s.lease_until IS NULL OR s.lease_until<now()) AND r.available AND r.retired_at IS NULL AND r.emby_item_id<>'' ORDER BY s.next_run FOR UPDATE OF s SKIP LOCKED LIMIT 1").fetchone()
+        row=c.execute(f"""SELECT s.*,r.id,r.path,r.identity,r.connector_id,r.emby_item_id,r.labels,r.mapping_version
+            FROM subtitle_jobs s JOIN resources r ON r.id=s.resource_id
+            WHERE s.state='queued' AND s.next_run<=now() AND (s.lease_until IS NULL OR s.lease_until<now())
+            AND {CHECKABLE} ORDER BY s.next_run FOR UPDATE OF s SKIP LOCKED LIMIT 1""").fetchone()
         if not row:return False
         c.execute("UPDATE subtitle_jobs SET lease_until=now()+interval '3 minutes' WHERE resource_id=%s",(row['resource_id'],))
     try:
@@ -218,6 +246,7 @@ def install(app,admin):
     @app.post('/api/resources/subtitles',dependencies=[Depends(admin)])
     def repair(body:Batch):
         with db.tx() as c:
-            rows=c.execute("SELECT id FROM resources WHERE id=ANY(%s) AND retired_at IS NULL AND available AND labels ? 'library_path'",(body.ids,)).fetchall()
+            rows=c.execute(f"SELECT id FROM resources r WHERE id=ANY(%s) AND {CHECKABLE}",(body.ids,)).fetchall()
+        if not rows:return {'ok':True,'message':'没有可检查的映射，请先核对源文件和入库状态'}
         for row in rows:enqueue(row['id'])
         return {'ok':True,'message':'已排队检查 '+str(len(rows))+' 个资源的外挂字幕；按目录缓存与账号预算执行，不下载视频'}

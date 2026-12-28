@@ -56,7 +56,7 @@ def codec_limit(cfg,import_limit,shared,host_free,worker_free,accounts=None):
         servers=[int(r['config'].get('concurrency',1)) for r in accounts if r['kind']=='emby']
         if disks:
             capacity=sum(min(2,probe_limit(c)) for c in disks)
-            if capacity<requested:reasons.append('网盘探测与后台额度合计 '+str(capacity)+'，可在网盘连接中调整')
+            if capacity<requested:reasons.append('网盘探测与后台额度合计 '+str(capacity)+'，单盘双路还需至少 3 个有效同播名额，留 1 个给播放')
             cap=min(cap,capacity)
         if servers:
             if min(servers)<requested:reasons.append('Emby 连接并发上限 '+str(min(servers)))

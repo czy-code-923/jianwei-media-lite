@@ -216,8 +216,14 @@ const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'
 let domainLines=[];
 const stateNames={searching:'检索中',downloading:'下载中',uploading:'上传中',importing:'入库中',verifying:'核验中',completed:'已完成',failed:'失败',cancelled:'已取消',blocked:'等待确认',accepted:'已接收'};
 const pageStates={jobs:['blocked','searching','downloading','uploading','verifying','importing','completed','failed','cancelled'],
-  requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported']};
-const mappingStates={pending:'待入库',unmatched:'待匹配',imported:'已入库'};
+  requests:['accepted','downloading','completed','failed','cancelled'],resources:['pending','unmatched','imported','missing']};
+const mappingStates={pending:'待入库',unmatched:'待匹配',imported:'已入库',missing:'源文件缺失'};
+function pathCheckStatus(x){
+  if(x.labels?.primary_deleted)return '已安排清理';
+  if(x.repair_error)return x.repair_error;
+  if(x.labels?.mapping_quarantine)return x.available?'正在恢复媒体入口':'媒体入口已隔离';
+  return ({queued:'等待核对原路径',review:'请核对网盘路径',missing:'原路径未找到文件'})[x.repair_state]||'请核对网盘路径';
+}
 function rangeStatus(range){
   const parts=['已核实资源 '+range.verified+'/'+range.total+' 集'];
   if(range.waiting_source)parts.push(range.waiting_source+' 集等待来源');
@@ -1097,7 +1103,7 @@ $('#description').textContent=me.role!=='admin'&&view==='overview'?'查看最近
 const states=pageStates[view];
 $('#state-label').hidden=!states;
 if(statePage!==view){
-  $('#state').replaceChildren(new Option('全部状态',''),...(states||[]).map(state=>new Option(mappingStates[state]||stateNames[state],state)));
+  $('#state').replaceChildren(new Option(view==='resources'?'当前资源':'全部状态',''),...(states||[]).map(state=>new Option(mappingStates[state]||stateNames[state],state)));
   statePage=view;
 }
 $('.filters').hidden=['overview','search','system','storage','automation','security','gateway'].includes(view);
@@ -1229,15 +1235,19 @@ else if(view==='resources'){
   const [d,iso]=await Promise.all([read(payload('resources')),read('resources/iso-policy')]);
   const discLabels={process:'尝试识别正片',keep:'保留原盘 · 跳过入库',delete:'自动删除网盘 ISO'};
   const discSummary=`<p class="muted">${esc(discLabels[iso.mode])} · 网盘索引 ${iso.indexed.total} 项 · ${bytes(Number(iso.indexed.bytes))}${iso.mode==='delete'?` · 已完成 ${iso.queue.completed||0} · 排队 ${iso.queue.pending||0} · 待核对 ${iso.queue.failed||0}`:''}</p>`;
-  items=d.items;listPaging=paging(d);html=panel('scan')+card('资源与映射',selectionBar('resource-batch','批量处理')+table(['选择','名称 / 路径','大小','映射状态','操作'],items.map(x=>{
-    const disc=x.labels?.disc_image,discHold=disc&&iso.mode!=='process',canImport=x.available&&!discHold,recognized=x.labels?.recognition?.state;
-    const state=x.labels?.invalid_media?'源文件无法解码':discHold?(iso.mode==='delete'?'等待 ISO 删除':'保留 ISO · 跳过入库'):(x.imported??!!x.emby_item_id)?(disc?'原盘正片已入库':'已入库'):!x.available?'待修复':x.emby_item_id?'待核验':recognized==='manual'?(disc?'原盘待确认':'待确认'):disc?'原盘待处理':x.identity?.media_id?'身份已确认':'待识别';
+  const missingView=$('#state').value==='missing';
+  const controls=missingView?'<p class="muted">缺失的源文件共 '+Number(d.total)+' 项。文件已移动时，可在「更多」里修复网盘路径。</p>':selectionBar('resource-batch','批量处理');
+  items=d.items;listPaging=paging(d);html=panel('scan')+card('资源与映射',controls+table([...(missingView?[]:['选择']),'名称 / 路径','大小','映射状态','操作'],items.map(x=>{
+    const pathHold=x.missing_since||x.labels?.mapping_quarantine||x.labels?.primary_deleted;
+    const disc=x.labels?.disc_image,discHold=disc&&iso.mode!=='process',canImport=x.available&&!pathHold&&!discHold,recognized=x.labels?.recognition?.state;
+    const state=x.source_missing?'源文件缺失':pathHold?'源文件待核对':x.labels?.invalid_media?'源文件无法解码':discHold?(iso.mode==='delete'?'等待 ISO 删除':'保留 ISO · 跳过入库'):(x.imported??!!x.emby_item_id)?(disc?'原盘正片已入库':'已入库'):!x.available?'待修复':x.emby_item_id?'待核验':recognized==='manual'?(disc?'原盘待确认':'待确认'):disc?'原盘待处理':x.identity?.media_id?'身份已确认':'待识别';
     const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
-    const subtitle=x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
-    const detail=x.labels?.invalid_media?'保留网盘文件，替换后再执行入库':disc&&recognized==='manual'?x.labels?.recognition?.reason:subtitle;
-    return [canImport?rowChoice(x.id,x.path.split('/').pop()):'',mediaCell(x.identity,resourceTitle(x.path)),bytes(x.size),state+(detail?'<br><small>'+esc(detail)+'</small>':''),
+    const subtitle=!x.subtitle_enabled?'':x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
+    const detail=pathHold?pathCheckStatus(x):x.labels?.invalid_media?'保留网盘文件，替换后再执行入库':disc&&recognized==='manual'?x.labels?.recognition?.reason:subtitle;
+    const pathActions=x.connector_id&&!x.labels?.primary_deleted?((x.available&&!pathHold?btn('移动源文件','resource-move',x.id):'')+btn('修复网盘路径','relocate',x.id)):'';
+    return [...(missingView?[]:[canImport?rowChoice(x.id,x.path.split('/').pop()):'']),mediaCell(x.identity,resourceTitle(x.path)),bytes(x.size),state+(detail?'<br><small>'+esc(detail)+'</small>':''),
       btn('位置与详情','resource-detail',x.id)+(canImport?btn(x.emby_item_id?'重刮资料':'识别入库',x.emby_item_id?'rescrape':'organize',x.id):'')+
-      more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+(x.connector_id?btn('移动源文件','resource-move',x.id)+btn('修复网盘路径','relocate',x.id):'')+btn('删除','resource-delete',x.id))];
+      more((!x.emby_item_id&&canImport?btn('指定资料','resource-match',x.id):'')+pathActions+btn('删除','resource-delete',x.id))];
   }))+listPaging.html,btn('本地导入','import-local')+btn('ISO 原盘处理','resource-iso-policy'))+
     card('ISO 原盘处理',discSummary)+
     panel('batches')+panel('deletions');
@@ -1818,9 +1828,11 @@ if(a==='resource-detail'){
   const x=windowItems.find(row=>row.id===id), l=x.labels||{}, art=x.artwork||{};
   const subtitles=Object.values(l.subtitles||{}).map(entry=>(entry.source_path||'').split('/').pop()).filter(Boolean);
   return modal('资源位置与识别结果',list([['源文件',x.path],['存储账号',x.account||'本地'],['SSD 媒体入口',l.library_path||'尚未入库'],['元数据目录',l.metadata_path||'尚未生成'],['Emby 媒体 / 版本',[x.emby_item_id,x.emby_source_id].filter(Boolean).join(' / ')||'待识别'],['文件识别',l.recognition?.reason||'等待识别结果'],
-    ...(x.emby_item_id?[['外挂字幕',x.subtitle_error||subtitles.join('、')||(x.subtitle_state==='queued'?'等待检查':'暂无已导入字幕')]]:[]),
+    ...(x.missing_since?[['首次发现缺失',date(x.missing_since)]]:[]),
+    ...(x.missing_since||l.mapping_quarantine||l.primary_deleted?[['路径核对',pathCheckStatus(x)]]:[]),
+    ...(x.subtitle_enabled?[['外挂字幕',x.subtitle_error||subtitles.join('、')||(x.subtitle_state==='queued'?'等待检查':'暂无已导入字幕')]]:[]),
     ['副盘到期',date(x.expires_at)],...Object.entries(art).map(([key,source])=>[({poster:'竖版海报',backdrop:'横版背景',season:'季海报',episode:'单集图'})[key]||key,source]) ]),
-    x.emby_item_id&&l.library_path?()=>api('resources/subtitles','POST',{ids:[x.id]}):undefined,
+    x.subtitle_enabled?()=>api('resources/subtitles','POST',{ids:[x.id]}):undefined,
     {label:'重新检查外挂字幕',pending:'正在预约检查…'});
 }
 if(a==='resource-match'||a==='rescrape'){

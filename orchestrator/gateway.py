@@ -334,6 +334,9 @@ def _choose(item_id,ua,ip,viewer='',enforce=True,media_source_id='',delivery=Fal
                     if changed:
                         from . import path_repair
                         path_repair.enqueue(r,conn=c)
+                        from . import directory_checks
+                        from posixpath import dirname
+                        directory_checks.request(c,r['connector_id'],dirname(r['path']))
                         c.execute('DELETE FROM link_cache WHERE connector_id=%s',(r['connector_id'],))
                         db.audit('gateway_resource_missing','此版本路径暂未找到，保留原生ID、元数据和强散列用于增量重新定位；账号与其他文件继续可用',r['id'],conn=c)
                 continue

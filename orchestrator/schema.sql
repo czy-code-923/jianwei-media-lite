@@ -191,6 +191,7 @@ ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_interval_secon
 ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_interval_seconds_check CHECK(interval_seconds BETWEEN 600 AND 604800);
 CREATE TABLE IF NOT EXISTS proxy_transfers(id uuid PRIMARY KEY,connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,viewer text NOT NULL,bytes bigint NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL);
 CREATE INDEX IF NOT EXISTS proxy_transfers_live ON proxy_transfers(expires_at);
+ALTER TABLE proxy_transfers ADD COLUMN IF NOT EXISTS system_probe boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS pt_download_reservations(job_key text PRIMARY KEY,connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,bytes bigint NOT NULL CHECK(bytes>=0),proof jsonb NOT NULL DEFAULT '{}',created_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS pt_download_reservations_day ON pt_download_reservations(connector_id,created_at);
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS inventory_next_run timestamptz NOT NULL DEFAULT now();
@@ -212,6 +213,7 @@ CREATE TABLE IF NOT EXISTS recovery_codes(key text PRIMARY KEY,username text NOT
 CREATE TABLE IF NOT EXISTS subtitle_files(connector_id uuid NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,path text NOT NULL,size bigint NOT NULL,fingerprint text NOT NULL,seen_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(connector_id,path));
 CREATE TABLE IF NOT EXISTS subtitle_jobs(resource_id uuid PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,state text NOT NULL DEFAULT 'queued',error text NOT NULL DEFAULT '',attempts integer NOT NULL DEFAULT 0,next_run timestamptz NOT NULL DEFAULT now(),lease_until timestamptz,updated_at timestamptz NOT NULL DEFAULT now());
 ALTER TABLE subtitle_jobs ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS subtitle_jobs_due ON subtitle_jobs(next_run) WHERE state='queued';
 CREATE TABLE IF NOT EXISTS mirror_demands(source_id uuid PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,reason text NOT NULL,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
 
 ALTER TABLE mirror_demands ADD COLUMN IF NOT EXISTS next_run timestamptz NOT NULL DEFAULT now();
@@ -349,6 +351,9 @@ ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS expires_at timestampt
 ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS item text;
 ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS source text;
 ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS media_type text;
+-- A missing timestamp alone can be a grace-period observation. A disabled
+-- account alone is also not proof of a missing file.
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS source_missing boolean NOT NULL DEFAULT false;
 CREATE OR REPLACE FUNCTION jw_resource_search_name() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.retired_at IS NOT NULL THEN
@@ -357,29 +362,34 @@ BEGIN
     END IF;
     RETURN NULL;
   END IF;
-  INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type)
+  INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type,source_missing)
     VALUES(NEW.id,NEW.path,NEW.identity::text,NEW.labels->>'title',NEW.updated_at,coalesce(NEW.identity->>'category',NEW.labels->>'category'),
       NEW.emby_item_id='' OR NEW.labels?'invalid_media',NOT NEW.identity?'media_id',
       NEW.available AND NEW.verified_at IS NOT NULL AND NEW.emby_item_id<>'' AND NOT NEW.labels?'invalid_media',
-      NEW.expires_at,NEW.emby_item_id,NEW.emby_source_id,NEW.identity->>'media_type')
+      NEW.expires_at,NEW.emby_item_id,NEW.emby_source_id,NEW.identity->>'media_type',NOT NEW.available AND NEW.missing_since IS NOT NULL)
     ON CONFLICT(id) DO UPDATE SET path=excluded.path,identity_text=excluded.identity_text,title=excluded.title,
       updated_at=excluded.updated_at,category=excluded.category,pending=excluded.pending,unmatched=excluded.unmatched,
-      mapped=excluded.mapped,expires_at=excluded.expires_at,item=excluded.item,source=excluded.source,media_type=excluded.media_type;
+      mapped=excluded.mapped,expires_at=excluded.expires_at,item=excluded.item,source=excluded.source,media_type=excluded.media_type,
+      source_missing=excluded.source_missing;
   RETURN NULL;
 END $$;
 DROP TRIGGER IF EXISTS jw_search_name ON resources;
-CREATE TRIGGER jw_search_name AFTER INSERT OR UPDATE OF path,identity,labels,retired_at,updated_at,available,verified_at,
+CREATE TRIGGER jw_search_name AFTER INSERT OR UPDATE OF path,identity,labels,retired_at,updated_at,available,missing_since,verified_at,
   emby_item_id,emby_source_id,expires_at ON resources FOR EACH ROW EXECUTE FUNCTION jw_resource_search_name();
-INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type)
+-- On upgrade only rewrite absent or stale projection rows, not the entire catalog.
+INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type,source_missing)
   SELECT id,path,identity::text,labels->>'title',updated_at,coalesce(identity->>'category',labels->>'category'),
     emby_item_id='' OR labels?'invalid_media',NOT identity?'media_id',
     available AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels?'invalid_media',
-    expires_at,emby_item_id,emby_source_id,identity->>'media_type' FROM resources r
-  WHERE retired_at IS NULL AND NOT EXISTS (SELECT 1 FROM resource_search_names n WHERE n.id=r.id AND n.updated_at IS NOT NULL)
+    expires_at,emby_item_id,emby_source_id,identity->>'media_type',NOT available AND missing_since IS NOT NULL FROM resources r
+  WHERE retired_at IS NULL AND NOT EXISTS (SELECT 1 FROM resource_search_names n WHERE n.id=r.id AND n.updated_at IS NOT NULL
+    AND n.source_missing=(NOT r.available AND r.missing_since IS NOT NULL))
   ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,category=excluded.category,pending=excluded.pending,
     unmatched=excluded.unmatched,mapped=excluded.mapped,expires_at=excluded.expires_at,item=excluded.item,
-    source=excluded.source,media_type=excluded.media_type,path=excluded.path,title=excluded.title,identity_text=excluded.identity_text;
-CREATE INDEX IF NOT EXISTS search_names_page ON resource_search_names(updated_at DESC,id DESC);
+    source=excluded.source,media_type=excluded.media_type,path=excluded.path,title=excluded.title,identity_text=excluded.identity_text,
+    source_missing=excluded.source_missing;
+CREATE INDEX IF NOT EXISTS search_names_by_presence ON resource_search_names(source_missing,updated_at DESC,id DESC);
+DROP INDEX IF EXISTS search_names_page;
 CREATE INDEX IF NOT EXISTS search_versions ON resource_search_names(item,source,expires_at) INCLUDE (media_type) WHERE mapped;
 CREATE INDEX IF NOT EXISTS download_history ON jobs(updated_at DESC)
   WHERE context?'downloader_seen' OR context?'accounting' OR (policy->>'mode' IN ('local','upload_then_delete') AND state='downloading');
@@ -493,3 +503,12 @@ CREATE TRIGGER jw_intake_update AFTER DELETE OR INSERT OR UPDATE OF available,re
 TRUNCATE intake_readiness;
 INSERT INTO intake_readiness SELECT w.* FROM resources r CROSS JOIN LATERAL jw_intake_entry(r.id,r.labels,r.path,r.size,r.provider_hash,r.identity) w
  WHERE r.available AND r.retired_at IS NULL AND r.emby_item_id='' AND r.connector_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS directory_checks(
+ connector_id uuid NOT NULL, path text NOT NULL, not_found_at timestamptz, parent_at timestamptz,
+ next_run timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(connector_id,path),
+ FOREIGN KEY(connector_id,path) REFERENCES index_cursors(connector_id,path) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE INDEX IF NOT EXISTS cursor_children ON index_cursors(connector_id,path COLLATE "C");
+CREATE INDEX IF NOT EXISTS cursor_refresh ON index_cursors(connector_id,refresh_requested_at) WHERE refresh_requested_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS season_rechecks(
+ season text PRIMARY KEY, next_run timestamptz NOT NULL, revision bigint NOT NULL DEFAULT 1);

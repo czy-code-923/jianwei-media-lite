@@ -18,11 +18,12 @@ def test_codec_setting_and_pressure_fallback():
     assert automation.Settings().codec_concurrency==1
     for value in [0,4,True,2.5]:
         with pytest.raises(ValidationError):automation.Settings(codec_concurrency=value)
-    drive={'kind':'openlist','config':{'background_limit':2,'probe_limit':2}}
+    drive={'kind':'openlist','config':{'background_limit':2,'probe_limit':2,'play_max_concurrent':3}}
     server={'kind':'emby','config':{'concurrency':3}}
     def limit(shared=AMPLE,accounts=(drive,drive,server),host=900,worker=200,imports=5):
         return capacity.codec_limit(CFG|{'codec_concurrency':3},imports,shared,host,worker,accounts)[0]
     assert limit()==3 and limit(accounts=(drive,server))==2
+    assert limit(accounts=({'kind':'openlist','config':dict(drive['config'],play_reserved_slots=1)},server))==1
     assert limit(accounts=(drive,{'kind':'emby','config':{}}))==1
     assert limit(accounts=({'kind':'openlist','config':{'probe_limit':0}},server))==0
     assert limit({})==limit(AMPLE|{'emby_pid_room':21})==limit(imports=1)==1

@@ -31,7 +31,7 @@ def run(stop):
     from . import dianying, libraries, share_intake, share_mirrors, people
     from . import lite_storage, mirror_service, primary_lifecycle, path_repair, library_art
     from . import region_update, cloud_links, connector_health,queue_service
-    from . import artwork_refresh,disc_policy,poster_repair
+    from . import artwork_refresh,disc_policy,poster_repair,directory_checks
     owner = 'lite-' + uuid.uuid4().hex
     due = {}
     next_heartbeat=0
@@ -93,6 +93,9 @@ def run(stop):
         ('subtitles', 15, subtitles.one, True),
         ('mirrors', 30, mirror_service.tick, False),
         ('primary-lifecycle', 120, primary_lifecycle.watch, False),
+        ('directory-checks', 6, directory_checks.one, False),
+        ('mapping-withdrawal', 3, lambda: path_repair.one(directory_only=True), False),
+        ('season-recheck', 20, path_repair.recheck_season, False),
         ('path-repair', 30, path_repair.one, True),
         ('copy-expiry', 60, replicas.expire_one, False),
         ('seeding-policy', 60, workflow.stop_seeding_if_disabled, True),

@@ -42,9 +42,27 @@ def seed_missing():
     return len(rows)
 
 
+def _write_context(c,task,context):
+    # A fresh scan can replace a leased repair with a restore request.
+    sql="UPDATE resource_repairs SET context=%s WHERE resource_id=%s AND state='queued'"
+    args=[Jsonb(context),task['resource_id']]
+    if '_stored' in task:
+        sql+=' AND context=%s'
+        args.append(Jsonb(task['_stored']))
+    if not c.execute(sql,args).rowcount:
+        raise Deferred('复核任务已更新，保留新任务',retry_after=10)
+
+
 def checkpoint(task,**patch):
+    context=task['context']|patch
+    with db.tx() as c:_write_context(c,task,context)
     task['context'].update(patch)
-    with db.tx() as c:c.execute('UPDATE resource_repairs SET context=%s WHERE resource_id=%s',(Jsonb(task['context']),task['resource_id']))
+    task['_stored']=context
+
+
+def _observation(resource):
+    return {'observed_path':resource['path'],'observed_version':resource['mapping_version'],
+            'observed_last_seen_at':resource['last_seen_at'].isoformat()}
 
 
 def matches(resource,info):
@@ -69,14 +87,16 @@ def locate_native(task,resource,account,*,foreground=False):
     from .feeds import Share115
     provider=Share115(account,priority=True) if foreground else Share115(account)
     root_id=str(provider.addition.get('root_folder_id') or '0');ctx=task['context']
-    if 'candidate' in ctx and time.time()-float(ctx.get('lookup_checked_at',0))>120:
+    stamp=_observation(resource)
+    if (any(ctx.get(k)!=v for k,v in stamp.items()) or
+            'candidate' in ctx and time.time()-float(ctx.get('lookup_checked_at',0))>120):
         # Old queued repairs may carry a pre-delete location forever. A bounded
         # ID recheck replaces that checkpoint; errors still do not imply delete.
-        for key in ('candidate','target','refreshed','provider_deleted','stable_id_missing','lookup_complete'):
+        for key in ('candidate','target','refreshed','parent_missing','provider_deleted','stable_id_missing','lookup_complete','lookup_checked_at'):
             ctx.pop(key,None)
-        checkpoint(task)
+        ctx.update(stamp)
     if 'candidate' not in ctx:
-        found=[];complete=False
+        found=[];complete=False;deleted=False
         fid=resource['provider_file_id']
         if fid.isdigit():
             # Stable provider identity also survives a rename. Authentication
@@ -105,13 +125,15 @@ def locate_native(task,resource,account,*,foreground=False):
             # 115 returns recycle-bin objects from get_info with aid=120.
             # Their old file IDs/pickcodes are not active cloud media.
             if str(value.get('aid','1'))=='120':
-                if fid.isdigit() and str(value.get('fid',''))==fid:checkpoint(task,provider_deleted=True)
+                if fid.isdigit() and str(value.get('fid',''))==fid:deleted=True
                 continue
             info={'id':str(value.get('fid') or ''),'name':value.get('n',''),'size':value.get('s',-1),'sha1':value.get('sha',''),'is_dir':not bool(value.get('fid')),'cid':str(value.get('cid',''))}
             if matches(resource,info):valid.append(info)
         if len(valid)>1:raise UpstreamError('存在多个等价位置，请在资源详情选择目标，未猜测路径',permanent=True)
         if not complete and valid and str(valid[0]['id'])!=fid:
             raise UpstreamError('115 搜索结果不完整，找到的同文件位置需要人工确认',permanent=True)
+        if deleted and not valid:ctx['provider_deleted']=True
+        else:ctx.pop('provider_deleted',None)
         checkpoint(task,candidate=valid[0] if valid else None,lookup_complete=complete,lookup_checked_at=time.time())
     candidate=ctx['candidate']
     if not candidate:return None
@@ -158,7 +180,10 @@ def hide_mapping(task,resource):
     if path.suffix.lower()!='.strm':raise UpstreamError('不处理真实本地媒体文件',permanent=True)
     with db.tx() as c:
         fresh=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(resource['id'],)).fetchone()
-        if not fresh or fresh['available'] or fresh['path']!=resource['path'] or fresh['retired_at']:raise Deferred('资源状态已变，未撤下映射',retry_after=30)
+        if (not fresh or fresh['available'] or not fresh['missing_since'] or fresh['retired_at']
+                or fresh['path']!=resource['path'] or fresh['last_seen_at']!=resource['last_seen_at']
+                or fresh['labels'].get('library_path')!=mapping):
+            raise Deferred('资源状态已变，未撤下映射',retry_after=30)
         healthy=c.execute("SELECT 1 FROM resources WHERE id<>%s AND available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now()) AND (labels->>'library_path'=%s OR (emby_item_id=%s AND emby_source_id=%s AND emby_item_id<>'')) LIMIT 1",(resource['id'],mapping,resource['emby_item_id'],resource['emby_source_id'])).fetchone()
         if healthy:return
         destination=config.ROOT/'quarantine'/'mappings'/str(resource['id'])/path.name
@@ -176,7 +201,7 @@ def notify(path,kind):
     accounts=db.connectors('emby')
     if accounts:
         local=local_path(path,[config.ROOT/'library'],exists=False)
-        remote=str(Path('/media/jianwei')/local.relative_to(config.ROOT/'library'))
+        remote='/media/jianwei/'+local.relative_to(config.ROOT/'library').as_posix()
         emby=Emby(accounts[0])
         emby.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':remote,'UpdateType':kind}]})
         with db.tx() as c:
@@ -197,8 +222,41 @@ def notify(path,kind):
             with db.tx() as c:
                 gate=c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,'repair',now()+interval '60 seconds')
                   ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE operation_leases.expires_at<now() RETURNING key""",('native-season-check:'+parent,)).fetchone()
-            if not gate:raise Deferred('对应季目录刚完成或正在校验，合并后稍后确认',retry_after=15)
+            if not gate:
+                if kind!='Deleted':raise Deferred('对应季目录刚完成或正在校验，合并后稍后确认',retry_after=15)
+                # Dozens of episodes removed together require one final
+                # validation, not one retrying notification per episode.
+                with db.tx() as c:
+                    c.execute("""INSERT INTO season_rechecks(season,next_run) VALUES(%s,now()+interval '65 seconds')
+                        ON CONFLICT(season) DO UPDATE SET revision=season_rechecks.revision+1""",(parent,))
+                continue
             emby.api('POST','/Items/'+parent+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'ValidationOnly','ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
+
+
+def recheck_season():
+    from . import background_budget,task_priority
+    from .adapters import Emby
+    with db.tx() as c:
+        row=c.execute("""SELECT * FROM season_rechecks WHERE next_run<=now()
+            ORDER BY next_run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+        if not row or background_budget.playback_active(c) or task_priority.follow_active(c):return False
+        parent=row['season']
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',parent):return False
+        c.execute("UPDATE season_rechecks SET next_run=now()+interval '3 minutes' WHERE season=%s",(parent,))
+        # The recorded parent may have been removed or the file recovered.
+        if not c.execute("""SELECT 1 FROM resources WHERE NOT available AND missing_since IS NOT NULL
+               AND labels->>'mapping_parent_id'=%s LIMIT 1""",(parent,)).fetchone():
+            c.execute('DELETE FROM season_rechecks WHERE season=%s',(parent,))
+            return False
+    accounts=db.connectors('emby')
+    if not accounts:return False
+    emby=Emby(accounts[0])
+    items=emby.api('GET','/Items',params={'Ids':parent,'Fields':'Path','Limit':1}).json().get('Items',[])
+    if any(str(i.get('Id'))==parent and i.get('Type')=='Season' for i in items):
+        emby.api('POST','/Items/'+parent+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'ValidationOnly','ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
+    with db.tx() as c:
+        c.execute('DELETE FROM season_rechecks WHERE season=%s AND revision=%s',(parent,row['revision']))
+    return True
 
 
 def verify_movie_folder(emby,local,remote,parent_id):
@@ -267,10 +325,11 @@ def rebind(task,resource,account,path,info):
             verified_at=now(),last_seen_at=now(),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s""",
             (path,fid,sha,Jsonb({'path_repair':'restored','previous_path':resource['path']}),resource['id']))
         c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-        c.execute('UPDATE resource_repairs SET context=context||%s WHERE resource_id=%s',
-                  (Jsonb({'applied':True}),resource['id']))
+        context=task['context']|{'applied':True}
+        _write_context(c,task,context)
         db.audit('path_restored','按稳定文件编号或强散列定向恢复路径，保留原STRM和原生媒体身份',resource['id'],conn=c)
     task['context']['applied']=True
+    task['_stored']=context
 
 
 def playback_repair(item_id,source_id,connector_id=None,*,connector_ids=()):
@@ -305,6 +364,7 @@ def playback_repair(item_id,source_id,connector_id=None,*,connector_ids=()):
         task['context'].pop('played_path_check',None)
         task['context']['playback_attempt_at']=int(time.time())
         c.execute('UPDATE resource_repairs SET context=%s WHERE resource_id=%s',(Jsonb(task['context']),resource['id']))
+        task['_stored']=task['context'].copy()
     turn=urgent.set(True)
     try:
         with budget(seconds):
@@ -378,6 +438,56 @@ def check_played(task,resource,account):
     return 'completed'
 
 
+def _finish_absence(task,resource):
+    # This checkpoint only resumes isolation/notification. The source must
+    # already be missing, including for earlier versions and directory checks.
+    ctx=task['context']
+    if resource['available'] or not resource['missing_since'] or resource['retired_at']:
+        return 'completed'
+    if ctx.get('observed_last_seen_at') and ctx['observed_last_seen_at']!=resource['last_seen_at'].isoformat():
+        return 'completed'
+    if ctx.get('provider_deleted') and ctx.get('observed_version')==resource['mapping_version']:
+        from . import primary_lifecycle
+        primary_lifecycle.confirmed_missing(resource)
+    hide_mapping(task,resource)
+    return 'missing'
+
+
+def _confirm_absence(task,resource):
+    # Ordinary re-observations can change last_seen_at without changing the
+    # mapping version. Commit the proof and the unavailable state together.
+    with db.tx() as c:
+        changed=c.execute("""UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),
+            updated_at=now(),mapping_version=mapping_version+1,labels=labels||'{"path_repair":"missing"}'::jsonb
+            WHERE id=%s AND path=%s AND mapping_version=%s AND last_seen_at IS NOT DISTINCT FROM %s
+            AND retired_at IS NULL RETURNING *""",
+            (resource['id'],resource['path'],resource['mapping_version'],resource['last_seen_at'])).fetchone()
+        if changed:
+            c.execute('DELETE FROM link_cache WHERE connector_id=%s',(resource['connector_id'],))
+            context=task['context']|_observation(changed)|{'absence':True}
+        else:
+            # Never carry a cached recycle-bin result into the next attempt.
+            context=_observation(resource)
+        _write_context(c,task,context)
+    task['context']=context
+    task['_stored']=context.copy()
+    if not changed:raise Deferred('资源已变更，稍后重新核对',retry_after=60)
+    return _finish_absence(task,changed)
+
+
+def _absent_from_listing(listing,path):
+    if not isinstance(listing,dict) or type(listing.get('total')) is not int:return False
+    entries=listing.get('content')
+    if not isinstance(entries,list) or listing['total']!=len(entries):return False
+    names=set()
+    for entry in entries:
+        name=entry.get('name') if isinstance(entry,dict) else None
+        if not isinstance(name,str) or name in ('','.','..') or '/' in name or '\\' in name or name in names:
+            return False
+        names.add(name)
+    return posixpath.basename(path) not in names
+
+
 def perform(task,resource,account):
     ctx=task['context']
     if ctx.get('applied'):
@@ -390,15 +500,7 @@ def perform(task,resource,account):
         raise Deferred('等待空闲后复核已失效路径',retry_after=10)
     if ctx.get('observed_path',resource['path'])!=resource['path']:
         return 'completed'
-    if ctx.get('absence') and resource['available'] and not resource['missing_since'] and ctx.get('observed_version')!=resource['mapping_version']:
-        return 'completed'
-    if ctx.get('absence'):
-        with db.tx() as c:
-            c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),mapping_version=mapping_version+1 WHERE id=%s AND path=%s AND available AND retired_at IS NULL",(resource['id'],resource['path']))
-        if ctx.get('provider_deleted'):
-            from . import primary_lifecycle
-            primary_lifecycle.confirmed_missing(resource)
-        hide_mapping(task,resource);return 'missing'
+    if ctx.get('absence'):return _finish_absence(task,resource)
     cloud=OpenList(account)
     native=account['config'].get('driver')=='115 Cloud'
     if native:target=locate_native(task,resource,account)
@@ -409,18 +511,7 @@ def perform(task,resource,account):
             copies=c.execute("SELECT path FROM resources WHERE connector_id=%s AND id<>%s AND size=%s AND provider_hash=%s AND %s<>'' AND available AND retired_at IS NULL LIMIT 2",(account['id'],resource['id'],resource['size'],resource['provider_hash'],resource['provider_hash'])).fetchall()
         target=copies[0]['path'] if len(copies)==1 else resource['path']
     path=target or resource['path']
-    if ctx.get('provider_deleted'):
-        with db.tx() as c:
-            changed=c.execute("""UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),
-              mapping_version=mapping_version+1 WHERE id=%s AND path=%s AND mapping_version=%s
-              AND last_seen_at IS NOT DISTINCT FROM %s AND retired_at IS NULL RETURNING id""",
-                (resource['id'],resource['path'],resource['mapping_version'],resource['last_seen_at'])).fetchone()
-            if not changed:raise Deferred('资源已更新，等下一次复核',retry_after=60)
-            c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-        checkpoint(task,absence=True)
-        from . import primary_lifecycle
-        primary_lifecycle.confirmed_missing(resource)
-        hide_mapping(task,resource);return 'missing'
+    if native and ctx.get('provider_deleted'):return _confirm_absence(task,resource)
     listing=None
     if ctx.get('refreshed')!=path:
         try:listing=refresh_parent(task,cloud,path)
@@ -428,11 +519,9 @@ def perform(task,resource,account):
             if target and (target!=resource['path'] or native and ctx.get('candidate')):raise
             checkpoint(task,refreshed=path,parent_missing=True)
             listing={'total':0,'content':[]}
-    entries=(listing or {}).get('content',[])
-    absent_snapshot=listing is not None and type(listing.get('total')) is int and listing['total']==len(entries) and not any(x.get('name')==posixpath.basename(path) for x in entries)
     # OpenList may retain object metadata separately from directory listings.
     # A fresh complete absence snapshot wins over an old cached fs/get result.
-    if absent_snapshot:info=None
+    if _absent_from_listing(listing,path):info=None
     else:
         try:info=cloud.stat(path)
         except CloudObjectMissing:info=None
@@ -443,36 +532,42 @@ def perform(task,resource,account):
     if info:raise UpstreamError('旧路径已被其他文件占用，请人工核对',permanent=True)
     # A failed/malformed/partial listing cannot prove absence. If a native
     # candidate exists its visibility is still pending; never hide on that race.
-    if target and native:raise Deferred('已找到移动文件，等待目标目录缓存更新',retry_after=60)
-    if not ctx.get('absence'):
-        if listing is None:listing=refresh_parent(task,cloud,path)
-        entries=listing.get('content',[])
-        if type(listing.get('total')) is not int or listing['total']!=len(entries) or any(e.get('name')==posixpath.basename(path) for e in entries):raise UpstreamError('目录快照不完整或仍有同名项，保留待人工定位',permanent=True)
-        # The provider's search can omit the total even with zero hits. Keep
-        # the move record, but stop exposing the old path once both checks
-        # prove it is gone. A later scan can restore the quarantined STRM.
-        if native and ctx.get('lookup_complete') is False and not ctx.get('stable_id_missing'):
-            try:cloud.stat(path)
-            except CloudObjectMissing:pass
-            else:raise Deferred('目录列表与文件状态尚未一致，稍后复查',retry_after=60)
-        checkpoint(task,absence=True)
-    with db.tx() as c:
-        changed=c.execute("UPDATE resources SET available=false,missing_since=coalesce(missing_since,now()),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s AND path=%s AND mapping_version=%s AND last_seen_at IS NOT DISTINCT FROM %s AND retired_at IS NULL RETURNING id",
-                          (Jsonb({'path_repair':'missing'}),resource['id'],resource['path'],resource['mapping_version'],resource['last_seen_at'])).fetchone()
-        if not changed:raise Deferred('资源已变更，稍后重新核对',retry_after=60)
-        c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-    hide_mapping(task,resource)
-    return 'missing'
+    if target and (native or target!=resource['path']):
+        raise Deferred('已找到移动文件，等待目标目录缓存更新',retry_after=60)
+    if listing is None:listing=refresh_parent(task,cloud,path)
+    if not _absent_from_listing(listing,path):
+        raise UpstreamError('目录快照不完整或仍有同名项，保留待人工定位',permanent=True)
+    # A provider search without a total needs an independent exact-path check.
+    if native and ctx.get('lookup_complete') is False and not ctx.get('stable_id_missing'):
+        try:cloud.stat(path)
+        except CloudObjectMissing:pass
+        else:raise Deferred('目录列表与文件状态尚未一致，稍后复查',retry_after=60)
+    return _confirm_absence(task,resource)
 
 
-def one():
-    from .background_budget import busy
+def _superseded(c,task):
+    # An observation during Emby notification can enqueue a restore. The
+    # previous worker must not finish or reschedule that replacement.
+    current=c.execute('SELECT state,context FROM resource_repairs WHERE resource_id=%s FOR UPDATE',
+                      (task['resource_id'],)).fetchone()
+    if not current:return True
+    if current['state']=='queued' and current['context']==task['_stored']:return False
+    c.execute('UPDATE resource_repairs SET lease_until=NULL WHERE resource_id=%s',(task['resource_id'],))
+    return True
+
+
+def one(*,directory_only=False):
+    from .background_budget import busy,playback_active
+    from .task_priority import follow_active
     active=busy(memory_floor_mib=48,reclaim_clean_cache=True)
     with db.tx() as c:
+        if directory_only and (active or playback_active(c) or follow_active(c)):return False
         task=c.execute("""SELECT * FROM resource_repairs WHERE state='queued' AND next_run<=now()
+          AND (NOT %s OR context @> '{"directory_absent":true,"absence":true}')
           AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR context @> '{"played_path_check":true}')
-          ORDER BY (context @> '{"played_path_check":true}') DESC,next_run FOR UPDATE SKIP LOCKED LIMIT 1""",(active,)).fetchone()
+          ORDER BY (context @> '{"played_path_check":true}') DESC,next_run FOR UPDATE SKIP LOCKED LIMIT 1""",(directory_only,active)).fetchone()
         if not task:return False
+        task['_stored']=task['context'].copy()
         c.execute("UPDATE resource_repairs SET lease_until=now()+interval '3 minutes' WHERE resource_id=%s",(task['resource_id'],))
         resource=c.execute('SELECT * FROM resources WHERE id=%s AND retired_at IS NULL',(task['resource_id'],)).fetchone()
     stop=threading.Event()
@@ -490,6 +585,7 @@ def one():
             from .task_priority import operation
             with operation(not task['context'].get('played_path_check')):state=perform(task,resource,account)
         with db.tx() as c:
+            if _superseded(c,task):return True
             c.execute("UPDATE resource_repairs SET state=%s,error='',lease_until=NULL,updated_at=now() WHERE resource_id=%s",(state,task['resource_id']))
             if state=='missing':db.audit('path_missing_hidden','原路径已确认缺失，已撤下无健康副本的STRM；保留可恢复资料，不删除网盘文件',task['resource_id'],conn=c)
     except Exception as error:
@@ -497,6 +593,7 @@ def one():
         delay=max(10,getattr(error,'retry_after',0),0 if deferred else min(21600,60*2**min(attempt,8)))
         state='review' if getattr(error,'permanent',False) or attempt>=8 else 'queued'
         with db.tx() as c:
+            if _superseded(c,task):return True
             c.execute('UPDATE resource_repairs SET state=%s,error=%s,attempts=%s,lease_until=NULL,next_run=now()+%s*interval \'1 second\',updated_at=now() WHERE resource_id=%s',(state,redacted_error(error),attempt,delay,task['resource_id']))
             if state=='review':db.audit('path_repair_review',redacted_error(error),task['resource_id'],conn=c)
     finally:

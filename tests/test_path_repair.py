@@ -352,7 +352,7 @@ def test_deleted_episode_notifies_and_validates_known_ssd_season_only(tmp_path,m
     from orchestrator import adapters
     rid,task,account,mapping=fixture(tmp_path);source('emby');calls=[]
     class Reply:
-        def json(self):return {'Items':[{'Type':'Episode','Path':str(mapping).replace(str(config.ROOT/'library'),'/media/jianwei'),'SeasonId':'season'}]}
+        def json(self):return {'Items':[{'Type':'Episode','Path':'/media/jianwei/'+mapping.relative_to(config.ROOT/'library').as_posix(),'SeasonId':'season'}]}
     class Native:
         def __init__(self,*a):pass
         def api(self,*a,**kw):calls.append((a,kw));return Reply()

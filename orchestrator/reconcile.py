@@ -48,7 +48,7 @@ def observed(c,row,path,entry):
         c.execute("""UPDATE resources SET size=%s,available=(retired_at IS NULL),missing_since=NULL,last_seen_at=now(),
             mapping_version=mapping_version+CASE WHEN missing_since IS NOT NULL OR (retired_at IS NULL)<>available THEN 1 ELSE 0 END,
             provider_file_id=coalesce(nullif(%s,''),provider_file_id),provider_hash=coalesce(nullif(%s,''),provider_hash),
-            labels=labels||%s,updated_at=CASE WHEN size<>%s OR missing_since IS NOT NULL OR (retired_at IS NULL)<>available
+            labels=(labels-'directory_missing')||%s,updated_at=CASE WHEN size<>%s OR missing_since IS NOT NULL OR (retired_at IS NULL)<>available
                 OR nullif(%s,'') IS DISTINCT FROM nullif(provider_file_id,'') AND %s<>''
                 OR nullif(%s,'') IS DISTINCT FROM nullif(provider_hash,'') AND %s<>''
                 OR (%s AND NOT labels?'disc_image') THEN now() ELSE updated_at END WHERE id=%s""",

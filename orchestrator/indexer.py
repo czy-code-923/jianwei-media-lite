@@ -20,7 +20,7 @@ def infer_identity(path):
     return identity
 
 def one(manual_only=False):
-    from . import automation,scan_schedule
+    from . import automation,scan_schedule,directory_checks
     claimed=scan_schedule.claim(manual_only=True) if manual_only else scan_schedule.claim()
     if not claimed:return False
     row,cursor=claimed
@@ -61,8 +61,7 @@ def one(manual_only=False):
             # A nested directory may itself have moved. Verify its mapped
             # children individually without treating an inaccessible root as empty.
             if isinstance(e,CloudObjectMissing) and cursor['path'].rstrip('/')!=row['config'].get('root','/').rstrip('/'):
-                from . import reconcile
-                reconcile.missing_directory(c,row['id'],cursor['path'])
+                directory_checks.not_found(c,row['id'],cursor['path'],row['config'].get('root','/'))
             c.execute("UPDATE index_cursors SET failures=%s,last_error=%s,next_run=now()+%s*interval '1 second',lease_until=NULL WHERE connector_id=%s AND path=%s",
                       (attempt,redacted_error(e),delay,row['id'],cursor['path']))
             if attempt in (1,3,8):
@@ -72,6 +71,7 @@ def one(manual_only=False):
     with db.tx() as c:
         from . import reconcile
         started=cursor['scan_started_at']
+        directory_checks.present(c,row['id'],cursor['path'])
         if cursor['page']==1:
             started=c.execute('UPDATE index_cursors SET scan_started_at=now() WHERE connector_id=%s AND path=%s RETURNING scan_started_at',(row['id'],cursor['path'])).fetchone()['scan_started_at']
         state=cursor.get('scan_state') or {}
@@ -84,6 +84,7 @@ def one(manual_only=False):
         # complete snapshot. Observe safe additions, then restart this directory
         # at a bounded interval; never infer deletion from an incomplete pass.
         consistent=(not past_end and len(names)==len(set(names)) and not previous.intersection(names)
+                    and all(e['name'] not in ('.','..') and '/' not in e['name'] and '\\' not in e['name'] for e in content)
                     and (cursor['page']==1 or state.get('total')==total and state.get('page')==cursor['page']-1))
         more=cursor['page']*page_size<total
         complete=consistent and not more and (not bounded or len(seen)==total)
@@ -107,9 +108,13 @@ def one(manual_only=False):
                 subtitles.observe(c,row,path,entry)
         skipped=scan_schedule.queue_children(c,row['id'],children,limits['directory_limit'],cursor.get('manual_until'))
         capacity_skipped=bool(skipped or cursor['page']>1 and state.get('capacity_skipped'))
-        if complete and bounded:reconcile.missing(c,row['id'],cursor['path'],started)
+        refreshed=refresh if cursor['page']==1 else state.get('refreshed',False)
+        if complete and bounded:
+            reconcile.missing(c,row['id'],cursor['path'],started)
+            directory_checks.snapshot(c,row['id'],cursor['path'],seen,started,fresh=refreshed)
         delay=120 if restart else limits['spacing_seconds'] if more else limits['revisit_seconds']
         saved={} if restart or complete else {'total':total,'page':cursor['page'],'page_size':page_size,'seen':sorted(seen) if bounded else names,'bounded':bounded}
+        if refreshed and more and not restart:saved['refreshed']=True
         if capacity_skipped and more and not restart:saved['capacity_skipped']=True
         saved['last_page']={'page':cursor['page'],'entries':len(content),'media':media_count,'total':total,'page_size':page_size}
         if skipped:saved['last_page']['skipped_directories']=skipped

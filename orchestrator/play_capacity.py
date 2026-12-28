@@ -8,7 +8,10 @@ def limits(cfg):
     return total,min(total,max(1,int(cfg.get('playback_limit',total)))),min(total,max(1,int(cfg.get('background_limit',1))))
 
 
-def probe_limit(cfg):return min(2,limits(cfg)[2],max(0,int(cfg.get('probe_limit',1))))
+def probe_limit(cfg):
+    total,_,background=limits(cfg)
+    # An extra inspection must leave room for the first viewer on that drive.
+    return min(2,max(1,total-1),background,max(0,int(cfg.get('probe_limit',1))))
 
 def usage(c,cid):
     return c.execute("SELECT (SELECT count(*) FROM playback_leases WHERE connector_id=%s AND expires_at>now()) AS playing,(SELECT count(*) FROM account_leases WHERE connector_id=%s AND (scope='download' OR scope LIKE 'probe:%%') AND expires_at>now()) AS background,(SELECT count(*) FROM account_leases WHERE connector_id=%s AND scope LIKE 'probe:%%' AND expires_at>now()) AS probes,EXISTS(SELECT 1 FROM playback_demands WHERE connector_id=%s AND expires_at>now()) AS demand",(cid,cid,cid,cid)).fetchone()

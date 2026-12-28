@@ -8,7 +8,7 @@ def playback_active(conn=None):
     query="""SELECT EXISTS(SELECT 1 FROM playback_leases WHERE expires_at>now()) OR
         EXISTS(SELECT 1 FROM playback_demands WHERE expires_at>now()) OR
         EXISTS(SELECT 1 FROM emby_active_devices WHERE expires_at>now()) OR
-        EXISTS(SELECT 1 FROM proxy_transfers WHERE expires_at>now()) OR
+        EXISTS(SELECT 1 FROM proxy_transfers WHERE expires_at>now() AND NOT system_probe) OR
         EXISTS(SELECT 1 FROM account_waiters WHERE expires_at>now()) AS active"""
     if conn is not None:return conn.execute(query).fetchone()['active']
     with db.tx() as c:return c.execute(query).fetchone()['active']

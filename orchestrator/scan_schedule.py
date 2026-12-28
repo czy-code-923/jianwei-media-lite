@@ -304,6 +304,10 @@ def ready_cursor(conn,account,roots,revisit,manual_only,prefer_discovery):
     cursor=conn.execute(f'{select} AND page>1 AND next_run<=now() ORDER BY next_run,path {lock}',(cid,)).fetchone()
     if cursor:return cursor,False
     if prefer_discovery:
+        cursor=conn.execute(f"""{select} AND refresh_requested_at IS NOT NULL AND page=1 AND next_run<=now()
+            ORDER BY refresh_requested_at,path {lock}""",(cid,)).fetchone()
+        if cursor:return cursor,True
+    if prefer_discovery:
         anchors=discovery_paths(account['config'].get('root','/'),roots)
         cursor=conn.execute(f"""{select} AND path=ANY(%s) AND ({MEDIA_DUE})<=now()
           ORDER BY last_success NULLS FIRST,next_run,path {lock}""",(cid,anchors,*media_args)).fetchone()

@@ -548,8 +548,9 @@ IMPORTED_RESOURCE="r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<
 @app.get('/api/resources',dependencies=[Depends(admin)])
 def resources(page:int=1,status:str='all',category:str='',q:str=''):
     page=max(1,min(page,10000))
-    filters={'all':'true','pending':'pending','unmatched':'unmatched',
-             'imported':'mapped AND (expires_at IS NULL OR expires_at>now())'}
+    filters={'all':'NOT source_missing','missing':'source_missing',
+             'pending':'NOT source_missing AND pending','unmatched':'NOT source_missing AND unmatched',
+             'imported':'NOT source_missing AND mapped AND (expires_at IS NULL OR expires_at>now())'}
     where=filters.get(status,'false')
     args=[]
     if category:
@@ -561,10 +562,14 @@ def resources(page:int=1,status:str='all',category:str='',q:str=''):
         where+=f" AND (path {op} %s OR identity_text {op} %s OR title {op} %s)"
         args.extend(['%'+term+'%']*3)
     with db.tx() as c:
-        total,ids=_page_ids(c,'resource_search_names','updated_at',where,args,page,status!='all' or category or q)
+        total,ids=_page_ids(c,'resource_search_names','updated_at',where,args,page,status not in ('all','missing') or category or q)
         rows=c.execute(f"""SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,
+            ({subtitles.CHECKABLE}) AS subtitle_enabled,(NOT r.available AND r.missing_since IS NOT NULL) AS source_missing,
+            p.state AS repair_state,p.error AS repair_error,
             ({IMPORTED_RESOURCE}) AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id
-            LEFT JOIN subtitle_jobs s ON s.resource_id=r.id WHERE r.id=ANY(%s) AND r.retired_at IS NULL
+            LEFT JOIN subtitle_jobs s ON s.resource_id=r.id AND {subtitles.CHECKABLE}
+            LEFT JOIN resource_repairs p ON p.resource_id=r.id AND (r.missing_since IS NOT NULL OR r.labels?'mapping_quarantine')
+            WHERE r.id=ANY(%s) AND r.retired_at IS NULL
             ORDER BY r.updated_at DESC,r.id DESC""",(ids,)).fetchall() if ids else []
     for row in rows:
         folder=row['labels'].get('metadata_path')

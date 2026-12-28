@@ -115,7 +115,7 @@ def try_transfer(body,ticket,lease,limit):
         account_limit=int(row['config'].get('relay_max_transfers') or play_capacity.limits(row['config'])[1])
         if active['n']>=limit or active['account']>=account_limit:
             return None,active['seeking'] and bool(body.range) and not ticket.get('system_probe')
-        c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at) VALUES(%s,%s,%s,now()+interval '60 seconds')",(lease,ticket['connector'],body.viewer))
+        c.execute("INSERT INTO proxy_transfers(id,connector_id,viewer,expires_at,system_probe) VALUES(%s,%s,%s,now()+interval '60 seconds',%s)",(lease,ticket['connector'],body.viewer,bool(ticket.get('system_probe'))))
         return row,False
 
 
