@@ -276,32 +276,28 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
     from .background_budget import playback_active
     with db.tx() as c:
         full=[]
-        probe_busy=False
+        # A priority job cannot preempt an in-flight ffprobe. Leave it due
+        # instead of claiming it, losing the probe race and backing off 30 s.
+        # Serialize just the short DB admission even with default stage limits.
+        c.execute('SELECT pg_advisory_xact_lock(67922241)')
+        playing=playback_active(c)
+        from .task_priority import follow_active
+        defer_auto=not playing and not manual_only and follow_active(c)
+        probe_occupied=c.execute("""SELECT EXISTS(SELECT 1 FROM operation_leases
+            WHERE key='probe:global' AND expires_at>now()) OR EXISTS(
+            SELECT 1 FROM job_workset WHERE lease_until>now()
+            AND state='importing' AND progress IN (96,97)) AS busy""").fetchone()['busy']
+        probe_busy=probe_occupied
         if stage_limits:
             from .queue_capacity import STAGES
-            # Serialize admissions at the per-stage limit. Running tasks and
-            # their lease heartbeats never wait on this advisory lock.
-            c.execute('SELECT pg_advisory_xact_lock(67922241)')
             active={row['state']:row['n'] for row in c.execute("""SELECT state,count(*) AS n FROM job_workset
                 WHERE lease_until>now() GROUP BY state""")}
-            # A second automatic probe cannot use the global Emby slot. Let
-            # another stage run instead of re-reading mappings and deferring.
-            # probe_guard remains authoritative for interactive and API work.
-            probe_busy=c.execute("""SELECT EXISTS(SELECT 1 FROM operation_leases
-                WHERE key='probe:global' AND expires_at>now()) OR EXISTS(
-                SELECT 1 FROM job_workset WHERE lease_until>now()
-                AND state='importing' AND progress IN (96,97)) AS busy""").fetchone()['busy']
             if not probe_busy:
-                # Do not repeatedly open media, reload metadata or reschedule
-                # thousands of final-stage automatic jobs during CPU pressure.
                 from .background_budget import busy
                 probe_busy=busy(reclaim_clean_cache=True)
             for field,maximum in stage_limits.items():
                 states=STAGES[field]
                 if sum(active.get(state,0) for state in states)>=maximum:full.extend(states)
-        playing=playback_active(c)
-        from .task_priority import follow_active
-        defer_auto=not playing and not manual_only and follow_active(c)
         # Sort narrow rows, never thousands of full JSON documents. Re-check
         # every condition on the real job under its row lock. A stale candidate,
         # a closed subscription window or a racing claimant gets the full query.
@@ -314,13 +310,14 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
               AND (NOT %s OR manual OR cancel_requested)) w
             WHERE (NOT %s OR priority OR cancel_requested)
               AND (NOT %s OR priority OR cancel_requested OR immediate OR NOT automatic)
+              AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97))
               AND (NOT %s OR cancel_requested OR priority OR immediate OR NOT automatic
                  OR state<>'importing' OR progress NOT IN (96,97))
             ORDER BY cancel_requested DESC,priority DESC,immediate DESC,
               (%s AND state='importing' AND progress IN (96,97)) DESC,
               next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
                 ELSE interval '0 seconds' END,created_at,id LIMIT 1""",
-            (full,playing,manual_only,foreground_only,defer_auto,probe_busy,prefer_probe)).fetchone()
+            (full,playing,manual_only,foreground_only,defer_auto,probe_occupied,probe_busy,prefer_probe)).fetchone()
         if not first:return None
         statement=f"""SELECT id,context->>'run_now'='true' AS run_now FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
@@ -328,6 +325,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
           AND (NOT %s OR cancel_requested) AND (NOT %s OR cancel_requested OR {FOREGROUND})
           AND (NOT %s OR cancel_requested OR context->>'automatic_origin' IS DISTINCT FROM 'true'
             OR context->>'run_now'='true' OR {FOREGROUND})
+          AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97))
           AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97)
             OR context->>'automatic_origin' IS DISTINCT FROM 'true' OR context->>'run_now'='true' OR {FOREGROUND})
           AND (state<>'searching' OR cancel_requested OR context ? 'dian_feed_id' OR context->>'execution_confirmed'='true'
@@ -340,7 +338,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
           ORDER BY cancel_requested DESC,{FOREGROUND} DESC,(coalesce(context->>'run_now','false')='true') DESC,
             next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
               ELSE interval '0 seconds' END,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1"""
-        args=(manual_only,full,playing,foreground_only,defer_auto,probe_busy)
+        args=(manual_only,full,playing,foreground_only,defer_auto,probe_occupied,probe_busy)
         row=c.execute(statement.replace('FROM jobs WHERE','FROM jobs WHERE id=%s AND',1),(first['id'],*args)).fetchone()
         if not row:row=c.execute(statement,args).fetchone()
         if not row:

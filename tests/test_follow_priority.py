@@ -70,3 +70,39 @@ def test_browser_lease_rechecks_budget_age(tmp_path,monkeypatch):
     with pytest.raises(rb.ResourceBusy,match='监测'):
         with rb.heavy_lane(416,browser=True):
             pytest.fail('stale samples cannot admit the collector')
+
+
+def test_due_follow_keeps_place_until_global_probe_frees():
+    from orchestrator import probe_guard
+    tv={'source':'tmdb','media_type':'tv','media_id':223911,'season':1}
+    auto=workflow.create_job('background',tv|{'episode':171},context={'automatic_origin':True})
+    follow=workflow.create_job('follow',tv|{'episode':173},{'_subscription_id':str(uuid.uuid4())})
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET state='importing',progress=96,next_run=now()-interval '4 minutes'")
+        c.execute("UPDATE jobs SET next_run=now()+interval '1 second' WHERE id=%s",(follow['id'],))
+        assert task_priority.follow_active(c)
+        c.execute("UPDATE jobs SET next_run=now() WHERE id=%s",(follow['id'],))
+    with probe_guard.permission('already-running'):
+        for caps in (None,{'import_concurrency':3}):
+            assert workflow.claim('slot-taken',stage_limits=caps) is None
+        with db.tx() as c:
+            assert c.execute("SELECT next_run<=now() AND lease_until IS NULL AND attempt=0 AS ready FROM jobs WHERE id=%s",
+                             (follow['id'],)).fetchone()['ready']
+    assert workflow.claim('next')['id']==follow['id']
+    assert workflow.claim('still-running') is None
+    with db.tx() as c:c.execute("UPDATE jobs SET state='completed',lease_until=NULL WHERE id=%s",(follow['id'],))
+    assert workflow.claim('resume')['id']==auto['id']
+
+
+def test_real_backoff_is_not_a_probe_reservation():
+    tv={'source':'tmdb','media_type':'tv','media_id':223911,'season':1}
+    auto=workflow.create_job('auto',tv|{'episode':170},context={'automatic_origin':True})
+    follow=workflow.create_job('follow',tv|{'episode':173},{'_subscription_id':str(uuid.uuid4())})
+    with db.tx() as c:
+        c.execute("UPDATE jobs SET state='importing',progress=96,next_run=now()+interval '1 minute' WHERE id=%s",
+                  (follow['id'],))
+        assert not task_priority.follow_active(c)
+        c.execute("UPDATE jobs SET last_error='waiting',next_run=now()+interval '1 second' WHERE id=%s",
+                  (follow['id'],))
+        assert not task_priority.follow_active(c)
+    assert workflow.claim('resume')['id']==auto['id']
