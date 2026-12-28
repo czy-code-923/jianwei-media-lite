@@ -75,6 +75,8 @@ def one(manual_only=False):
         if cursor['page']==1:
             started=c.execute('UPDATE index_cursors SET scan_started_at=now() WHERE connector_id=%s AND path=%s RETURNING scan_started_at',(row['id'],cursor['path'])).fetchone()['scan_started_at']
         state=cursor.get('scan_state') or {}
+        row=dict(row,_fresh=refresh if cursor['page']==1 else state.get('refreshed',False),
+                 _revisit=bool(cursor['page']>1 and state.get('revisit')))
         bounded=total<=10000 and (cursor['page']==1 or state.get('bounded',True))
         seen_before=state.get('seen',[])
         previous=set(seen_before if bounded else seen_before[-page_size:]) if cursor['page']>1 else set()
@@ -86,6 +88,7 @@ def one(manual_only=False):
         consistent=(not past_end and len(names)==len(set(names)) and not previous.intersection(names)
                     and all(e['name'] not in ('.','..') and '/' not in e['name'] and '\\' not in e['name'] for e in content)
                     and (cursor['page']==1 or state.get('total')==total and state.get('page')==cursor['page']-1))
+        row['_fresh']=row['_fresh'] and consistent
         more=cursor['page']*page_size<total
         complete=consistent and not more and (not bounded or len(seen)==total)
         restart=not consistent or not more and not complete
@@ -115,6 +118,7 @@ def one(manual_only=False):
         delay=120 if restart else limits['spacing_seconds'] if more else limits['revisit_seconds']
         saved={} if restart or complete else {'total':total,'page':cursor['page'],'page_size':page_size,'seen':sorted(seen) if bounded else names,'bounded':bounded}
         if refreshed and more and not restart:saved['refreshed']=True
+        if row['_revisit'] and more and not restart:saved['revisit']=True
         if capacity_skipped and more and not restart:saved['capacity_skipped']=True
         saved['last_page']={'page':cursor['page'],'entries':len(content),'media':media_count,'total':total,'page_size':page_size}
         if skipped:saved['last_page']['skipped_directories']=skipped
@@ -130,6 +134,11 @@ def one(manual_only=False):
         if refresh:
             c.execute("""UPDATE index_cursors SET refresh_requested_at=NULL WHERE connector_id=%s AND path=%s
                 AND refresh_requested_at=%s""",(row['id'],cursor['path'],cursor['refresh_requested_at']))
+        if row['_revisit'] and (complete or restart):
+            c.execute("""UPDATE index_cursors SET refresh_requested_at=now(),
+                next_run=least(next_run,now()+%s*interval '1 second')
+                WHERE connector_id=%s AND path=%s""",
+                (max(limits['spacing_seconds'],120 if row['_fresh'] else 0),row['id'],cursor['path']))
     if intake_found and cfg['auto_import']:automation.intake_wake.set()
     # 不支持变化游标的驱动做有界低频分页对账；删除由单资源可用性复核处理。
     return True

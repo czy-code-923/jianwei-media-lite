@@ -73,6 +73,8 @@ def _reserve(c,scope,cid):
     if not row or not row['enabled']:raise HTTPException(503,'探测账号不可用')
     if c.execute('SELECT 1 FROM playback_demands WHERE connector_id=%s AND expires_at>now()',(cid,)).fetchone():raise HTTPException(429,'前台请求优先，资料探测稍后重试',headers={'Retry-After':'10'})
     if c.execute('SELECT 1 FROM account_leases WHERE connector_id=%s AND scope=%s AND expires_at>now()',(cid,scope)).fetchone():return
+    if c.execute("SELECT 1 FROM operation_leases WHERE key=%s AND expires_at>now()",('codec-backoff:'+str(cid),)).fetchone():
+        raise HTTPException(429,'本盘编码取流暂缓，播放通道保留',headers={'Retry-After':'15'})
     from . import play_capacity
     cfg=row['config'];used=play_capacity.usage(c,cid)
     if used['probes']>=play_capacity.probe_limit(cfg) or not play_capacity.background_allowed(cfg,used):raise HTTPException(429,'资料探测已达账号或共享后台预算，自动等待空闲槽位；播放优先',headers={'Retry-After':'10'})

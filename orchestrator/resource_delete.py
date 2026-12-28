@@ -18,9 +18,12 @@ def install(app,admin):
     def submit(rid:uuid.UUID,body:Delete):
         with db.tx() as c:
             row=c.execute('SELECT * FROM resources WHERE id=%s FOR UPDATE',(rid,)).fetchone()
-            if not row:raise HTTPException(404,'资源不存在或已删除')
+            if not row or row['labels'].get('superseded_path'):raise HTTPException(404,'资源不存在或已删除')
             if body.confirm_name!=Path(row['path']).name:raise HTTPException(400,'请输入完整文件名确认永久删除')
-            group=c.execute('SELECT * FROM resources WHERE id=%s OR (%s AND asset_key=%s AND emby_item_id=%s AND emby_source_id=%s)',(rid,body.all_copies and bool(row['emby_item_id']),row['asset_key'],row['emby_item_id'],row['emby_source_id'])).fetchall()
+            group=c.execute("""SELECT * FROM resources WHERE id=%s OR (%s AND retired_at IS NULL
+                AND asset_key=%s AND emby_item_id=%s AND emby_source_id=%s
+                AND size=%s AND provider_hash=%s AND provider_hash<>'')""",
+                (rid,body.all_copies and bool(row['emby_item_id']),row['asset_key'],row['emby_item_id'],row['emby_source_id'],row['size'],row['provider_hash'])).fetchall()
             ids=[r['id'] for r in group];keys=[r['asset_key'] for r in group]
             for item in sorted(group,key=lambda resource:str(resource['id'])):
                 if item['labels'].get('relocation') or not c.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,45)) AS acquired',(str(item['id']),)).fetchone()['acquired']:
@@ -184,7 +187,10 @@ def perform(task):
                 target.unlink()
         mapping=resource['labels'].get('library_path')
         with db.tx() as c:
-            shared_mapping=c.execute("SELECT 1 FROM resources WHERE NOT(id=ANY(%s)) AND ((%s<>'' AND emby_item_id=%s AND emby_source_id=%s) OR labels->>'library_path'=%s) LIMIT 1",(ids,resource['emby_item_id'],resource['emby_item_id'],resource['emby_source_id'],mapping or '/none')).fetchone()
+            shared_mapping=c.execute("""SELECT 1 FROM resources WHERE NOT(id=ANY(%s)) AND retired_at IS NULL
+                AND (labels->>'library_path'=%s OR (NOT labels?'library_path' AND emby_item_id<>'' AND emby_item_id=%s
+                AND emby_source_id=%s AND provider_hash<>'' AND provider_hash=%s AND size=%s)) LIMIT 1""",
+                (ids,mapping or '/none',resource['emby_item_id'],resource['emby_source_id'],resource.get('provider_hash',''),resource['size'])).fetchone()
         if mapping and not shared_mapping:
             removed_mappings.add(str(local_path(mapping,[config.ROOT/'library'],exists=False)))
             remove_exclusive_sidecars(mapping)
@@ -249,7 +255,7 @@ def perform(task):
         if not automatic:
             for resource in rows:
                 key=digest(str(resource['connector_id'])+'\0'+resource['path'])
-                c.execute('INSERT INTO resource_suppressions(key) VALUES(%s) ON CONFLICT DO NOTHING',(key,))
+                c.execute('INSERT INTO resource_suppressions(key,removed_at) VALUES(%s,now()) ON CONFLICT(key) DO UPDATE SET removed_at=excluded.removed_at',(key,))
         jids=[j['id'] for j in oldjobs]
         c.execute('DELETE FROM outbox WHERE job_id=ANY(%s)',(jids,));c.execute('DELETE FROM cleanup_receipts WHERE job_id=ANY(%s)',(jids,))
         c.execute('UPDATE requests SET job_id=NULL WHERE job_id=ANY(%s)',(jids,));c.execute('DELETE FROM feed_entries WHERE job_id=ANY(%s)',(jids,));c.execute('DELETE FROM jobs WHERE id=ANY(%s)',(jids,))

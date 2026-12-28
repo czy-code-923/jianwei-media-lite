@@ -50,6 +50,10 @@ def stage_admission(c,stage_limits):
     limits=stage_limits or {}
     row=c.execute(_CODEC_LOAD+"""SELECT codec_occupied,
         (SELECT jsonb_object_agg(state,n) FROM (SELECT state,count(*) n FROM running GROUP BY state) a) AS counts,
+        EXISTS(SELECT 1 FROM operation_leases WHERE starts_with(key,'codec-backoff:') AND expires_at>now())
+          AND NOT EXISTS(SELECT 1 FROM connectors s WHERE s.kind='openlist' AND s.enabled
+            AND NOT s.config?'playback_helper_for' AND NOT EXISTS(SELECT 1 FROM operation_leases o
+              WHERE o.key='codec-backoff:'||s.id::text AND o.expires_at>now())) AS cooling,
         ARRAY(SELECT id FROM checking) AS checking,
         ARRAY(SELECT substr(key,7) FROM operation_leases WHERE starts_with(key,'probe:')
             AND expires_at>now() AND key NOT IN (SELECT key FROM slots)) AS items FROM load""",
@@ -61,6 +65,7 @@ def stage_admission(c,stage_limits):
             full.extend(states)
     imports=limits.get('import_concurrency',queue_capacity.MAX_TOTAL)-active.get('importing',0)-active.get('scraping',0)
     free=max(0,min(imports,min(len(PROBE_KEYS),limits.get('codec_concurrency',1))-row['codec_occupied']))
+    if row['cooling']:free=0
     items=set(row['items'])
     if free and row['checking']:
         for job in c.execute(f"SELECT {CODEC_ITEMS} AS items FROM jobs WHERE id=ANY(%s::uuid[])",(row['checking'],)):

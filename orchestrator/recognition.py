@@ -329,7 +329,7 @@ def queue_resource(rid,merge_only=False,automatic=False):
     entry=workflow.resource_entry(resource)
     entry['name']=naming.standard_name(meta,identity,entry['name']) or media.entry_name(entry['name'],identity,title)
     with db.tx() as c:
-        policy={'mode':'local' if local else 'cloud_direct','organize_cloud':False,'upgrade':bool(resource['labels'].get('library_detached'))}
+        policy={'mode':'local' if local else 'cloud_direct','organize_cloud':False,'upgrade':bool(resource['labels'].get('library_detached') or resource['labels'].get('reindex_return'))}
         job=workflow.create_job(title,identity,policy,resource_id=rid,conn=c)
         fresh=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(job['id'],)).fetchone()
         if fresh['state'] not in ('searching','blocked','failed') or fresh.get('lease_until') and fresh['lease_until'].timestamp()>time.time():return {'ok':True,'id':str(job['id']),'skipped':True,'message':'该资源已有入库任务，未重复提交'}

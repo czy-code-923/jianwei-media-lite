@@ -1182,6 +1182,8 @@ def refresh_file_references(job):
     for entry in job['context'].get('files',[]):
         if not entry.get('id') or not entry.get('connector_id'):continue
         with db.tx() as c:r=c.execute('SELECT * FROM resources WHERE id=%s',(entry['id'],)).fetchone()
+        if r and r['labels'].get('superseded_path'):
+            raise UpstreamError('文件已换版，旧任务不可继续使用原路径',permanent=True)
         if not r or not r['available'] or r['retired_at']:continue
         if str(r['connector_id'])!=str(entry['connector_id']) or r['size']!=entry['size'] or r['labels'].get('content_changed'):
             raise Deferred('资源内容或账号已变化，保留原任务待核对；不沿用旧路径',retry_after=300)

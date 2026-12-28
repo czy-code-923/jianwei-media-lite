@@ -280,6 +280,9 @@ def test_absent_file_is_reversibly_hidden_and_can_restore_same_strm(tmp_path,mon
     quarantine=__import__('pathlib').Path(saved['labels']['mapping_quarantine'])
     assert quarantine.read_bytes()==data and notified==['Deleted']
     repair.restore_mapping(saved)
+    assert not mapping.exists() and quarantine.read_bytes()==data
+    with db.tx() as c:reconcile.observed(c,account,saved['path'],{'size':100,'sha1':SHA})
+    repair.restore_mapping(row(rid))
     assert mapping.read_bytes()==data and not quarantine.exists() and notified==['Deleted','Created']
 
 
@@ -335,6 +338,7 @@ def test_cross_mount_quarantine_and_restore_are_verified_copies(tmp_path,monkeyp
     monkeypatch.setattr(Path,'replace',cross_device)
     missing_drive(monkeypatch);monkeypatch.setattr(repair,'notify',lambda *a:None)
     assert repair.perform(task,row(rid),account)=='missing' and not mapping.exists()
+    with db.tx() as c:reconcile.observed(c,account,row(rid)['path'],{'size':100,'sha1':SHA})
     repair.restore_mapping(row(rid));assert mapping.read_bytes()==original
 
 
@@ -348,11 +352,14 @@ def test_openlist_null_content_is_empty_only_with_explicit_zero_total(tmp_path):
     assert result=={'content':[],'total':0}
 
 
-def test_deleted_episode_notifies_and_validates_known_ssd_season_only(tmp_path,monkeypatch):
+@pytest.mark.parametrize('secondary',[False,True])
+def test_deleted_episode_notifies_and_validates_known_ssd_season_only(tmp_path,monkeypatch,secondary):
     from orchestrator import adapters
     rid,task,account,mapping=fixture(tmp_path);source('emby');calls=[]
+    remote='/media/jianwei/'+mapping.relative_to(config.ROOT/'library').as_posix()
     class Reply:
-        def json(self):return {'Items':[{'Type':'Episode','Path':'/media/jianwei/'+mapping.relative_to(config.ROOT/'library').as_posix(),'SeasonId':'season'}]}
+        def json(self):return {'Items':[{'Type':'Episode','Path':'other.strm' if secondary else remote,
+                                          'MediaSources':[{'Path':remote}] if secondary else [],'SeasonId':'season'}]}
     class Native:
         def __init__(self,*a):pass
         def api(self,*a,**kw):calls.append((a,kw));return Reply()
@@ -447,3 +454,99 @@ def test_classified_share_reuses_verified_custom_series_and_season_folder(tmp_pa
 def test_unknown_show_defaults_to_its_category_without_cloud_scan(tmp_path):
     cid=uuid.UUID(source('openlist',root='/drive'));account=next(x for x in db.connectors('openlist') if x['id']==cid)
     assert libraries.cloud_directory(account,IDENT,{'origin_country':['CN'],'genres':[16]},'仙逆')=='/drive/见微媒体库/国漫/仙逆/Season 01'
+
+
+@pytest.mark.parametrize('source_id,sha,size,anchor,keep',[
+    ('','b'*40,100,False,False),('',SHA,100,False,False),('',SHA,100,True,True),
+    ('version','b'*40,100,False,False),('version',SHA,200,False,False),
+    ('version','',100,False,False),('version',SHA,100,False,True),
+])
+def test_variant_removal_requires_an_equivalent_copy(tmp_path,monkeypatch,source_id,sha,size,anchor,keep):
+    rid,task,account,mapping=fixture(tmp_path)
+    other=mapping.with_name('Series.S01E169.4k.strm')
+    other.write_bytes(b'other version')
+    labels={'strm_anchor':str(rid)} if anchor else {'library_path':str(other)}
+    other_id=resource('/drive/backup/other.mkv',IDENT,account['id'],sha,size,mapped=True,labels=labels)
+    with db.tx() as c:
+        c.execute('UPDATE resources SET emby_source_id=%s WHERE id=ANY(%s)',(source_id,[rid,other_id]))
+    events=[]
+    monkeypatch.setattr(repair,'notify',lambda path,kind:events.append((path,kind)))
+    repair.hide_mapping(task,row(rid))
+    assert mapping.exists()==keep and events==([] if keep else [(mapping,'Deleted')])
+    assert other.read_bytes()==b'other version' and row(other_id)['available']
+
+
+def recovered(tmp_path,monkeypatch):
+    rid,task,account,mapping=fixture(tmp_path)
+    monkeypatch.setattr(repair,'notify',lambda *_:None)
+    repair.hide_mapping(task,row(rid))
+    old=row(rid)
+    with db.tx() as c:reconcile.observed(c,account,old['path'],{'size':100,'sha1':SHA})
+    return row(rid),mapping
+
+
+@pytest.mark.parametrize('change',[
+    'mapping_version=mapping_version+1',"path='/drive/renamed.mkv'",'retired_at=now()',
+    'available=false','missing_since=now()', "provider_hash=repeat('b',40)",
+    "labels=labels||jsonb_build_object('content_changed',true)",
+    "labels=labels||jsonb_build_object('library_path','/other.strm')",
+])
+def test_restore_requires_current_verified_resource(tmp_path,monkeypatch,change):
+    old,mapping=recovered(tmp_path,monkeypatch)
+    with db.tx() as c:c.execute('UPDATE resources SET '+change+' WHERE id=%s',(old['id'],))
+    monkeypatch.setattr(repair,'notify',lambda *_:pytest.fail('stale restore must not notify'))
+    repair.restore_mapping(old)
+    assert not mapping.exists() and Path(old['labels']['mapping_quarantine']).is_file()
+
+
+def test_restore_refuses_quarantine_owned_by_another_resource(tmp_path,monkeypatch):
+    old,mapping=recovered(tmp_path,monkeypatch)
+    other=config.ROOT/'quarantine'/'mappings'/str(uuid.uuid4())/mapping.name
+    other.parent.mkdir(parents=True)
+    other.write_bytes(Path(old['labels']['mapping_quarantine']).read_bytes())
+    with db.tx() as c:
+        c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({'mapping_quarantine':str(other)}),old['id']))
+    with pytest.raises(UpstreamError,match='隔离映射与当前资源不符'):
+        repair.restore_mapping(row(old['id']))
+    assert not mapping.exists() and other.is_file()
+
+
+def test_restore_retry_does_not_accept_new_strm_after_notification_failure(tmp_path,monkeypatch):
+    old,mapping=recovered(tmp_path,monkeypatch)
+    def offline(*_):raise Deferred('offline',retry_after=30)
+    monkeypatch.setattr(repair,'notify',offline)
+    with pytest.raises(Deferred):repair.restore_mapping(old)
+    mapping.write_bytes(b'new version')
+    with pytest.raises(UpstreamError,match='原映射位置已被占用'):repair.restore_mapping(row(old['id']))
+    assert mapping.read_bytes()==b'new version' and row(old['id'])['labels']['mapping_quarantine']
+
+
+def test_new_version_during_notify_never_clears_its_quarantine(tmp_path,monkeypatch):
+    old,mapping=recovered(tmp_path,monkeypatch)
+    def change(*_):
+        with db.tx() as c:c.execute('UPDATE resources SET mapping_version=mapping_version+1 WHERE id=%s',(old['id'],))
+    monkeypatch.setattr(repair,'notify',change)
+    repair.restore_mapping(old)
+    assert mapping.is_file() and row(old['id'])['labels']['mapping_quarantine']
+
+
+def test_old_applied_checkpoint_never_runs_on_a_different_version(tmp_path,monkeypatch):
+    old,mapping=recovered(tmp_path,monkeypatch)
+    task={'context':{'applied':True,'observed_path':old['path'],'observed_version':old['mapping_version']-1}}
+    assert repair.perform(task,old,{})=='completed'
+    assert not mapping.exists() and Path(old['labels']['mapping_quarantine']).is_file()
+
+
+@pytest.mark.parametrize('version,expected',[('removed',False),('other',False),('secondary',None),('primary',None)])
+def test_created_notice_confirms_restored_version_not_just_emby_id(tmp_path,monkeypatch,version,expected):
+    from orchestrator import adapters
+    _,_,_,mapping=fixture(tmp_path);source('emby')
+    remote='/media/jianwei/'+mapping.relative_to(config.ROOT/'library').as_posix()
+    item={'Id':'native','Type':'Movie','Path':remote if version=='primary' else 'other.strm',
+          'MediaSources':[{'Path':remote}] if version=='secondary' else []}
+    class Native:
+        def __init__(self,*a):pass
+        def api(self,*a,**kw):return self
+        def json(self):return {'Items':[] if version=='removed' else [item]}
+    monkeypatch.setattr(adapters,'Emby',Native)
+    assert repair.notify(mapping,'Created') is expected

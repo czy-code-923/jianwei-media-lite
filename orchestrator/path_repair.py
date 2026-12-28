@@ -1,5 +1,5 @@
 """Error-triggered, bounded repair. Never recursively scan or delete cloud media."""
-import posixpath,re,time,uuid,threading
+import hashlib,posixpath,re,time,uuid,threading
 from itertools import islice
 from pathlib import Path
 import httpx
@@ -184,15 +184,29 @@ def hide_mapping(task,resource):
                 or fresh['path']!=resource['path'] or fresh['last_seen_at']!=resource['last_seen_at']
                 or fresh['labels'].get('library_path')!=mapping):
             raise Deferred('资源状态已变，未撤下映射',retry_after=30)
-        healthy=c.execute("SELECT 1 FROM resources WHERE id<>%s AND available AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now()) AND (labels->>'library_path'=%s OR (emby_item_id=%s AND emby_source_id=%s AND emby_item_id<>'')) LIMIT 1",(resource['id'],mapping,resource['emby_item_id'],resource['emby_source_id'])).fetchone()
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,52))',(str(path),))
+        # A multi-version item can share an Emby ID and even a blank or
+        # stale source ID. Preserve shared paths and proven replicas only.
+        healthy=c.execute("""SELECT 1 FROM resources WHERE id<>%s AND available AND retired_at IS NULL
+            AND (expires_at IS NULL OR expires_at>now())
+            AND (labels->>'library_path'=%s OR (
+                emby_item_id=%s AND emby_item_id<>'' AND emby_source_id=%s
+                AND (emby_source_id<>'' OR labels->>'strm_anchor'=%s OR labels->>'replica_of'=%s)
+                AND provider_hash=%s AND provider_hash<>'' AND size=%s AND asset_key=%s
+                AND verified_at IS NOT NULL AND NOT labels ?| array['content_changed','library_detached','invalid_media','primary_deleted']
+            )) LIMIT 1""",(fresh['id'],mapping,fresh['emby_item_id'],fresh['emby_source_id'],
+                           str(fresh['id']),str(fresh['id']),fresh['provider_hash'],fresh['size'],fresh['asset_key'])).fetchone()
         if healthy:return
         destination=config.ROOT/'quarantine'/'mappings'/str(resource['id'])/path.name
         destination=local_path(destination,[config.ROOT/'quarantine'],exists=False)
-        c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({'mapping_quarantine':str(destination)}),resource['id']))
         if path.is_file():
             local_path(path,[config.ROOT/'library']);destination.parent.mkdir(parents=True,exist_ok=True)
             if destination.exists() and destination.read_bytes()!=path.read_bytes():raise UpstreamError('映射隔离目录冲突，未覆盖',permanent=True)
             relocate_mapping(path,destination)
+        labels={'mapping_quarantine':str(destination)}
+        if destination.is_file():
+            labels['mapping_quarantine_sha256']=_mapping_digest(destination)
+        c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb(labels),resource['id']))
     notify(path,'Deleted')
 
 
@@ -205,16 +219,20 @@ def notify(path,kind):
         emby=Emby(accounts[0])
         emby.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':remote,'UpdateType':kind}]})
         with db.tx() as c:
-            rows=c.execute("SELECT id,emby_item_id,labels->>'mapping_parent_id' AS parent FROM resources WHERE labels->>'library_path'=%s AND (retired_at IS NULL OR %s) LIMIT 20",(str(path),kind=='Deleted')).fetchall()
+            rows=c.execute("SELECT id,coalesce(nullif(emby_item_id,''),labels->>'previous_emby_item_id') AS emby_item_id,labels->>'mapping_parent_id' AS parent FROM resources WHERE labels->>'library_path'=%s AND (retired_at IS NULL OR %s) ORDER BY retired_at NULLS FIRST LIMIT 20",(str(path),kind=='Deleted')).fetchall()
         ids=[r['emby_item_id'] for r in rows if r['emby_item_id']]
         parents={r['parent'] for r in rows if r['parent']}
+        missing=False
         if ids:
-            items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'Path,ParentId,MediaSources','Limit':20}).json().get('Items',[])
+            items=emby.api('GET','/Items',params={'Ids':','.join(ids),'Fields':'Path,ParentId,MediaSources','Limit':20}).json().get('Items')
+            if not isinstance(items,list):raise UpstreamError('Emby 媒体核对结果无效，稍后重试')
+            missing=kind=='Created'
             for item in items:
                 paths={item.get('Path'),*(source.get('Path') for source in item.get('MediaSources') or [])}
+                if remote in paths:missing=False
                 if kind=='Deleted' and item.get('Type')=='Movie' and remote in paths:
                     verify_movie_folder(emby,local,remote,item.get('ParentId'))
-                if item.get('Type')=='Episode' and item.get('Path')==remote and item.get('SeasonId'):
+                if item.get('Type')=='Episode' and remote in paths and item.get('SeasonId'):
                     parent=str(item['SeasonId']);parents.add(parent)
                     with db.tx() as c:c.execute('UPDATE resources SET labels=labels||%s WHERE id=ANY(%s)',(Jsonb({'mapping_parent_id':parent}),[r['id'] for r in rows]))
         for parent in parents:
@@ -231,6 +249,7 @@ def notify(path,kind):
                         ON CONFLICT(season) DO UPDATE SET revision=season_rechecks.revision+1""",(parent,))
                 continue
             emby.api('POST','/Items/'+parent+'/Refresh',params={'Recursive':'true','MetadataRefreshMode':'ValidationOnly','ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
+        if missing:return False
 
 
 def recheck_season():
@@ -289,17 +308,57 @@ def verify_movie_folder(emby,local,remote,parent_id):
         'ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
 
 
+def _mapping_digest(path):
+    with path.open('rb') as stream:content=stream.read(65537)
+    if len(content)>65536:raise UpstreamError('STRM大小异常，未处理',permanent=True)
+    return hashlib.sha256(content).hexdigest()
+
+
+def _restorable(c,resource):
+    fresh=c.execute("""SELECT * FROM resources WHERE id=%s AND available AND missing_since IS NULL
+        AND retired_at IS NULL AND (expires_at IS NULL OR expires_at>now()) FOR UPDATE""",(resource['id'],)).fetchone()
+    fields=('connector_id','path','mapping_version','size','provider_hash','emby_item_id','emby_source_id')
+    if not fresh or any(fresh[k]!=resource[k] for k in fields):return None
+    labels=fresh['labels']
+    if any(labels.get(k) for k in ('content_changed','primary_deleted','library_detached','invalid_media')):return None
+    if any(labels.get(k)!=resource['labels'].get(k) for k in ('library_path','mapping_quarantine','mapping_quarantine_sha256')):return None
+    return fresh
+
+
 def restore_mapping(resource):
     saved=resource['labels'].get('mapping_quarantine');mapping=resource['labels'].get('library_path')
     if not saved or not mapping:return
-    source=local_path(saved,[config.ROOT/'quarantine'],exists=False);target=local_path(mapping,[config.ROOT/'library'],exists=False)
-    if source.is_file():
-        local_path(source,[config.ROOT/'quarantine'])
-        if target.exists() and target.read_bytes()!=source.read_bytes():raise UpstreamError('原映射位置已被占用，请人工核对',permanent=True)
-        relocate_mapping(source,target)
-    if not target.is_file():raise UpstreamError('隔离映射丢失，请重新入库恢复',permanent=True)
-    notify(target,'Created')
-    with db.tx() as c:c.execute("UPDATE resources SET labels=labels-'mapping_quarantine' WHERE id=%s",(resource['id'],))
+    with db.tx() as c:
+        fresh=_restorable(c,resource)
+        if not fresh:return
+        target=local_path(mapping,[config.ROOT/'library'],exists=False)
+        source=local_path(saved,[config.ROOT/'quarantine'],exists=False)
+        expected=config.ROOT/'quarantine'/'mappings'/str(resource['id'])/target.name
+        if target.suffix.lower()!='.strm' or source!=expected:
+            raise UpstreamError('隔离映射与当前资源不符，未恢复',permanent=True)
+        c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,52))',(str(target),))
+        # A failed Emby notification may leave the restored file in place.
+        # Never treat another version at that path as a successful retry.
+        proof=fresh['labels'].get('mapping_quarantine_sha256')
+        if source.is_file():
+            local_path(source,[config.ROOT/'quarantine'])
+            if proof and _mapping_digest(source)!=proof:
+                raise UpstreamError('隔离映射内容已变化，未恢复',permanent=True)
+            relocate_mapping(source,target)
+        if not target.is_file():raise UpstreamError('隔离映射丢失，请重新入库恢复',permanent=True)
+        digest=_mapping_digest(target)
+        if proof and digest!=proof:raise UpstreamError('原映射位置已被占用，请人工核对',permanent=True)
+    # No database locks across the Emby request. A replacement or a new
+    # deletion can supersede this restore before the notification returns.
+    from .source_replacement import reindex_restored
+    notice=notify(target,'Created')
+    with db.tx() as c:
+        fresh=_restorable(c,resource)
+        if not fresh:return
+        if not target.is_file() or _mapping_digest(local_path(target,[config.ROOT/'library']))!=digest:
+            raise UpstreamError('通知期间映射已变更，未解除隔离',permanent=True)
+        reindex_restored(c,fresh,missing=notice is False)
+        c.execute("UPDATE resources SET labels=labels-'mapping_quarantine'-'mapping_quarantine_sha256' WHERE id=%s",(resource['id'],))
 
 
 def rebind(task,resource,account,path,info):
@@ -321,15 +380,16 @@ def rebind(task,resource,account,path,info):
             if duplicate['emby_item_id'] or busy or not matches(resource,{'size':duplicate['size'],'id':duplicate['provider_file_id'],'sha1':duplicate['provider_hash']}):
                 raise UpstreamError('新路径已有独立资源或任务，需人工归并',permanent=True)
             c.execute('DELETE FROM resources WHERE id=%s',(duplicate['id'],))
-        c.execute("""UPDATE resources SET path=%s,available=true,missing_since=NULL,provider_file_id=%s,provider_hash=%s,
-            verified_at=now(),last_seen_at=now(),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s""",
-            (path,fid,sha,Jsonb({'path_repair':'restored','previous_path':resource['path']}),resource['id']))
+        updated=c.execute("""UPDATE resources SET path=%s,available=true,missing_since=NULL,provider_file_id=%s,provider_hash=%s,
+            verified_at=now(),last_seen_at=now(),updated_at=now(),mapping_version=mapping_version+1,labels=labels||%s WHERE id=%s RETURNING *""",
+            (path,fid or fresh['provider_file_id'],sha or fresh['provider_hash'],Jsonb({'path_repair':'restored','previous_path':resource['path']}),resource['id'])).fetchone()
         c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
-        context=task['context']|{'applied':True}
+        context=task['context']|_observation(updated)|{'applied':True}
         _write_context(c,task,context)
         db.audit('path_restored','按稳定文件编号或强散列定向恢复路径，保留原STRM和原生媒体身份',resource['id'],conn=c)
-    task['context']['applied']=True
-    task['_stored']=context
+    task['context']=context
+    task['_stored']=context.copy()
+    return updated
 
 
 def playback_repair(item_id,source_id,connector_id=None,*,connector_ids=()):
@@ -491,7 +551,10 @@ def _absent_from_listing(listing,path):
 def perform(task,resource,account):
     ctx=task['context']
     if ctx.get('applied'):
-        restore_mapping(resource);return 'completed'
+        if (ctx.get('observed_path',resource['path'])==resource['path'] and
+                ctx.get('observed_version',resource['mapping_version'])==resource['mapping_version']):
+            restore_mapping(resource)
+        return 'completed'
     if ctx.get('played_path_check'):
         if resource['available'] or not resource['missing_since']:
             return check_played(task,resource,account)
@@ -526,8 +589,8 @@ def perform(task,resource,account):
         try:info=cloud.stat(path)
         except CloudObjectMissing:info=None
     if info and (target or matches(resource,info)):
-        rebind(task,resource,account,path,info)
-        restore_mapping(resource)
+        updated=rebind(task,resource,account,path,info)
+        restore_mapping(updated)
         return 'completed'
     if info:raise UpstreamError('旧路径已被其他文件占用，请人工核对',permanent=True)
     # A failed/malformed/partial listing cannot prove absence. If a native
@@ -569,7 +632,8 @@ def one(*,directory_only=False):
         if not task:return False
         task['_stored']=task['context'].copy()
         c.execute("UPDATE resource_repairs SET lease_until=now()+interval '3 minutes' WHERE resource_id=%s",(task['resource_id'],))
-        resource=c.execute('SELECT * FROM resources WHERE id=%s AND retired_at IS NULL',(task['resource_id'],)).fetchone()
+        resource=c.execute("SELECT * FROM resources WHERE id=%s AND (retired_at IS NULL OR (%s AND labels?'superseded_path'))",
+            (task['resource_id'],task['context'].get('superseded') is True)).fetchone()
     stop=threading.Event()
     def heartbeat():
         while not stop.wait(25):
@@ -579,6 +643,10 @@ def one(*,directory_only=False):
     keeper=threading.Thread(target=heartbeat,daemon=True);keeper.start()
     try:
         if not resource:state='completed'
+        elif task['context'].get('superseded'):
+            from .source_replacement import withdraw
+            withdraw(resource)
+            state='completed'
         else:
             account=next((x for x in db.connectors('openlist') if x['id']==resource['connector_id']),None)
             if not account:raise Deferred('目标账号未启用，等待恢复',retry_after=600)

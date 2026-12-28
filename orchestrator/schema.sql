@@ -180,6 +180,11 @@ ALTER TABLE resource_deletions ADD COLUMN IF NOT EXISTS emby_source_id text NOT 
 CREATE INDEX IF NOT EXISTS resource_deletions_iso ON resource_deletions(resource_id,state) WHERE origin='iso';
 CREATE INDEX IF NOT EXISTS resource_deletions_native ON resource_deletions(emby_item_id) WHERE state='completed' AND emby_item_id<>'';
 CREATE TABLE IF NOT EXISTS resource_suppressions(key text PRIMARY KEY,created_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE resource_suppressions ADD COLUMN IF NOT EXISTS removed_at timestamptz;
+-- Only a finished, transactional deletion can release a legacy path guard.
+UPDATE resource_suppressions s SET removed_at=created_at WHERE s.removed_at IS NULL AND EXISTS
+  (SELECT 1 FROM resource_deletions d WHERE d.state='completed' AND d.updated_at=s.created_at);
+CREATE INDEX IF NOT EXISTS resource_reserved_strm ON resources ((labels->>'library_path'));
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS archived_at timestamptz;
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS job_record_state text NOT NULL DEFAULT '';
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS job_record_id uuid;

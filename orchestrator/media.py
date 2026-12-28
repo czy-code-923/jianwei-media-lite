@@ -532,6 +532,34 @@ def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True, people_
             ET.SubElement(root,'episode').text=str(ep[1])
     return ET.tostring(root,encoding='utf-8',xml_declaration=True)
 
+def _reserve_stream(base,entry,content):
+    """Keep offline versions' names reserved, even between hide and restore."""
+    from psycopg.types.json import Jsonb
+    rid=str(entry['id'])
+    with db.tx() as c:
+        saved=c.execute("SELECT * FROM resources WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+        if saved and (saved['retired_at'] or not saved['available'] or saved['labels'].get('content_changed')
+                or saved['labels'].get('mapping_quarantine') or saved['size']!=entry['size']
+                or (entry.get('provider_hash') and saved['provider_hash']!=entry['provider_hash'])):
+            raise Deferred('映射已变化或正在恢复，暂缓生成播放文件',retry_after=60)
+        for suffix in ('','.'+rid[:8],'.'+rid):
+            candidate=base.with_name(base.stem+suffix+base.suffix)
+            target=local_path(candidate,[config.ROOT/'library'],exists=False)
+            c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,52))',(str(target),))
+            if target.exists():
+                if (not target.is_file() or target.stat().st_size>65536
+                        or ('/internal/source/'+rid+'/').encode() not in target.read_bytes()):continue
+            elif c.execute("""SELECT 1 FROM resources WHERE id<>%s AND labels?'library_path'
+                    AND labels->>'library_path'=%s LIMIT 1""",(rid,str(target))).fetchone():continue
+            atomic_write(target,content)
+            if suffix:entry['name']=target.stem+Path(entry['name']).suffix
+            if saved:
+                c.execute("UPDATE resources SET labels=labels||%s WHERE id=%s",
+                          (Jsonb({'library_path':str(target)}),rid))
+            return target
+        raise UpstreamError('本地播放路径存在其他版本，未覆盖原映射',permanent=True)
+
+
 @tracked('organize')
 def organize(job, files, meta):
     # Independent queue lanes may target episodes of the same show. Serialize
@@ -579,9 +607,6 @@ def _organize(job,files,meta):
         if entry.get('connector_id'):
             target=target.with_suffix('.strm')
             reuse=bool(existing and saved['emby_item_id'] and saved['verified_at'] and saved['labels'].get('replica_of') and target.is_file())
-            if target.is_file() and not reuse and entry['id'] not in target.read_text(encoding='utf-8'):
-                target=target.with_name(target.stem+'.'+entry['id'][:8]+target.suffix)
-                entry['name']=target.stem+Path(entry['name']).suffix
             # 网关内部源入口不会发布到管理域名。原始客户端仍先走旧后台鉴权。
             from .security import unseal
             import hmac, hashlib
@@ -590,7 +615,9 @@ def _organize(job,files,meta):
                 raise UpstreamError('内部网关尚未绑定',permanent=True)
             sig=hmac.new(secret.encode(),entry['id'].encode(),hashlib.sha256).hexdigest()
             from urllib.parse import quote
-            if not reuse:atomic_write(target,('http://lite:8080/media/internal/source/'+entry['id']+'/'+quote(filename,safe='')+'?sig='+sig+'\n').encode())
+            if not reuse:
+                content=('http://lite:8080/media/internal/source/'+entry['id']+'/'+quote(filename,safe='')+'?sig='+sig+'\n').encode()
+                target=_reserve_stream(target,entry,content)
         else:
             source=local_path(entry['path'],[config.ROOT/'downloads',config.ROOT/'library'])
             target.parent.mkdir(parents=True,exist_ok=True)

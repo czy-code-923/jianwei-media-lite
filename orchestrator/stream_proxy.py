@@ -334,9 +334,21 @@ def response(body,admit=None,alternate=False):
         cleanup()
         if not view and (not isinstance(error,HTTPException) or error.status_code==503):
             with db.tx() as c:
-                c.execute("UPDATE connectors SET failures=failures+1,circuit_until=now()+interval '120 seconds' WHERE id=%s",(ticket['connector'],))
-                c.execute('DELETE FROM link_cache WHERE connector_id=%s',(ticket['connector'],))
-                if not ticket.get('system_probe'):c.execute("DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND state='reserved' AND delivery=''",(body.viewer,ticket['item'],ticket['connector']))
-                db.audit('proxy_failure','代理上游暂不可用，保留真实播放租约并尝试健康副本',ticket['resource'],conn=c)
+                status=getattr(upstream,'status_code',None)
+                if ticket.get('system_probe') and status not in (401,403,429):
+                    # A malformed file, a slow CDN node or a rejected range during
+                    # ffprobe must not disable the user's entire playback drive.
+                    c.execute("""INSERT INTO operation_leases(key,owner,expires_at)
+                        VALUES(%s,'codec',now()+interval '15 seconds')
+                        ON CONFLICT(key) DO UPDATE SET expires_at=greatest(operation_leases.expires_at,excluded.expires_at)""",
+                        ('codec-backoff:'+str(ticket['connector']),))
+                    c.execute('DELETE FROM link_cache WHERE connector_id=%s AND cache_key=%s',
+                              (ticket['connector'],ticket.get('cache_key','')))
+                    db.audit('probe_backoff','编码取流失败，本盘后台探测短暂退避，保留播放通道',ticket['resource'],{'status':status},conn=c)
+                else:
+                    c.execute("UPDATE connectors SET failures=failures+1,circuit_until=greatest(circuit_until,now()+interval '120 seconds') WHERE id=%s",(ticket['connector'],))
+                    c.execute('DELETE FROM link_cache WHERE connector_id=%s',(ticket['connector'],))
+                    if not ticket.get('system_probe'):c.execute("DELETE FROM playback_leases WHERE viewer=%s AND item_id=%s AND connector_id=%s AND state='reserved' AND delivery=''",(body.viewer,ticket['item'],ticket['connector']))
+                    db.audit('proxy_failure','代理上游暂不可用，保留真实播放租约并尝试健康副本',ticket['resource'],conn=c)
         if isinstance(error,HTTPException):raise
         raise HTTPException(503,'网盘流式代理连接未完成') from None
