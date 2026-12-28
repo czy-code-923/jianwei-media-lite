@@ -338,6 +338,8 @@ def claim(manual_only=False):
     now=int(time.time())
     with db.tx() as c:
         if playback_active(c):return None
+        from .task_priority import follow_active
+        manual_only=manual_only or follow_active(c)
         c.execute('SELECT pg_advisory_xact_lock(67922156)')
         gates=c.execute("SELECT value FROM settings WHERE key='scan_account_budget'").fetchone()
         active_keys={str(r['id']) for r in rows}

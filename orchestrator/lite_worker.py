@@ -55,6 +55,13 @@ def run(stop):
             artwork_refresh.wake.clear()
             if stop.is_set():break
             try:
+                from .task_priority import follow_active
+                restricted=manual_only()
+                with db.tx() as c:
+                    yield_art=follow_active(c,restricted)
+                if yield_art:
+                    delay=5
+                    continue
                 if artwork_refresh.one():delay=1
                 else:
                     state=db.setting('artwork_refresh',{})
@@ -121,6 +128,11 @@ def run(stop):
                     continue
                 if due.get(name, 0) > time.monotonic() and not (name=='auto-import' and automation.intake_wake.is_set()):
                     continue
+                if name in ('poster-repair','library-covers','auto-import','subtitles'):
+                    from .task_priority import follow_active
+                    restricted=manual_only()
+                    with db.tx() as c:
+                        if follow_active(c,restricted):continue
                 due[name] = time.monotonic() + interval
                 if not manual and (db.system()['paused'] or not automation.in_window()):
                     if name=='auto-import':automation.intake_wake.clear()

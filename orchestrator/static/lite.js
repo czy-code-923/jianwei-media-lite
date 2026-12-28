@@ -593,7 +593,7 @@ function renderQueue(queue){
   const memory=queue.memory_budget||{};
   const intake=queue.intake;
   const intakeLabel={paused:'全局已暂停',disabled:'自动入库已关闭',outside_window:'等待允许时段',worker_stale:'等待工作器上报',
-    playback_priority:'播放优先，暂缓自动入库',processing:'正在识别或入库',ready:'有新资源，等待调度',retry:'等待上游复查',
+    playback_priority:'播放优先，暂缓自动入库',follow_priority:'追新优先，暂缓新批次，空闲后自动恢复',processing:'正在识别或入库',ready:'有新资源，等待调度',retry:'等待上游复查',
     review:'待确认或需处理异常',scan_disabled:'网盘扫描已关闭',idle:'暂无符合条件的新资源'};
   const mib=value=>value==null?'—':`${Number(value)} MiB`;
   return `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>`<div class="queue-stat${count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong>${pending!=null||limit!=null?`<small>${pending!=null?'待处理 '+Number(pending):''}${pending!=null&&limit!=null?' · ':''}${limit!=null?'准入 '+Number(limit):''}</small>`:''}</div>`).join('')}</div>`+
@@ -607,7 +607,7 @@ function renderQueue(queue){
     `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
       ['工作容器可用',mib(memory.worker_available_mib)]])}</section></div>`+
-    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'网盘扫描独立执行，遵守每盘限额和播放优先。'}</p>`+
+    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'网盘扫描遵守每盘限额，播放和追新优先。'}</p>`+
     (intake?`<section class="queue-capacity"><section><h4>自动入库状态</h4>${list([
       ['当前',intakeLabel[intake.state]||'等待状态'],['可识别与待确认',Number(intake.eligible)+' 项可识别 · '+Number(intake.review)+' 项待确认'],
       ['异常与复查',Number(intake.blocked)+' 项阻塞 · '+Number(intake.waiting)+' 项待复查'],['下次上游复查',intake.retry_at?date(intake.retry_at*1000):'—']])}</section></section>`:'');

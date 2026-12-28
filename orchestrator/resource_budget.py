@@ -70,11 +70,13 @@ def heavy_lane(required_mib, *, reclaim_clean_cache=False, browser=False):
         yield
         return
     import fcntl
-    state=snapshot(reclaim_clean_cache,browser=True) if browser else snapshot(reclaim_clean_cache)
-    if os.getenv('JW_RESOURCE_SHARED')=='1' and not state.get('shared_ready'):
-        raise ResourceBusy('共享资源监测未就绪，保留任务等待本机管理服务恢复')
-    if state['available_bytes'] is None or state['available_bytes']<required_mib*1024**2:
-        raise ResourceBusy('共享内存预算不足，保留任务并等待空闲后重试')
+    def check_budget():
+        state=snapshot(reclaim_clean_cache,browser=True) if browser else snapshot(reclaim_clean_cache)
+        if os.getenv('JW_RESOURCE_SHARED')=='1' and not state.get('shared_ready'):
+            raise ResourceBusy('共享资源监测未就绪，保留任务等待本机管理服务恢复')
+        if state['available_bytes'] is None or state['available_bytes']<required_mib*1024**2:
+            raise ResourceBusy('共享内存预算不足，保留任务并等待空闲后重试')
+    check_budget()
     try:
         fd=os.open(LANE,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     except OSError:
@@ -83,7 +85,5 @@ def heavy_lane(required_mib, *, reclaim_clean_cache=False, browser=False):
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise ResourceBusy('另一个浏览器或封面解码任务正在运行，请稍后重试') from None
         # Recheck after acquiring the cross-process lease.
-        state=snapshot(reclaim_clean_cache,browser=True) if browser else snapshot(reclaim_clean_cache)
-        if state['available_bytes'] is None or state['available_bytes']<required_mib*1024**2:
-            raise ResourceBusy('共享内存预算不足，保留任务并等待空闲后重试')
+        check_budget()
         yield

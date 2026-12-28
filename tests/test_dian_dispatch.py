@@ -126,3 +126,67 @@ def test_no_reclaim_when_telemetry_or_swap_unavailable(tmp_path):
     assert (tmp_path/'memory.swap.max').read_text()=='max'
     assert manager.browser_available(1200*2**20,1117*2**20,594*2**20,381*2**20)==432*2**20
     assert manager.browser_available(1200*2**20,1117*2**20,150*2**20,381*2**20)==22*2**20
+
+
+def test_173_all_card_variants_while_old_pack_stops_at_172(monkeypatch,fake_site):
+    from orchestrator import dian_browser as reader
+    movie={'source':'tmdb','media_type':'tv','media_id':223911,'season':1,'episode':173}
+    cards=[]
+    for raw,end,size,price in [('S01E01等173个文件','1-173','221.25',10),('','173','1.22',4),
+            ('Renegade.Immortal.S01E173.2023.2160p.TX.WEB-DL.H.265.DDP2.mkv','173','1.2',5)]:
+        label='第1季 · 第 '+end+' 集'
+        cards.append(reader.card_value({'text':f'作者\n{raw}\n{label}\n115\n4K\n{size} GB\n获取',
+            'titles':[raw] if raw else [],'unlocked':False,'cost':str(price)}))
+    monkeypatch.setattr(fake_site,'browser',lambda *args:{'items':cards,'title':'仙逆 (2023)'})
+    results=fake_site.search(movie,'仙逆')
+    assert len(results)==3
+    assert [media.candidate_scope(x).get('pack') for x in results]==[True,False,False]
+    assert all(media.matches(x,movie,['仙逆']) for x in results)
+    assert all(not media.matches(x,movie|{'episode':174},['仙逆']) for x in results)
+    assert not media.matches(results[0]|{'dian_scope':'第1季 · 第 1-172 集','dian_unlocked':True},movie,['仙逆'])
+    for row in results:
+        feed={'kind':'share','name':'仙逆','config':{'title_hint':'仙逆','dian_candidate':row,
+            'identity':movie|{'episode_start':173,'episode_end':173},'collection_only':True}}
+        assert feeds.entry_identity(feed,'Renegade.Immortal.S01E173.2023.2160p.TX.WEB-DL.H.265.DDP2.mkv')==movie
+        assert not feeds.entry_identity(feed,'仙逆.S01E172.4K.mkv')
+
+
+def test_fallback_range_inherits_confirmation_and_only_missing(monkeypatch):
+    from orchestrator import workflow
+    scope={k:v for k,v in TV.items() if k!='episode'}
+    parent=workflow.create_job('牧神记',scope|{'episode_start':114,'episode_end':115},
+        {'collection_only':True},context={'expected':[114,115],'selected_candidate':card('s','c','第1季 · 第114-115集',True),
+        'search_result_id':'fixture','execution_confirmed':True,'dian_existing_only':True})
+    job=workflow.claim('selected')
+    assert job['id']==parent['id']
+    monkeypatch.setattr(workflow,'transition',lambda *a,**kw:None)
+    workflow.retry_share_source(job,'缺集',partial=True)
+    workflow.advance_episode_range(job,[{'name':'牧神记.S01E114.mkv'}])
+    with db.tx() as c:
+        children=c.execute('SELECT identity,context FROM jobs WHERE id<>%s',(parent['id'],)).fetchall()
+    assert len(children)==1 and children[0]['identity']['episode']==115
+    ctx=children[0]['context']
+    assert ctx['confirm_new_unlock'] and ctx['dian_existing_only'] and not ctx.get('execution_confirmed')
+
+
+def test_resume_after_poll_expiry_checks_scope_and_current_rules():
+    sid=source('dianying',allow_unlock=True)
+    pending=card(sid,'a','第1季 · 第115集',False)
+    policy={'mode':'cloud_direct','site_ids':[sid],'source_mode':'only'}
+    assert sources.resume_dian(pending,TV,['牧神记'],policy,[])==[pending]
+    assert not sources.resume_dian(pending,TV|{'episode':116},['牧神记'],policy,[])
+    assert not sources.resume_dian(pending,TV,['牧神记'],policy,[sources.fingerprint(pending)])
+    assert not sources.resume_dian(pending,TV,['牧神记'],policy|{'_dian_existing_only':True},[])
+    with db.tx() as c:c.execute('UPDATE connectors SET enabled=false WHERE id=%s',(sid,))
+    assert not sources.resume_dian(pending,TV,['牧神记'],policy,[])
+
+
+def test_unknown_pack_relocked_during_probe_never_charged(monkeypatch,fake_site):
+    candidate=card(str(fake_site.row['id']),'unknown','第1季',True)
+    monkeypatch.setattr(fake_site,'checked_card',lambda *a:{'unlocked':False,'cost':4})
+    monkeypatch.setattr(fake_site,'browser',lambda *a,**kw:pytest.fail('unexpected purchase'))
+    season={k:v for k,v in TV.items() if k!='episode'}
+    for requested in [season,season|{'episode_start':101,'episode_end':115}]:
+        with pytest.raises(dianying.CandidateChanged):fake_site.acquire(candidate,requested)
+        assert not media.matches(candidate|{'dian_unlocked':False},requested,['牧神记'])
+    assert dianying.budget(fake_site.row)['points']==0

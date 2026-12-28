@@ -135,6 +135,7 @@ def retry_share_source(job,reason,*,unavailable=False,partial=False):
     if candidate:
         ctx['rejected_candidates']=list(dict.fromkeys([*ctx.get('rejected_candidates',[]),sources.fingerprint(candidate)]))[-100:]
     ctx['source_retry_at']=int(time.time())+SHARE_RETRY_SECONDS
+    ctx.pop('resume_dian_until',None)
     ctx['share_fallback']=reason
     for key in ('candidate_confirmation','dispatch_hold','execution_confirmed'):
         ctx.pop(key,None)
@@ -299,6 +300,8 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
                 states=STAGES[field]
                 if sum(active.get(state,0) for state in states)>=maximum:full.extend(states)
         playing=playback_active(c)
+        from .task_priority import follow_active
+        defer_auto=not playing and not manual_only and follow_active(c)
         # Sort narrow rows, never thousands of full JSON documents. Re-check
         # every condition on the real job under its row lock. A stale candidate,
         # a closed subscription window or a racing claimant gets the full query.
@@ -310,18 +313,21 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
               AND (cancel_requested OR (state<>'blocked' AND state<>ALL(%s::text[]) AND NOT %s))
               AND (NOT %s OR manual OR cancel_requested)) w
             WHERE (NOT %s OR priority OR cancel_requested)
+              AND (NOT %s OR priority OR cancel_requested OR immediate OR NOT automatic)
               AND (NOT %s OR cancel_requested OR priority OR immediate OR NOT automatic
                  OR state<>'importing' OR progress NOT IN (96,97))
             ORDER BY cancel_requested DESC,priority DESC,immediate DESC,
               (%s AND state='importing' AND progress IN (96,97)) DESC,
               next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
                 ELSE interval '0 seconds' END,created_at,id LIMIT 1""",
-            (full,playing,manual_only,foreground_only,probe_busy,prefer_probe)).fetchone()
+            (full,playing,manual_only,foreground_only,defer_auto,probe_busy,prefer_probe)).fetchone()
         if not first:return None
         statement=f"""SELECT id,context->>'run_now'='true' AS run_now FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
           AND archived_at IS NULL AND (cancel_requested OR state<>ALL(%s::text[]))
           AND (NOT %s OR cancel_requested) AND (NOT %s OR cancel_requested OR {FOREGROUND})
+          AND (NOT %s OR cancel_requested OR context->>'automatic_origin' IS DISTINCT FROM 'true'
+            OR context->>'run_now'='true' OR {FOREGROUND})
           AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97)
             OR context->>'automatic_origin' IS DISTINCT FROM 'true' OR context->>'run_now'='true' OR {FOREGROUND})
           AND (state<>'searching' OR cancel_requested OR context ? 'dian_feed_id' OR context->>'execution_confirmed'='true'
@@ -334,7 +340,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
           ORDER BY cancel_requested DESC,{FOREGROUND} DESC,(coalesce(context->>'run_now','false')='true') DESC,
             next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
               ELSE interval '0 seconds' END,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1"""
-        args=(manual_only,full,playing,foreground_only,probe_busy)
+        args=(manual_only,full,playing,foreground_only,defer_auto,probe_busy)
         row=c.execute(statement.replace('FROM jobs WHERE','FROM jobs WHERE id=%s AND',1),(first['id'],*args)).fetchone()
         if not row:row=c.execute(statement,args).fetchone()
         if not row:
@@ -388,7 +394,7 @@ def advance_episode_range(job, chosen):
         held=confirmed_request and child and child['state']=='blocked' and child['policy'].get('_subscription_id')
         reopen=(first_pass or job.get('manual_window_check')) and child and child['state'] in ('completed','failed','cancelled')
         if not child or held or reopen:
-            flags={k:True for k in ('manual_run','prefer_single_episode') if ctx.get(k) or (k=='prefer_single_episode' and ctx.get('fallback_episode_children'))}
+            flags={k:True for k in ('manual_run','prefer_single_episode','confirm_new_unlock','dian_existing_only') if ctx.get(k) or (k=='prefer_single_episode' and ctx.get('fallback_episode_children'))}
             if reopen:flags['recheck_parent_id']=str(job['id'])
             child=create_job(job['title'],child_identity,child_policy,recheck_completed=bool(reopen),context=flags,
                              adopt_held_follow=confirmed_request)
@@ -577,8 +583,16 @@ def step(job):
             source_policy=source_policy|{'_prefer_single_episode':True}
         ctx.pop('_waiting_sources',None)
         ctx.pop('source_wait',None)
+        # The connector cooldown may be longer than the season's result TTL.
+        # Resume a pending verification without converting it to a manual selection.
+        pending=ctx.get('candidate') or {}
+        candidates=[]
+        if (ctx.pop('resume_dian_until',0)>time.time() and not search_options
+                and not ctx.get('selected_candidate') and pending.get('kind')=='cloud_share'):
+            candidates=sources.resume_dian(pending,identity,titles,source_policy,ctx.get('rejected_candidates',[]))
         try:
-            candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
+            if not candidates:
+                candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
         except Deferred:
             if search_options.get('refresh_dian'):ctx['refresh_stale_source']=True
             ctx['source_wait']=True
@@ -653,8 +667,9 @@ def step(job):
                 ctx['source_retry_at']=int(time.time())+error.retry_after
                 transition(job,'searching',0,ctx,1)
                 return
-            except Deferred:
+            except Deferred as wait:
                 ctx['source_wait']=True
+                ctx['resume_dian_until']=int(time.time())+min(86400,max(60,int(wait.retry_after))+600)
                 raise
             except CandidateChanged:
                 ctx['refresh_stale_source']=True

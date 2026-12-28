@@ -77,6 +77,10 @@ def one(expedite=False):
     if not cfg['auto_import'] or db.system()['paused'] or not in_window(cfg):return False
     if not expedite and time.time()-db.setting('automation_last_submit',0)<60:return False
     with db.tx() as c:
+        from .task_priority import follow_active
+        if follow_active(c):
+            intake_wake.set()
+            return False
         c.execute('SELECT pg_advisory_xact_lock(67922151)')
         if c.execute("SELECT 1 FROM resource_automation WHERE state IN ('queued','running')").fetchone():return False
         rows=c.execute(f"""SELECT * FROM resources WHERE {UNMAPPED} AND (%s OR NOT labels?'disc_image')
@@ -98,6 +102,7 @@ def intake_status(cfg, queue):
     from .background_budget import playback_active
     from .disc_policy import mode as disc_mode
     system=db.system()
+    from .task_priority import follow_active
     allow_disc=disc_mode()=='process'
     allowed_window=in_window(cfg)
     with db.tx() as c:
@@ -122,6 +127,7 @@ def intake_status(cfg, queue):
         elif not allowed_window:state='outside_window'
         elif queue['stale']:state='worker_stale'
         elif playback_active(c):state='playback_priority'
+        elif follow_active(c):state='follow_priority'
         elif counts['queued']:state='processing'
         elif counts['eligible']:state='ready'
         elif counts['waiting']:state='retry'

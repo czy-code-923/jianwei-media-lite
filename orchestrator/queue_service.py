@@ -35,18 +35,23 @@ def stage_activity():
 
 def ready_lanes(manual_only):
     """Avoid assigning an execution slot to a queue with no due work."""
+    from .task_priority import follow_active
     with db.tx() as c:
+        defer_auto=not manual_only and follow_active(c)
         return c.execute("""SELECT
             (SELECT count(*) FROM (SELECT 1 FROM job_workset WHERE next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (state NOT IN ('completed','failed','cancelled','blocked')
                 OR state='blocked' AND cancel_requested)
+              AND (NOT %s OR NOT automatic OR foreground OR immediate OR cancel_requested OR
+                id IN (SELECT job_id FROM requests WHERE status IN ('accepted','downloading')))
               AND (NOT %s OR manual OR cancel_requested) LIMIT %s) AS due) AS workflow_concurrency,
             (SELECT count(*) FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR coalesce(options->>'automatic','false')<>'true')) AS recognition_concurrency,
             (SELECT count(*) FROM feed_entries e JOIN feeds f ON f.id=e.feed_id WHERE f.config->>'deleted' IS DISTINCT FROM 'true'
               AND e.state IN ('pending','transferring') AND e.next_run<=now() AND (e.lease_until IS NULL OR e.lease_until<now())
+              AND (NOT %s OR e.manual_run OR f.config ? 'intake_job_id')
               AND (e.manual_run OR (NOT %s AND (f.enabled OR f.config->>'automatic_intake'='true') AND f.config->>'auto_transfer'='true')))
-              AS transfer_concurrency""",(manual_only,queue_capacity.MAX_TOTAL,manual_only,manual_only)).fetchone()
+              AS transfer_concurrency""",(defer_auto,manual_only,queue_capacity.MAX_TOTAL,manual_only or defer_auto,defer_auto,manual_only)).fetchone()
 
 
 class Lanes:

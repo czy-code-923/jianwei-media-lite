@@ -165,6 +165,16 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
                 int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
     return sorted(selected.values(),key=key,reverse=True)
 
+def resume_dian(pending,identity,titles,policy,rejected):
+    rows=catalog()
+    row=rows.get(str(pending.get('source')))
+    if not row or row['kind']!='dianying' or row['config'].get('subscription_only'):return []
+    if not media.matches(pending,identity,titles):return []
+    if not pending.get('dian_unlocked') and not row['config'].get('allow_unlock'):return []
+    excluded=set(rejected)|set(known_empty_candidates(identity))
+    return rank([pending],dict(policy,_cloud_episode=bool(identity.get('episode'))),rows,excluded)
+
+
 def query(row,identity,title,policy,force=False):
     from .security import seal,unseal
     from .automation import settings

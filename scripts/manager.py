@@ -298,7 +298,8 @@ def collector_headroom(group, emby, idle, *, steps=16):
         clean=max(0,int(stats['file'])-sum(int(stats[k]) for k in ('shmem','file_dirty','file_writeback')))
         if remaining+min(clean,int((group/'memory.max').read_text())*2//5)>=480*mib and raw['MemAvailable']>=576*mib:break
         before=int((group/'memory.swap.current').read_text())
-        amount=min(32*mib,512*mib-before,raw['SwapFree']-320*mib,int((emby/'memory.current').read_text())-224*mib)
+        resident=int((emby/'memory.current').read_text())
+        amount=min(32*mib,512*mib-before,raw['SwapFree']-320*mib,resident-224*mib)
         if amount<8*mib or not idle() or swap_limit.read_text().strip()!='0':break
         # Never leave the swap allowance enabled between steps. Other
         # services and the hard RAM limit are not adjusted.
@@ -310,6 +311,7 @@ def collector_headroom(group, emby, idle, *, steps=16):
         finally:swap_limit.write_text('0')
         time.sleep(.18)
         delta=int((group/'memory.swap.current').read_text())-before
+        delta=max(delta,resident-int((emby/'memory.current').read_text()))
         moved+=max(0,delta)
         if delta<2*mib:break
     return moved//mib
@@ -1206,6 +1208,7 @@ WantedBy=timers.target
         emby=root/('docker-'+cid+'.scope')
         if not emby.is_dir() or emby.resolve()!=emby:return empty
         query="""SELECT NOT EXISTS(SELECT 1 FROM playback_leases WHERE expires_at>now()
+          UNION ALL SELECT 1 FROM playback_demands WHERE expires_at>now()
           UNION ALL SELECT 1 FROM emby_active_devices WHERE expires_at>now()
           UNION ALL SELECT 1 FROM proxy_transfers WHERE expires_at>now()
           UNION ALL SELECT 1 FROM account_waiters WHERE expires_at>now())"""

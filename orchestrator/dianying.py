@@ -193,7 +193,7 @@ class Dianying(Adapter):
                 (type(probe.get('cost')) is not int or probe['cost']<0)):
             raise Deferred('站点未返回明确的解锁状态，保留原预算凭证',retry_after=600)
         candidate=dict(candidate,dian_unlocked=probe['unlocked'],dian_cost=probe.get('cost'))
-        if not probe['unlocked'] and candidate.get('kind')=='cloud_share' and identity.get('episode'):
+        if not probe['unlocked'] and candidate.get('kind')=='cloud_share' and identity.get('media_type') in ('tv','series'):
             from . import media
             if not media.candidate_scope(candidate).get('start'):
                 raise CandidateChanged('未明确标注目标集数，未执行解锁',status=409,permanent=True)

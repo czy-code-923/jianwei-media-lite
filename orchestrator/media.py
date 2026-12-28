@@ -196,7 +196,7 @@ def matches(candidate, identity, titles):
         if identity.get('season_start') and (not candidate_season or not season_in_scope(identity,candidate_season)):
             return False
         if (candidate.get('kind')=='cloud_share' and candidate.get('dian_unlocked') is not True
-                and not scope.get('start') and any(identity.get(k) for k in ('episode','episode_start','episode_end'))):
+                and not scope.get('start')):
             # A locked season without explicit coverage cannot justify a charge.
             # An already unlocked pack may still be inspected for the exact file.
             return False

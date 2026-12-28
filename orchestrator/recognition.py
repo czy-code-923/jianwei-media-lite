@@ -362,6 +362,8 @@ def one(manual_only=False):
     from .background_budget import playback_active
     with db.tx() as c:
         if playback_active(c):return False
+        from .task_priority import follow_active
+        manual_only=manual_only or follow_active(c)
         batch=c.execute("SELECT * FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now() AND (NOT %s OR coalesce(options->>'automatic','false')<>'true') AND (lease_until IS NULL OR lease_until<now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1",(manual_only,)).fetchone()
         if not batch:return False
         c.execute("UPDATE resource_automation SET state='running',lease_until=now()+interval '5 minutes' WHERE id=%s",(batch['id'],))

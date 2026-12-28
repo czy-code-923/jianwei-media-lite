@@ -436,6 +436,9 @@ def install(app,admin):
         from . import sources
         source=sources.catalog().get(str(candidate['source']))
         if source and source['kind']=='dianying' and not candidate.get('kind'):candidate['kind']='cloud_share'
+        if (candidate.get('kind')=='cloud_share' and data['identity'].get('media_type')=='tv'
+                and not candidate.get('dian_unlocked') and not search_scope(candidate).get('start')):
+            raise HTTPException(409,'分享未列明覆盖集数，请重新检索明确的单集或合集')
         if candidate.get('kind')=='cloud_share' and effective['mode']!='cloud_direct':
             raise HTTPException(400,'当前资源是网盘分享，请选择云端直存；也可返回检索选择其他下载来源')
         mode=sources.delivery_mode(source,candidate,{'mode':effective['mode'],'_storage_inherited':effective['inherited']})

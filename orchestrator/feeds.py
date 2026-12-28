@@ -502,6 +502,8 @@ def transfer_one(manual_only=False,foreground_only=False):
     from .background_budget import playback_active
     with db.tx() as c:
         if playback_active(c):return False
+        from .task_priority import follow_active
+        foreground_only=foreground_only or follow_active(c,manual_only)
         entry=c.execute("""SELECT e.*,f.config,f.secret AS feed_secret,f.name AS feed_name,f.provider,f.kind FROM feed_entries e JOIN feeds f ON f.id=e.feed_id
             WHERE f.config->>'deleted' IS DISTINCT FROM 'true'
             AND (f.config->>'automatic_intake' IS DISTINCT FROM 'true' OR EXISTS(SELECT 1 FROM jobs j WHERE j.id::text=f.config->>'intake_job_id' AND NOT j.cancel_requested AND j.state NOT IN ('failed','cancelled','blocked','completed')))
@@ -544,6 +546,8 @@ def one(manual_only=False,foreground_only=False):
     from .background_budget import playback_active
     with db.tx() as c:
         if playback_active(c):return False
+        from .task_priority import follow_active
+        foreground_only=foreground_only or follow_active(c,manual_only)
         feed=c.execute("""SELECT * FROM feeds WHERE config->>'deleted' IS DISTINCT FROM 'true'
             AND (config->>'automatic_intake' IS DISTINCT FROM 'true' OR EXISTS(SELECT 1 FROM jobs j WHERE j.id::text=feeds.config->>'intake_job_id' AND NOT j.cancel_requested AND j.state NOT IN ('failed','cancelled','blocked','completed')))
             AND (manual_requested OR ((enabled OR (config->>'automatic_intake'='true' AND config->>'intake_scan_complete' IS DISTINCT FROM 'true')) AND NOT %s))
