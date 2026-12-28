@@ -349,7 +349,7 @@ function driveSettings(c){
       pair(field('max_concurrent','总名额（1–100）',c.play_max_concurrent??2,'number'),
         field('playback_limit','同播上限',effectiveLimit(c),'number','302 和代理共用。'))+
       '<small class="field-help">总名额扣除预留的 '+esc(c.play_reserved_slots??0)+' 路后，供播放与后台共享。降低同播上限不打断当前播放。</small>'+
-      pair(field('background_limit','后台上限',c.background_limit??1,'number'),field('probe_limit','探测上限（0–2）',c.probe_limit??1,'number','计入后台上限。'))) +
+      pair(field('background_limit','后台上限',c.background_limit??1,'number'),field('probe_limit','探测上限（0–2）',c.probe_limit??1,'number','编码核验占用本盘后台名额。填 0 暂停本盘探测。'))) +
     box('代理传输',
       pair(field('relay_max_transfers','单盘连接上限（0–64）',c.relay_max_transfers??0,'number','0 沿用同播上限，同时受全局传输上限约束。'),
         field('relay_limit_mbps','每路限速（Mbps）',rateMbps(c.relay_limit_kib||0),'number','0 沿用全局速率。'))) +
@@ -584,11 +584,15 @@ setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
 let queueRefreshing=null;
 function renderQueue(queue){
-  const n=queue.stages||{},w=queue.waiting||{},s=queue.stage_limits||{};
-  const stages=[['检索',n.searching,w.ready,s.search_concurrency],['识别',n.identifying??n.recognition,w.recognition_queued,queue.effective?.recognition_concurrency],
+  const n=queue.stages||{},w=queue.waiting||{},s=queue.stale?{}:queue.stage_limits||queue.activity?.stage_limits||{};
+  const lanes=queue.stale?{}:queue.effective||{};
+  const codecReasons=queue.stale?[]:queue.codec_reasons??queue.activity?.codec_reasons??[];
+  const codecStatus=['设置 '+(queue.codec_configured??'—'),s.codec_concurrency==null?'等待工作器上报':'准入 '+s.codec_concurrency];
+  if(!queue.stale)codecStatus.push('运行 '+(n.codec??0),'读取媒体 '+(n.probes??0));
+  const stages=[['检索',n.searching,w.ready,s.search_concurrency],['识别',n.identifying??n.recognition,w.recognition_queued,lanes.recognition_concurrency],
     ['检验文件',n.verifying,w.verify_ready,s.verify_concurrency],['刮削 / 入库',Math.max(0,(n.importing||0)-(n.codec||0)),Math.max(0,(w.import_ready||0)-(w.codec_ready||0)),s.import_concurrency],
-    ['Emby 编码核验',n.codec,w.codec_ready,1],
-    ['下载检查',n.downloading],['转存 / 上传',n.transfer,null,queue.effective?.transfer_concurrency],['网盘扫描',n.scanning]];
+    ['Emby 编码核验',n.codec,w.codec_ready,s.codec_concurrency],
+    ['下载检查',n.downloading],['转存 / 上传',n.transfer,null,lanes.transfer_concurrency],['网盘扫描',n.scanning]];
   const effective=queue.stale?null:queue.effective_total;
   const throttled=effective!=null&&effective<queue.configured_total;
   const memory=queue.memory_budget||{};
@@ -597,19 +601,26 @@ function renderQueue(queue){
     playback_priority:'播放优先，暂缓自动入库',follow_priority:'追新优先，暂缓新批次，空闲后自动恢复',processing:'正在识别或入库',ready:'有新资源，等待调度',retry:'等待上游复查',
     review:'待确认或需处理异常',scan_disabled:'网盘扫描已关闭',idle:'暂无符合条件的新资源'};
   const mib=value=>value==null?'—':`${Number(value)} MiB`;
-  return `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>`<div class="queue-stat${count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong>${pending!=null||limit!=null?`<small>${pending!=null?'待处理 '+Number(pending):''}${pending!=null&&limit!=null?' · ':''}${limit!=null?'准入 '+Number(limit):''}</small>`:''}</div>`).join('')}</div>`+
+  return `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>{
+    const detail=[];
+    if(pending!=null)detail.push('待处理 '+Number(pending));
+    if(limit!=null||pending!=null)detail.push('准入 '+(limit==null?'—':Number(limit)));
+    return `<div class="queue-stat${!queue.stale&&count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong>${detail.length?`<small>${detail.join(' · ')}</small>`:''}</div>`;
+  }).join('')}</div>`+
     `<div class="queue-capacity"><section><h4>并发和队列</h4>${list([
       ['业务总并发',String(queue.configured_total??1)+' 设置 / '+(effective==null?'等待工作器上报':String(effective)+' 当前上限')],
-      ['分项准入','任务 '+(queue.effective?.workflow_concurrency??'—')+' · 识别 '+(queue.effective?.recognition_concurrency??'—')+' · 转存 '+(queue.effective?.transfer_concurrency??'—')],
+      ['分项准入','任务 '+(lanes.workflow_concurrency??'—')+' · 识别 '+(lanes.recognition_concurrency??'—')+' · 转存 '+(lanes.transfer_concurrency??'—')],
+      ['编码核验',codecStatus.join(' · ')],
+      ...(codecReasons.length?[['核验限制',codecReasons.join('，')]]:[]),
       ['延后复查',(w.deferred||0)+' 项 · 等待 Emby 识别 '+(w.emby_wait||0)+' 项'],
       ['连接限流等待','任务 '+(w.account_wait||0)+' · 识别 '+(w.recognition_provider_wait||0)],
-      ['编码核验',String(n.probes||0)+' 个正在读取媒体 · 最多同时读取 1 个，计入入库和业务总并发'],
       ['入库阶段（含执行中）','文件检验 '+(w.file_pending||0)+' · 整理 '+(w.organize_pending||0)+' · Emby 映射 '+(w.mapping_pending||0)+' · 图片 '+(w.artwork_pending||0)+' · 编码核验 '+(w.codec_pending||0)],
       ['元数据配额等待','入库 '+(queue.waiting?.metadata_wait||0)+' · 识别 '+(queue.waiting?.recognition_metadata_wait||0)]])}</section>`+
     `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
-      ['工作容器可用',mib(memory.worker_available_mib)]])}</section></div>`+
-    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'准入是并发上限。仅剩编码核验时串行执行，其他业务可并行。网盘限流和播放优先仍然生效。'}</p>`+
+      ['工作容器可用',mib(memory.worker_available_mib)],['Emby 容器可用',mib(memory.emby_available_mib)]])}</section></div>`+
+    (throttled?`<p class="queue-runtime is-limited">${esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放'))}</p>`:'')+
+    '<p class="queue-runtime">准入是当前并发上限。编码核验计入入库和业务总并发，播放优先。单盘额度可在<a href="#drives">网盘连接</a>的“网盘设置”中调整。</p>'+
     (intake?`<section class="queue-capacity"><section><h4>自动入库状态</h4>${list([
       ['当前',intakeLabel[intake.state]||'等待状态'],['可识别与待确认',Number(intake.eligible)+' 项可识别 · '+Number(intake.review)+' 项待确认'],
       ...(intake.review_recovery?[['待确认复查',String(intake.review_recovery.examined||0)+' 项已评估 · '+String(intake.review_recovery.submitted||0)+' 项已送核（含目录资料 '+String(intake.review_recovery.nfo_submitted||0)+' 项）']]:[]),
@@ -1405,6 +1416,9 @@ function renderConnectorCredentials(){
   form.elements.url.closest('label').hidden=kind==='dianying';
   form.elements.allow_private.closest('label').hidden=kind==='dianying';
   if(kind==='qbittorrent')region.innerHTML=pair(field('username','下载器账号'),field('password','下载器密码','','password'));
+  else if(kind==='emby')region.innerHTML=field('token','访问令牌 / API Key','','password','留空保留此前凭据')+
+    select('concurrency','Emby 请求并发',Array.from({length:8},(_,i)=>[i+1,String(i+1)]),x.config.concurrency??1)+
+    '<small class="field-help">编码核验和资料同步共用连接。此处只控制 Lite 请求 Emby 的并发，不会提高网盘请求频率。</small>';
   else if(kind==='dianying')region.innerHTML=field('cookie','癫影登录 Cookie','','password','使用 name=value; name=value 格式。留空保留此前凭据。');
   else if(kind==='mteam')region.innerHTML=field('token','访问令牌 / API Key','','password','留空保留此前凭据')+field('search_only','仅检索，禁止下载',x.config.search_only??true,'checkbox')+
     select('torrent_storage_fallback','沿用云端直存时，馒头种子怎么处理',[['','等待选用其他存储方式'],['upload_then_delete','先下后传'],['local','本地保留']],x.config.torrent_storage_fallback||'');
@@ -1592,6 +1606,7 @@ if(a==='connector'||a==='metadata-connector'){
       const cfg={...connectionFields(kind,x.config),url:kind==='dianying'?'https://m.dian115.com':f.get('url')||official[kind]||'',interval_seconds:Number(f.get('interval_seconds')),allow_private:kind!=='dianying'&&f.has('allow_private')};
       if(kind==='mteam'){cfg.search_only=f.has('search_only');cfg.torrent_storage_fallback=f.get('torrent_storage_fallback')||'';}
       if(kind==='openlist'&&f.has('root'))cfg.root=f.get('root')||'/';
+      if(kind==='emby'&&f.has('concurrency'))cfg.concurrency=Number(f.get('concurrency'));
       return api('connectors/'+(x.id||uuid()),'PUT',{kind,name:f.get('name'),enabled:f.has('enabled'),config:cfg,credentials:Object.keys(credentials).length?credentials:undefined});
     });
 }
@@ -2032,7 +2047,7 @@ if(a==='automation'){
   const d=(await api('automation/settings')).settings;
   const binary=['scan_enabled','auto_import','window_enabled','people_images','dashboard_thumbnails'];
   const integers=['scan_window_start','scan_window_end','scan_spacing_seconds','scan_pages_per_hour','scan_page_size','index_max_dirs','people_budget_mib','task_retry_minutes',
-    'background_concurrency','workflow_concurrency','recognition_concurrency','transfer_concurrency'];
+    'background_concurrency','workflow_concurrency','recognition_concurrency','transfer_concurrency','codec_concurrency'];
   const stages=['search_concurrency','verify_concurrency','import_concurrency'];
   return modal('编辑自动化',box('入库和检查',field('scan_enabled','定时检查网盘目录',d.scan_enabled,'checkbox')+
     field('auto_import','身份确认后自动入库',d.auto_import,'checkbox')+
@@ -2042,7 +2057,9 @@ if(a==='automation'){
     box('执行并发',field('background_concurrency','业务总并发（1–8）',d.background_concurrency??1,'number','按宿主机和 Lite 的实际余量动态准入。已开始的任务正常完成，网盘扫描独立。')+
       pair(field('workflow_concurrency','任务执行合计（1–8）',d.workflow_concurrency,'number'),field('recognition_concurrency','资源识别上限（1–6）',d.recognition_concurrency,'number'))+
       pair(field('search_concurrency','检索并发（1–8）',d.search_concurrency,'number','留空继承任务执行上限。'),field('verify_concurrency','文件检验并发（1–8）',d.verify_concurrency,'number','留空继承任务执行上限。'))+
-      pair(field('import_concurrency','刮削与入库并发（1–8）',d.import_concurrency,'number','留空继承任务执行上限。'),field('transfer_concurrency','转存与上传上限（1–4）',d.transfer_concurrency,'number')))+
+      pair(field('import_concurrency','刮削与入库并发（1–8）',d.import_concurrency,'number','留空继承任务执行上限。'),field('transfer_concurrency','转存与上传上限（1–4）',d.transfer_concurrency,'number'))+
+      select('codec_concurrency','Emby 编码核验并发',[[1,'1（默认）'],[2,'2'],[3,'3（需多盘）']],d.codec_concurrency??1)+
+      '<small class="field-help">核验占用入库、任务和业务总并发，播放优先。实际准入还受内存、Emby 连接并发及各盘后台和探测上限限制。单盘最多同时探测 2 个文件。</small>')+
     box('运行时间',field('window_enabled','按北京时间限制后台任务',d.window_enabled,'checkbox')+
       pair(field('scan_window_start','开始小时（0–23）',d.scan_window_start,'number'),field('scan_window_end','结束小时（0–24）',d.scan_window_end,'number')))+
     box('网盘与缓存',pair(field('scan_spacing_seconds','同账号分页间隔（秒）',d.scan_spacing_seconds,'number'),field('scan_pages_per_hour','单盘每小时最多翻页次数',d.scan_pages_per_hour,'number'))+

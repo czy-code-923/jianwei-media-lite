@@ -21,7 +21,7 @@ RETRY_READY="""coalesce((labels->>'automation_retry_at')::bigint,0)<extract(epoc
 
 DEFAULTS={'auto_import':False,'scan_enabled':True,'window_enabled':True,'scan_window_start':0,'scan_window_end':24,'scan_spacing_seconds':30,'scan_pages_per_hour':120,'scan_page_size':SCAN_PAGE_DEFAULT,'scan_seconds':21600,'rss_seconds':900,'api_seconds':21600,'max_downloads':1,'people_images':False,'people_budget_mib':32,'media_artwork':True,'rich_metadata':True,'task_retry_minutes':10,'dashboard_thumbnails':True}
 
-def settings():return DEFAULTS|{'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1,'max_downloads':int(db.setting('policy',{}).get('max_active',2))}|db.setting('automation',{})
+def settings():return DEFAULTS|{'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1,'codec_concurrency':1,'max_downloads':int(db.setting('policy',{}).get('max_active',2))}|db.setting('automation',{})
 
 class Settings(BaseModel):
     background_concurrency:int=Field(default=1,ge=1,le=8)
@@ -31,6 +31,7 @@ class Settings(BaseModel):
     search_concurrency:int|None=Field(default=None,ge=1,le=8)
     verify_concurrency:int|None=Field(default=None,ge=1,le=8)
     import_concurrency:int|None=Field(default=None,ge=1,le=8)
+    codec_concurrency:int=Field(default=1,ge=1,le=3,strict=True)
     auto_import:bool=False
     scan_enabled:bool=True
     window_enabled:bool=True

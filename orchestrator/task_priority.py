@@ -23,7 +23,14 @@ def follow_active(conn,manual_only=False):
           WHERE w.foreground AND NOT w.held AND NOT w.omitted AND NOT w.cancel_requested
           AND w.state<>'blocked' AND j.policy ? '_subscription_id'
           AND (w.lease_until>now() OR (
-            (NOT %s OR w.manual) AND (w.next_run<=now() OR
+            (NOT %s OR w.manual)
+            AND (w.state<>'importing' OR w.progress NOT IN (96,97) OR NOT EXISTS (
+              SELECT 1 FROM connectors c WHERE c.kind='openlist' AND c.enabled
+                AND c.config->>'probe_limit'='0'
+                AND NOT EXISTS(SELECT 1 FROM connectors d WHERE d.kind='openlist' AND d.enabled
+                  AND coalesce(d.config->>'probe_limit','1')<>'0'
+                  AND d.config->>'playback_helper_for' IS NULL)))
+            AND (w.next_run<=now() OR
               (w.state='importing' AND w.progress IN (96,97) AND w.last_error=''
                AND w.next_run<=now()+interval '2 seconds'))
             AND (w.state<>'searching' OR j.context ? 'dian_feed_id' OR w.immediate

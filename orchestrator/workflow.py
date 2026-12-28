@@ -273,9 +273,9 @@ def transition(job, state, progress, context=None, wait=1, *, note=None):
             pass
 
 def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
-    from .background_budget import playback_active
+    from .background_budget import playback_active,busy
+    from .queue_service import stage_admission,CODEC_ITEMS
     with db.tx() as c:
-        full=[]
         # A priority job cannot preempt an in-flight ffprobe. Leave it due
         # instead of claiming it, losing the probe race and backing off 30 s.
         # Serialize just the short DB admission even with default stage limits.
@@ -283,26 +283,15 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
         playing=playback_active(c)
         from .task_priority import follow_active
         defer_auto=not playing and not manual_only and follow_active(c)
-        probe_occupied=c.execute("""SELECT EXISTS(SELECT 1 FROM operation_leases
-            WHERE key='probe:global' AND expires_at>now()) OR EXISTS(
-            SELECT 1 FROM job_workset WHERE lease_until>now()
-            AND state='importing' AND progress IN (96,97)) AS busy""").fetchone()['busy']
-        probe_busy=probe_occupied
-        if stage_limits:
-            from .queue_capacity import STAGES
-            active={row['state']:row['n'] for row in c.execute("""SELECT state,count(*) AS n FROM job_workset
-                WHERE lease_until>now() GROUP BY state""")}
-            if not probe_busy:
-                from .background_budget import busy
-                probe_busy=busy(reclaim_clean_cache=True)
-            for field,maximum in stage_limits.items():
-                states=STAGES[field]
-                if sum(active.get(state,0) for state in states)>=maximum:full.extend(states)
+        full,free,items=stage_admission(c,stage_limits)
+        probe_occupied=not free
+        probe_busy=probe_occupied or (bool(stage_limits) and busy(reclaim_clean_cache=True))
         # Sort narrow rows, never thousands of full JSON documents. Re-check
         # every condition on the real job under its row lock. A stale candidate,
         # a closed subscription window or a racing claimant gets the full query.
         prefer_probe=bool(stage_limits and stage_limits.get('import_concurrency',1)>1 and not probe_busy)
-        first=c.execute("""SELECT id FROM (SELECT *,foreground OR id IN (
+        projection="""SELECT id,state='importing' AND progress IN (96,97) AND NOT cancel_requested AS codec
+            FROM (SELECT *,foreground OR id IN (
               SELECT job_id FROM requests WHERE job_id IS NOT NULL AND status IN ('accepted','downloading')
             ) AS priority FROM job_workset
             WHERE next_run<=now() AND (lease_until IS NULL OR lease_until<now())
@@ -316,8 +305,15 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
             ORDER BY cancel_requested DESC,priority DESC,immediate DESC,
               (%s AND state='importing' AND progress IN (96,97)) DESC,
               next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
-                ELSE interval '0 seconds' END,created_at,id LIMIT 1""",
-            (full,playing,manual_only,foreground_only,defer_auto,probe_occupied,probe_busy,prefer_probe)).fetchone()
+                ELSE interval '0 seconds' END,created_at,id"""
+        params=(full,playing,manual_only,foreground_only,defer_auto,probe_occupied,probe_busy,prefer_probe)
+        if items:
+            # Check mapped items lazily after sorting the small workset rows.
+            projection=f"""SELECT id FROM ({projection} OFFSET 0) candidate
+                WHERE NOT codec OR NOT EXISTS(SELECT 1 FROM jobs WHERE jobs.id=candidate.id
+                    AND {CODEC_ITEMS} && %s::text[])"""
+            params+= (items,)
+        first=c.execute(projection+' LIMIT 1',params).fetchone()
         if not first:return None
         statement=f"""SELECT id,context->>'run_now'='true' AS run_now FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
@@ -326,6 +322,8 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
           AND (NOT %s OR cancel_requested OR context->>'automatic_origin' IS DISTINCT FROM 'true'
             OR context->>'run_now'='true' OR {FOREGROUND})
           AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97))
+          AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97)
+            OR NOT ({CODEC_ITEMS} && %s::text[]))
           AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97)
             OR context->>'automatic_origin' IS DISTINCT FROM 'true' OR context->>'run_now'='true' OR {FOREGROUND})
           AND (state<>'searching' OR cancel_requested OR context ? 'dian_feed_id' OR context->>'execution_confirmed'='true'
@@ -336,9 +334,10 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=jobs.asset_key AND earlier.generation<jobs.generation
             AND earlier.cancel_requested AND earlier.state NOT IN ('completed','failed','cancelled'))
           ORDER BY cancel_requested DESC,{FOREGROUND} DESC,(coalesce(context->>'run_now','false')='true') DESC,
+            (%s AND state='importing' AND progress IN (96,97)) DESC,
             next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
               ELSE interval '0 seconds' END,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1"""
-        args=(manual_only,full,playing,foreground_only,defer_auto,probe_occupied,probe_busy)
+        args=(manual_only,full,playing,foreground_only,defer_auto,probe_occupied,bool(items),items,probe_busy,prefer_probe)
         row=c.execute(statement.replace('FROM jobs WHERE','FROM jobs WHERE id=%s AND',1),(first['id'],*args)).fetchone()
         if not row:row=c.execute(statement,args).fetchone()
         if not row:
@@ -1031,6 +1030,7 @@ def resume_mapped_import(job,emby,library,meta):
 def finish_import(job,emby,meta,known_sources=None):
     from .emby_streams import verified_probe,has_primary_track,AUDIO
     from .adapters import NoMediaTracks
+    from . import probe_guard
     identity,ctx=job['identity'],job['context']
     if not ctx.get('artwork_synced'):
         from . import artwork
@@ -1058,7 +1058,9 @@ def finish_import(job,emby,meta,known_sources=None):
             if native_call:
                 transition(job,'importing',97,ctx,1)
                 return
-            try:info=emby.probe(resource['emby_item_id'],resource['emby_source_id'])
+            try:
+                with probe_guard.target(resource):
+                    info=emby.probe(resource['emby_item_id'],resource['emby_source_id'])
             except NoMediaTracks:
                 from .media_file_check import check_after_no_tracks
                 check_after_no_tracks(resource)
@@ -1218,12 +1220,14 @@ def save_resource(job, connector_id, path, size, *, file_name=None):
         return rid
 
 def work_once(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
+    from . import probe_guard
     job=claim(owner,manual_only,foreground_only,**({'stage_limits':stage_limits} if stage_limits else {}))
     if not job:
         return False
     stop=threading.Event()
     thread=threading.Thread(target=heartbeat,args=(job,stop),daemon=True)
     thread.start()
+    token=probe_guard.job_id.set(job['id'])
     try:
         from .task_priority import operation
         with operation(job['foreground'] or job['context'].get('share_origin',False)):
@@ -1250,6 +1254,7 @@ def work_once(owner,manual_only=False,foreground_only=False,*,stage_limits=None)
             from .observability import error
             error('task',e,job['id'],conn=c)
     finally:
+        probe_guard.job_id.reset(token)
         stop.set()
         thread.join(timeout=1)
         with db.tx() as c:

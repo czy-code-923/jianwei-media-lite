@@ -62,7 +62,7 @@ def test_concurrent_lanes_keep_manual_gates_and_hot_reload_without_interrupt(mon
     cfg=queue_capacity.PRESETS['balanced']|{'background_concurrency':3};release=threading.Event();calls=[];lock=threading.Lock()
     monkeypatch.setattr(automation,'settings',lambda:cfg)
     monkeypatch.setattr(automation,'in_window',lambda cfg:False)
-    monkeypatch.setattr(queue_capacity,'decision',lambda cfg:{
+    monkeypatch.setattr(queue_capacity,'decision',lambda cfg,**kwargs:{
         'effective':queue_capacity.configured(cfg),'effective_total':cfg['background_concurrency']})
     monkeypatch.setattr(queue_service,'ready_lanes',lambda manual:{'workflow_concurrency':1,'recognition_concurrency':1,'transfer_concurrency':1})
     def action(kind,manual_only):
@@ -111,7 +111,7 @@ def test_ready_workflow_uses_all_slots_when_other_queues_are_empty(monkeypatch):
     release=threading.Event()
     monkeypatch.setattr(automation,'settings',lambda:cfg)
     monkeypatch.setattr(automation,'in_window',lambda _:True)
-    monkeypatch.setattr(queue_capacity,'decision',lambda _:dict(effective=queue_capacity.configured(cfg),effective_total=4))
+    monkeypatch.setattr(queue_capacity,'decision',lambda _,**kwargs:dict(effective=queue_capacity.configured(cfg),effective_total=4))
     for i in range(5):workflow.create_job(str(i),IDENT|{'media_id':i+100})
     with db.tx() as c:
         c.execute("UPDATE jobs SET next_run=now()+interval '1 hour' WHERE title='4'")

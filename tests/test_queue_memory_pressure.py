@@ -10,10 +10,10 @@ def test_higher_configurable_lane_and_stage_limits_keep_memory_backpressure(monk
     monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{'shared_available_bytes':1024*queue_capacity.MIB})
     result=queue_capacity.decision(cfg)
     assert result['effective_total']==8 and result['effective']['recognition_concurrency']==6
-    assert result['stage_limits']=={'search_concurrency':2,'verify_concurrency':5,'import_concurrency':4}
+    assert result['stage_limits']=={'search_concurrency':2,'verify_concurrency':5,'import_concurrency':4,'codec_concurrency':1}
     monkeypatch.setattr(queue_capacity.resource_budget,'snapshot',lambda:{'shared_available_bytes':150*queue_capacity.MIB})
     result=queue_capacity.decision(cfg)
-    assert result['effective_total']==2 and set(result['stage_limits'].values())=={2}
+    assert result['effective_total']==2 and result['stage_limits']=={'search_concurrency':2,'verify_concurrency':2,'import_concurrency':2,'codec_concurrency':1}
 
 def memory(tmp_path,monkeypatch,current=768,reclaim=280,slab=40,stall=0):
     for name,value in {'memory.max':str(768*1048576),'memory.current':str(current*1048576),

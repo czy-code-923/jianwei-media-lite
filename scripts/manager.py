@@ -322,6 +322,17 @@ def browser_available(limit,current,host,clean):
     return max(0,min(limit-current+min(clean,limit*2//5)-32*1024**2,host-128*1024**2))
 
 
+def emby_headroom(scope):
+    """Read just the local Emby cgroup. Never count swap as free RAM."""
+    limit=int((scope/'memory.max').read_text())
+    used=int((scope/'memory.current').read_text())
+    stat=dict(line.split() for line in (scope/'memory.stat').read_text().splitlines())
+    reclaim=min(limit//4,int(stat.get('inactive_file',0)))
+    pids=(scope/'pids.max').read_text().strip()
+    room=int(pids)-int((scope/'pids.current').read_text()) if pids!='max' else None
+    return {'emby_available_bytes':max(0,limit-used+reclaim),'emby_pid_room':room}
+
+
 def publish_budget(manager,stop):
     parent=manager.env().get('JW_CGROUP_PARENT','')
     if not re.fullmatch(r'jianwei(?:-[a-z0-9]+)*\.slice',parent):return
@@ -330,6 +341,8 @@ def publish_budget(manager,stop):
     if not group or not (root/'memory.max').exists():return
     previous_cpu=None
     next_cache_trim=0
+    emby=None
+    retry_at=0
     while not stop.is_set():
         try:
             maximum=(root/'memory.max').read_text().strip()
@@ -352,6 +365,19 @@ def publish_budget(manager,stop):
                 'memory_reclaimable_bytes':reclaimable,'memory_anon_bytes':int(stats.get('anon',0))+int(stats.get('shmem',0)),
                 'host_available_bytes':host,'host_cpu_busy':host_busy,'cpus':int(quota)/int(period) if quota!='max' else os.cpu_count(),
                 'cpu_usage_usec':int(cpu.get('usage_usec',0)),'memory_events':(root/'memory.events').read_text().strip()}
+            # Resolve the fixed local container on startup/recreation, not on
+            # every sample. A stale or missing scope never enables extra probes.
+            try:
+                if emby is None and time.monotonic()>=retry_at:
+                    retry_at=time.monotonic()+30
+                    cid=run(['docker','inspect','--format','{{.Id}}',PROJECT+'-emby-1'],
+                            capture_output=True,text=True,timeout=2).stdout.strip()
+                    if re.fullmatch('[a-f0-9]{64}',cid):
+                        scope=root/('docker-'+cid+'.scope')
+                        if scope.is_dir() and scope.resolve()==scope:emby=scope
+                if emby is not None:state.update(emby_headroom(emby))
+            except (OSError,ValueError,subprocess.SubprocessError):
+                emby=None
             path=Path('/run/jianwei-lite-budget/resources.json')
             write(path,json.dumps(state),0o640)
             os.chown(path,0,10004)

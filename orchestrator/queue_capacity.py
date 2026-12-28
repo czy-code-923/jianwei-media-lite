@@ -44,7 +44,55 @@ def worker_memory():
     except (OSError,ValueError,KeyError,StopIteration):pass
     return result
 
-def decision(cfg):
+def codec_limit(cfg,import_limit,shared,host_free,worker_free,accounts=None):
+    """A probe holds both an import slot and native memory outside the Python worker."""
+    requested=max(1,min(3,int(cfg.get('codec_concurrency',1))))
+    cap=min(requested,import_limit)
+    reasons=[]
+    if cap<requested:reasons.append('当前业务或入库准入为 '+str(cap))
+    if accounts is not None:
+        from .play_capacity import probe_limit
+        disks=[r['config'] for r in accounts if r['kind']=='openlist' and not r['config'].get('playback_helper_for')]
+        servers=[int(r['config'].get('concurrency',1)) for r in accounts if r['kind']=='emby']
+        if disks:
+            capacity=sum(min(2,probe_limit(c)) for c in disks)
+            if capacity<requested:reasons.append('网盘探测与后台额度合计 '+str(capacity)+'，可在网盘连接中调整')
+            cap=min(cap,capacity)
+        if servers:
+            if min(servers)<requested:reasons.append('Emby 连接并发上限 '+str(min(servers)))
+            cap=min(cap,min(servers))
+    if cap>1:
+        if not shared.get('shared_ready') or any(shared.get(k) is None for k in
+                ('emby_available_bytes','shared_available_bytes')) or not host_free:
+            reasons.append('等待主机和 Emby 容器余量采样，暂按单路核验')
+            cap=1
+        else:
+            # Additional native ffprobe processes share Emby's separate
+            # cgroup and PID ceiling. Never use the host estimate alone.
+            thresholds=[('主机可用内存',host_free,416,704),
+                        ('服务组可用内存',shared['shared_available_bytes']//MIB,224,384),
+                        ('Emby 可用内存',shared['emby_available_bytes']//MIB,192,320),
+                        ('工作容器可用内存',worker_free,96,144)]
+            for name,free,two,three in thresholds:
+                if free is None:continue
+                safe=3 if free>=three else 2 if free>=two else 1
+                if safe<cap:
+                    reasons.append(f'{name}约 {free} MiB，暂限 {safe} 路')
+                    cap=safe
+            room=shared.get('emby_pid_room')
+            if room is not None and room<12*cap:
+                cap=max(1,room//12)
+                reasons.append('Emby 进程和线程余量不足，暂限 '+str(cap)+' 路')
+    return cap,reasons
+
+
+def probe_accounts(c):
+    return c.execute("""SELECT kind,config FROM connectors WHERE enabled
+        AND kind IN ('openlist','emby') AND config->>'deleted' IS DISTINCT FROM 'true'
+        AND config->>'deleting' IS DISTINCT FROM 'true'""").fetchall()
+
+
+def decision(cfg,*,drive_limits=False,conn=None):
     values=configured(cfg);info=host();memory=worker_memory();reasons=[]
     requested=max(1,min(MAX_TOTAL,int(cfg.get('background_concurrency',1))))
     shared=resource_budget.snapshot()
@@ -71,7 +119,15 @@ def decision(cfg):
     budget={'host_available_mib':available,'shared_available_mib':shared_free,'worker_available_mib':worker_free,
             'shared_limit_mib':round(shared['memory_limit_bytes']/MIB) if shared.get('memory_limit_bytes') else None}
     effective={k:min(value,total) for k,value in values.items()}
-    return {'configured':values,'effective':effective,'stage_limits':stage_limits(cfg,effective['workflow_concurrency']),
+    stages=stage_limits(cfg,effective['workflow_concurrency'])
+    accounts=None
+    if conn is not None:accounts=probe_accounts(conn)
+    elif drive_limits:
+        with db.tx() as c:accounts=probe_accounts(c)
+    stages['codec_concurrency'],notes=codec_limit(cfg,stages['import_concurrency'],shared,available,worker_free,accounts)
+    if shared.get('emby_available_bytes') is not None:
+        budget['emby_available_mib']=shared['emby_available_bytes']//MIB
+    return {'configured':values,'effective':effective,'stage_limits':stages,'codec_reasons':notes,
             'configured_total':requested,'effective_total':total,'reasons':reasons,'worker_memory':memory,'memory_budget':budget}
 
 def limits(cfg):return decision(cfg)['effective']
@@ -117,5 +173,6 @@ def snapshot(cfg):
             'effective':activity.get('effective',{}),'activity':activity,'heartbeat_age_seconds':age,'stale':age>=30,
             'configured_total':int(cfg.get('background_concurrency',1)),'effective_total':activity.get('effective_total'),
             'stages':stage_activity(),'stage_limits':activity.get('stage_limits',{}),
+            'codec_configured':cfg.get('codec_concurrency',1),'codec_reasons':activity.get('codec_reasons',[]),
             'reasons':activity.get('reasons',[]),'worker_memory':activity.get('worker_memory',{}),'memory_budget':activity.get('memory_budget',{}),
             'note':'宿主机余量、Lite 共享预算和工作容器余量共同决定可接任务数。限额变化只影响后续准入，网盘限流和播放优先独立生效。'}

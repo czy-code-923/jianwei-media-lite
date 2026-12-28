@@ -11,6 +11,7 @@ from .adapters import Deferred,OpenList,UpstreamError
 from .security import GuardError,endpoint
 
 INVALID_MKV='已复核网盘 MKV 开头和中段为零数据，缺少媒体头；请更换此文件后重新入库'
+INVALID_HEADER='两次核验均未能解码，MKV 文件开头 4 KiB 为零且中段有数据，缺少媒体头；请核对或更换片源'
 INVALID_ORIGINAL='原文件无法解码，当前副本的大小和强散列完全相同；请更换有效片源'
 CHUNK=4096
 
@@ -50,24 +51,29 @@ def suspect_zero(resource):
             if int(info.get('size') or 0)!=resource['size'] or fingerprint(info)[1]!=resource['provider_hash']:return False
             reference=cloud.proxy_link(resource['path'],'JianweiMedia/1.0')
             with httpx.Client(timeout=8,trust_env=False,follow_redirects=False) as client:
-                for start in (0,resource['size']//2):
-                    if background_budget.playback_active():return False
-                    if range_bytes(client,reference,start,resource['size'])!=bytes(CHUNK):return False
+                if background_budget.playback_active():return False
+                if range_bytes(client,reference,0,resource['size'])!=bytes(CHUNK):return False
+                if background_budget.playback_active():return False
+                middle=range_bytes(client,reference,resource['size']//2,resource['size'])
+                if not middle or len(middle)!=CHUNK:return False
+                return 'both' if middle==bytes(CHUNK) else 'header'
     except (UpstreamError,httpx.HTTPError,HTTPException,GuardError):return False
-    return True
 
 
 def check_after_no_tracks(resource):
-    if not suspect_zero(resource):return
+    finding=suspect_zero(resource)
+    if not finding:return
+    message=INVALID_HEADER if finding=='header' else INVALID_MKV
     with db.tx() as c:
         row=c.execute("""SELECT labels FROM resources WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s
           AND emby_item_id=%s AND available AND retired_at IS NULL FOR UPDATE""",
           (resource['id'],resource['path'],resource['size'],resource['provider_hash'],resource['emby_item_id'])).fetchone()
         if not row:return
-        confirmed=bool(row['labels'].get('probe_zero'))
-        tag='invalid_media' if confirmed else 'probe_zero'
-        c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({tag:True}),resource['id']))
+        prior=row['labels'].get('probe_zero')
+        confirmed=prior==finding or (prior is True and finding=='both')
+        flag={'invalid_media':True} if confirmed else {'probe_zero':finding}
+        c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb(flag),resource['id']))
         if confirmed and not row['labels'].get('invalid_media'):
-            db.audit('media_header_invalid',INVALID_MKV,resource['id'],conn=c)
-    if confirmed:raise UpstreamError(INVALID_MKV,permanent=True)
-    raise Deferred('网盘 MKV 返回零数据，将再复核一次文件头与中段',retry_after=300)
+            db.audit('media_header_invalid',message,resource['id'],conn=c)
+    if confirmed:raise UpstreamError(message,permanent=True)
+    raise Deferred('网盘 MKV 文件头返回零数据，将再复核一次文件头与中段',retry_after=300)
