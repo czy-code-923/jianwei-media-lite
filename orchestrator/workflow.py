@@ -127,6 +127,10 @@ def retry_share_source(job,reason,*,unavailable=False,partial=False):
     from . import sources
     ctx=job['context']
     candidate=ctx.pop('candidate',None) or ctx.get('selected_candidate')
+    if ctx.get('search_result_id') and ctx.get('selected_candidate'):
+        # An explicit click authorizes the selected share only. A replacement
+        # that requires another unlock is shown for confirmation.
+        ctx['confirm_new_unlock']=True
     ctx.pop('selected_candidate',None)
     if candidate:
         ctx['rejected_candidates']=list(dict.fromkeys([*ctx.get('rejected_candidates',[]),sources.fingerprint(candidate)]))[-100:]
@@ -564,11 +568,21 @@ def step(job):
         from . import sources
         if ctx.get('source_retry_at') and time.time()>=ctx['source_retry_at']:
             ctx.pop('rejected_candidates',None);ctx.pop('source_retry_at',None)
-        search_options={'force_api':True} if ctx.pop('refresh_stale_source',False) and not job['policy'].get('_follow_poll_seconds') else {}
+        search_options={}
+        if ctx.pop('refresh_stale_source',False):
+            # Refresh the affected season, never force unrelated PT/RSS polls.
+            search_options['refresh_dian']=True
         source_policy=job['policy']|{'_dian_existing_only':True} if ctx.get('dian_existing_only') else job['policy']
         if identity.get('episode') and (ctx.get('share_fallback') or ctx.get('prefer_single_episode')):
             source_policy=source_policy|{'_prefer_single_episode':True}
-        candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
+        ctx.pop('_waiting_sources',None)
+        ctx.pop('source_wait',None)
+        try:
+            candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
+        except Deferred:
+            if search_options.get('refresh_dian'):ctx['refresh_stale_source']=True
+            ctx['source_wait']=True
+            raise
         if not candidates:
             ctx['_waiting_sources']=True
             note=WAITING_VERIFIED_SHARE if ctx.get('dian_existing_only') else WAITING_SOURCE
@@ -607,7 +621,9 @@ def step(job):
                 ctx.pop('manual_run',None);ctx.pop('subscription_check_only',None)
                 if db.system()['paused'] or not automation.in_window():
                     transition(job,'searching',0,ctx,1);return
-        if job['policy'].get('execution_mode')=='manual' and not ctx.get('execution_confirmed'):
+        confirm_replacement=ctx.get('confirm_new_unlock') and not ctx['candidate'].get('dian_unlocked')
+        if (job['policy'].get('execution_mode')=='manual' and not ctx.get('execution_confirmed')
+                or confirm_replacement and not (ctx.get('selected_candidate') and ctx.get('execution_confirmed'))):
             ctx.update(dispatch_hold=True,_resume_state='searching',candidate_confirmation=True,selected_candidate=dict(ctx['candidate']))
             transition(job,'blocked',0,ctx)
             with db.tx() as c:emit(c,job,'searching',0,'已匹配资源，等待管理员确认执行；尚未下载或转存')
@@ -624,6 +640,8 @@ def step(job):
             if not choice:raise UpstreamError('请为癫影任务指定已授权的115主盘，未消耗解锁额度',permanent=True)
             target=choice['id']
             from .dianying import CandidateChanged,UnlockBudgetExceeded
+            if ctx.get('confirm_new_unlock') and not ctx.get('execution_confirmed'):
+                ctx['candidate']['dian_existing_only']=True
             try:url=adapter(site).acquire(ctx['candidate'],identity)
             except UnlockBudgetExceeded as error:
                 if ctx.get('selected_candidate') or len(candidates)==1:
@@ -635,6 +653,9 @@ def step(job):
                 ctx['source_retry_at']=int(time.time())+error.retry_after
                 transition(job,'searching',0,ctx,1)
                 return
+            except Deferred:
+                ctx['source_wait']=True
+                raise
             except CandidateChanged:
                 ctx['refresh_stale_source']=True
                 retry_share_source(job,'所选分享无法唯一复核')
@@ -645,11 +666,20 @@ def step(job):
                                        retry_empty=True)
             feed_id=result.get('id') or result.get('feed_id')
             if not feed_id:raise UpstreamError('分享队列没有返回任务凭证；未重复解锁',permanent=True)
+            if result.get('skipped'):
+                with db.tx() as c:
+                    empty=c.execute("""SELECT 1 FROM feeds f WHERE id=%s AND config->>'intake_superseded'='true'
+                      AND config->>'intake_scan_complete'='true' AND NOT EXISTS
+                      (SELECT 1 FROM feed_entries WHERE feed_id=f.id AND state<>'filtered')""",(uuid.UUID(feed_id),)).fetchone()
+                if empty:
+                    retry_share_source(job,'同一分享目录已核实缺集，继续查找其他来源')
+                    return
             with db.tx() as c:
                 options={k:v for k,v in job['policy'].items() if k in ('primary_account','secondary_accounts','quality','max_size_gb')}
                 options['automatic_intake']=not bool(ctx.get('manual_run'))
                 options['intake_job_id']=str(job['id']);options['primary_account']=target
                 options['dian_candidate']=ctx['candidate']
+                options['intake_titles']=list(dict.fromkeys(t.strip() for t in titles if isinstance(t,str) and t.strip() and len(t)<=160))[:32]
                 c.execute('UPDATE feeds SET manual_requested=%s,config=config||%s WHERE id=%s',(bool(ctx.get('manual_run')),Jsonb(options),uuid.UUID(feed_id)))
             ctx.update(dian_feed_id=str(feed_id),intake_storage_account=target);transition(job,'searching',10,ctx,30);return
         if job['policy']['mode']=='cloud_direct':
@@ -1196,7 +1226,7 @@ def work_once(owner,manual_only=False,foreground_only=False,*,stage_limits=None)
             updated=c.execute("UPDATE jobs SET state=%s,last_error=%s,attempt=%s,next_run=now()+%s*interval '1 second',context=%s,updated_at=now() WHERE id=%s AND lease_owner=%s",(state,msg,attempt,delay,Jsonb(job['context']),job['id'],owner))
             if updated.rowcount and failed:
                 emit(c,job,'failed',job['progress'],msg)
-            elif updated.rowcount and state=='searching' and msg in (WAITING_VERIFIED_SHARE,WAITING_SOURCE) and job['last_error']!=msg:
+            elif updated.rowcount and state=='searching' and (msg in (WAITING_VERIFIED_SHARE,WAITING_SOURCE) or job['context'].get('source_wait')) and job['last_error']!=msg:
                 emit(c,job,state,job['progress'],msg)
             from .observability import error
             error('task',e,job['id'],conn=c)

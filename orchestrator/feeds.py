@@ -227,6 +227,28 @@ def entry_identity(feed,title):
             parent_season=media.release_scope(parent).get('season')
             if parent_season is not None and int(parent_season)!=int(identity['season']):return {}
     ep=media.episode_number(leaf)
+    if identity.get('media_type')=='tv' and identity.get('season') and feed['config'].get('collection_only'):
+        from .release_names import normalize,title_matches
+        from .naming import PROVIDER_TAG
+        cfg=feed['config']
+        names=[cfg.get('title_hint'),*cfg.get('intake_titles',[])]
+        stem=normalize(Path(leaf).stem)
+        if any(provider.lower()==identity.get('source') and int(mid)!=int(identity['media_id'])
+               for provider,mid in PROVIDER_TAG.findall(stem)):return {}
+        scope=media.release_scope(stem)
+        if scope.get('conflict') or scope.get('pack') and scope.get('start'):return {}
+        explicit={int(n) for n in re.findall(r'第\s*(\d{1,4})\s*[话話集]',stem)}
+        if scope.get('start'):explicit.add(scope['start'])
+        number=media.bound_episode(leaf,names)
+        if number:explicit.add(number)
+        if len(explicit)>1 or (explicit and not 1<=min(explicit)<=10000):return {}
+        if cfg.get('dian_candidate') and any(names):
+            # A different CJK series with the same SxxExx cannot inherit
+            # the share's TMDB binding. Keep numeric and original-language names.
+            prefix=re.split(r'(?i)S\d{1,3}[ ._-]*E\d|第\s*\d+\s*[季话話集]',stem,maxsplit=1)[0].strip(' ._-')
+            prefix=re.sub(r'[\[【][^\]】]+[\]】]','',prefix).strip(' ._-')
+            if prefix!=stem and re.search(r'[\u3400-\u9fff]',prefix) and not any(title_matches(prefix,t) for t in names if t):return {}
+        if not ep and explicit:ep=(int(scope.get('season') or identity['season']),next(iter(explicit)))
     if not ep and identity.get('media_type')=='tv' and identity.get('season'):
         from .naming import parse
         parsed=parse('/'+safe_name(feed.get('name') or '已绑定剧集')+'/Season %02d/'%int(identity['season'])+leaf)
@@ -242,6 +264,7 @@ def entry_identity(feed,title):
     if ep and identity:
         bound=feed['config'].get('identity') or {}
         if bound.get('season') and int(bound['season'])!=ep[0]:return {}
+        if bound.get('episode') and int(bound['episode'])!=ep[1]:return {}
         if bound.get('episode_start') and ep[1]<int(bound['episode_start']) or bound.get('episode_end') and ep[1]>int(bound['episode_end']):return {}
         identity={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
         identity.update(media_type='tv',season=ep[0],episode=ep[1])

@@ -88,6 +88,45 @@ class GatewaySettings(BaseModel):
     interval_seconds:int|None=Field(default=None,ge=1,le=3600)
     concurrency:int|None=Field(default=None,ge=1,le=8)
 
+def search_scope(candidate):
+    scope=media.candidate_scope(candidate)
+    if not scope.get('conflict') and not scope.get('start') and not scope.get('pack'):
+        scope=media.release_scope(candidate.get('alt_title','')) or scope
+    return scope
+
+
+def selected_identity(identity,scope,*,collection_only=False):
+    """Bind a search receipt to the chosen release, including pre-upgrade receipts."""
+    if collection_only and (identity.get('media_type')!='tv' or not scope.get('pack')):
+        raise ValueError('仅合集执行需要选择一份剧集合集')
+    if identity.get('media_type')!='tv':return dict(identity)
+    season=scope.get('season')
+    if scope.get('conflict') or not season or not media.season_in_scope(identity,season):
+        raise ValueError('无法确认所选资源的季数，请指定季数后重新检索')
+    target=media.season_identity(identity,season)
+    first,last=scope.get('start'),scope.get('end')
+    episode=identity.get('episode')
+    if episode or identity.get('episode_start') or identity.get('episode_end'):
+        low=int(episode or identity.get('episode_start') or 1)
+        high=int(episode or identity.get('episode_end') or low)
+        if first:
+            low=max(first,low)
+            high=min(last,high)
+    elif first:
+        low,high=first,last
+    elif scope.get('pack') and not collection_only:
+        return target
+    else:
+        raise ValueError('无法确认资源覆盖范围，请指定单集或起止集后重新检索')
+    if not 1<=low<=high<=10000 or high-low>=2000:
+        raise ValueError('所选资源与目标集数不符或范围过大，请缩小范围后重新检索')
+    if scope.get('episodes') and not set(range(low,high+1)).issubset(scope['episodes']):
+        raise ValueError('这份合集的集数不连续，请指定其中的单集或连续范围后重新检索')
+    for key in ('episode','episode_start','episode_end'):target.pop(key,None)
+    if low==high:return target|{'episode':low}
+    return target|{'episode_start':low,'episode_end':high}
+
+
 def content_search(body):
     from . import request_inventory
     if not media.valid_identity(body.identity) or body.identity.get('media_type') not in ('movie','tv'):
@@ -127,20 +166,20 @@ def content_search(body):
     for candidate in candidates:
         source=catalog.get(str(candidate['source']))
         if not source:continue
-        scope=media.candidate_scope(candidate)
+        scope=search_scope(candidate)
         if body.scope=='collection' and not scope.get('pack') or body.scope=='episode' and scope.get('pack'):continue
         if not media.matches(candidate,identity,titles):continue
-        use_identity=identity
         season=scope.get('season')
-        if broad:
-            if season not in season_numbers:continue
-            use_identity=media.season_identity(identity,season)
-            if not scope.get('pack') and scope.get('start')==scope.get('end') and scope.get('start'):
-                use_identity['episode']=scope['start']
+        if broad and season not in season_numbers:continue
+        scope_error=''
+        try:use_identity=selected_identity(identity,scope)
+        except ValueError as error:
+            use_identity=identity
+            scope_error=str(error)
         billed=pt_accounting.billing_source(source,catalog)
         rid=uuid.uuid4()
         payload={'candidate':candidate,'identity':use_identity,'title':body.title,'quality':body.quality,'source_policy':policy}
-        blocked=pt_accounting.blocked_reason(billed,candidate) or sources.reason(source) or sources.reason(billed)
+        blocked=scope_error or pt_accounting.blocked_reason(billed,candidate) or sources.reason(source) or sources.reason(billed)
         if not blocked and source['config'].get('download_site_id') and billed is source:blocked='RSS 关联的下载来源不可用'
         results.append({'id':str(rid),'title':candidate['title'],'size':candidate['size'],'seeders':candidate['seeders'],
                         'quality':media.quality(candidate['title']),'site':source['name'],'accounting':pt_accounting.estimate(billed,candidate),
@@ -388,14 +427,10 @@ def install(app,admin):
         selected_quality=media.quality(data['candidate']['title'])['resolution']
         selected_source={k:v for k,v in data.get('source_policy',{}).items() if k in ('source_mode','site_ids')}
         chosen_policy=storage_policy(body.policy|selected_source)|{'quality':selected_quality if selected_quality!='unknown' else data['quality'],'upgrade':body.upgrade}
-        if body.subscribe and (data['identity'].get('media_type')!='tv' or not data['identity'].get('season')):raise HTTPException(400,'追新需指定剧集季数')
-        identity=dict(data['identity'])
-        if body.collection_only:
-            scope=media.candidate_scope(data['candidate'])
-            if identity.get('media_type')!='tv' or not scope.get('pack') or not scope.get('start') or not scope.get('season'):
-                raise HTTPException(400,'仅合集执行需明确季数和起止集；请先指定范围后重新检索')
-            identity.pop('episode',None);identity.update(season=scope['season'],episode_start=scope['start'],episode_end=scope['end'])
-            chosen_policy['collection_only']=True
+        try:identity=selected_identity(data['identity'],search_scope(data['candidate']),collection_only=body.collection_only)
+        except ValueError as error:raise HTTPException(400,str(error)) from None
+        if body.subscribe and (identity.get('media_type')!='tv' or not identity.get('season')):raise HTTPException(400,'追新需指定剧集季数')
+        if body.collection_only:chosen_policy['collection_only']=True
         candidate=dict(data['candidate'])
         effective=storage_summary(chosen_policy)
         from . import sources
@@ -418,7 +453,8 @@ def install(app,admin):
             if body.subscribe:
                 from .subscription_plan import save
                 ident=dict(identity);start=ident.pop('episode',ident.get('episode_start',1))
-                if not body.collection_only:ident.pop('episode_start',None);ident.pop('episode_end',None)
+                if body.collection_only and identity.get('episode'):ident.update(episode_start=start,episode_end=start)
+                elif not body.collection_only:ident.pop('episode_start',None);ident.pop('episode_end',None)
                 sid=uuid.uuid5(uuid.NAMESPACE_URL,'jianwei-subscription:'+media.asset_key(ident))
                 subscription_id,_=save(c,sid,data['title'],ident,chosen_policy|{'start_episode':start,
                     'subscription_mode':'collection' if body.collection_only else 'episodes',

@@ -41,26 +41,79 @@ def selected_card(values,candidate,*,read_unlocked=False):
     if len(matches)!=1:raise CandidateChanged('分享已变化或无法唯一核实，未获取或扣分')
     return matches[0]
 
+def card_scope(text):
+    # The release title can contain the FIRST file's season/episode. Prefer
+    # the site's standalone range, including labels wrapped over several lines.
+    season=r'第\s*\d+\s*季'
+    episode=r'(?:第\s*)?\d+(?:\s*[-~至到–—]\s*(?:第\s*)?\d+)?'
+    parts=r'(?:'+episode+r'(?:\s*集)?\s*[/、,，;；·]\s*)*'+episode+r'\s*集'
+    for separator in (r'\s*[·•・:：|]\s*',r'\s+'):
+        match=re.search(r'^[^\S\n]*'+season+separator+parts+r'[^\S\n]*$',text,re.M)
+        if match:return re.sub(r'\s*\n\s*',' ',match[0])
+    return next((s for s in text.splitlines() if re.search(season,s)),'')
+
+
 def card_value(value):
     text=value['text'];titles=[s for s in value['titles'] if s and s not in ('已解锁次数','解锁积分','VIP 免费，原解锁积分','115 网盘分享')]
     title=titles[0] if titles else ''
-    scope=next((s for s in text.splitlines() if re.search(r'第\s*\d+\s*季',s)),'')
-    size=re.search(r'([\d.]+)\s*(TB|GB|MB|KB)\b',text,re.I)
-    amount=int(float(size[1])*1024**({'KB':1,'MB':2,'GB':3,'TB':4}[size[2].upper()])) if size else 0
+    scope=card_scope(text)
+    if not title or title==scope or re.fullmatch(r'第\s*\d+\s*季',title):
+        files={s.strip() for s in titles+text.splitlines()[1:]
+               if re.search(r'(?i)\.(?:mkv|mp4|m4v|ts|m2ts|mov|avi)(?:\s+etc\.?\s*\d+\s*files?)?\s*$',s)}
+        if len(files)==1:title=files.pop()
+    size=re.search(r'(?<![\d,.])(\d{1,3}(?:,\d{3})+|\d{1,10})(\.\d+)?\s*([TGMK])i?B\b',text,re.I)
+    amount=int(float(size[1].replace(',','')+(size[2] or ''))*1024**{'K':1,'M':2,'G':3,'T':4}[size[3].upper()]) if size else 0
     author=text.splitlines()[0] if text else ''
     quoted=re.fullmatch(r'\s*(\d+)\s*(?:积分)?\s*',value.get('cost') or '')
     cost=0 if value.get('free') else int(quoted[1]) if quoted else None
     return {'id':signature(title,scope,amount,author),'raw_title':title,'scope':scope,'size':amount,'author':author,'unlocked':value['unlocked'],'cost':cost,'quality':'2160p' if re.search(r'\b4K\b|2160',text,re.I) else '1080p' if '1080' in text else ''}
 
-async def cards(page):
-    raw=await page.locator('li.hd-share-card').evaluate_all(r"""els=>els.slice(0,100).map(e=>{
+VISIBLE_CARD='li.hd-share-card:visible'
+READ_CARD=r"""e=>{
       const vip=e.querySelector('[title="VIP 免费，原解锁积分"]')
       const cost=e.querySelector('[title="解锁积分"]')
       return {text:e.innerText,titles:Array.from(e.querySelectorAll('[title]')).map(n=>n.getAttribute('title')),
         cost:cost?.textContent,free:!!vip||e.innerText.split('\n').some(s=>s.trim()==='免费解锁'),
         unlocked:Array.from(e.querySelectorAll('button')).some(b=>b.textContent.trim()==='查看')}
-    })""")
+    }"""
+
+async def cards(page):
+    raw=await page.locator(VISIBLE_CARD).evaluate_all('els=>els.slice(0,100).map('+READ_CARD+')')
     return [card_value(v) for v in raw]
+
+
+def explicitly_empty(text):
+    # "10 条" is a positive total. A delayed page must not overwrite the
+    # search cache with an empty response or invalidate a selected share.
+    empty=r'暂无(?:任何|相关|可用|匹配的)?(?:分享|资源)|(?:共有?|合计|分享|资源)?\s*0\s*条(?:分享|资源)?'
+    return any(re.fullmatch(empty,line.strip()) for line in text.splitlines())
+
+
+async def flat_cards(page):
+    flat=page.get_by_role('button',name='逐条查看',exact=True)
+    grouped=[]
+    if await flat.count() and await flat.get_attribute('aria-pressed')!='true':
+        grouped=await cards(page)
+        await flat.click()
+    # A mode change may swap the grouped DOM for a loading placeholder.
+    # Do not cache a transient empty list or click a card at a stale index.
+    previous=None
+    for attempt in range(20):
+        values=await cards(page)
+        if (attempt>=4 or grouped!=values) and values==previous and any(row['size'] for row in values):return values
+        previous=values
+        await asyncio.sleep(.2)
+    raise ValueError('分享列表尚未加载完成，请稍后重新检索')
+
+
+async def open_card(page,index,expected):
+    # Bind the actual button before rechecking its parent. A late re-sort
+    # must never redirect a click to a different release at the same index.
+    card=page.locator(VISIBLE_CARD).nth(index)
+    button=await card.get_by_role('button',name='查看' if expected['unlocked'] else '获取',exact=True).element_handle()
+    raw=await button.evaluate("b=>b.isConnected ? ("+READ_CARD+")(b.closest('li.hd-share-card')) : null")
+    if not raw or card_value(raw)!=expected:raise CandidateChanged('选择的分享已变化，未获取或扣分')
+    await button.click()
 
 
 def confirmation_cost(label):
@@ -151,26 +204,23 @@ async def perform(q):
                 await button.click();await page.get_by_text(re.compile('今日已签到|签到成功|今天已签到')).first.wait_for()
                 return {'ok':True}
             await page.get_by_role('heading',level=1).wait_for()
-            try:await page.locator('li.hd-share-card').first.wait_for(timeout=10000)
+            try:await page.locator(VISIBLE_CARD).first.wait_for(timeout=10000)
             except Exception:
                 text=await page.locator('main').inner_text()
-                if re.search(r'暂无.{0,8}分享|暂无.{0,8}资源|0\s*条',text):
+                if explicitly_empty(text):
                     if q.action in ('probe','acquire'):raise CandidateChanged('页面已没有该分享，未获取或扣分') from None
                     return {'items':[],'title':await page.get_by_role('heading',level=1).inner_text()}
                 raise ValueError('资源卡片未加载，请检查站点状态') from None
-            flat=page.get_by_role('button',name='逐条查看',exact=True)
-            if await flat.count():await flat.click()
-            values=await cards(page)
+            values=await flat_cards(page)
             title=await page.get_by_role('heading',level=1).inner_text()
             if q.action=='search':return {'items':values,'title':title}
             if q.action not in ('acquire','probe'):raise ValueError('不支持的操作')
             index,v=selected_card(values,q.candidate,read_unlocked=q.action=='probe' or not q.allow_unlock)
-            card=page.locator('li.hd-share-card').nth(index)
             if q.action=='probe' and v['unlocked']:
                 return {'candidate':v['id'],'unlocked':True,'cost':0,'title':title}
             if q.action=='acquire' and not v['unlocked'] and not q.allow_unlock:
                 raise CandidateChanged('分享仍需解锁，未获准新增解锁')
-            await card.get_by_role('button',name='查看' if v['unlocked'] else '获取',exact=True).click()
+            await open_card(page,index,v)
             await page.get_by_role('heading',name='核对目标资源',exact=True).wait_for()
             existing=page.get_by_role('button',name='解锁详情',exact=True)
             paid=0
@@ -206,7 +256,7 @@ async def collect(request:Request):
     async with lock:
         if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
         try:
-            with heavy_lane(416,reclaim_clean_cache=True):
+            with heavy_lane(416,reclaim_clean_cache=True,browser=True):
                 return await asyncio.wait_for(perform(q),75)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
         except CandidateChanged as error:raise HTTPException(409,{'code':'candidate_changed','message':str(error)}) from None

@@ -91,14 +91,79 @@ def release_scope(name):
     from .release_names import scope
     return scope(name)
 
+def _dian_label(text):
+    # The card can omit 集 on all but the last segment. Parse only the
+    # episode field, so a date, video resolution or file count cannot fill gaps.
+    from .release_names import normalize
+    text=normalize(text)
+    label=release_scope(text)
+    if label.get('conflict'):return label
+    if label.get('start') and label.get('start')==label.get('end'):label['pack']=False
+    field=re.search(r'第\s*\d{1,3}\s*季[\s·•・:|]*(.*)$',text)
+    if not field:return label
+    parts=re.split(r'[,、/;·]',field[1].strip())
+    if len(parts)<2 or not field[1].rstrip().endswith('集'):return label
+    episodes=set()
+    for part in parts:
+        m=re.fullmatch(r'\s*第?\s*(\d{1,4})(?:\s*[-~至到]\s*第?\s*(\d{1,4}))?\s*集?\s*',part)
+        if not m:return label
+        lo,hi=int(m[1]),int(m[2] or m[1])
+        if not 1<=lo<=hi<=9999:return {'conflict':True}
+        episodes.update(range(lo,hi+1))
+    return {'season':label.get('season'),'start':min(episodes),'end':max(episodes),
+            'episodes':sorted(episodes),'pack':len(episodes)>1}
+
+
+def bound_episode(leaf,titles):
+    """Only accept an absolute number following an exact bound series name."""
+    from .release_names import normalize
+    from .naming import NUMBERED_EPISODE
+    stem=Path(normalize(leaf)).stem
+    for title in sorted({normalize(t).strip() for t in titles if t},key=len,reverse=True):
+        if not title or not stem.casefold().startswith(title.casefold()):continue
+        rest=stem[len(title):].lstrip(' ._-')
+        rest=re.sub(r'^\((?:19|20)\d{2}\)[ ._-]*','',rest)
+        rest=re.sub(r'^第\s*(\d{1,4})\s*[集话話]\s*',r'\1 ',rest).strip()
+        number=NUMBERED_EPISODE.fullmatch(rest)
+        if number and 1<=int(number[1])<=9999 and int(number[1]) not in (240,360,480,576,720,1080,1440,2160,4320) and not 1900<=int(number[1])<=2099:
+            return int(number[1])
+    return None
+
+
 def candidate_scope(candidate):
-    # Dianying labels a collection with a sample filename (often S01E01).
-    # Its separate, canonical page scope describes the pack; individual files
-    # are still checked after acquisition before any transfer is submitted.
-    if candidate.get('kind')=='cloud_share' and ('dian_unlocked' in candidate or candidate.get('dian_scope')):
-        value=release_scope(candidate.get('dian_scope') or candidate.get('alt_title',''))
-        if value.get('season') is not None and (value.get('start') or value.get('pack')):return value
-    return release_scope(candidate.get('title',''))
+    title=candidate.get('title','')
+    if candidate.get('kind')!='cloud_share' or not ('dian_unlocked' in candidate or candidate.get('dian_scope')):
+        return release_scope(title)
+    label=_dian_label(candidate.get('dian_scope') or candidate.get('alt_title',''))
+    if label.get('conflict'):return label
+    # A collection often advertises just its first file (S01E01 etc 23 files).
+    # The explicit list determines coverage. A bare season label, on the other
+    # hand, must not turn a lone S01E114 file into a match for every episode.
+    raw=candidate.get('dian_raw_title') or title
+    file_scope=release_scope(raw)
+    if file_scope.get('conflict'):return file_scope
+    season=label.get('season')
+    if season is not None and file_scope.get('season') not in (None,season):return {'conflict':True}
+    if season is None:season=file_scope.get('season')
+    if season and not file_scope.get('start') and Path(raw).suffix.lower() in VIDEO-AUDIO:
+        from .naming import NUMBERED_EPISODE
+        number=NUMBERED_EPISODE.fullmatch(Path(raw).stem)
+        if number and 1<=int(number[1])<1000 and int(number[1]) not in (240,360,480,576,720):
+            file_scope={'start':int(number[1]),'end':int(number[1]),'pack':False}
+    if season and not file_scope.get('start') and candidate.get('dian_series_title'):
+        ep=bound_episode(raw,[re.sub(r'\s*\(\d{4}\)\s*$','',candidate['dian_series_title'])])
+        if ep:file_scope={'start':ep,'end':ep,'pack':False}
+    sample=re.search(r'(?i)(?:\betc\.?|等)\s*(\d{1,6})\s*(?:files?\b|个文件)',raw)
+    multi=sample and int(sample[1])>1
+    if label.get('start'):
+        if (not multi and not label.get('pack') and not file_scope.get('pack')
+                and file_scope.get('start') and file_scope['start']!=label['start']):
+            return {'conflict':True}
+        return label|{'season':season}
+    if multi and not file_scope.get('pack'):
+        return {'season':season,'pack':True}
+    if file_scope.get('start'):return file_scope|{'season':season}
+    return label or file_scope
 
 def entry_name(name,identity,title):
     if identity.get('media_type')=='tv' and identity.get('episode') and not episode_number(name):
@@ -108,6 +173,10 @@ def entry_name(name,identity,title):
 def matches(candidate, identity, titles):
     name=candidate['title']
     from .release_names import title_matches
+    if candidate.get('kind')=='cloud_share' and identity.get('media_id'):
+        from .naming import PROVIDER_TAG
+        if any(source.lower()==identity.get('source') and mid.lstrip('0')!=str(identity['media_id']).lstrip('0')
+               for source,mid in PROVIDER_TAG.findall(candidate.get('dian_raw_title') or name)):return False
     alt_title=re.split(r'(?i)导演\s*[:：]|主演\s*[:：]|演员\s*[:：]|类别\s*[:：]|类型\s*[:：]|\b(?:Cast|Director)\s*:',candidate.get('alt_title',''))[0][:500]
     if not any(title_matches(name,t) or title_matches(alt_title,t) for t in titles if t):
         return False
@@ -116,6 +185,7 @@ def matches(candidate, identity, titles):
     if identity.get('media_type') in ('tv','series'):
         season=int(identity.get('season') or 0)
         scope=candidate_scope(candidate)
+        if scope.get('conflict'):return False
         if not scope or not scope.get('start') and not scope.get('pack'):
             scope=release_scope(candidate.get('alt_title','')) or scope
         if scope.get('conflict'):return False
@@ -125,14 +195,20 @@ def matches(candidate, identity, titles):
             return False
         if identity.get('season_start') and (not candidate_season or not season_in_scope(identity,candidate_season)):
             return False
+        if (candidate.get('kind')=='cloud_share' and candidate.get('dian_unlocked') is not True
+                and not scope.get('start') and any(identity.get(k) for k in ('episode','episode_start','episode_end'))):
+            # A locked season without explicit coverage cannot justify a charge.
+            # An already unlocked pack may still be inspected for the exact file.
+            return False
         if identity.get('episode'):
             return int(identity['episode']) in scope['episodes'] if scope.get('episodes') else scope.get('start',0)<=int(identity['episode'])<=scope.get('end',0) if scope.get('start') else bool(scope.get('pack') and scope.get('season')==season)
         if identity.get('episode_start') or identity.get('episode_end'):
             low=int(identity.get('episode_start') or 1);high=int(identity.get('episode_end') or low)
-            if scope.get('episodes'):return all(x in scope['episodes'] for x in range(low,high+1))
+            if scope.get('episodes'):
+                covered=set(scope['episodes'])
+                return all(x in covered for x in range(low,high+1))
             if scope.get('pack'):return not scope.get('start') or scope['start']<=low and scope['end']>=high
-            ep=episode_number(name)
-            return bool(ep and low<=ep[1]<=high)
+            return bool(scope.get('start') and low<=scope['start']<=high)
     return True
 
 def quality(name):

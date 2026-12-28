@@ -55,7 +55,7 @@ services:
     image: ${EMBY_IMAGE:-emby/embyserver:4.10.3.0}
     mem_limit: 800m
     cpus: 0.7
-    environment: {UID: '10004', GID: '10004', GIDLIST: '10004', TZ: Asia/Shanghai}
+    environment: {UID: '10004', GID: '10004', GIDLIST: '10004', TZ: Asia/Shanghai, DOTNET_GCConserveMemory: '6'}
     ports: [127.0.0.1:13296:8096]
     volumes: [./runtime/emby:/config, ./runtime/data/library:/media/jianwei:ro]
   openlist:

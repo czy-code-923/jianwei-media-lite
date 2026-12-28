@@ -278,6 +278,48 @@ def local_service_ok(port,path):
     except (OSError,TimeoutError):return False
 
 
+def collector_headroom(group, emby, idle, *, steps=16):
+    """Reclaim cold Emby pages during an idle window, without raising the RAM ceiling."""
+    import errno
+    mib=1024**2
+    swap_limit=group/'memory.swap.max'
+    if emby.parent!=group or not (emby/'memory.reclaim').is_file() or swap_limit.read_text().strip()!='0':
+        return 0
+    moved=0
+    deadline=time.monotonic()+10
+    for _ in range(steps):
+        if time.monotonic()>=deadline:break
+        raw={line.split(':')[0]:int(line.split()[1])*1024 for line in Path('/proc/meminfo').read_text().splitlines()
+             if line.startswith(('MemAvailable:', 'SwapFree:'))}
+        if raw['SwapFree']<352*mib or raw['MemAvailable']<192*mib:break
+        if any(float(Path('/proc/pressure',stat).read_text().split('full avg10=')[1].split()[0])>=5 for stat in ('memory','io')):break
+        remaining=int((group/'memory.max').read_text())-int((group/'memory.current').read_text())
+        stats=dict(line.split() for line in (group/'memory.stat').read_text().splitlines())
+        clean=max(0,int(stats['file'])-sum(int(stats[k]) for k in ('shmem','file_dirty','file_writeback')))
+        if remaining+min(clean,int((group/'memory.max').read_text())*2//5)>=480*mib and raw['MemAvailable']>=576*mib:break
+        before=int((group/'memory.swap.current').read_text())
+        amount=min(32*mib,512*mib-before,raw['SwapFree']-320*mib,int((emby/'memory.current').read_text())-224*mib)
+        if amount<8*mib or not idle() or swap_limit.read_text().strip()!='0':break
+        # Never leave the swap allowance enabled between steps. Other
+        # services and the hard RAM limit are not adjusted.
+        try:
+            swap_limit.write_text(str(before+amount))
+            try:(emby/'memory.reclaim').write_text(str(amount))
+            except OSError as e:
+                if e.errno!=errno.EAGAIN:raise
+        finally:swap_limit.write_text('0')
+        time.sleep(.18)
+        delta=int((group/'memory.swap.current').read_text())-before
+        moved+=max(0,delta)
+        if delta<2*mib:break
+    return moved//mib
+
+def browser_available(limit,current,host,clean):
+    # Chromium can reclaim clean file pages left by a previous page load.
+    # Retain the normal worker cap, exclude dirty pages and shmem here.
+    return max(0,min(limit-current+min(clean,limit*2//5)-32*1024**2,host-128*1024**2))
+
+
 def publish_budget(manager,stop):
     parent=manager.env().get('JW_CGROUP_PARENT','')
     if not re.fullmatch(r'jianwei(?:-[a-z0-9]+)*\.slice',parent):return
@@ -303,6 +345,7 @@ def publish_budget(manager,stop):
             reclaimable=min(max(int(stats.get('inactive_file',0)),clean_file),limit//4)
             state={'at':time.time(),'memory_limit_bytes':limit,'memory_current_bytes':current,
                 'available_bytes':max(0,min(limit-current+reclaimable-32*1024**2,host-128*1024**2)),
+                'browser_available_bytes':browser_available(limit,current,host,clean_file),
                 'memory_reclaimable_bytes':reclaimable,'memory_anon_bytes':int(stats.get('anon',0))+int(stats.get('shmem',0)),
                 'host_available_bytes':host,'host_cpu_busy':host_busy,'cpus':int(quota)/int(period) if quota!='max' else os.cpu_count(),
                 'cpu_usage_usec':int(cpu.get('usage_usec',0)),'memory_events':(root/'memory.events').read_text().strip()}
@@ -1147,7 +1190,42 @@ WantedBy=timers.target
                 'backup_policy':self.backup_policy(),'backup_last':json.loads(backup_status.read_text()) if backup_status.is_file() else {},
                 'browser': self.browser_status()}
 
+    def prepare_collector(self):
+        """Internal control action. Caller cannot choose a container, amount or path."""
+        empty={'reclaimed_mib':0}
+        if self.env().get('JW_CGROUP_PARENT')!='jianwei-lite.slice':return empty
+        root=Path('/sys/fs/cgroup/jianwei.slice/jianwei-lite.slice')
+        if not root.is_dir() or not (root/'memory.max').is_file():return empty
+        if (root/'memory.max').read_text().strip()=='max' or int((root/'memory.max').read_text())<1024**3:return empty
+        if time.monotonic()-getattr(self,'_collector_at',-100)<45:return empty
+        self._collector_at=time.monotonic()
+        if not (Path('/run/jianwei-lite-budget/browser-state').read_text().strip()=='on'):return empty
+        container=PROJECT+'-emby-1'
+        cid=run(['docker','inspect','--format','{{.Id}}',container],capture_output=True,text=True,timeout=3).stdout.strip()
+        if not re.fullmatch(r'[a-f0-9]{64}',cid):return empty
+        emby=root/('docker-'+cid+'.scope')
+        if not emby.is_dir() or emby.resolve()!=emby:return empty
+        query="""SELECT NOT EXISTS(SELECT 1 FROM playback_leases WHERE expires_at>now()
+          UNION ALL SELECT 1 FROM emby_active_devices WHERE expires_at>now()
+          UNION ALL SELECT 1 FROM proxy_transfers WHERE expires_at>now()
+          UNION ALL SELECT 1 FROM account_waiters WHERE expires_at>now())"""
+        def idle():
+            return run(['docker','exec',PROJECT+'-database-1','psql','-U','jianwei','-d','jianwei','-Atc',query],
+                       capture_output=True,text=True,timeout=3).stdout.strip()=='t'
+        path='/run/jianwei-lite-heavy/operation.lock'
+        try:
+            fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_RDWR|os.O_NOFOLLOW,0o600)
+            os.fchown(fd,10004,10004)
+        except FileExistsError:
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as lock:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):return empty
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return {'reclaimed_mib':collector_headroom(root,emby,idle)}
+
     def action(self, action, body):
+        if action == 'collector_headroom':
+            return self.prepare_collector()
         if action == 'status':
             return self.status()
         if action == 'browser_set':

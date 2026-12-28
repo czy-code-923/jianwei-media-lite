@@ -24,7 +24,7 @@ def browser_enabled():
         return False
 
 
-def snapshot(reclaim_clean_cache=False):
+def snapshot(reclaim_clean_cache=False, *, browser=False):
     shared=None
     try:
         saved=json.loads(TELEMETRY.read_text())
@@ -34,6 +34,8 @@ def snapshot(reclaim_clean_cache=False):
         shared={'shared_ready':False}
     else:shared=dict(shared,shared_ready=True)
     amounts=[]
+    if browser and shared.get('browser_available_bytes') is not None:
+        shared['available_bytes']=shared['browser_available_bytes']
     if shared.get('available_bytes') is not None:
         shared['shared_available_bytes']=int(shared['available_bytes'])
         amounts.append(shared['shared_available_bytes'])
@@ -62,13 +64,13 @@ def snapshot(reclaim_clean_cache=False):
 
 
 @contextlib.contextmanager
-def heavy_lane(required_mib, *, reclaim_clean_cache=False):
+def heavy_lane(required_mib, *, reclaim_clean_cache=False, browser=False):
     # Unit tests use an explicitly disposable DB; deployed containers never set it.
     if os.getenv('JW_TEST_MODE')=='disposable':
         yield
         return
     import fcntl
-    state=snapshot(reclaim_clean_cache)
+    state=snapshot(reclaim_clean_cache,browser=True) if browser else snapshot(reclaim_clean_cache)
     if os.getenv('JW_RESOURCE_SHARED')=='1' and not state.get('shared_ready'):
         raise ResourceBusy('共享资源监测未就绪，保留任务等待本机管理服务恢复')
     if state['available_bytes'] is None or state['available_bytes']<required_mib*1024**2:
@@ -81,7 +83,7 @@ def heavy_lane(required_mib, *, reclaim_clean_cache=False):
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise ResourceBusy('另一个浏览器或封面解码任务正在运行，请稍后重试') from None
         # Recheck after acquiring the cross-process lease.
-        state=snapshot(reclaim_clean_cache)
+        state=snapshot(reclaim_clean_cache,browser=True) if browser else snapshot(reclaim_clean_cache)
         if state['available_bytes'] is None or state['available_bytes']<required_mib*1024**2:
             raise ResourceBusy('共享内存预算不足，保留任务并等待空闲后重试')
         yield

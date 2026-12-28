@@ -1,5 +1,6 @@
 """TMDB navigation and normal UI; never impersonate a restricted SDK."""
 import json,os,time
+from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import httpx
@@ -10,6 +11,9 @@ from .security import unseal,seal
 from .dian_codec import route
 
 class CandidateChanged(UpstreamError):pass
+class BrowserWaiting(Deferred):
+    # The request has not reached a purchase confirmation.
+    pass
 class UnlockBudgetExceeded(Deferred):pass
 class DailyUnlockBudgetExceeded(UnlockBudgetExceeded):pass
 
@@ -43,25 +47,62 @@ def cookies(secret):
     try:return normalize_cookies(values)
     except ValueError as e:raise UpstreamError(str(e),permanent=True) from None
 
+@contextmanager
+def browser_slot(row):
+    entered=False
+    try:
+        with account_slot(row):
+            entered=True
+            yield
+    except Deferred as error:
+        if entered:raise
+        raise BrowserWaiting(error.safe_message,retry_after=error.retry_after) from None
+
+
+def prepare_browser():
+    """Keep the collector's own hard admission check as the final authority."""
+    from . import background_budget, resource_budget
+    if os.getenv('JW_RESOURCE_SHARED')!='1' or os.getenv('JW_TEST_MODE')=='disposable':return
+    if background_budget.playback_active():
+        raise BrowserWaiting('播放优先，癫影检索稍后继续',retry_after=45)
+    budget=resource_budget.snapshot(True,browser=True)
+    if not budget.get('shared_ready') or budget.get('shared_available_bytes',0)>=416*1024**2:return
+    from .api import control
+    from fastapi import HTTPException
+    try:result=control('collector_headroom')
+    except HTTPException:result={}
+    if result.get('reclaimed_mib'):
+        for _ in range(6):
+            time.sleep(.45)
+            if resource_budget.snapshot(True,browser=True).get('shared_available_bytes',0)>=416*1024**2:break
+    budget=resource_budget.snapshot(True,browser=True)
+    if budget.get('shared_available_bytes',0)<416*1024**2:
+        raise BrowserWaiting('癫影浏览器需要 416 MiB 共享余量，当前可用 %s MiB，等待空闲后继续' %
+                             (budget.get('shared_available_bytes',0)//1024**2),retry_after=90)
+    if background_budget.playback_active():
+        raise BrowserWaiting('播放优先，癫影检索稍后继续',retry_after=45)
+
+
 class Dianying(Adapter):
     def browser(self,action,identity=None,**kwargs):
         from .resource_budget import browser_enabled
         if not browser_enabled():
-            raise Deferred('癫影浏览器服务已关闭，可在后台的域名与维护开启',retry_after=300)
+            raise BrowserWaiting('癫影浏览器服务已关闭，可在后台的域名与维护开启',retry_after=300)
         token=os.getenv('JW_BROWSER_TOKEN','')
         if len(token)<32:raise UpstreamError('隔离采集器尚未初始化，请检查采集器健康',permanent=True)
         ident=identity or {'media_type':'tv','media_id':1}
         if ident.get('source','tmdb')!='tmdb':raise UpstreamError('癫影网页按TMDB身份定位，请使用已确认的TMDB资料身份',permanent=True)
         body={'action':action,'media_type':ident['media_type'],'media_id':int(ident['media_id']),'season':int(ident.get('season') or 0),'cookies':cookies(self.secret),**kwargs}
-        with account_slot(self.row),httpx.Client(timeout=85,trust_env=False) as client:
+        with browser_slot(self.row),httpx.Client(timeout=85,trust_env=False) as client:
+            prepare_browser()
             try:r=client.post('http://collector:8087/collect',headers={'Authorization':'Bearer '+token},json=body)
             except httpx.HTTPError:raise Deferred('网页采集暂未完成；未重复解锁',retry_after=120) from None
         if r.status_code==429:
             try:detail=str(r.json().get('detail') or '')
             except ValueError:detail=''
             wait=r.headers.get('Retry-After','')
-            raise Deferred(detail[:180] or '网页采集器忙，已合并等待',retry_after=min(int(wait),300) if wait.isdecimal() else 30)
-        if r.status_code==503:raise Deferred('癫影浏览器服务正在关闭，请稍后重试',retry_after=300)
+            raise BrowserWaiting(detail[:180] or '网页采集器忙，已合并等待',retry_after=min(int(wait),300) if wait.isdecimal() else 30)
+        if r.status_code==503:raise BrowserWaiting('癫影浏览器服务正在关闭，请稍后重试',retry_after=300)
         if r.status_code!=200:
             try:
                 detail=r.json().get('detail','页面读取失败')
@@ -82,10 +123,38 @@ class Dianying(Adapter):
             if not value.get('size'):continue
             if not value.get('unlocked') and not self.cfg.get('allow_unlock'):continue
             out.append({'id':value['id'],'title':values['title']+' '+value['raw_title']+' '+value['scope']+' '+value['quality'],
-                        'alt_title':values['title']+' '+value['scope'],'dian_scope':value['scope'],'size':value['size'],'seeders':1,'kind':'cloud_share',
+                        'alt_title':values['title']+' '+value['scope'],'dian_scope':value['scope'],'dian_raw_title':value['raw_title'],'dian_series_title':values['title'],'size':value['size'],'seeders':1,'kind':'cloud_share',
                         'source':str(self.row['id']),'dian_unlocked':value['unlocked'],'dian_cost':value['cost'],
                         'page_url':route(identity['media_type'],int(identity['media_id']),int(identity.get('season') or 0))})
         return out
+
+    def checked_card(self,identity,key):
+        """Resume a *read-only* quote after account pacing, never reuse after sending."""
+        from .security import digest
+        site=self.row['id']
+        receipt='dian-probe:'+digest(json.dumps([str(site),self.row.get('secret'),identity.get('media_type'),
+            identity.get('media_id'),identity.get('season'),key]))
+        def cooldown(c):
+            row=c.execute("SELECT ceil(extract(epoch FROM next_allowed-now())) AS wait FROM connectors WHERE id=%s",(site,)).fetchone()
+            return max(0,int(row['wait'])) if row else 0
+        with db.tx() as c:
+            cached=c.execute("SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now() FOR UPDATE",(receipt,)).fetchone()
+            if cached:
+                wait=cooldown(c)
+                if wait:raise Deferred('已核实分享，等待癫影请求间隔后继续',retry_after=wait)
+                c.execute("DELETE FROM source_search_cache WHERE key=%s",(receipt,))
+                return unseal(cached['value'])
+        proof=self.browser('probe',identity,candidate=key)
+        if proof.get('candidate') not in (None,key):
+            raise CandidateChanged('核对结果与分享不一致，未解锁',status=409,permanent=True)
+        with db.tx() as c:
+            wait=cooldown(c)
+            if wait:
+                c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second')
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at,fetched_at=now()""",
+                    (receipt,seal(proof),wait+600))
+        if wait:raise Deferred('已核实分享，等待癫影请求间隔后继续',retry_after=wait)
+        return proof
 
     def acquire(self,candidate,identity):
         from .security import digest
@@ -119,11 +188,15 @@ class Dianying(Adapter):
         # say "locked" after the owner already unlocked it in the browser.
         # This probe never clicks a purchase button. A definite still-locked
         # result also proves an earlier interrupted attempt did not charge.
-        probe=self.browser('probe',identity,candidate=key)
+        probe=self.checked_card(identity,key)
         if type(probe.get('unlocked')) is not bool or (not probe['unlocked'] and
                 (type(probe.get('cost')) is not int or probe['cost']<0)):
             raise Deferred('站点未返回明确的解锁状态，保留原预算凭证',retry_after=600)
         candidate=dict(candidate,dian_unlocked=probe['unlocked'],dian_cost=probe.get('cost'))
+        if not probe['unlocked'] and candidate.get('kind')=='cloud_share' and identity.get('episode'):
+            from . import media
+            if not media.candidate_scope(candidate).get('start'):
+                raise CandidateChanged('未明确标注目标集数，未执行解锁',status=409,permanent=True)
         if candidate.get('dian_existing_only') and not probe['unlocked']:
             raise CandidateChanged('分享并未解锁，本次恢复不会扣分；继续核对其他来源',status=409,permanent=True)
         if not probe['unlocked']:
@@ -152,7 +225,7 @@ class Dianying(Adapter):
         try:
             value=self.browser('acquire',identity,candidate=key,allow_unlock=allowed,
                                max_points=min(int(self.cfg.get('max_unlock_points',0)),int(candidate.get('dian_cost',0))) if allowed else 0)
-        except CandidateChanged:
+        except (CandidateChanged,BrowserWaiting):
             if allowed:
                 with db.tx() as c:
                     c.execute("UPDATE dian_unlocks SET state='not_charged' WHERE connector_id=%s AND candidate=%s AND day=%s AND state='intent'",
@@ -201,7 +274,7 @@ def reconcile_one():
                 lease=c.execute("INSERT INTO operation_leases VALUES(%s,'dian-review',now()+interval '5 minutes') ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE operation_leases.expires_at<now() RETURNING expires_at",(leasekey,)).fetchone()
             if not lease:continue
             try:
-                obj=Dianying(row);proof=obj.browser('probe',item['identity'],candidate=item['candidate'])
+                obj=Dianying(row);proof=obj.checked_card(item['identity'],item['candidate'])
                 if type(proof.get('unlocked')) is not bool:raise Deferred('站点解锁状态未确认，保留预算',retry_after=600)
                 if proof['unlocked']:
                     value=obj.browser('acquire',item['identity'],candidate=item['candidate'],allow_unlock=False,max_points=0)
@@ -212,8 +285,9 @@ def reconcile_one():
                 with db.tx() as c:c.execute("UPDATE dian_unlocks SET state=%s,secret=%s WHERE connector_id=%s AND candidate=%s AND day=%s AND cost=%s AND state='intent'",(*patch,row['id'],item['candidate'],item['day'],item['cost']))
                 db.save_setting(key,{'state':patch[0],'checked_at':int(time.time()),'next_run':int(time.time())+3600})
                 db.audit('dian_budget_reconciled','已只读核对中断解锁：'+('复用已解锁详情' if proof['unlocked'] else '站点仍锁定，释放未扣分预留'),row['id'])
-            except (Deferred,UpstreamError) as error:
-                db.save_setting(key,{'state':'waiting','error':redacted_error(error),'checked_at':int(time.time()),'next_run':int(time.time())+3600})
+            except UpstreamError as error:
+                wait=max(60,error.retry_after) if isinstance(error,Deferred) else 3600
+                db.save_setting(key,{'state':'waiting','error':redacted_error(error),'checked_at':int(time.time()),'next_run':int(time.time())+wait})
             finally:
                 with db.tx() as c:c.execute('DELETE FROM operation_leases WHERE key=%s AND expires_at=%s',(leasekey,lease['expires_at']))
                 db.save_setting('dian-review-gate:'+str(row['id']),int(time.time()))

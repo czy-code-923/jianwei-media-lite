@@ -64,8 +64,8 @@ def fingerprint(candidate):return digest(str(candidate['source'])+'\0'+str(candi
 def search_key(row,identity,title):
     if row['kind']=='dianying':
         scope=':'.join(str(identity.get(k,'')) for k in ('source','media_type','media_id','season'))
-        credential=digest(row.get('secret') or '')
-        return digest('dian-search:'+str(row['id'])+':'+credential+':'+scope)
+        credential=digest((row.get('secret') or '')+str(bool(row['config'].get('allow_unlock'))))
+        return digest('dian-search-v2:'+str(row['id'])+':'+credential+':'+scope)
     return digest('source-poll:'+str(row['id'])+':'+('rss' if row['kind']=='rss' else title))
 
 
@@ -78,6 +78,8 @@ def next_search_delay(identity,title,policy,selected=None):
         result=c.execute("""SELECT count(*) AS cached,min(extract(epoch FROM expires_at-now())) AS seconds
             FROM source_search_cache WHERE key=ANY(%s) AND expires_at>now()""",(list(keys),)).fetchone()
     wait=math.ceil(result['seconds']) if result['seconds'] is not None else 300
+    if policy.get('_subscription_id') and policy.get('_follow_poll_seconds'):
+        wait=min(wait,max(600,int(policy['_follow_poll_seconds'])))
     return max(30,wait if result['cached']==len(keys) else min(300,wait))
 
 
@@ -152,11 +154,14 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
         unlocked=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked'))
         free=x.get('kind')=='cloud_share' and x.get('dian_cost')==0
         single=int(bool(policy.get('_prefer_single_episode') and not scope.get('pack')))
+        # A bare season may be inspected without spending points, but a
+        # confirmed episode or range takes precedence over that guess.
+        explicit=int(not (policy.get('_cloud_episode') and unlocked_pack and not scope.get('start')))
         exact=int(bool(policy.get('_subscription_id') and policy.get('_cloud_episode') and scope.get('start') and not scope.get('pack')))
         if policy.get('_prefer_large_release'):
-            return (preferred_source,quality==desired,media.resolution_rank(quality),unlocked,free,single,unlocked_pack,
+            return (preferred_source,explicit,quality==desired,media.resolution_rank(quality),unlocked,free,single,unlocked_pack,
                     exact,comparable_size(x),int(cfg.get('download_priority',50)),int(x['seeders']),fingerprint(x))
-        return (preferred_source,quality==desired,unlocked,free,single,unlocked_pack,media.resolution_rank(quality),
+        return (preferred_source,explicit,quality==desired,unlocked,free,single,unlocked_pack,media.resolution_rank(quality),
                 int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
     return sorted(selected.values(),key=key,reverse=True)
 
@@ -169,9 +174,13 @@ def query(row,identity,title,policy,force=False):
     key=search_key(row,identity,title)
     if row['kind']=='dianying':
         interval=max(900,min(86400,int(row['config'].get('poll_seconds',1800))))
+        # Share one season response across jobs, including previously cached
+        # results with a longer TTL than the current subscription window.
+        if policy.get('_subscription_id') and policy.get('_follow_poll_seconds'):
+            interval=min(interval,max(600,int(policy['_follow_poll_seconds'])))
         owner=str(uuid.uuid4())
         with db.tx() as c:
-            cached=c.execute('SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now()',(key,)).fetchone()
+            cached=c.execute("SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now() AND fetched_at>now()-%s*interval '1 second'",(key,interval)).fetchone()
             if cached and not force:return unseal(cached['value'])
             won=c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,%s,now()+interval '3 minutes')
                 ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at
@@ -183,7 +192,7 @@ def query(row,identity,title,policy,force=False):
             items=adapter(row).search(identity,title)
             with db.tx() as c:
                 c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second')
-                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at""",(key,seal(items),interval))
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at,fetched_at=now()""",(key,seal(items),interval))
             return items
         finally:
             with db.tx() as c:c.execute('DELETE FROM operation_leases WHERE key=%s AND owner=%s',(key,owner))
@@ -195,7 +204,7 @@ def query(row,identity,title,policy,force=False):
         c.execute("INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second') ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at",(key,seal(items),interval))
         return items
 
-def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=False, *, browse_only=False, season_numbers=()):
+def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=False, *, browse_only=False, season_numbers=(), refresh_dian=False):
     from . import rss_rules
     # A cloud collection's advertised total is not the size of the one episode
     # we transfer. The per-file limit is still enforced by the share worker.
@@ -213,20 +222,32 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
     candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
     # A suitable already-fetched release avoids extra PT search requests. If it
     # fails or misses requested quality, search all allowed APIs with rate limits.
-    if (not force_api and not season_numbers and not policy.get('_prefer_large_release') and candidates
+    if (not force_api and not refresh_dian and not season_numbers and not policy.get('_prefer_large_release') and candidates
+            and (not single_auto or media.candidate_scope(candidates[0]).get('start'))
             and (not policy.get('_prefer_single_episode') or not media.candidate_scope(candidates[0]).get('pack'))
             and media.quality(candidates[0]['title'])['resolution']==policy.get('quality','2160p')):
         preferred=policy.get('site_ids',[])
         winner=rows[candidates[0]['source']]
         if policy.get('source_mode')!='prefer' or candidates[0]['source'] in preferred or winner['config'].get('download_site_id') in preferred:return candidates
+    unavailable=[]
     for row in rows.values():
         if not (searchable(row,policy) if browse_only else eligible(row,policy,rows)) or row['config'].get('subscription_only'):continue
+        if policy.get('_dian_existing_only') and row['kind']!='dianying':continue
         # Only Dianying needs one upstream query per season. PT/RSS searches
         # are title-based, and their results are constrained locally.
         for scoped in scoped_identities if row['kind']=='dianying' else (identity,):
             try:
-                candidates.extend(x for x in query(row,scoped,title,policy,force_api)
+                candidates.extend(x for x in query(row,scoped,title,policy,force_api or (refresh_dian and row['kind']=='dianying'))
                                   if media.matches(x,scoped,titles))
-            except Deferred:continue
-            except UpstreamError as e:db.audit('source_error',redacted_error(e),row['id'])
-    return rank([x for x in candidates if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
+            except UpstreamError as e:
+                if not isinstance(e,Deferred):db.audit('source_error',redacted_error(e),row['id'])
+                unavailable.append(e)
+    ranked=rank([x for x in candidates if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
+    if not ranked and unavailable:
+        # Throttled or busy sources did not give an empty search result.
+        error=min(unavailable,key=lambda e:e.retry_after)
+        message='来源检索未完成，'+redacted_error(error)
+        delay=max(30,int(error.retry_after))
+        if browse_only:raise HTTPException(503,message,headers={'Retry-After':str(delay)})
+        raise Deferred(message,retry_after=delay)
+    return ranked
