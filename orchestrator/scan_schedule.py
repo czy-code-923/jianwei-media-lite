@@ -1,5 +1,5 @@
 """Persistent per-account page budgets and bounded directory rechecks."""
-import time,uuid
+import math,time,uuid
 from pathlib import PurePosixPath
 from contextvars import ContextVar
 from contextlib import contextmanager
@@ -284,7 +284,8 @@ def install(app,admin):
 
 
 def recent(gate,now):
-    if 'turns' in gate:return [int(stamp) for stamp in gate['turns'] if 0<=now-int(stamp)<3600]
+    # An admitted page can be reserved up to one short API interval ahead.
+    if 'turns' in gate:return [int(stamp) for stamp in gate['turns'] if -15<=now-int(stamp)<3600]
     # Keep the remaining quota of an upgrade that landed mid-window.
     old=int(gate.get('window',0));count=max(0,min(120,int(gate.get('pages',0))))
     return [old]*count if 0<=now-old<3600 else []
@@ -352,7 +353,15 @@ def claim(manual_only=False):
             key=str(account['id']);gate=gates.get(key,{});rule=limits(account,cfg,system);turns=recent(gate,now)
             if not rule['enabled'] or gate.get('next',0)>now or turns and turns[-1]+rule['spacing_seconds']>now or len(turns)>=rule['pages_per_hour']:continue
             if account.get('circuit_until') and account['circuit_until'].timestamp()>time.time():continue
-            if account.get('next_allowed') and account['next_allowed'].timestamp()>time.time():continue
+            # Busy verification queues can consume every slot before the scan
+            # tick. Reserve one due page during normal pacing, never a cooldown.
+            # account_slot still locks and rechecks playback, spacing and leases.
+            turn=now
+            if account.get('next_allowed'):
+                earliest=account['next_allowed'].timestamp()
+                horizon=min(int(account['config'].get('interval_seconds',5)),page_wait(account['config'])-.25)
+                if earliest>time.time()+horizon:continue
+                turn=max(now,math.ceil(earliest))
             if not manual_only:c.execute('INSERT INTO index_cursors(connector_id,path) VALUES(%s,%s) ON CONFLICT DO NOTHING',(account['id'],account['config'].get('root','/')))
             streak=min(2,int(gate.get('discovery_streak',0)))
             cursor,favored=ready_cursor(c,account,roots[account['id']],rule['media_revisit_seconds'],manual_only,streak<2)
@@ -367,7 +376,7 @@ def claim(manual_only=False):
               EXISTS(SELECT 1 FROM playback_demands WHERE connector_id=%s AND expires_at>now()) OR
               EXISTS(SELECT 1 FROM account_leases WHERE connector_id=%s AND expires_at>now() AND scope IN ('link','mirror-priority')) AS blocked""",(account['id'],)*3).fetchone()['blocked']
             if blocked:continue
-            gates[key]={'turns':[*turns,now],'next':now+rule['spacing_seconds'],'discovery_streak':streak+1 if favored else 0}
+            gates[key]={'turns':[*turns,turn],'next':turn+rule['spacing_seconds'],'discovery_streak':streak+1 if favored else 0}
             c.execute("INSERT INTO settings(key,value) VALUES('scan_account_budget',%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",(Jsonb(gates),))
             # Crash recovery retries after this lease; account budgets survive restarts.
             c.execute("UPDATE index_cursors SET lease_until=now()+interval '5 minutes' WHERE connector_id=%s AND path=%s",(cursor['connector_id'],cursor['path']))

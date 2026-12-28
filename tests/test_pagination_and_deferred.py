@@ -169,6 +169,89 @@ def test_blocked_account_does_not_spend_hourly_scan_budget():
     assert scan_schedule.claim()
 
 
+def test_due_page_can_queue_during_pacing_without_borrowing_future_budget():
+    cid=source('openlist',interval_seconds=3,index_limits={'pages_per_hour':1})
+    db.save_setting('automation',{'window_enabled':False})
+    with db.tx() as c:
+        c.execute("UPDATE connectors SET next_allowed=now()+interval '9 seconds'")
+    assert scan_schedule.claim() is None and not db.setting('scan_account_budget')
+    with db.tx() as c:
+        c.execute("UPDATE connectors SET next_allowed=now(),circuit_until=now()+interval '3 seconds'")
+    assert scan_schedule.claim() is None and not db.setting('scan_account_budget')
+    with db.tx() as c:
+        earliest=c.execute("""UPDATE connectors SET next_allowed=now()+interval '0.65 seconds',
+            circuit_until=NULL RETURNING next_allowed""").fetchone()['next_allowed']
+    account,_=scan_schedule.claim()
+    gate=db.setting('scan_account_budget')[cid]
+    assert len(scan_schedule.recent(gate,time.time()))==1
+    assert gate['turns'][0]>=earliest.timestamp()
+    assert gate['next']>=gate['turns'][0]+15
+    with scan_schedule.page_turn(account),account_slot(account):
+        with db.tx() as c:assert c.execute('SELECT now()>=%s AS paced',(earliest,)).fetchone()['paced']
+    assert scan_schedule.claim() is None
+
+
+def test_probe_waits_for_inflight_api_and_yields_to_playback():
+    from orchestrator import probe_guard,play_deadline
+    cid=source('openlist',interval_seconds=1,concurrency=1)
+    with db.tx() as c:
+        account=c.execute('SELECT * FROM connectors WHERE id=%s',(cid,)).fetchone()
+        lease=uuid.uuid4()
+        c.execute("INSERT INTO account_leases VALUES(%s,%s,'api',now()+interval '30 seconds')",(lease,cid))
+    def probe():
+        token=probe_guard.active.set(True)
+        try:
+            with play_deadline.budget(4),account_slot(account):
+                with db.tx() as c:
+                    assert c.execute("SELECT count(*) n FROM account_leases WHERE scope IN ('api','link')").fetchone()['n']==1
+                    assert not c.execute('SELECT 1 FROM account_task_waiters').fetchone()
+                return True
+        finally:probe_guard.active.reset(token)
+    def waiting(future):
+        for _ in range(60):
+            with db.tx() as c:
+                if c.execute('SELECT 1 FROM account_task_waiters').fetchone():return
+            if future.done():break
+            time.sleep(.025)
+        pytest.fail('probe did not queue')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        attempt=pool.submit(probe)
+        waiting(attempt)
+        with db.tx() as c:c.execute('DELETE FROM account_leases WHERE id=%s',(lease,))
+        assert attempt.result(timeout=5)
+        with db.tx() as c:c.execute('UPDATE connectors SET next_allowed=now()')
+        with scan_schedule.page_turn(account):
+            attempt=pool.submit(probe)
+            waiting(attempt)
+            with db.tx() as c:c.execute("INSERT INTO playback_demands VALUES(%s,%s,now()+interval '8 seconds')",(uuid.uuid4(),cid))
+            with pytest.raises(Deferred,match='前台播放'):attempt.result(timeout=5)
+            with account_slot(account,'link'):pass
+        with db.tx() as c:
+            c.execute('DELETE FROM playback_demands')
+            c.execute('UPDATE connectors SET next_allowed=now()')
+            c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,expires_at) VALUES('viewer','film',%s,now()+interval '1 minute')",(cid,))
+        with pytest.raises(Deferred,match='前台播放'):probe()
+    with db.tx() as c:
+        assert not c.execute('SELECT 1 FROM account_task_waiters').fetchone()
+        assert not c.execute('SELECT 1 FROM account_leases').fetchone()
+
+
+def test_probe_deadline_keeps_account_cooldown_and_cleans_waiter():
+    from orchestrator import probe_guard,play_deadline
+    source('openlist',interval_seconds=3)
+    with db.tx() as c:
+        account=c.execute("UPDATE connectors SET next_allowed=now()+interval '3 seconds' RETURNING *").fetchone()
+    token=probe_guard.active.set(True)
+    try:
+        with pytest.raises(play_deadline.SlowResolution),play_deadline.budget(.5),account_slot(account):
+            pytest.fail('probe exceeded budget')
+    finally:probe_guard.active.reset(token)
+    with db.tx() as c:
+        assert not c.execute('SELECT 1 FROM account_task_waiters').fetchone()
+        assert not c.execute('SELECT 1 FROM account_leases').fetchone()
+        assert c.execute('SELECT next_allowed FROM connectors').fetchone()['next_allowed']==account['next_allowed']
+
+
 def test_manual_deferral_releases_waiter_and_automation_resumes():
     cid=source('openlist')
     with db.tx() as c:a=c.execute('SELECT * FROM connectors WHERE id=%s',(cid,)).fetchone()

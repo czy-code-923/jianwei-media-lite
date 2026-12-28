@@ -117,22 +117,29 @@ def account_slot(row, scope='api'):
     from .task_priority import manual
     from .mirror_runtime import urgent
     from .probe_guard import active as probing
+    from .play_deadline import remaining
     foreground=(manual.get() or urgent.get()) and scope!='link'
+    # A running ffprobe has a short deadline on its private STRM request.
+    # Queue only that request, never the whole probe or a file-head recheck.
+    probe_left=remaining() if scope=='api' and probing.get() else None
+    timed_probe=probe_left is not None and not foreground
     waiter=uuid.uuid4()
     if scope=='link':
         with db.tx() as c:
             c.execute('DELETE FROM account_waiters WHERE expires_at<now()')
             c.execute("INSERT INTO account_waiters VALUES(%s,%s,now()+interval '2 minutes')",(waiter,row['id']))
-    elif foreground:
+    elif foreground or timed_probe:
         with db.tx() as c:
             c.execute('DELETE FROM account_task_waiters WHERE expires_at<now()')
-            c.execute("INSERT INTO account_task_waiters VALUES(%s,%s,now()+interval '2 minutes')",(waiter,row['id']))
+            seconds=min(6,probe_left) if timed_probe else 120
+            c.execute("INSERT INTO account_task_waiters VALUES(%s,%s,now()+%s*interval '1 second')",(waiter,row['id'],seconds))
     try:
-        with _account_slot(row,scope,waiter if scope=='link' else None):yield
+        with _account_slot(row,scope,waiter if scope=='link' else None,
+                           probe_waiter=waiter if timed_probe else None):yield
     finally:
         if scope=='link':
             with db.tx() as c:c.execute('DELETE FROM account_waiters WHERE id=%s',(waiter,))
-        elif foreground:
+        elif foreground or timed_probe:
             # Deferred returns control to a durable task queue. This call is
             # no longer waiting for an API slot; leaving its random waiter
             # behind makes repeated manual retries starve scans indefinitely.
@@ -141,7 +148,7 @@ def account_slot(row, scope='api'):
             with db.tx() as c:c.execute('DELETE FROM account_task_waiters WHERE id=%s',(waiter,))
 
 @contextmanager
-def _account_slot(row, scope='api',waiter=None):
+def _account_slot(row, scope='api',waiter=None,*,probe_waiter=None):
     from .task_priority import manual
     from .mirror_runtime import urgent
     from .probe_guard import active as probing
@@ -155,7 +162,10 @@ def _account_slot(row, scope='api',waiter=None):
     link_deadline=time.monotonic()+min(12,remaining() or 12) if scope=='link' else None
     urgent_deadline=time.monotonic()+6 if scope!='link' and urgent.get() else None
     page_deadline=time.monotonic()+page_wait(cfg) if scope=='api' and page_active.get() else None
-    for trial in range(256 if scope=='link' or urgent_deadline or page_deadline else 4):
+    probe_deadline=time.monotonic()+min(6,remaining()) if probe_waiter else None
+    for trial in range(256 if scope=='link' or urgent_deadline or page_deadline or probe_deadline else 4):
+        if probe_deadline and time.monotonic()>=probe_deadline:
+            raise SlowResolution()
         if link_deadline is not None and time.monotonic()>=link_deadline:
             raise Deferred('账号并发已满，直链签发队列暂忙，请稍后重试',retry_after=2)
         if urgent_deadline is not None and time.monotonic()>=urgent_deadline:
@@ -182,11 +192,12 @@ def _account_slot(row, scope='api',waiter=None):
                 raise Deferred('播放直链正在签发，后台扫描与传输稍后继续',retry_after=2 if urgent.get() else 10)
             if scope!='link' and not urgent.get() and c.execute("SELECT 1 FROM account_leases WHERE connector_id=%s AND scope='mirror-priority' AND expires_at>now() LIMIT 1",(row['id'],)).fetchone():
                 raise Deferred('播放分流正在准备本账号副本，整理与传输稍后继续',retry_after=3)
-            if scope!='link' and not urgent.get() and not probing.get() and not page_active.get() and c.execute("SELECT 1 FROM account_leases WHERE connector_id=%s AND scope='scan-priority' AND expires_at>now() LIMIT 1",(row['id'],)).fetchone():
-                raise Deferred('目录分页正在公平执行，整理任务稍后自动继续',retry_after=3)
+            if scope!='link' and not urgent.get() and not page_active.get() and c.execute("SELECT 1 FROM account_leases WHERE connector_id=%s AND scope='scan-priority' AND expires_at>now() LIMIT 1",(row['id'],)).fetchone():
+                if not probe_waiter:raise Deferred('目录分页正在公平执行，整理任务稍后自动继续',retry_after=3)
+                wait=.2
             if scope!='link' and not manual.get() and not urgent.get() and not probing.get() and not page_active.get() and c.execute('SELECT 1 FROM account_task_waiters WHERE connector_id=%s AND expires_at>now() LIMIT 1',(row['id'],)).fetchone():
                 raise Deferred('手动订阅或路径核对优先，自动化任务稍后继续',retry_after=10)
-            wait=max(0,float(flags['delay']))
+            wait=max(wait,float(flags['delay']))
             if scope=='link' and waiter:
                 first=c.execute('SELECT id FROM account_waiters WHERE connector_id=%s AND expires_at>now() ORDER BY expires_at,id LIMIT 1',(row['id'],)).fetchone()
                 if first and first['id']!=waiter:wait=max(wait,.15)
@@ -198,12 +209,20 @@ def _account_slot(row, scope='api',waiter=None):
                 limit=int(cfg.get('transfer_concurrency',1)) if scope=='upload' else int(cfg.get('concurrency',1))
                 if active >= limit:
                     from .mirror_runtime import active as copying
-                    if scope!='link' and not urgent.get() and page_deadline is None:raise Deferred('账号并发已满', retry_after=3 if copying.get() or metadata_or_local else 20)
+                    if scope!='link' and not urgent.get() and page_deadline is None and not probe_waiter:raise Deferred('账号并发已满', retry_after=3 if copying.get() or metadata_or_local else 20)
                     # A short background request already in flight cannot be
                     # interrupted. Keep our foreground waiter and briefly wait
                     # for it; never exceed the API concurrency or play deadline.
                     wait=.2
                 else:
+                    if probe_waiter:
+                        # Playback may already have progressed past admission
+                        # and released its signing waiter during the delay.
+                        from .background_budget import playback_active
+                        if playback_active(c):raise Deferred('前台播放优先，稍后继续编码核验',retry_after=10)
+                        remaining()
+                        if time.monotonic()>=probe_deadline:raise SlowResolution()
+                        c.execute('DELETE FROM account_task_waiters WHERE id=%s',(probe_waiter,))
                     c.execute("INSERT INTO account_leases(id,connector_id,scope,expires_at) VALUES(%s,%s,%s,now()+interval '3 minutes')", (lease, row['id'], scope))
                     local=row.get('kind') in ('emby','qbittorrent') and cfg.get('allow_private') and urlsplit(cfg.get('url','')).hostname in ('emby','emby-cloud-emby-1','downloader','jianwei-media-downloader-1','127.0.0.1','localhost')
                     spacing=.05 if local else max(1,int(cfg.get('interval_seconds',5)))
@@ -212,6 +231,7 @@ def _account_slot(row, scope='api',waiter=None):
                     break
         left=remaining()
         if left is not None and wait+.1>=left:raise SlowResolution()
+        if probe_deadline and time.monotonic()+wait+.1>=probe_deadline:raise SlowResolution()
         if urgent_deadline is not None and wait+.05>max(0,urgent_deadline-time.monotonic()):
             raise Deferred('播放分流遵守账号间隔，保留副本回执后继续',retry_after=max(2,int(wait)+1))
         if page_deadline is not None and wait+.05>max(0,page_deadline-time.monotonic()):
