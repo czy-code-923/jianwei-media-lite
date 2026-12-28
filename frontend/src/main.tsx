@@ -35,7 +35,7 @@ export function showNavigation(node:HTMLElement, groups:Group[]) {
 }
 
 function Brand() {
-  return <><span className="brand-mark" aria-hidden="true"><Activity size={19}/></span><span>见微<small>媒体管家 Lite</small></span></>
+  return <><img className="brand-mark" src="/static/jianwei-icon.svg" alt=""/><span className="brand-copy"><span data-brand-name="">见微</span><small>媒体管家 Lite</small></span></>
 }
 
 function Workspace() {
@@ -43,7 +43,7 @@ function Workspace() {
     <a className="skip-link" href="#content">跳转至内容</a>
     <section id="login" hidden><form id="login-form" className="login-card">
       <div className="brand"><Brand/></div>
-      <h1>登录媒体管家</h1>
+      <h1>登录</h1>
       <label>账号<input name="username" autoComplete="username" required /></label>
       <label>密码<input name="password" type="password" autoComplete="current-password" required /></label>
       <details><summary>使用动态验证码</summary><label>动态验证码<input name="otp" inputMode="numeric" autoComplete="one-time-code"/></label></details>
@@ -78,7 +78,7 @@ function Workspace() {
             <button type="button" id="clear-filters" hidden>清空筛选</button>
           </form>
           <div id="content" aria-live="polite" tabIndex={-1}/>
-          <footer><span>见微 · 媒体管家 Lite <span id="version"/></span><span>AGPL-3.0</span></footer>
+          <footer><span><span id="brand-footer">见微 · 媒体管家 Lite</span> <span id="version"/></span><span>AGPL-3.0</span></footer>
         </main>
         <nav id="mobile-nav" aria-label="快捷导航">
           {nav.map(([key, label, Icon]) => <a key={key} href={'#'+key}><Icon size={19}/><span>{label}</span></a>)}
@@ -99,7 +99,7 @@ type Subscription = { id?: string; title: string; detail: string; label: string;
 type Connection = { id: string; name: string; status: string; normal?: boolean; latency?: string; checked?: string }
 type Summary = {
   paused: boolean; worker: string; resources: number; free: number; completed: number; errors: number;
-  memory?: { used: number; total: number; host: number; cpu: string };
+  memory?: { used: number; working?: number; total: number; host: number; cpu: string };
   pipeline: [string, number][]; pipelineDescription: string; jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
 }
 
@@ -138,7 +138,7 @@ function Overview({ value }: { value: Summary }) {
     <section className="card overview-capacity">
       <div className="card-header"><h2>共享资源预算</h2>{value.memory && <button data-action="resource-budget">调整</button>}</div>
       {value.memory ? <><strong>{value.memory.used} <small>/ {value.memory.total} MiB</small></strong><progress value={value.memory.used} max={value.memory.total} aria-label="Lite 已用内存"/>
-        <dl><div><dt>服务组 CPU 限额</dt><dd>{value.memory.cpu} 核</dd></div><div><dt>宿主机可用内存</dt><dd>{value.memory.host} MiB</dd></div></dl></> : <p className="muted">等待主机管理器上报。</p>}
+        <dl>{value.memory.working!=null && <div><dt title="上方总占用含缓存。工作集扣除非活跃文件页和可回收内核缓存。">工作集估算</dt><dd>{value.memory.working} MiB</dd></div>}<div><dt>服务组 CPU 限额</dt><dd>{value.memory.cpu} 核</dd></div><div><dt>宿主机可用内存</dt><dd>{value.memory.host} MiB</dd></div></dl></> : <p className="muted">等待主机管理器上报。</p>}
     </section>
     <section className="card overview-list">
       <div className="card-header"><h2>近期任务</h2><a href="#jobs">查看全部 <ArrowUpRight size={14}/></a></div>

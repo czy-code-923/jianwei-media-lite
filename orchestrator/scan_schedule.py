@@ -80,7 +80,11 @@ def page_size(cursor, rule):
 def media_roots(account):
     root=account['config'].get('root','/').rstrip('/')+'/'
     saved=db.setting('cloud_folders:'+str(account['id']),{})
-    return sorted({path for path in saved.values() if isinstance(path,str) and path.startswith(root) and path!=root and not is_replica(path)})
+    paused=set(db.setting('paused_library_ids',[]))
+    paths=[path for lid,path in saved.items() if lid not in paused]
+    paths.extend(rule['path'] for rule in db.setting('library_folder_routes',[])
+                 if rule['account_id']==str(account['id']) and rule.get('enabled',True) and rule['library_id'] not in paused)
+    return sorted({path for path in paths if isinstance(path,str) and path.startswith(root) and path!=root and not is_replica(path)})
 
 
 def discovery_paths(root,roots):

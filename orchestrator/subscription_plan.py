@@ -100,7 +100,7 @@ def completed_is_current(last,subscription):
     return previous.get('_subscription_id')==str(subscription['id']) and int(previous.get('_selection_revision',0))>=revision
 
 def mapped_versions(c,identity):
-    return c.execute("SELECT r.* FROM resources r LEFT JOIN connectors a ON a.id=r.connector_id WHERE r.asset_key=%s AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND (r.connector_id IS NULL OR a.enabled)", (media.asset_key(identity),)).fetchall()
+    return c.execute("SELECT r.* FROM resources r LEFT JOIN connectors a ON a.id=r.connector_id WHERE r.asset_key=%s AND coalesce(r.identity->>'library_id','')=%s AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND (r.connector_id IS NULL OR a.enabled)", (media.asset_key(identity),str(identity.get('library_id') or ''))).fetchall()
 
 def sufficient(rows,policy):
     return bool(rows) and (not policy.get('upgrade_quality') or max(media.resolution_rank(r['labels'].get('resolution','unknown')) for r in rows)>=media.resolution_rank(policy.get('quality','2160p')))
@@ -123,14 +123,14 @@ def annotate_progress(c,subscriptions,default_quality, *, target_count=1):
         identity=row['identity']
         season,episode=(str(identity.get(key,'')) for key in ('season','episode'))
         if not (season.isdecimal() and episode.isdecimal()):continue
-        series=(identity['source'],str(identity['media_id']))
+        series=(identity['source'],str(identity['media_id']),str(identity.get('library_id') or ''))
         mapped.setdefault(series,{}).setdefault((int(season),int(episode)),[]).append(row)
     for subscription in subscriptions:
         identity=subscription['identity'];policy=subscription['policy']
         season=int(identity.get('season') or 0);start=int(policy.get('start_episode',1))
         collection=policy.get('subscription_mode')=='collection'
         low=int(identity.get('episode_start') or start);high=int(identity.get('episode_end') or low)
-        versions=mapped.get((identity['source'],str(identity['media_id'])),{})
+        versions=mapped.get((identity['source'],str(identity['media_id']),str(identity.get('library_id') or '')),{})
         scoped={pair for pair in versions if media.season_in_scope(identity,pair[0])
                 and (low<=pair[1]<=high if collection else pair[1]>=start)}
         wanted=policy|{'quality':policy.get('quality') or default_quality}

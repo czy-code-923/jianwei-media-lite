@@ -9,6 +9,53 @@ from .adapters import OpenList,Deferred,UpstreamError,MetadataIdentityMissing
 from .security import digest,redacted_error
 
 RECOGNITION_VERSION=15
+
+# Re-evaluate only the specific kinds of uncertainty a stronger path now
+# resolves. Missing provider episodes, tied results, specials and replaced
+# content must not be retried merely because the parser changed.
+EVIDENCE_REASONS=frozenset({
+    '已按资料源优先级检索，未唯一确认片名；请手动指定资料',
+    '文件夹与文件名片名不一致，需人工选择，不自动格式化',
+    '剧名、年份、发布别名或季数未能交叉核实，保留原文件待确认',
+    '已识别剧名，但单个文件缺少明确集数；请手动指定季集',
+})
+
+
+def retry_evidence(resource:dict)->str:
+    """Compare stored manual evidence to the new parse, without DB or network."""
+    from . import series_release,title_identity
+    labels=resource.get('labels') or {}
+    notice=labels.get('recognition') or {}
+    if (not resource.get('available') or resource.get('retired_at') or resource.get('emby_item_id')
+            or (resource.get('identity') or {}).get('media_id')
+            or any(k in labels for k in ('content_changed','library_detached','invalid_media','disc_image'))
+            or not isinstance(notice,dict) or notice.get('state')!='manual'
+            or notice.get('reason') not in EVIDENCE_REASONS):return ''
+    old=notice.get('parsed')
+    path=resource.get('path') or ''
+    if (not isinstance(old,dict) or old.get('media_type')!='tv' or old.get('media_id') or not old.get('season')
+            or Path(path).suffix.lower() not in media.VIDEO-media.AUDIO or title_identity.sample(path)):return ''
+    current=naming.parse(path)
+    if (not current.get('episode') or current.get('season')!=old['season'] or current.get('media_id')
+            or current.get('season_evidence') or '*' in current['title']
+            or old.get('episode') and old['episode']!=current['episode']):return ''
+    if not old.get('episode'):
+        stem=Path(path).stem
+        if series_release.EP_VARIANT.search(stem) or series_release.REPEATED_NUMBER.search(stem):
+            return '补全明确的季集编号'
+        return ''
+    anchor=current.get('series_anchor')
+    if anchor and anchor!=old.get('series_anchor'):
+        return '补充首播目录和实际播出年份交叉核验' if anchor.get('broadcast_year') else '补充剧名、年份与单集别名交叉核验'
+    if anchor and old.get('file_evidence')!=current.get('file_evidence'):
+        return '校正字幕组、版本标记或完整外文片名'
+    if (current.get('year') and not current.get('file_evidence') and not old.get('file_evidence')
+            and series_release.SEASON_VARIANT.fullmatch(Path(path).parent.name)
+            and current['title']!=old.get('title')):
+        return '从带年份的剧名目录识别季文件夹'
+    return ''
+
+
 def mark(resource,state,reason,**details):
     result={'state':state,'reason':reason,**details}
     with db.tx() as c:
@@ -49,7 +96,16 @@ def identify(resource,options=None):
     primary=naming.file_evidence(resource['path'])
     if parsed.get('season')==0 and not options.get('identity'):
         return mark(resource,'manual','特别篇 S00 的编号需单独核对，不映射到正片季',parsed=parsed)
-    from . import metadata_policy
+    from . import metadata_policy,nfo_evidence
+    hint={}
+    if (not options.get('identity') and not options.get('source') and not parsed.get('media_id')
+            and not parsed.get('manual_reason') and parsed.get('season') and parsed.get('episode')
+            and nfo_evidence.candidate(resource)):
+        hint=nfo_evidence.read(resource)
+        if not hint:return mark(resource,'manual','剧名目录已遮挡，未找到可核验的双编号剧集资料',parsed=parsed)
+        parsed=parsed|{'source':'tmdb','media_type':'tv','media_id':hint['tmdb'],'title':hint['title'],
+                       'year':hint['year'],'series_anchor':None}
+        primary=None
     def match_evidence(evidence):
         source=options.get('source')
         return metadata_policy.match(evidence,source) if source else metadata_policy.match(evidence)
@@ -111,6 +167,8 @@ def identify(resource,options=None):
             return mark(resource,'manual','资料源未收录命名中指定的季，请核实季数',parsed=parsed)
         identity.pop('season')
         meta=media.metadata(identity,parsed['title'])
+    if hint and not nfo_evidence.verify(resource,parsed,hint,meta):
+        return mark(resource,'manual','目录资料与线上剧名、首播年、资料编号或实际季集不符',parsed=parsed)
     leaf=parsed.get('file_evidence') or parsed.get('file_title')
     if anchor:
         from . import series_release

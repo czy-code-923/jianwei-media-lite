@@ -346,6 +346,37 @@ def metadata(identity, title, force=False):
         return _metadata(identity,title,force)
 
 
+def episode_snapshot(data,identity):
+    """Keep full schedules on the season, never duplicate long seasons per episode."""
+    if not (identity.get('source')=='tmdb' and identity.get('media_type')=='tv'
+            and identity.get('season') and identity.get('episode')):return data
+    season=data.get('_season') or {}
+    entries=season.get('episodes') or []
+    if len(entries)<100 or str(season.get('season_number'))!=str(identity['season']):return data
+    target=[x for x in entries if str(x.get('episode_number'))==str(identity['episode'])
+            and str(x.get('season_number',identity['season']))==str(identity['season'])]
+    if len(target)!=1:return data
+    return data|{'_season':season|{'episodes':target},'_single_episode_snapshot':True}
+
+
+def from_season(identity,cast):
+    if not (identity.get('source')=='tmdb' and identity.get('media_type')=='tv'
+            and identity.get('season') and identity.get('episode') and not identity.get('metadata_links')):return None
+    parent={k:v for k,v in identity.items() if k!='episode'}
+    path=config.ROOT/'metadata'/digest(asset_key(parent))/'metadata.json'
+    try:
+        stat=path.stat()
+        if stat.st_size>4*1024*1024 or not 0<=time.time()-stat.st_mtime<21600:return None
+        data=json.loads(path.read_text(encoding='utf-8'))
+    except (OSError,ValueError):return None
+    if not isinstance(data,dict) or not isinstance(data.get('_identity'),dict):return None
+    if (asset_key(data['_identity'])!=asset_key(parent) or data['_identity'].get('metadata_links')
+            or str(data.get('id'))!=str(identity['media_id']) or bool(data.get('_people_complete'))!=cast):return None
+    projected=episode_snapshot(data,identity)
+    if projected is data:return None
+    return projected|{'_identity':identity}
+
+
 def _metadata(identity, title, force=False):
     key=digest(asset_key(identity))
     directory=config.ROOT/'metadata'/key
@@ -384,6 +415,13 @@ def _metadata(identity, title, force=False):
         if dirty:atomic_write(current,json.dumps(cached,ensure_ascii=False,separators=(',',':')).encode())
         return cached
     source=identity.get('source','tmdb')
+    projection=None if force else from_season(identity,cast_enabled)
+    if projection:
+        if not cast_enabled:people.strip_credits(projection)
+        atomic_write(current,json.dumps(projection,ensure_ascii=False,separators=(',',':')).encode())
+        from . import artwork
+        artwork.prepare(projection,identity)
+        return projection
     rows=db.connectors(source)
     if source in ('musicbrainz','local_music'):
         from . import music
@@ -404,6 +442,7 @@ def _metadata(identity, title, force=False):
         data['_people_complete']=True
     else:
         people.strip_credits(data)
+    data=episode_snapshot(data,identity)
     data['_identity']=identity
     data['_title']=data.get('title') or data.get('name') or title
     content=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()

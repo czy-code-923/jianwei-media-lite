@@ -11,12 +11,46 @@ DATED=re.compile(r'([^()\[\]【】]{2,100}?)\s*\(((?:19|20)\d{2})\)')
 EPISODE=re.compile(r'(?i)(?<![a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?![a-z0-9])')
 SEASON_DIR=re.compile(r'(?i)(?:Season[ ._-]*|S)(\d{1,3})')
 INDEX_TITLE=re.compile(r'(\d{1,3})\s+-\s+(.+)')
+SEASON_VARIANT=re.compile(
+    SEASON_DIR.pattern+r'(?:\s*\(((?:19|20)\d{2})\)|(?:[ ._-]+(?:[48]K|(?:480|720|1080|2160)p|'
+    r'[国國粤粵日英韩韓中][国國粤粵日英韩韓中]?(?:语|語|配|双语|雙語|双音轨|雙音軌)))+)')
+FANSUB_NUMBER=re.compile(r'(?i).+?\s+-\s+(\d{1,3})(?:v\d)?\s+\[(?:BD(?:Rip)?\b|WEBRip\b|\d{3,4}(?:p\b|[x×]\d{3,4}\b))')
+EP_VARIANT=re.compile(r'(?i)(?<![a-z0-9])(S\d{1,3})[ ._-]*EP(?=\d{1,4}(?![a-z0-9]))')
+REPEATED_NUMBER=re.compile(r'(?i)(?<![a-z0-9])(S\d{1,3}E\d{1,4})\s+-\s+\1$')
 
 
-def clean(value):
+def season_directory(value,outer):
+    """A technical subfolder is transparent only below a dated work."""
+    ordinary=SEASON_DIR.fullmatch(value)
+    if ordinary:return ordinary
+    variant=SEASON_VARIANT.fullmatch(value)
+    if not variant:return None
+    folder=DATED.fullmatch(outer)
+    if not folder or '*' in outer or variant[2] and variant[2]!=folder[2]:return None
+    return variant
+
+
+def credit(label,dated):
+    names=label.split('&')
+    if all(titles.key(x) in CREDITS for x in names):return True
+    if not dated:return False
+    def known(name):
+        return titles.key(name) in CREDITS or re.fullmatch(r'(?i)[\w-]{1,40}(?:字幕[组組]|subs?|[-_]raws?)',name)
+    # A joint credit needs a recognizable group marker. Unknown bracketed
+    # work names stay part of the title, including a lone acronym.
+    return (any(known(x) for x in names) and
+            all(known(x) or re.fullmatch(r'[A-Z][A-Z0-9_-]{1,20}',x) for x in names))
+
+
+def clean(value,*,dated=False):
+    value=EP_VARIANT.sub(r'\1E',value)
+    value=re.sub(r'(?i)(S\d{1,3}E\d{1,4}\s*[-~至到]\s*)EP(?=\d)',r'\1E',value)
+    value=REPEATED_NUMBER.sub(r'\1',value)
     m=re.match(r'^\[([^\]]{2,90})\]\s*(.+)$',value)
-    if m and all(titles.key(x) in CREDITS for x in m[1].split('&')):
+    if m and credit(m[1],dated):
         value=m[2]
+        if dated and not re.search(r'第[一二三四五六七八九十\d]+季',value):
+            value=re.sub(r'(?i)^\[(?:国漫|國漫|BDRip)\](?=\[[^\]]{2,100}\].*S\d{1,3}(?:E\d|\b))','',value)
     value=re.sub(r'(?i)^(.*[a-z])[ ._-]+Season[ ._-]+(S\d{1,3})[ ._-]+((?:19|20)\d{2})[ ._-]+(E\d{1,4})(?=$|[ ._-])',r'\1.\3.\2\4',value)
     return re.sub(r'(?i)\[HDrip\](?=\[S\d+E\d+\])',' ',value)
 
@@ -28,17 +62,21 @@ def evidence(parts,parsed):
     season=parsed.get('season')
     if (len(parts)<3 or not season or not parsed.get('episode') or parsed.get('season_evidence')
             or parsed.get('media_id') or not parsed.get('file_evidence')):return None
-    filename=clean(parts[-1].rsplit('.',1)[0])
+    dated=any(DATED.fullmatch(part) for part in parts[-3:-1])
+    filename=clean(parts[-1].rsplit('.',1)[0],dated=dated)
     explicit=EPISODE.search(filename)
-    if not explicit and not INDEX_TITLE.fullmatch(filename):return None
+    fansub=FANSUB_NUMBER.match(filename)
+    if not explicit and not INDEX_TITLE.fullmatch(filename) and not fansub:return None
+    if fansub and (int(fansub[1])!=parsed['episode'] or len(parts)<4
+                   or not season_directory(parts[-2],parts[-3])):return None
     if explicit and tuple(map(int,explicit.groups()))!=(season,parsed['episode']):return None
     leaf=parsed['file_evidence']
-    parent=clean(parts[-2])
+    parent=clean(parts[-2],dated=dated)
     folder=DATED.fullmatch(parent)
     if not folder and len(parts)>=4:
         folder=DATED.fullmatch(parts[-3])
         if folder:
-            marker=SEASON_DIR.fullmatch(parent)
+            marker=season_directory(parent,parts[-3])
             if marker:
                 if int(marker[1])!=season:return None
             elif re.fullmatch(r'S\*{3,}',parent) and titles.key(folder[1])==titles.key(leaf):
@@ -48,8 +86,18 @@ def evidence(parts,parsed):
                 return None
     if folder:
         name,year=folder.groups()
-        if any(m[0]!=year for m in years(filename)):return None
-        if any(m[0]!=year for m in years(parent)):return None
+        if '*' in name:return None
+        file_dates=[m[0] for m in years(filename)]
+        folder_dates=[m[0] for m in years(parent)]
+        # A long-running season can be labelled with a later broadcast year.
+        # Require the same dated foreign release twice and check its broadcast
+        # against the actual episodes of the requested provider season below.
+        if (explicit and len(parts)>=4 and len(file_dates)==1 and file_dates==folder_dates and file_dates[0]>year
+                and DATED.fullmatch(parts[-3]) and titles.key(title_evidence(parent))==titles.key(leaf)
+                and re.search(r'(?i)(?<!\w)(?:Season[._ -]*|S)0*'+str(season)+r'(?!\d)',parent)
+                and re.search(r'[\u3400-\u9fff]',name) and re.fullmatch(r"[A-Za-z0-9 '.:-]+",leaf)):
+            return {'name':name.strip(),'year':int(year),'broadcast_year':int(file_dates[0])}
+        if any(date!=year for date in file_dates+folder_dates):return None
         return {'name':name.strip(),'year':int(year)}
     # Bilingual packs must repeat the complete foreign title in the dated
     # per-season directory AND the individual episode release.
@@ -61,6 +109,7 @@ def evidence(parts,parsed):
                 and [m[0] for m in years(parent)]==[str(parsed['year'])]):
             return {'name':parsed['title'],'season_year':parsed['year']}
     label=re.sub(r'^〖[A-Za-z0-9_-]{2,24}〗','',parent)
+    label=re.sub(r'^(?:火热|热门)?(?:韩剧|日剧|美剧|英剧|港剧|台剧|国产剧):\s*','',label)
     chunks=titles.parts(title_evidence(label))
     if len(chunks)!=2 or titles.key(chunks[1])!=titles.key(leaf):return None
     if not re.search(r'[\u3400-\u9fff]',chunks[0]) or not re.fullmatch(r"[A-Za-z0-9 '.:-]+",chunks[1]):return None
@@ -70,12 +119,16 @@ def evidence(parts,parsed):
 
 def confirms(anchor,leaf,meta,identity):
     """A folder search alone cannot attest the episode's release name."""
+    if meta.get('id') is not None and str(meta['id'])!=str(identity['media_id']):return False
     aliases=titles.names(meta)
     first=str(meta.get('first_air_date') or '')[:4]
     season=meta.get('_season') or {}
     if str(season.get('season_number'))!=str(identity['season']):return False
     if anchor.get('year') and first!=str(anchor['year']):return False
     if anchor.get('season_year') and str(season.get('air_date') or '')[:4]!=str(anchor['season_year']):return False
+    if anchor.get('broadcast_year') and not any(
+            str(episode.get('air_date') or '')[:4]==str(anchor['broadcast_year'])
+            for episode in season.get('episodes',[])):return False
     if not titles.matches_names(anchor['name'],aliases,first):
         if not titles.compatible(anchor['name'],meta,identity):return False
     if not leaf or not titles.key(leaf):return False

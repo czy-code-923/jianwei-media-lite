@@ -31,7 +31,7 @@ def series_for_paths(items,native_paths):
     return matches[0]
 
 def emby_paths(paths):
-    return list(dict.fromkeys(str(Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')) for p in paths))
+    return list(dict.fromkeys((Path('/media/jianwei')/Path(p).relative_to(config.ROOT/'library')).as_posix() for p in paths))
 
 def refresh_import_root(emby,library,native_paths,*,register_new=False):
     """Refresh one verified physical folder after an item cannot be found."""
@@ -90,7 +90,7 @@ def refresh_missing_episodes(emby,series,native_paths,season):
         if last and time.time()-last['value']<300:raise Deferred('已通知 Emby 核对缺失集数，等待识别',retry_after=60)
         folder=parent
         if season:
-            expected={str(Path(path).parent) for path in native_paths}
+            expected={Path(path).parent.as_posix() for path in native_paths}
             seasons=emby.api('GET','/Shows/'+parent+'/Seasons',params={'Fields':'Path','Limit':100}).json().get('Items',[])
             matches=[x for x in seasons if x.get('IndexNumber')==season and x.get('Path') in expected
                      and re.fullmatch(r'[A-Za-z0-9_-]{1,100}',str(x.get('Id','')))]
@@ -877,7 +877,13 @@ def step(job):
         refresh_file_references(job)
         from . import library_routes
         identity.update(library_routes.apply_job(job))
-        meta=media.metadata(identity,job['title'])
+        # Finalized paths with an explicit category need only the exact
+        # mapping and track checks. Avoid reloading whole-season metadata
+        # (and refreshing providers) on each retry. Fall back if it moved.
+        codec_only=(job.get('progress') in (96,97) and ctx.get('artwork_synced')
+                    and ctx.get('mapping_refreshed') and identity.get('category')
+                    and identity.get('media_type') in ('movie','tv'))
+        meta={} if codec_only else media.metadata(identity,job['title'])
         from . import libraries
         libraries.refresh_for_import(emby)
         library=libraries.binding(identity,meta)
@@ -888,6 +894,7 @@ def step(job):
             replicas.plan_job(job)
             transition(job,'completed',100,ctx);return
         if resume_mapped_import(job,emby,library,meta):return
+        if codec_only:meta=media.metadata(identity,job['title'])
         if not ctx.get('organized'):
             if job['policy'].get('organize_cloud'):
                 from . import libraries
@@ -922,9 +929,8 @@ def step(job):
             raise Deferred('Emby 正在识别本次新增文件',retry_after=30)
         if identity['media_type']=='tv':
             parent=series_for_paths(found,native_paths)
-            params={'Fields':'Path,ProviderIds,MediaSources,MediaStreams','Limit':1000}
-            if identity.get('season'):params['Season']=int(identity['season'])
-            mapped=emby.api('GET','/Shows/'+str(parent['Id'])+'/Episodes',params=params).json().get('Items',[])
+            from .episode_lookup import lookup
+            mapped=lookup(emby,parent['Id'],identity.get('season'),native_paths=native_paths)
         else:
             parent=found[0];mapped=found
         by_path={}
@@ -944,7 +950,7 @@ def step(job):
         imported=[]
         with db.tx() as c:
             for f,path in zip(ctx['files'],organized):
-                native=str(Path('/media/jianwei')/Path(path).relative_to(config.ROOT/'library'))
+                native=emby_paths([path])[0]
                 match=by_path[native]
                 if identity['media_type']=='movie' and not imported:parent=match
                 imported.append(match)

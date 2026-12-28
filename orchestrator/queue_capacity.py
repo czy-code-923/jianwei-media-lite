@@ -92,6 +92,8 @@ def snapshot(cfg):
             count(*) FILTER(WHERE state IN ('verifying','importing') AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS intake_ready,
             count(*) FILTER(WHERE state='verifying' AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS verify_ready,
             count(*) FILTER(WHERE state IN ('importing','scraping') AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())) AS import_ready,
+            count(*) FILTER(WHERE state='importing' AND progress IN (96,97) AND next_run<=now()
+                AND (lease_until IS NULL OR lease_until<now())) AS codec_ready,
             count(*) FILTER(WHERE state='importing' AND next_run>now() AND last_error LIKE 'Emby 正在识别%%') AS emby_wait,
             count(*) FILTER(WHERE next_run>now() AND (last_error LIKE '账号限速%%' OR last_error LIKE '账号并发%%' OR last_error LIKE '账号正在熔断%%')) AS account_wait,
             count(*) FILTER(WHERE state NOT IN ('completed','failed','cancelled') AND next_run>now()) AS deferred,

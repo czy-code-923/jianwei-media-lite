@@ -22,7 +22,7 @@ const descriptions = {
   metadata: '配置识别季集与自动刮削时使用的资料源。', jobs: '查看任务状态，批量处理或重试。',
   automation: '设置自动检查、入库窗口和后台任务。', storage: '调整目标网盘、下载空间及本地清理策略。',
   gateway: '设置客户端地址、副本选择、直连与代理预算。', users: '用同一个家庭账号登录 Lite 和 Emby，管理播放权限与设备上限。',
-  security: '管理登录密码、验证码和恢复方式。', system: '管理可选浏览器、证书和备份。',
+  security: '管理登录密码、验证码和恢复方式。', system: '管理后台名称和图标、可选浏览器、证书和备份。',
   audit: '查看站点失败、任务错误和后台操作。',
 };
 const mobileNav = matchMedia('(max-width: 900px)');
@@ -177,7 +177,7 @@ function resourceCard(b){
   const active=b.shared_ready;
   const used=Math.round(Number(b.memory_current_bytes)/1048576), limit=Math.round(Number(b.memory_limit_bytes)/1048576);
   return card('共享资源预算',active?
-    `<div class="capacity-row"><b>${used} <small>/ ${limit} MiB</small></b><span>${esc(b.cpus)} 核</span></div><progress max="${limit}" value="${used}" aria-label="Lite 已用内存"></progress><p class="muted">宿主机可用约 ${Math.round(Number(b.host_available_bytes)/1048576)} MiB。限额只作用于 Lite 服务组。</p>`:
+    `<div class="capacity-row"><b>${used} <small>/ ${limit} MiB</small></b><span>${esc(b.cpus)} 核</span></div><progress max="${limit}" value="${used}" aria-label="Lite 已用内存"></progress><p class="muted">含缓存，工作集约 ${Math.round(Number(b.memory_working_set_bytes??b.memory_current_bytes)/1048576)} MiB。宿主机可用约 ${Math.round(Number(b.host_available_bytes)/1048576)} MiB。限额只作用于 Lite 服务组。</p>`:
     '<p class="muted">等待主机管理器上报资源信息。</p>',active?btn('调整预算','resource-budget'):'');
 }
 function domainLinks(d){
@@ -586,7 +586,8 @@ let queueRefreshing=null;
 function renderQueue(queue){
   const n=queue.stages||{},w=queue.waiting||{},s=queue.stage_limits||{};
   const stages=[['检索',n.searching,w.ready,s.search_concurrency],['识别',n.identifying??n.recognition,w.recognition_queued,queue.effective?.recognition_concurrency],
-    ['检验文件',n.verifying,w.verify_ready,s.verify_concurrency],['刮削 / 入库',n.importing,w.import_ready,s.import_concurrency],
+    ['检验文件',n.verifying,w.verify_ready,s.verify_concurrency],['刮削 / 入库',Math.max(0,(n.importing||0)-(n.codec||0)),Math.max(0,(w.import_ready||0)-(w.codec_ready||0)),s.import_concurrency],
+    ['Emby 编码核验',n.codec,w.codec_ready,1],
     ['下载检查',n.downloading],['转存 / 上传',n.transfer,null,queue.effective?.transfer_concurrency],['网盘扫描',n.scanning]];
   const effective=queue.stale?null:queue.effective_total;
   const throttled=effective!=null&&effective<queue.configured_total;
@@ -602,14 +603,16 @@ function renderQueue(queue){
       ['分项准入','任务 '+(queue.effective?.workflow_concurrency??'—')+' · 识别 '+(queue.effective?.recognition_concurrency??'—')+' · 转存 '+(queue.effective?.transfer_concurrency??'—')],
       ['延后复查',(w.deferred||0)+' 项 · 等待 Emby 识别 '+(w.emby_wait||0)+' 项'],
       ['连接限流等待','任务 '+(w.account_wait||0)+' · 识别 '+(w.recognition_provider_wait||0)],
+      ['编码核验',String(n.probes||0)+' 个正在读取媒体 · 最多同时读取 1 个，计入入库和业务总并发'],
       ['入库阶段（含执行中）','文件检验 '+(w.file_pending||0)+' · 整理 '+(w.organize_pending||0)+' · Emby 映射 '+(w.mapping_pending||0)+' · 图片 '+(w.artwork_pending||0)+' · 编码核验 '+(w.codec_pending||0)],
       ['元数据配额等待','入库 '+(queue.waiting?.metadata_wait||0)+' · 识别 '+(queue.waiting?.recognition_metadata_wait||0)]])}</section>`+
     `<section><h4>资源余量</h4>${list([['宿主机可用',mib(memory.host_available_mib)],
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
       ['工作容器可用',mib(memory.worker_available_mib)]])}</section></div>`+
-    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'网盘扫描遵守每盘限额，播放和追新优先。'}</p>`+
+    `<p class="queue-runtime${throttled?' is-limited':''}">${throttled?esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放')):'准入是并发上限。仅剩编码核验时串行执行，其他业务可并行。网盘限流和播放优先仍然生效。'}</p>`+
     (intake?`<section class="queue-capacity"><section><h4>自动入库状态</h4>${list([
       ['当前',intakeLabel[intake.state]||'等待状态'],['可识别与待确认',Number(intake.eligible)+' 项可识别 · '+Number(intake.review)+' 项待确认'],
+      ...(intake.review_recovery?[['待确认复查',String(intake.review_recovery.examined||0)+' 项已评估 · '+String(intake.review_recovery.submitted||0)+' 项已送核（含目录资料 '+String(intake.review_recovery.nfo_submitted||0)+' 项）']]:[]),
       ['异常与复查',Number(intake.blocked)+' 项阻塞 · '+Number(intake.waiting)+' 项待复查'],['下次上游复查',intake.retry_at?date(intake.retry_at*1000):'—']])}</section></section>`:'');
 }
 async function refreshQueueActivity(){
@@ -769,6 +772,12 @@ const torrentStates={downloading:'下载中',stalledDL:'等待连接',queuedDL:'
 const processStates={queued:'待处理',running:'处理中',pending:'待处理',detached:'正在清理',completed:'已完成',failed:'需处理',unmatched:'待确认',recognized:'已识别',submitted:'已提交',review:'待核对',skipped:'已跳过'};
 Object.assign(processStates,{matched:'身份已确认',manual:'需要人工确认',waiting:'延后重试',merged:'已与现有媒体合并',cancelled:'已取消'});
 const libraryTypes={movies:'电影',tvshows:'剧集',music:'音乐','':'混合媒体',mixed:'混合媒体'};
+function viewerChoices(users,lid){
+  if(!users.length)return '<p class="muted">还没有家庭账号。</p>';
+  const current=lid?users.filter(x=>x.all_libraries||x.libraries.includes(lid)).map(x=>x.id):[];
+  return '<div class="actions">'+btn('全选','library-viewers-all')+btn('全不选','library-viewers-none')+'</div>'+
+    choiceBoxes('library_viewers',users.map(x=>[x.id,x.name+(!x.enabled?' · 已停用':'')+(x.all_libraries?' · 全部库':'')]),current);
+}
 const progress=value=>`<progress max="100" value="${Math.min(100,Math.max(0,Number(value)||0))}"></progress> ${Number(value)||0}%`;
 const terminalJob=new Set(['completed','failed','cancelled']);
 function mediaScope(identity={}){
@@ -1110,7 +1119,7 @@ else if(view==='overview'){
     const b=r.resource_budget||{}, mib=x=>Math.round(Number(x)/1048576);
     const model={
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
-      memory:b.shared_ready?{used:mib(b.memory_current_bytes),total:mib(b.memory_limit_bytes),host:mib(b.host_available_bytes),cpu:b.cpus}:undefined,
+      memory:b.shared_ready?{used:mib(b.memory_current_bytes),working:mib(b.memory_working_set_bytes??b.memory_current_bytes),total:mib(b.memory_limit_bytes),host:mib(b.host_available_bytes),cpu:b.cpus}:undefined,
       ...pipelinePresentation(d.pipeline||{stages:d.counts,completed_today:d.completed_today}),
       jobs:d.recent_jobs.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),label:x.awaiting_dispatch?'等待确认':stateNames[x.state]||x.state})),
       subscriptions:overviewFollow(d.subscriptions),
@@ -1180,6 +1189,8 @@ else if(['sites','emby','drives'].includes(view)){
     return [esc(x.name),esc(x.config.driver||labels[x.kind]),dian&&!status?.browser?.enabled?'浏览器已关闭':x.enabled?'已启用':'已停用',primary+more((drive||dian?btn('实时测试','test',x.id):'')+extras)];
   })),btn('添加连接','connector')+(view==='drives'?btn('托管网盘驱动','mount-drive'):'')+
     (view==='emby'?'<a class="row-action-link" href="#users">管理家庭账号</a>'+btn('应用默认转码策略','server-policy'):'')+(view==='sites'?btn('PT 站分享率保护','source-ratios'):''));
+  if(view==='emby')html+=card('Emby 显示设置','<p class="muted">服务器名称会显示在连接此服务器的客户端中，与 Lite 后台名称和连接备注相互独立。网页图标只影响支持自定义 CSS 的自托管 Emby 网页。</p>',
+    btn('修改服务器名称','brand-name','emby')+btn('更换网页图标','brand-icon','emby'));
   if(view==='drives')html+=playbackCapacityCard()+card('授权与能力','<p class="muted">115 优先。其他网盘可通过 OpenList 驱动接入，授权方式以驱动实际支持为准。</p>',btn('扫码 / OAuth','drive-auth'));
   if(view==='sites')html+=card('癫影浏览器','<p class="muted">'+(status?.browser?.enabled?'已开启。自动解锁只在账号允许时按独立的次数与积分预算执行。':'已关闭。仍可编辑癫影连接和解锁预算。')+'</p>','<a href="#system">浏览器服务设置</a>');
 }
@@ -1222,13 +1233,29 @@ else if(view==='resources'){
 
 }
 else if(view==='libraries'){
-  const d=await read('libraries');items=d.items;
-  const tracking=d.tracking||{};
-  html=card('Emby 原生库',table(['名称','类型','目录','封面状态','操作'],d.emby.map(x=>[esc(x.name),esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>'),x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排',btn('观看权限','library-viewers',x.id)])),
-    btn('新建媒体库','library-new')+btn('创建媒体库组','provision')+btn('补齐封面','library-covers')+btn('同步 Emby 排序','library-order')+
+  const [d,r]=await Promise.all([read('libraries'),read('libraries/folder-routes')]);
+  items=d.items;
+  const tracking=d.tracking||{},libs=new Map(d.emby.map(x=>[x.id,x])),drives=new Map(r.accounts.map(x=>[x.id,x]));
+  html=card('Emby 原生库',table(['名称','类型','Emby 目录','封面状态','操作'],d.emby.map(x=>[
+    esc(x.name)+(x.dedicated?'<br><small>专属库</small>':'')+(x.paused?'<br><small>已暂停入库</small>':''),
+    esc(libraryTypes[x.type]||x.type),x.paths.map(esc).join('<br>')+(x.owned.length===1?'':'<br><small>请核对独占目录</small>'),
+    x.cover?.done?(x.cover.variant==='curated'?'见微精选 · 已验证':'分类图 · 已验证'):x.cover?.error?esc(x.cover.error):x.cover?'等待生成':'未安排',
+    btn('观看权限','library-viewers',x.id)+btn('绑定目录','folder-routes',x.id)+
+    more(btn(x.paused?'恢复入库':'暂停入库','library-pause',x.id)+(!x.owned.length?btn('添加 SSD 目录','library-ssd',x.id):'')+
+      (x.custom?btn('移除空库','library-remove',x.id):''))])),
+    btn('新建媒体库','library-new')+btn('新建专属库','library-private')+btn('创建媒体库组','provision')+btn('补齐封面','library-covers')+btn('同步 Emby 排序','library-order')+
     (d.complete_catalog&&d.emby.some(x=>x.paths.some(p=>/^\/media\/jianwei\/basic\/(movies|tv|animation)$/.test(p)))?btn('收起重复空库','library-retire'):''))+
-    card('分类入库目标',table(['分类','目录','Emby 媒体库'],items.map(x=>[esc(x.name),esc(x.emby_path),x.compatible?esc(x.library_name):'待核对绑定'])),btn('分类绑定','bindings')+btn('专属目录规则','folder-routes'))+
-    card('网盘分类目录',`<p class="muted">${esc(tracking.message||'可写网盘接入后会逐步建立分类目录，并按网盘限流扫描。已有文件保留。')}</p>`+
+    card('专属目录规则','<p class="muted">同盘优先匹配最深的目录。暂停规则后，目录内的新文件会等待，不会回退到公共分类。</p>'+
+      table(['网盘','网盘目录','目标媒体库','状态','操作'],r.items.map(x=>{
+        const lib=libs.get(x.library_id),drive=drives.get(x.account_id);
+        const state=!drive?'网盘已移除':!lib?'库已移除':!drive.enabled?'网盘已停用':lib.paused?'库已暂停':!x.enabled?'规则已暂停':lib.owned.length!==1?'待核对目录':'已启用';
+        return [esc(drive?.name||x.account_id),esc(x.path),esc(lib?.name||x.library_id),state,
+          btn('编辑','folder-edit',x.id)+btn(x.enabled?'暂停':'启用','folder-switch',x.id)+more(btn('解除绑定','folder-remove',x.id))];
+      })),btn('绑定网盘目录','folder-routes'))+
+    card('分类入库目标',table(['分类','目标 SSD 目录','Emby 媒体库','操作'],items.map(x=>[
+      esc(x.name),x.compatible?esc(x.emby_path):'—',x.compatible?esc(x.library_name)+(libs.get(x.library_id)?.paused?' · 已暂停':x.explicit_library_id?' · 手动':' · 自动'):'待核对绑定',
+      btn('分类绑定','bindings',x.key)])))+
+    card('网盘分类目录','<p class="muted">'+esc(tracking.message||'可写网盘接入后会逐步建立公共分类目录。专属库仅使用已绑定的目录。')+'</p>'+
       ((tracking.errors||[]).length?table(['待处理的目录'],tracking.errors.map(x=>[esc(x)])):''),btn('同步分类目录','library-sync'));
 }
 else if(view==='storage'){
@@ -1335,12 +1362,16 @@ else if(view==='security'){
   else{html=card('登录密码',list([['加密保存',d.saved?'已开启':'未开启']])+`<p class="muted">${d.shared?'Lite 与 Emby 共用此密码。':'此账号使用 Lite 独立密码。'}${d.saved?'本人验证当前密码后可查看。':'可选择加密保存，之后可在这里查看。'}</p>`,(d.saved?btn('查看密码','member-password-view'):'')+btn('修改密码','member-password-change',d.saved?'saved':'')+btn(d.saved?'停止保存':'保存当前密码','member-password-storage',d.saved?'remove':'keep'))+html;}
 }
 else if(view==='system'){
-  const d=await read('system/status');
+  const [d,identity]=await Promise.all([read('system/status').catch(err=>({hostError:err.message})),read('lite/branding')]);
+  if(n===loading)applyBranding(identity);
   const certs=certRows(d);
   const certificates=certs.length?table(['域名','源站证书到期时间'],certs.map(x=>[esc(x.domain),esc(expiry(x))])):'<p class="muted">本机未发现可读的源站证书，可执行公网 HTTPS 检查。</p>';
   const domain=domainLinks(d)+list([['证书方式',d.domain?.mode==='external'?'现有反向代理 / Certbot':'Lite 托管 / Caddy'],
     ['Cloudflare DNS 验证',d.dns_certificate?.configured?'已配置':d.dns_certificate?.available?'可配置':'需安装主机 Certbot DNS 插件']]);
-  html=browserCard(d.browser||{})+card('域名与证书',domain+certificates,
+  html=card('后台名称与图标','<div class="brand-preview"><img src="'+esc(branding.icon_url)+'" alt=""><div><strong>'+esc(branding.name)+'</strong><p class="muted">登录页、管理员和家庭账号共用。名称与图标在登录前可见。</p></div></div>',
+    btn('修改后台名称','brand-name','lite')+btn('更换后台图标','brand-icon','lite'));
+  if(d.hostError)html+=card('主机管理暂不可用','<p role="alert">'+esc(d.hostError)+'</p>',btn('重试','retry-page'));
+  else html+=browserCard(d.browser||{})+card('域名与证书',domain+certificates,
     btn('配置域名 / TLS','domain')+(d.domain?.enabled?btn('验证 HTTPS','domain-test'):'')+(d.domain?.enabled&&d.domain.mode!=='external' ? btn('刷新续期检查','certificate-renew')+btn('关闭公网入口','domain-disable') : '')+
     (certs.length&&d.domain?.mode!=='external' ? btn('删除证书','certificate-delete') : '')+(d.dns_certificate?.available?btn('Cloudflare DNS 验证','cloudflare-certificate'):''))+
     card('版本与数据','<dl class="settings-list"><dt>已安装版本</dt><dd>'+esc(d.version?.version)+'</dd><dt>加密备份</dt><dd>'+
@@ -1398,6 +1429,12 @@ function showSearchResults(d){
     ])));
 }
 async function action(a,id){
+  if(a==='brand-name'||a==='brand-icon'){
+    const emby=id==='emby',target=a==='brand-name'?'name':'icon';
+    const value=await api('lite/branding'+(emby?'/emby?target='+target:''));
+    if(me?.role!=='admin'||page!==(emby?'emby':'system'))return;
+    return target==='name'?editBrandName(value,emby):editBrandIcon(value,emby);
+  }
   if(a==='retry-page'){await load();return;}
   if(a==='retry-panel'&&Object.hasOwn(panels,id)){
     const item=document.querySelector('[data-panel="'+id+'"]');
@@ -1493,7 +1530,7 @@ if(a==='request-rules'){
     select('quality','自动获取的首选画质',automaticQualityOptions,policy.quality==='any'?'highest':policy.quality||'highest')+automaticQualityHelp+
     box('存储方式',select('storage_mode','求片默认存储',[['','沿用全局存储策略'],...Object.entries(storageModes)],policy.storage_mode||'')+
       '<p class="muted">可选一个或多个网盘，多个按可用性与负载择优。留空沿用全局网盘；PT 种子优先先下后传。</p>'+
-      drives.map(x=>field('storage_accounts',x.name,policy.storage_accounts?.includes(x.id),'checkbox')).join(''))+
+      choiceBoxes('storage_accounts',drives.map(x=>[x.id,x.name]),policy.storage_accounts||[]))+
     sourceSelection(policy,rows)+box('先查已入库资源',field('reconcile_enabled','匹配已入库的同版资源',policy.reconcile_enabled,'checkbox')+
     field('reconcile_seconds','现库检查间隔（秒）',policy.reconcile_seconds,'number'))+field('apply_unstarted','同时更新尚未选源且未下单的旧求片',false,'checkbox'),
     f=>api('tracking/dispatch','PUT',{...readSources(f),mode:f.get('mode'),reconcile_enabled:f.has('reconcile_enabled'),
@@ -1871,18 +1908,25 @@ if(a==='provision'){
 }
 if(a==='library-retire')return modal('收起重复空库','<p>逐一核对电影、剧集、动画基础库。只有目录为空、Emby 无条目、无资源映射且无绑定或单独授权的入口才会从 Emby 移除。</p>',
   async()=>{const d=await api('libraries/retire-empty-basic','POST',{});return {...d,message:[d.message,...d.retained.map(x=>x.name+' · '+x.reason)].join('。')};});
-if(a==='library-new')return modal('新建 Emby 媒体库',field('name','媒体库名称')+select('kind','内容类型',Object.entries(libraryTypes).filter(([key])=>key),'movies')+
-  field('cover','生成竖版封面与横版背景',true,'checkbox')+'<p>系统为新库建立独立 SSD 目录。创建后可绑定媒体分类或指定网盘目录。</p>',f=>api('libraries/custom','POST',{name:f.get('name'),kind:f.get('kind'),cover:f.has('cover')}));
+if(a==='library-new'||a==='library-private'){
+  const dedicated=a==='library-private';
+  const users=dedicated?(await api('lite/emby/users')).items.filter(x=>!x.administrator):[];
+  return modal(dedicated?'新建专属媒体库':'新建 Emby 媒体库',field('name','媒体库名称')+
+    select('kind','内容类型',Object.entries(libraryTypes).filter(([key])=>key),'movies')+
+    field('cover','生成竖版封面与横版背景',true,'checkbox')+
+    (dedicated?'<p>新库只接收绑定目录。未勾选的家庭账号将看不到该库，原生管理员仍可管理。原来允许全部库的未选账号将改为仅允许现有其他库。</p>'+
+       box('允许观看的家庭账号',viewerChoices(users)):'<p>新库使用独立 SSD 目录。允许全部库的家庭账号将同时看到新库。</p>'),
+    f=>api('libraries/custom','POST',{name:f.get('name').trim(),kind:f.get('kind'),cover:f.has('cover'),dedicated,user_ids:f.getAll('library_viewers')}),
+    {label:'创建',pending:'正在建立独立目录并核对 Emby 设置…'});
+}
 if(a==='library-covers')return api('libraries/covers','POST',{});
 if(a==='library-viewers'){
   const [accounts,libraries]=await Promise.all([api('lite/emby/users'),api('libraries')]);
   const library=libraries.emby.find(x=>x.id===id);
   if(!library)throw Error('媒体库已移除，请刷新列表');
   const users=accounts.items.filter(x=>!x.administrator);
-  return modal('观看权限 · '+library.name,(users.length?
-    '<div class="actions">'+btn('全选','library-viewers-all')+btn('全不选','library-viewers-none')+'</div>'+
-    users.map(x=>field('library_viewers',x.name,x.all_libraries||x.libraries.includes(id),'checkbox',x.enabled?'':'账号已停用')).join(''):
-    '<p class="muted">还没有家庭账号。</p>'),f=>api('lite/emby/libraries/'+encodeURIComponent(id)+'/viewers','PUT',{user_ids:f.getAll('library_viewers')}));
+  return modal('观看权限 · '+library.name,'<p class="muted">取消勾选会将该账号的全部库权限改为仅允许当前其他库。原生管理员不受影响。</p>'+viewerChoices(users,id),
+    users.length?f=>api('lite/emby/libraries/'+encodeURIComponent(id)+'/viewers','PUT',{user_ids:f.getAll('library_viewers')}):undefined);
 }
 if(a==='library-viewers-all'||a==='library-viewers-none'){
   document.querySelectorAll('#editor [name=library_viewers]').forEach(input=>input.checked=a==='library-viewers-all');return;
@@ -1891,8 +1935,62 @@ if(a==='library-sync')return api('libraries/tracking','POST',{});
 if(a==='library-order'){
   return modal('同步 Emby 服务端排序','<p>按地区排列电影、剧集和动画，最后依次为综艺、纪录片、演唱会、音乐。</p><p class="muted">将覆盖各账号现有的媒体库顺序，仅调整该账号可见的库。保留权限、观看记录和媒体文件。</p>',()=>api('libraries/order','POST',{}));
 }
-if(a==='bindings'){const d=await api('libraries');return modal('分类绑定到原生库',select('category','分类',d.items.map(x=>[x.key||x.category,x.name]),d.items[0]?.key||d.items[0]?.category)+select('library_id','Emby媒体库',[['','解除绑定'],...d.emby.map(x=>[x.id,x.name])],''),f=>api('libraries/bindings','PUT',{category:f.get('category'),library_id:f.get('library_id')}))}
-if(a==='folder-routes'){const d=await api('libraries/folder-routes'),c=(await api('connectors')).items.filter(x=>x.kind==='openlist');return modal('添加专属目录绑定',select('account_id','网盘',c.map(x=>[x.id,x.name]),c[0]?.id)+field('path','网盘目录','/')+select('library_id','目标专属媒体库',d.libraries.map(x=>[x.id,x.name]),d.libraries[0]?.id)+field('prepare','为目标库添加独占SSD目录',false,'checkbox')+'<p>旧规则保留；同一网盘目录不能重复。不会扩大该库的观看权限。</p>',async f=>{if(f.has('prepare'))await api('libraries/'+f.get('library_id')+'/ssd-directory','POST',{});return api('libraries/folder-routes','PUT',{items:[...d.items,{account_id:f.get('account_id'),path:f.get('path'),library_id:f.get('library_id'),enabled:true}]})})}
+if(a==='bindings'){
+  const d=await api('libraries'),item=d.items.find(x=>x.key===id);
+  if(!item)throw Error('分类已更新，请刷新列表');
+  const available=d.emby.filter(x=>!x.dedicated&&(x.owned.length===1||x.owned.includes('/media/jianwei/catalog/'+id))&&
+      (item.type===x.type||!x.type&&item.type!=='music'));
+  const options=[['','按分类默认目录自动匹配'],...available.map(x=>[x.id,x.name+' · '+libraryTypes[x.type]+(x.paused?' · 已暂停':'')])];
+  return modal('分类绑定 · '+item.name,select('library_id','Emby 媒体库',options,item.explicit_library_id)+
+    '<p class="muted">仅列出类型兼容且有独占 SSD 目录的普通库。默认目录不存在时会等待绑定。已入库文件保持原位置。</p>',
+    f=>api('libraries/bindings','PUT',{category:id,library_id:f.get('library_id')}));
+}
+if(['library-pause','library-ssd','library-remove','folder-routes','folder-edit','folder-remove','folder-switch'].includes(a)){
+  const d=await api('libraries/folder-routes');
+  const save=(items,paused_library_ids)=>api('libraries/folder-routes','PUT',{items,paused_library_ids,revision:d.revision});
+  if(a.startsWith('library-')){
+    const lib=d.libraries.find(x=>x.id===id);
+    if(!lib)throw Error('媒体库已移除，请刷新列表');
+    const paused=d.paused_library_ids.includes(id);
+    if(a==='library-pause')return modal((paused?'恢复':'暂停')+'入库 · '+lib.name,
+      paused?'<p>恢复所有指向该库的已启用规则。请先核对观看权限。</p>':'<p>新文件会等待该库恢复。保留现有文件、目录绑定和账号观看权限。</p>',
+      ()=>save(d.items,paused?d.paused_library_ids.filter(x=>x!==id):[...d.paused_library_ids,id]));
+    if(a==='library-ssd')return modal('添加独占 SSD 目录 · '+lib.name,'<p>为该库新增独占入库目录，保留原有路径及观看权限。</p>',
+      ()=>api('libraries/'+encodeURIComponent(id)+'/ssd-directory','POST',{}));
+    return modal('移除空库 · '+lib.name,'<p>仅移除 Emby 空库入口。保留 SSD 目录和网盘文件。有绑定、单独授权、文件、映射或未完成任务时会阻止移除。</p>'+
+      field('name','输入完整媒体库名称确认'),f=>api('libraries/'+encodeURIComponent(id)+'/remove-empty','POST',{name:f.get('name')}),{label:'核对并移除空库'});
+  }
+  const before=a==='folder-routes'?null:d.items.find(x=>x.id===id);
+  if(a!=='folder-routes'&&!before)throw Error('目录规则已更新，请刷新列表');
+  if(a==='folder-remove'||a==='folder-switch'){
+    const remove=a==='folder-remove',drive=d.accounts.find(x=>x.id===before.account_id);
+    return modal(remove?'解除目录绑定':before.enabled?'暂停目录入库':'启用目录入库',
+      list([['网盘',drive?.name||before.account_id],['目录',before.path]])+
+      (remove?'<p class="notice">解除后，新文件可能进入上级绑定目录或公共分类。只想暂时停止入库时，请改用暂停。已有媒体文件不移动、不删除。</p>':
+        '<p>保留现有文件和观看权限。</p>'),
+      ()=>save(remove?d.items.filter(x=>x.id!==id):d.items.map(x=>x.id===id?{...x,enabled:!x.enabled}:x)),{label:remove?'确认解除':'确认'});
+  }
+  if(!d.accounts.length)throw Error('请先添加网盘连接');
+  if(!d.libraries.length)throw Error('请先创建 Emby 媒体库');
+  const drive=d.accounts.find(x=>x.id===before?.account_id);
+  const root=drive?.root?.replace(/\/$/,'')||'';
+  const current=before?.path||'';
+  const path=root&&current.startsWith(root+'/')?current.slice(root.length):current;
+  return modal(before?'编辑专属目录绑定':'绑定网盘目录',
+    select('account_id','网盘及挂载根目录',[['','请选择网盘'],...d.accounts.map(x=>[x.id,x.name+' · '+x.root+(x.enabled?'':' · 已停用')])],before?.account_id||'')+
+    field('path','盘内子目录',path,'text','例如 /家庭/旅行。不能绑定整个网盘或副本目录。')+
+    select('library_id','目标媒体库',[['','请选择媒体库'],...d.libraries.map(x=>[x.id,x.name+' · '+(libraryTypes[x.type]||x.type)+(x.dedicated?' · 专属库':'')])],before?.library_id||id)+
+    field('enabled','启用此规则',before?.enabled??true,'checkbox')+
+    field('prepare','缺少独占 SSD 目录时为目标库添加',false,'checkbox')+
+    '<p class="muted">按网盘分别绑定。同一路径只能绑定一次，已有文件和观看权限保持不变。</p>',
+    async f=>{
+      const account_id=f.get('account_id'),library_id=f.get('library_id'),path=f.get('path').trim();
+      if(!account_id||!library_id||!path.startsWith('/')||path==='/')throw Error('请选择网盘、媒体库并填写盘内子目录');
+      const value={...before,account_id,library_id,path,enabled:f.has('enabled')};
+      if(f.has('prepare'))await api('libraries/'+encodeURIComponent(library_id)+'/ssd-directory','POST',{});
+      return save(before?d.items.map(x=>x.id===id?value:x):[...d.items,value]);
+    });
+}
 
 if(a==='storage-budget'){const d=await api('lite/storage');return modal('海报与缓存预算',field('metadata_budget_mib','SSD 元数据总预算 MiB',d.metadata_budget_mib,'number','0 为自动按实际磁盘余量使用，保留磁盘保底；手动可填 64–32768。')+field('image_cache_mib','可再生图片缓存 MiB',d.image_cache_mib,'number','仅计算可以单独回收的图片缓存。')+'<p>到达磁盘保底或手动预算时暂停新增。Emby 自身缓存及备份计入磁盘可用空间。</p>',f=>api('lite/storage','PUT',{metadata_budget_mib:Number(f.get('metadata_budget_mib')),image_cache_mib:Number(f.get('image_cache_mib'))}))}
 if(a==='artwork-profile'){
@@ -2181,12 +2279,12 @@ if(a==='emby-native-admin')return modal('维护 Emby 原生管理员','<p>请使
 if(a==='emby-user'){
   const [d,libraries]=await Promise.all([api('lite/emby/users'),api('libraries')]);
   const x=d.items.find(x=>x.id===id)||{enabled:true,libraries:[]};
-  const known=libraries.emby.map(lib=>field('libraries',lib.name,x.libraries.includes(lib.id),'checkbox'));
+  const known=choiceBoxes('libraries',libraries.emby.map(lib=>[lib.id,lib.name+(lib.dedicated?' · 专属库':'')]),x.libraries);
   return modal('共享家庭账号',field('name','账号名称',x.name||'')+field('password','新密码（至少12位）','','password',id==='new'?'用于 Lite 后台和 Emby 播放':'留空保留现有账号密码。')+
     field('show_household_password','显示本次输入的密码',false,'checkbox')+
     field('store_password','加密保存密码，允许管理员日后查看',x.password_saved||false,'checkbox','只可保存本次设置的密码。取消勾选会清除已保存副本。')+
     field('device_limit','同时播放设备上限',x.device_limit??0,'number','0 表示不限，范围 0–30')+field('enabled','启用账号',x.enabled,'checkbox')+
-    box('媒体库权限',field('all_libraries','允许全部媒体库',x.all_libraries,'checkbox')+(known.join('')||'<p class="muted">尚无媒体库。</p>')),
+    box('媒体库权限',field('all_libraries','允许全部媒体库',x.all_libraries,'checkbox','包含专属库及今后新增的媒体库。仅允许部分库时请关闭。')+known),
     f=>api('lite/emby/users/'+id,'PUT',{name:f.get('name'),password:f.get('password'),store_password:f.has('store_password'),device_limit:Number(f.get('device_limit')),enabled:f.has('enabled'),all_libraries:f.has('all_libraries'),libraries:f.getAll('libraries')}));
 }
 if(a==='emby-user-password')return modal('验证管理员身份',field('password','当前管理员密码','','password')+field('otp','动态验证码（已启用时）'),
@@ -2260,6 +2358,13 @@ if(a==='backup-policy'){
 if(['domain-disable','certificate-delete','certificate-renew','backup','check-update'].includes(a))return api('system/action','POST',{action:{'domain-disable':'domain_disable','certificate-delete':'certificate_delete','certificate-renew':'certificate_renew',backup:'backup','check-update':'check'}[a]});
 }
 document.addEventListener('change',e=>{
+  if(e.target.name==='all_libraries'&&e.target.checked){
+    document.querySelectorAll('#editor [name=libraries]').forEach(input=>input.checked=true);
+  }
+  if(e.target.name==='libraries'&&!e.target.checked){
+    const all=document.querySelector('#editor [name=all_libraries]');
+    if(all)all.checked=false;
+  }
   if(['kind','source_mode','subscription_mode','follow_schedule','window_end_mode','media_type','mode','regional','regional_source','inherit_primary','show_household_password','all_accounts','visibility_mode'].includes(e.target.name))refreshFields();
   if(e.target.name==='gateway_id'){
     const drive=gatewayRows.find(x=>x.id===e.target.value);
@@ -2388,7 +2493,117 @@ setInterval(async()=>{
     try{await load({passive:true})}finally{familyPoll=false;}
   }
 },10000);
+const defaultBrand={name:'见微 · 媒体管家 Lite',icon_url:'/static/jianwei-icon.svg',custom_icon:false};
+let branding=defaultBrand;
+function applyBranding(value){
+  const standard=value.name===defaultBrand.name;
+  branding=value;
+  document.title=value.name;
+  $('#brand-footer').textContent=value.name;
+  $('#home-link').title=value.name;
+  $('#home-link').setAttribute('aria-label',value.name);
+  for(const name of document.querySelectorAll('[data-brand-name]')){
+    name.textContent=standard?'见微':value.name;
+    name.nextElementSibling.hidden=!standard;
+  }
+  for(const icon of document.querySelectorAll('img.brand-mark'))icon.src=value.icon_url;
+  for(const link of document.querySelectorAll('link[rel=icon],link[rel=apple-touch-icon]'))link.href=value.icon_url;
+}
+async function saveBrand(emby,state,patch){
+  if(emby)return api('lite/branding/emby','PUT',{revision:state.revision,...patch});
+  applyBranding(await api('lite/branding','PUT',patch));
+}
+function editBrandName(state,emby){
+  const label=emby?'Emby 服务器名称':'后台名称';
+  modal('修改'+label,'<label>'+label+'<input name="display_name" maxlength="40" value="'+esc(state.name)+'" required></label>'+
+    (emby?'<p class="muted">将直接保存到当前启用的 Emby 服务器。不会修改 Lite 名称、地址或连接备注。</p>':
+      '<button type="button" id="brand-reset-name">填入默认名称</button><p class="muted">所有人都能在登录前看到此名称，请勿使用私人信息。</p>'),
+    form=>saveBrand(emby,state,{name:form.get('display_name')}),{label:emby?'保存到 Emby':'保存'});
+  if(!emby)$('#brand-reset-name').onclick=()=>$('#editor [name=display_name]').value=defaultBrand.name;
+}
+async function brandPng(file){
+  let source;
+  if(typeof file==='string'){
+    source=new Image();
+    source.src=file;
+    await source.decode();
+  }else{
+    if(!file?.size||file.size>5*1024*1024||!['image/png','image/jpeg','image/webp'].includes(file.type)){
+      throw Error('请选择 5 MB 以内的 PNG、JPEG 或 WebP 图片。');
+    }
+    try{source=await createImageBitmap(file)}catch{throw Error('无法读取图片，请换一张再试。')}
+  }
+  try{
+    const w=source.naturalWidth||source.width,h=source.naturalHeight||source.height;
+    if(!w||!h||Math.max(w,h)>4096)throw Error('图片长宽请控制在 4096 像素以内。');
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=128;
+    const scale=128/Math.max(w,h);
+    canvas.getContext('2d').drawImage(source,(128-w*scale)/2,(128-h*scale)/2,w*scale,h*scale);
+    return canvas.toDataURL('image/png').split(',')[1];
+  }finally{source.close?.()}
+}
+function editBrandIcon(state,emby){
+  const editable=!emby||state.can_write;
+  const reset=emby?state.icon_url:state.custom_icon;
+  const preview=state.icon_url||'';
+  const help=emby?'只更新自托管 Emby 网页的顶部与侧栏标志，效果取决于版本和主题。保留其他自定义样式。不会更改浏览器标签图标、手机或电视 App 图标。':
+    '登录页、导航和浏览器标签都会更新。图标在登录前公开可见。';
+  let encoded,loadingImage=false;
+  modal(emby?'更换 Emby 网页图标':'更换后台图标','<p class="muted">'+help+'</p>'+
+    '<div class="brand-preview"><img id="brand-preview" alt="图标预览" '+(preview?'src="'+esc(preview)+'"':'hidden')+'>'+
+    '<span id="brand-preview-status" role="status">'+(preview?'当前图标':'沿用 Emby 原有样式')+'</span></div>'+
+    '<label>选择图片<input type="file" name="brand_icon" accept="image/png,image/jpeg,image/webp">'+
+    '<small>PNG、JPEG 或 WebP，限 5 MB。按比例缩放至 128 × 128 像素。</small></label>'+
+    (emby?'<button type="button" id="brand-reuse">使用当前后台图标</button>':'')+
+    (reset&&editable?'<button type="button" id="brand-reset-icon">'+(emby?'移除 Lite 添加的网页图标':'恢复默认图标')+'</button>':'')+
+    (!editable?'<p>未确认服务器支持网页样式写入。可生成样式，在支持自定义 CSS 的 Emby 网页中手动添加。</p>'+
+      '<button type="button" id="brand-css">生成 CSS</button><textarea readonly class="brand-css" aria-label="网页图标 CSS" hidden></textarea>':''),
+    editable?()=>{
+      if(loadingImage||encoded===undefined)throw Error('请先选择图标或恢复默认图标。');
+      return saveBrand(emby,state,{icon:encoded});
+    }:null,{label:emby?'应用到 Emby':'保存'});
+  const image=$('#brand-preview'),status=$('#brand-preview-status'),input=$('[name=brand_icon]');
+  const fields=$('#fields'),error=$('#form-error'),output=$('.brand-css');
+  async function selectIcon(file){
+    if(loadingImage)return;
+    loadingImage=true;
+    encoded=undefined;
+    error.textContent='';
+    if(output)output.hidden=true;
+    if(typeof file==='string')input.value='';
+    fields.inert=true;
+    try{
+      const png=file===''?'':await brandPng(file);
+      if(!image.isConnected)return;
+      encoded=png;
+      image.hidden=!png&&emby;
+      if(!image.hidden)image.src=png?'data:image/png;base64,'+png:defaultBrand.icon_url;
+      status.textContent=png?'新图标预览':emby?'将恢复 Emby 原有样式':'将恢复默认图标';
+    }catch(err){
+      if(image.isConnected){error.textContent=err.message;input.value='';image.hidden=true;status.textContent='请重新选择图片';}
+    }finally{
+      if(image.isConnected)fields.inert=false;
+      loadingImage=false;
+    }
+  }
+  input.onchange=()=>selectIcon(input.files[0]);
+  if($('#brand-reuse'))$('#brand-reuse').onclick=()=>selectIcon(branding.icon_url);
+  if($('#brand-reset-icon'))$('#brand-reset-icon').onclick=()=>selectIcon('');
+  if(output)$('#brand-css').onclick=async event=>{
+    const button=event.currentTarget;
+    button.disabled=true;
+    try{
+      if(!encoded)throw Error('请先选择一张图片。');
+      const icon=encoded,result=await api('lite/branding/emby/css','POST',{icon});
+      if(output.isConnected&&icon===encoded){output.value=result.css;output.hidden=false;output.select();}
+    }catch(err){if(output.isConnected)error.textContent=err.message}
+    finally{button.disabled=false}
+  };
+}
 async function boot(){
+  const prior=branding;
+  api('lite/branding').then(value=>{if(prior===branding)applyBranding(value)}).catch(()=>{});
   let viewer;
   try{
     viewer=await api('lite/me');

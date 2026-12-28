@@ -69,8 +69,12 @@ def parse(path):
     path=unicodedata.normalize('NFKC',path)
     parts=list(PurePosixPath(path.replace('\\','/')).parts);filename=parts[-1];stem=PurePosixPath(filename).stem
     from . import series_release
-    normalized=series_release.clean(stem)
-    if series_release.EPISODE.search(normalized):stem=normalized
+    dated=any(series_release.DATED.fullmatch(part) for part in parts[-3:-1])
+    normalized=series_release.clean(stem,dated=dated)
+    if (series_release.EPISODE.search(normalized) or
+            (len(parts)>=4 and series_release.FANSUB_NUMBER.match(normalized)
+             and series_release.DATED.fullmatch(parts[-3])
+             and series_release.season_directory(parts[-2],parts[-3]))):stem=normalized
     parts=[part for part in parts[:-1] if not collection_folder(part)]+[filename]
     # A terminal release checksum after a codec block is not a date. Keep
     # opaque numeric stems and timestamps subject to the normal refusal.
@@ -93,6 +97,14 @@ def parse(path):
     scope=media.release_scope(stem)
     if scope.get('conflict'):return {'manual_reason':'发布名的季集标记冲突，需人工核实'}
     if scope.get('pack') and scope.get('start')!=scope.get('end'):return {'manual_reason':'单文件标注合集或多集范围，需人工确认实际季集，不按第一集入库'}
+    if explicit and (series_release.EP_VARIANT.search(filename) or series_release.REPEATED_NUMBER.search(PurePosixPath(filename).stem)):
+        # The canonical parser stops after a full SxxEyy. An independent EP,
+        # 第N集, 1xNN, or season token may still contradict a variant spelling.
+        other=media.release_scope(series_release.EPISODE.sub(' ',stem))
+        if (other.get('conflict') or other.get('season') not in (None,explicit[0])
+                or other.get('start') not in (None,explicit[1]) or other.get('end') not in (None,explicit[1])
+                or re.search(r'(?i)S\d{1,3}E\d{1,4}\s*[,、+#]\s*\d',stem)):
+            return {'manual_reason':'发布名的季集标记冲突，需人工核实'}
     if explicit:season_values.append(explicit[0])
     episode=explicit[1] if explicit else None
     if episode is None and scope.get('start') and not scope.get('pack'):episode=scope['start']
@@ -133,11 +145,13 @@ def parse(path):
     category=next((category_map[x] for x in reversed(parts[:-1]) if x in category_map),'')
     generic={x.casefold() for x in set(category_map)|{'见微媒体库','电影','剧集','动漫','Movies','TV','TV Shows','media','测试','见微副本','cloud','drive','library','downloads','staging','资源','合集','电视剧','Inbox','Incoming','待整理','待入库','资源待整理','视频','备份','转存','我的接收','我的分享','网盘下载','share','backup','video','videos','download','qBittorrent'}}
     parents=[];parent_years=[];parent_evidence=[]
-    for part in reversed(parts[1:-1]):
+    for index in range(len(parts)-2,0,-1):
+        part=parts[index]
+        if episode and series_release.season_directory(part,parts[index-1]):continue
         if re.fullmatch(r'시즌\s*\d+|(?:제\s*)?\d+\s*기|第[零一二三四五六七八九十百千\d]+期',part):continue
         if re.fullmatch(r'(?i)(?:(?:19|20)\d{2}年?|最新|热门|经典|新上|新片|高分|高清|4K|1080p|2160p|\s)*(?:电影|剧集|电视剧|合集|影视|资源|movies?|tv|series)(?:合集|资源|更新|\s)*',part):continue
         if part.casefold() in generic or re.fullmatch(r'(?i)Season[ ._-]*\d+|S\d+|第[零一二三四五六七八九十\d]+季|[\d]+[pP]|[48][kK]|[0-9a-f-]{32,36}|(?:115|cloud|drive)[-_].*|(?:\d{6,}|(?:19|20)\d{2}[-_.]\d{1,2}[-_.]\d{1,2})(?:[-_ ]?(?:备份|转存|整理|backup))?',part):continue
-        part=series_release.clean(part) if episode else part
+        part=series_release.clean(part,dated=bool(series_release.DATED.fullmatch(parts[index-1]))) if episode else part
         title=clean_title(part)
         if len(title)>=2:
             parents.append(title)

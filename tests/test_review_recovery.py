@@ -1,0 +1,103 @@
+"""Only admissions are exercised here. Workers must still verify identities."""
+import uuid
+
+import pytest
+from psycopg.types.json import Jsonb
+
+from orchestrator import automation, background_budget, db, recognition, review_recovery, task_priority
+from test_workflow import isolated
+
+
+@pytest.fixture
+def drive(monkeypatch):
+    monkeypatch.setattr(background_budget, 'busy', lambda: False)
+    monkeypatch.setattr(background_budget, 'playback_active', lambda *args: False)
+    db.save_setting('system', {'paused': False})
+    db.save_setting('automation', {'auto_import': True, 'window_enabled': False, 'recognition_concurrency': 3})
+    cid = uuid.uuid4()
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled) VALUES(%s,'openlist','fixture',true)", (cid,))
+    return cid
+
+
+def add(cid, num, *, path='', fresh=False, **extra):
+    path = path or f'/cloud/星河之旅/S1/S1EP{num:02}.mkv'
+    rid = uuid.UUID(int=num)
+    labels = {} if fresh else {
+        'recognition': {'state': 'manual', 'reason': '已识别剧名，但单个文件缺少明确集数；请手动指定季集',
+                        'parsed': {'media_type': 'tv', 'title': '星河之旅', 'season': 1, 'episode': None}},
+        'automation_snapshot': [path, 50, '', {}, recognition.RECOGNITION_VERSION], **extra,
+    }
+    with db.tx() as c:
+        c.execute("""INSERT INTO resources(id,connector_id,path,size,asset_key,labels)
+                  VALUES(%s,%s,%s,50,'unknown',%s)""", (rid, cid, path, Jsonb(labels)))
+    return str(rid)
+
+
+def finish():
+    with db.tx() as c:
+        rows = c.execute("""UPDATE resource_automation SET state='completed'
+                          WHERE state='queued' RETURNING ids,options,organize""").fetchall()
+    assert all(row['options']['automatic'] and row['organize'] for row in rows)
+    return sorted(x for row in rows for x in row['ids'])
+
+
+def test_admit_only_improved_identification_once_and_preserve_manual_status(drive):
+    improved = add(drive, 2)
+    add(drive, 3, path='/cloud/星河之旅/S1/S01E03.mkv')
+    add(drive, 4, content_changed=True)
+    add(drive, 5, intake_job_id=str(uuid.uuid4()))
+    add(drive, 6, automation_retry_at=4102444800)
+    add(drive, 7, library_detached=True)
+    new = add(drive, 8, fresh=True)
+    assert automation.one() and finish() == [new]
+    assert db.setting(review_recovery.KEY) is None
+    with db.tx() as c:
+        c.execute("UPDATE resources SET emby_item_id='existing' WHERE id=%s", (new,))
+    assert automation.one(expedite=True)
+    assert not automation.one(expedite=True)
+    assert finish() == [improved]
+    assert not automation.one(expedite=True)
+    state = db.setting(review_recovery.KEY)
+    assert state['submitted'] == 1 and state['done']
+    report = automation.intake_status(automation.settings(), {'stale': False})
+    assert report['review'] == 6
+    assert report['review_recovery'] == {k: v for k, v in state.items() if k not in ('cursor', 'trials')}
+    with db.tx() as c:
+        row = c.execute("SELECT recognition,snapshot_version FROM intake_readiness WHERE id=%s", (improved,)).fetchone()
+        assert row == {'recognition': 'manual', 'snapshot_version': recognition.RECOGNITION_VERSION}
+
+
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_masked_series_checks_evidence_before_admitting_remaining_items(drive, monkeypatch, confirmed):
+    from orchestrator import nfo_evidence
+    ids = [add(drive, num) for num in range(1, 8)]
+    monkeypatch.setattr(nfo_evidence, 'candidate', lambda row: '/cloud/星***/tvshow.nfo')
+    monkeypatch.setattr(nfo_evidence, 'confirmed', lambda conn, row: False)
+    assert automation.one() and finish() == ids[:1]
+    monkeypatch.setattr(nfo_evidence, 'confirmed', lambda conn, row: confirmed)
+    assert automation.one(expedite=True)
+    assert finish() == (ids[1:] if confirmed else ids[1:2])
+    assert not automation.one(expedite=True)
+    state = db.setting(review_recovery.KEY)
+    assert state['done'] and state['nfo_submitted'] == (7 if confirmed else 2)
+
+
+def test_recovery_honours_pause_priority_and_page_limits(drive, monkeypatch):
+    ids = [add(drive, num) for num in range(1, 6)]
+    db.save_setting('system', {'paused': True})
+    assert not automation.one()
+    db.save_setting('system', {'paused': False})
+    with monkeypatch.context() as m:
+        m.setattr(background_budget, 'playback_active', lambda *args: True)
+        assert not automation.one()
+    with monkeypatch.context() as m:
+        m.setattr(task_priority, 'follow_active', lambda conn: True)
+        assert not automation.one()
+    automation.intake_wake.clear()
+    assert db.setting(review_recovery.KEY) is None
+    monkeypatch.setattr(review_recovery, 'BATCH', 2)
+    for index in (0, 2, 4):
+        assert automation.one(expedite=True)
+        assert finish() == ids[index:index + 2]
+    assert db.setting(review_recovery.KEY)['submitted'] == 5

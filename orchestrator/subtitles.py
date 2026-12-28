@@ -23,7 +23,7 @@ def observe(c,account,path,entry):
     if not changed:return
     parent=Path(path).parent
     if parent.name.casefold() in FOLDERS:parent=parent.parent
-    prefix=str(parent).rstrip('/')+'/'
+    prefix=parent.as_posix().rstrip('/')+'/'
     resources=c.execute("""SELECT id,path,identity,labels FROM resources WHERE connector_id=%s
         AND available AND retired_at IS NULL AND emby_item_id<>'' AND NOT labels?'owned_replica'
         AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0
@@ -180,7 +180,8 @@ def process(resource,discover_missing=True):
 
 def media_refresh(row,item,target):
     from .adapters import Emby
-    emby=Emby(row);emby.changed([str(target).replace(str(config.ROOT/'library'),'/media/jianwei')])
+    from .workflow import emby_paths
+    emby=Emby(row);emby.changed(emby_paths([target]))
     emby.api('POST','/Items/'+item+'/Refresh',params={'Recursive':'false','MetadataRefreshMode':'ValidationOnly','ImageRefreshMode':'ValidationOnly','ReplaceAllMetadata':'false','ReplaceAllImages':'false'})
 
 

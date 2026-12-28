@@ -85,6 +85,8 @@ from fastapi.exceptions import RequestValidationError
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request,exc):
+    if request.url.path.startswith('/api/lite/branding'):
+        return JSONResponse({'detail':'请检查名称、图标格式和大小，重新打开设置后再试'},422)
     if request.url.path.startswith(('/api/lite/account-recovery/','/api/lite/member-password','/api/lite/recover')):
         return JSONResponse({'detail':'账号安全表单不完整或超出长度限制'},422)
     return await request_validation_exception_handler(request,exc)
@@ -856,6 +858,9 @@ batch.install(app,admin,subscription_action)
 recognition.install(app,admin)
 
 app.mount('/static',StaticFiles(directory=Path(__file__).with_name('static')),name='static')
+
+from . import branding
+branding.install(app,admin)
 
 @app.get('/')
 def index():

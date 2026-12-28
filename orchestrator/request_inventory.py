@@ -17,7 +17,7 @@ def cached_metadata(identity,imports):
             path=local_path(path,[config.ROOT/'metadata'])
             if path.stat().st_size>4*1024*1024:continue
             data=json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(data,dict):continue
+            if not isinstance(data,dict) or data.get('_single_episode_snapshot'):continue
             origin=data.get('_identity',{})
             if not isinstance(origin,dict):continue
             if any(str(origin.get(k,''))!=str(identity.get(k,'')) for k in ('source','media_id','media_type')):continue
@@ -58,10 +58,10 @@ def match(c,job):
     resources=c.execute("""SELECT r.id,r.identity,r.emby_item_id,r.size FROM resources r
       LEFT JOIN connectors a ON a.id=r.connector_id
       WHERE r.identity->>'source'=%s AND r.identity->>'media_id'=%s AND r.identity->>'media_type'=%s
-      AND r.available AND r.missing_since IS NULL AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND r.size>0
+      AND coalesce(r.identity->>'library_id','')=%s AND r.available AND r.missing_since IS NULL AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND r.size>0
       AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now())
       AND (r.connector_id IS NULL OR (a.enabled AND a.config->>'deleted' IS DISTINCT FROM 'true'))
-      ORDER BY r.verified_at DESC LIMIT %s""",(*args,MAX_RESOURCES+1)).fetchall()
+      ORDER BY r.verified_at DESC LIMIT %s""",(*args,str(ident.get('library_id') or ''),MAX_RESOURCES+1)).fetchall()
     if not resources or len(resources)>MAX_RESOURCES:return None
     # A native ID alone can appear before artwork/import finishes. Require a
     # completed importing job that owns this exact resource ID, not just title.

@@ -276,13 +276,64 @@ class LibraryViewers(BaseModel):
 
 
 def library_policy_ids(emby):
-    rows=emby.api('GET','/Library/VirtualFolders/Query',params={'Limit':200}).json()
-    return {str(row['ItemId']):str(row['Guid']) for row in (rows.get('Items',[]) if isinstance(rows,dict) else rows)
-            if row.get('ItemId') and row.get('Guid')}
+    # Converting "all folders" to a selection with an incomplete page would
+    # silently revoke access to unrelated libraries.
+    result={}
+    for _ in range(25):
+        data=emby.api('GET','/Library/VirtualFolders/Query',params={'Limit':200,'StartIndex':len(result)}).json()
+        rows=data.get('Items') if isinstance(data,dict) else data
+        if not isinstance(rows,list):break
+        for row in rows:
+            lid=str(row.get('ItemId') or row.get('Id') or '')
+            if not lid or lid in result or not row.get('Guid'):
+                raise HTTPException(409,'Emby 媒体库权限编号尚未就绪，请稍后刷新')
+            result[lid]=str(row['Guid'])
+        total=data.get('TotalRecordCount') if isinstance(data,dict) else len(rows)
+        if total==len(result) or total is None and len(rows)<200:
+            if len({folder_key(g) for g in result.values()})==len(result):return result
+            break
+        if not rows:break
+    raise HTTPException(409,'无法核实完整媒体库权限列表，未覆盖家庭账号权限')
+
+
+def folder_key(value):
+    try:return uuid.UUID(str(value)).hex
+    except ValueError:return str(value).casefold()
 
 
 def library_membership(policy,folder):
-    return bool(policy.get('EnableAllFolders') or folder in (policy.get('EnabledFolders') or []))
+    return bool(policy.get('EnableAllFolders') or folder_key(folder) in {folder_key(v) for v in policy.get('EnabledFolders') or []})
+
+
+def apply_library_viewers(emby,lid,selection):
+    folders=library_policy_ids(emby)
+    if lid not in folders:raise HTTPException(404,'媒体库未找到或权限编号未就绪')
+    def household():
+        users=emby.api('GET','/Users').json()
+        if not isinstance(users,list) or any(not u.get('Id') or not isinstance(u.get('Policy'),dict) for u in users):
+            raise HTTPException(409,'Emby 账号权限不完整，请刷新再核对')
+        return {u['Id']:u['Policy'] for u in users if not u['Policy'].get('IsAdministrator')}
+    users=household()
+    if selection-users.keys():raise HTTPException(409,'家庭账号已更新，请刷新列表')
+    folder=folders[lid]
+    expected={}
+    for uid,policy in users.items():
+        allow=uid in selection
+        if library_membership(policy,folder)==allow:continue
+        enabled=set(folders.values()) if policy.get('EnableAllFolders') else set(policy.get('EnabledFolders') or [])
+        enabled={v for v in enabled if folder_key(v)!=folder_key(folder)}
+        if allow:enabled.add(folder)
+        expected[uid]={folder_key(v) for v in enabled}
+        try:emby.api('POST','/Users/'+uid+'/Policy',json=policy|{'EnableAllFolders':False,'EnabledFolders':sorted(enabled)})
+        finally:emby_images.invalidate_user_grants(uid)
+    confirmed=household() if expected else users
+    if confirmed.keys()!=users.keys() or any(
+            library_membership(policy,folder)!=(uid in selection) or
+            uid in expected and (policy.get('EnableAllFolders') or {folder_key(v) for v in policy.get('EnabledFolders') or []}!=expected[uid])
+            for uid,policy in confirmed.items()):
+        raise HTTPException(409,'Emby 未确认全部权限变更，请刷新后核对已生效的账号')
+    db.audit('emby_library_access','已核对媒体库的家庭观看权限',lid)
+    return {'ok':True,'message':'媒体库观看权限已保存并核对'}
 
 
 class DeleteHouseholdUser(BaseModel):
@@ -378,7 +429,7 @@ def install(app, admin):
             retrievable={u['user_id'] for u in c.execute('SELECT user_id FROM lite_emby_saved_passwords WHERE connector_id=%s',(connector['id'],))}
         return {'items': [{'id':u['Id'],'name':u['Name'],'enabled':not u.get('Policy',{}).get('IsDisabled'),
             'administrator':u.get('Policy',{}).get('IsAdministrator',False),'all_libraries':u.get('Policy',{}).get('EnableAllFolders',False),
-            'libraries':[id for id,native in folders.items() if native in (u.get('Policy',{}).get('EnabledFolders') or [])],
+            'libraries':[id for id,native in folders.items() if library_membership(u.get('Policy',{}),native)],
             'has_password':bool(u.get('HasConfiguredPassword',u.get('HasPassword'))),
             'password_saved':u['Id'] in retrievable and not u.get('Policy',{}).get('IsAdministrator'),
             'device_limit':int(u.get('Policy',{}).get('SimultaneousStreamLimit') or 0),
@@ -445,20 +496,9 @@ def install(app, admin):
 
     @app.put('/api/lite/emby/libraries/{lid}/viewers',dependencies=[Depends(admin)])
     def save_library_viewers(lid:str,body:LibraryViewers):
-        emby=HouseholdEmby(connection());folders=library_policy_ids(emby)
-        if lid not in folders:raise HTTPException(404,'媒体库未找到或权限编号未就绪')
-        folder=folders[lid];selection=set(body.user_ids)
-        users=[u for u in emby.api('GET','/Users').json() if not u.get('Policy',{}).get('IsAdministrator')]
-        if selection-{u['Id'] for u in users}:raise HTTPException(409,'家庭账号已更新，请刷新列表')
-        for user in users:
-            policy=user.get('Policy',{});allow=user['Id'] in selection
-            if library_membership(policy,folder)==allow:continue
-            enabled=set(folders.values()) if policy.get('EnableAllFolders') else set(policy.get('EnabledFolders') or [])
-            enabled.add(folder) if allow else enabled.discard(folder)
-            emby.api('POST','/Users/'+user['Id']+'/Policy',json=policy|{'EnableAllFolders':False,'EnabledFolders':sorted(enabled)})
-            emby_images.invalidate_user_grants(user['Id'])
-        db.audit('emby_library_access','已更新媒体库的家庭观看权限',lid)
-        return {'ok':True,'message':'媒体库观看权限已保存'}
+        with db.tx() as c:
+            c.execute('SELECT pg_advisory_xact_lock(67922516)')
+            return apply_library_viewers(HouseholdEmby(connection()),lid,set(body.user_ids))
 
     @app.post('/api/lite/emby/users/{uid}/password',dependencies=[Depends(admin)])
     def user_password(uid:str,body:HouseholdPasswordAccess,request:Request):

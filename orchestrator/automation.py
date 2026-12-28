@@ -72,6 +72,7 @@ def in_window(cfg=None,hour=None):
 def one(expedite=False):
     from .background_budget import busy,playback_active
     from .disc_policy import mode as disc_mode
+    from .queue_capacity import configured
     if busy() or playback_active():return False
     cfg=settings()
     if not cfg['auto_import'] or db.system()['paused'] or not in_window(cfg):return False
@@ -86,8 +87,9 @@ def one(expedite=False):
         rows=c.execute(f"""SELECT * FROM resources WHERE {UNMAPPED} AND (%s OR NOT labels?'disc_image')
           AND ({RETRY_READY}) AND ({FILE_CHANGED}) AND NOT ({IMPORT_ACTIVE})
           ORDER BY (labels?'disc_image'),updated_at LIMIT 100""",(disc_mode()=='process',recognition.RECOGNITION_VERSION)).fetchall()
-    if not rows:return False
-    from .queue_capacity import configured
+        if not rows:
+            from . import review_recovery
+            return review_recovery.enqueue(c,configured(cfg)['recognition_concurrency'])
     lanes=configured(cfg)['recognition_concurrency'];submitted=False
     for index in range(lanes):
         part=rows[index::lanes]
@@ -99,6 +101,7 @@ def one(expedite=False):
     return submitted
 
 def intake_status(cfg, queue):
+    from .review_recovery import KEY as recovery_key
     from .background_budget import playback_active
     from .disc_policy import mode as disc_mode
     system=db.system()
@@ -113,6 +116,7 @@ def intake_status(cfg, queue):
             available AS (SELECT * FROM pending WHERE %s OR NOT disc)
             SELECT count(*) FILTER (WHERE changed AND NOT in_job AND ready) AS eligible,
                 count(*) FILTER (WHERE NOT changed AND recognition='manual') AS review,
+                (SELECT value - 'cursor' - 'trials' FROM settings WHERE key=%s) AS review_recovery,
                 count(*) FILTER (WHERE changed AND NOT in_job AND NOT ready) AS waiting,
                 min(retry_at) FILTER (WHERE changed AND NOT in_job AND NOT ready) AS retry_at,
                 (SELECT count(*) FROM pending)-(SELECT count(*) FROM available) AS excluded_discs,
@@ -121,7 +125,7 @@ def intake_status(cfg, queue):
                   AND options->>'automatic'='true') +
                 (SELECT count(*) FROM job_workset WHERE state IN ('verifying','scraping','importing')
                   AND NOT cancel_requested AND automatic) AS queued
-            FROM available""",(recognition.RECOGNITION_VERSION,allow_disc)).fetchone()
+            FROM available""",(recognition.RECOGNITION_VERSION,allow_disc,recovery_key)).fetchone()
         if system['paused']:state='paused'
         elif not cfg['auto_import']:state='disabled'
         elif not allowed_window:state='outside_window'

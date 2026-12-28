@@ -23,7 +23,7 @@ def years(text):
     # A number glued to a title is not a release date (唐探1900). When a
     # numeric English title precedes the real date, the last date is the one
     # adjacent to release tags; preserve the title's earlier number.
-    return [m for m in re.finditer(r'(?<![\w])(?:19|20)\d{2}(?![A-Za-z0-9])',normalize(text)) if m.start()>0 and int(m[0])<=date.today().year+1]
+    return [m for m in re.finditer(r'(?<![\w])(?:19|20)\d{2}(?![A-Za-z0-9]|\s*[×✕xX]\s*\d{3,4}\b)',normalize(text)) if m.start()>0 and int(m[0])<=date.today().year+1]
 
 def release_year(text):
     text=normalize(text);dates=years(text)
@@ -101,6 +101,9 @@ def titles(text,strip_year=True,keep_translations=False):
     text=re.sub(r'(?i)[\[{](?:tmdb|tvdb)(?:id)?[=:-]\d+[\]}]','',text)
     # Only a trailing extension is removed; release dots remain word separators.
     text=re.sub(r'(?i)\.(?:mkv|mp4|m4v|avi|ts|m2ts|mov|torrent)$','',text)
+    # A final title letter E before a release year and a separate Sxx marker
+    # isn't an Eyyyy episode token. Use parentheses to keep it as a year.
+    text=re.sub(r'(?i)(\w[ ._-]+E)[ ._-]+((?:19|20)\d{2})(?=[ ._-]+S\d{1,3}(?:E\d|\b))',r'\1 (\2)',text)
     text=re.split(r'(?i)(?<![A-Za-z0-9])S\d{1,3}(?:[ ._-]*E\d|\b)|Season[ ._-]*\d|\d{1,3}x\d{1,3}\b|第\s*['+CN+r'\d]+\s*[季期集話话]|(?<!\d)\d{1,4}\s*(?:[-~至到]\s*\d{1,4})?\s*[集話话]|(?<![A-Za-z0-9])(?:EP?|Episodes?)[ ._-]*\d|시즌\s*\d|(?:제\s*)?\d+\s*[화회기]',text)[0]
     text=re.split(r'(?i)(?:^|[\s.\-_\[【])'+TECH+r'(?=$|[\s.\-_\]】(（])',text)[0]
     # Keep numeric titles (1917, 2001, Blade Runner 2049); only a trailing

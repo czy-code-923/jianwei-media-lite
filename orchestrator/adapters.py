@@ -646,18 +646,17 @@ class Emby(Adapter):
         if identity.get('source')=='musicbrainz':provider='MusicBrainzReleaseGroup'
         data = self.api('GET','/Items',params={'Recursive':'true','IncludeItemTypes':kind,'AnyProviderIdEquals':provider+'.'+str(identity['media_id']),
                                               'Fields':'ProviderIds,Path,MediaSources','Limit':20}).json()
+        from . import episode_lookup,library_routes
+        roots=library_routes.target(identity)['paths'] if identity.get('library_id') else None
         found=[]
         for x in data.get('Items',[]):
-            if identity.get('library_id'):
-                from . import library_routes
-                target=library_routes.target(identity)
-                if not any(x.get('Path','').startswith(p.rstrip('/')+'/') for p in target['paths']):continue
+            if not episode_lookup.in_library(x,roots):continue
             ids={k.lower():str(v) for k,v in x.get('ProviderIds',{}).items()}
             if ids.get(provider.lower()) != str(identity['media_id']):
                 continue
             if kind == 'Series' and identity.get('episode'):
-                episodes=self.api('GET','/Shows/'+str(x['Id'])+'/Episodes',params={'Season':int(identity.get('season',1)),'Fields':'ProviderIds,Path,MediaSources,MediaStreams','Limit':500}).json()
-                found.extend(e for e in episodes.get('Items',[]) if int(e.get('IndexNumber',0))==int(identity['episode']))
+                found.extend(episode_lookup.lookup(self,x['Id'],identity.get('season',1),
+                                                     number=identity['episode'],roots=roots))
             else:
                 found.append(x)
         return found

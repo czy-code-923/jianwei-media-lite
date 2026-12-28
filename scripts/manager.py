@@ -348,6 +348,7 @@ def publish_budget(manager,stop):
             state={'at':time.time(),'memory_limit_bytes':limit,'memory_current_bytes':current,
                 'available_bytes':max(0,min(limit-current+reclaimable-32*1024**2,host-128*1024**2)),
                 'browser_available_bytes':browser_available(limit,current,host,clean_file),
+                'memory_working_set_bytes':max(0,current-int(stats.get('inactive_file',0))-int(stats.get('slab_reclaimable',0))),
                 'memory_reclaimable_bytes':reclaimable,'memory_anon_bytes':int(stats.get('anon',0))+int(stats.get('shmem',0)),
                 'host_available_bytes':host,'host_cpu_busy':host_busy,'cpus':int(quota)/int(period) if quota!='max' else os.cpu_count(),
                 'cpu_usage_usec':int(cpu.get('usage_usec',0)),'memory_events':(root/'memory.events').read_text().strip()}

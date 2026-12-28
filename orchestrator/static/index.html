@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
 <meta name="theme-color" content="#fafafa">
   <title>见微 · 媒体管家 Lite</title>
+  <link rel="icon" href="/static/jianwei-icon.svg">
+  <link rel="apple-touch-icon" href="/static/jianwei-icon.svg">
   <link rel="stylesheet" href="/static/lite.css">
   <link rel="stylesheet" href="/static/lite-desktop.css" media="(min-width: 901px)">
   <link rel="stylesheet" href="/static/lite-mobile.css" media="(max-width: 900px)">
@@ -14,8 +16,8 @@
 <a class="skip-link" href="#content">跳转至内容</a>
 <section id="login" hidden>
   <form id="login-form" class="login-card">
-    <div class="brand"><span class="brand-mark" aria-hidden="true">微</span><span>见微<small>媒体管家 Lite</small></span></div>
-    <h1>登录媒体管家</h1>
+    <div class="brand"><img class="brand-mark" src="/static/jianwei-icon.svg" alt=""><span class="brand-copy"><span data-brand-name>见微</span><small>媒体管家 Lite</small></span></div>
+    <h1>登录</h1>
     <label>账号<input name="username" autocomplete="username" required></label>
     <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
     <details><summary>使用动态验证码</summary><label>动态验证码<input name="otp" inputmode="numeric" autocomplete="one-time-code"></label></details>
@@ -26,7 +28,7 @@
 </section>
 <div id="shell" hidden>
   <aside id="sidebar" aria-label="工作区导航">
-    <a class="brand" id="home-link" href="#overview"><span class="brand-mark" aria-hidden="true">微</span><span>见微<small>媒体管家 Lite</small></span></a>
+    <a class="brand" id="home-link" href="#overview" aria-label="见微 · 媒体管家 Lite"><img class="brand-mark" src="/static/jianwei-icon.svg" alt=""><span class="brand-copy"><span data-brand-name>见微</span><small>媒体管家 Lite</small></span></a>
     <nav id="nav" aria-label="主导航"></nav>
     <div class="aside-foot">
       <a href="https://github.com/czy-code-923/jianwei-media-lite" target="_blank" rel="noopener">源码与使用说明 ↗</a>
@@ -55,7 +57,7 @@
         <button type="button" id="clear-filters" hidden>清空筛选</button>
       </form>
       <div id="content" aria-live="polite" tabindex="-1"></div>
-      <footer><span>见微 · 媒体管家 Lite <span id="version"></span></span><span>AGPL-3.0</span></footer>
+      <footer><span><span id="brand-footer">见微 · 媒体管家 Lite</span> <span id="version"></span></span><span>AGPL-3.0</span></footer>
     </main>
   </div>
 </div>

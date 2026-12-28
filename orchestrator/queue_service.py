@@ -26,6 +26,8 @@ def stage_activity():
             (SELECT count(*) FROM resource_automation WHERE state='running' AND lease_until>now()) AS identifying,
             count(*) FILTER (WHERE state='verifying') AS verifying,
             count(*) FILTER (WHERE state IN ('importing','scraping')) AS importing,
+            count(*) FILTER (WHERE state='importing' AND progress IN (96,97)) AS codec,
+            (SELECT count(*) FROM operation_leases WHERE key='probe:global' AND expires_at>now()) AS probes,
             count(*) FILTER (WHERE state='downloading') AS downloading,
             count(*) FILTER (WHERE state='uploading')+(SELECT count(*) FROM feed_entries WHERE lease_until>now()) AS transfer,
             (SELECT count(*) FROM index_cursors WHERE lease_until>now()) AS scanning,
@@ -38,13 +40,23 @@ def ready_lanes(manual_only):
     from .task_priority import follow_active
     with db.tx() as c:
         defer_auto=not manual_only and follow_active(c)
-        return c.execute("""SELECT
-            (SELECT count(*) FROM (SELECT 1 FROM job_workset WHERE next_run<=now()
+        # Schedule at most one final codec check. Counting all 2,000+ due
+        # probes as runnable spins up empty claimants on every heartbeat.
+        return c.execute("""WITH occupied AS (
+            SELECT EXISTS(SELECT 1 FROM operation_leases WHERE key='probe:global' AND expires_at>now())
+              OR EXISTS(SELECT 1 FROM job_workset WHERE state='importing' AND progress IN (96,97)
+                  AND lease_until>now()) AS busy
+          ), due AS NOT MATERIALIZED (
+            SELECT state='importing' AND progress IN (96,97) AND NOT cancel_requested AS codec
+            FROM job_workset WHERE next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (state NOT IN ('completed','failed','cancelled','blocked')
                 OR state='blocked' AND cancel_requested)
               AND (NOT %s OR NOT automatic OR foreground OR immediate OR cancel_requested OR
                 id IN (SELECT job_id FROM requests WHERE status IN ('accepted','downloading')))
-              AND (NOT %s OR manual OR cancel_requested) LIMIT %s) AS due) AS workflow_concurrency,
+              AND (NOT %s OR manual OR cancel_requested))
+            SELECT (SELECT count(*) FROM (SELECT 1 FROM due WHERE NOT codec LIMIT %s) AS ordinary)
+              + CASE WHEN NOT (SELECT busy FROM occupied) AND EXISTS(SELECT 1 FROM due WHERE codec)
+                     THEN 1 ELSE 0 END AS workflow_concurrency,
             (SELECT count(*) FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (NOT %s OR coalesce(options->>'automatic','false')<>'true')) AS recognition_concurrency,
             (SELECT count(*) FROM feed_entries e JOIN feeds f ON f.id=e.feed_id WHERE f.config->>'deleted' IS DISTINCT FROM 'true'
