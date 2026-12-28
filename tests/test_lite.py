@@ -115,6 +115,12 @@ def test_request_search_and_follow_share_one_priority_above_automatic_intake(hou
     with db.tx() as c:c.execute('DELETE FROM playback_leases')
     for row in expected:assert workflow.claim('priority',foreground_only=True)['id']==row['id']
     assert workflow.claim('priority',foreground_only=True) is None
+    # A running follow now reserves the background lane until it yields.
+    # Search and request leases alone still permit automatic work.
+    assert workflow.claim('automatic') is None
+    with db.tx() as c:
+        c.execute("""UPDATE jobs SET lease_owner=NULL,lease_until=NULL,next_run=now()+interval '1 minute'
+                     WHERE id=%s AND lease_owner='priority'""",(following['id'],))
     assert workflow.claim('automatic')['id']==automatic['id']
 
 
