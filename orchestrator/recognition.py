@@ -15,6 +15,7 @@ RECOGNITION_VERSION=15
 # resolves. Missing provider episodes, tied results, specials and replaced
 # content must not be retried merely because the parser changed.
 ORDER_REASONS=frozenset({
+    '文件夹与文件名的季数冲突，需手动指定',
     '资料源没有该季集，保留原名并等待人工核实',
     '资料源未收录命名中指定的季，请核实季数',
     '资料源 tmdb 返回同名多部，请手动指定，未使用后续资料源猜测',
@@ -114,7 +115,7 @@ def identify(resource,options=None):
         if proof and not proof.corroborated(resource):
             return mark(resource,'manual','同名作品缺少同目录的完整季集证据，保留待确认',parsed=parsed)
         if proof:
-            parsed=parsed|proof.identity()|{'episode':proof.episode,'title':proof.canonical,'series_anchor':None}
+            parsed=parsed|proof.identity()|{'episode':proof.episode,'title':proof.canonical,'series_anchor':None,'manual_reason':''}
             primary=None
     hint={}
     if (not options.get('identity') and not options.get('source') and not parsed.get('media_id')

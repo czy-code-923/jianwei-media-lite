@@ -40,7 +40,7 @@ def range_bytes(client,reference,start,size):
             if int(span[3])!=size:
                 # A different total is evidence of an unusable response,
                 # never evidence that the on-disk file itself was damaged.
-                if not start:return ('length',int(span[3]))
+                if not start and reference.get('diagnose_length'):return ('length',int(span[3]))
                 return None
             return bytes(result)
     return None
@@ -61,7 +61,7 @@ def suspect_zero(resource):
                        else cloud.proxy_link(resource['path'],'JianweiMedia/1.0'))
             with httpx.Client(timeout=8,trust_env=False,follow_redirects=False) as client:
                 if background_budget.playback_active():return False
-                head=range_bytes(client,reference,0,resource['size'])
+                head=range_bytes(client,reference|{'diagnose_length':True},0,resource['size'])
                 if isinstance(head,tuple):return head
                 if head!=bytes(CHUNK):return False
                 if background_budget.playback_active():return False

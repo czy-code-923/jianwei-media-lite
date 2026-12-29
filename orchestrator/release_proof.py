@@ -87,10 +87,19 @@ PAIR=re.compile(r'(?i)(?<![a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?![a-z0-9])')
 
 
 def candidate(path,p):
-    if (p.get('media_type')!='tv' or p.get('manual_reason') or p.get('media_id') or p.get('season_evidence')
-            or p.get('season',0) in (None,0) or not p.get('episode') or titles.sample(path)):
+    # The volume itself is titled II. Its local S01 label is inside that
+    # volume; the provider indexes it as season two of the original title.
+    if (p.get('manual_reason')=='文件夹与文件名的季数冲突，需手动指定' and not p.get('media_id')
+            and PurePosixPath(path).parent.name.startswith('刀剑神域第二季.Sword.Art.Online.II.S01.')
+            and not titles.sample(path)):
+        entry=re.fullmatch(r'Sword\.Art\.Online\.II\.S01E([0-9]{2})\.(?:720|1080|2160)p(?:\.[a-zA-Z0-9.-]+)?',PurePosixPath(path).stem)
+        if entry and 1<=int(entry[1])<=24 and len(PAIR.findall(path.split('/')[-1]))==1:
+            return Order(45782,'刀剑神域',2012,2,24,int(entry[1]),season_name='刀剑神域 Ⅱ')
         return None
-    s,e=p['season'],p['episode']
+    if (p.get('media_type')!='tv' or p.get('manual_reason') or p.get('media_id') or p.get('season_evidence')
+            or p.get('season',0) in (None,0) or titles.sample(path)):
+        return None
+    s,e=p['season'],p.get('episode')
     parts=PurePosixPath(unicodedata.normalize('NFKC',path)).parts
     if len(parts)<3:return None
     folder,sub,file=parts[-3:]
@@ -98,6 +107,12 @@ def candidate(path,p):
     root=re.fullmatch(r'(.+?)\s*\(((?:19|20)\d{2})\)',folder)
     name,year=(root[1],int(root[2])) if root else ('',0)
     leaf=p.get('file_evidence') or ''
+    if (name,year)==('不死者之王',2015) and s in (1,2,3) and sub==f'Season {s}':
+        volume={1:'',2:' II',3:' III'}[s]
+        entry=re.fullmatch(r'\[ReinForce\] Overlord'+volume+r' ([0-9]{2}) \(BDRip 1920x1080 x264 FLAC\)',stem)
+        if entry and 1<=int(entry[1])<=13 and e in (None,int(entry[1])):
+            return Order(64196,name,year,s,13,int(entry[1]))
+    if type(e) is not int or e<1:return None
     if (name,year,s)==('哪吒传奇',2003,1) and sub=='S01' and re.fullmatch(
             r'哪吒传奇\(动画版\)\.2003\.Ep0*'+str(e)+r'\.DVDRip\..+',stem,re.I) and e<=52:
         return Order(68506,name,year,1,52,e)
@@ -117,6 +132,22 @@ def candidate(path,p):
             if e<=count:return Order(76666,'七龙珠',1986,season,count,e,source='tvdb')
             e-=count
         return None
+    if (s==1 and e<=24 and leaf=='Sword Art Online II'
+            and sub.startswith('刀剑神域第二季.Sword.Art.Online.II.S01.')
+            and stem.startswith('Sword.Art.Online.II.S01E')):
+        return Order(45782,'刀剑神域',2012,2,24,e,season_name='刀剑神域 Ⅱ')
+    if (name,year,s,sub,leaf)==('寒蝉鸣泣之时',2006,2,'S02','寒蝉鸣泣之时 解') and e<=24:
+        return Order(25760,name,year,s,24,e,season_name='寒蝉鸣泣之时·解')
+    if ((name,year,s,sub)==('拳愿阿修罗',2019,1,'S01.喵萌奶茶屋') and e<=24
+            and re.fullmatch(r'S01E[0-9]{2} \[Nekomoe kissaten\] Kengan Ashura \[BDRip [^]]+\]',stem)):
+        return Order(90660,name,year,1,24,e)
+    if (name,year)==('红白黑黄',2013) and s in (6,7,8,9):
+        count={6:13,7:13,8:14,9:10}[s]
+        if e<=count and ((sub.startswith(f'[AJZ][RWBY_Volume_{s}][S{s:02}]') and
+                          stem.startswith(f'[AJZ][RWBY_Volume_{s}][S{s:02}E{e:02}]')) or
+                         (sub.startswith(f'[AJZ&TD-RAWS] RWBY Volume S{s:02} ') and
+                          stem.startswith(f'[AJZ&TD-RAWS] RWBY Volume {s} - S{s:02}E{e:02} '))):
+            return Order(50137,'四色战记',year,s,count,e)
     if name=='虹猫蓝兔武侠系列' and year==2006 and s in VOLUMES and leaf=='The Story of HongMao and LanTu':
         label,date,num,count,season_name=VOLUMES[s]
         prefix=f'S{s:02d}.{label}'

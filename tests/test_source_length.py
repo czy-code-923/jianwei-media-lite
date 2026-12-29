@@ -45,4 +45,4 @@ def test_range_wrong_length_is_not_a_zero_file():
     def transport(request):
         return httpx.Response(206,stream=httpx.ByteStream(bytes(4096)),headers={'content-range':'bytes 0-4095/40000'})
     with httpx.Client(transport=httpx.MockTransport(transport)) as client:
-        assert check.range_bytes(client,dict(url='https://fake.test',headers={}),0,120000)==('length',40000)
+        assert check.range_bytes(client,dict(url='https://fake.test',headers={},diagnose_length=True),0,120000)==('length',40000)

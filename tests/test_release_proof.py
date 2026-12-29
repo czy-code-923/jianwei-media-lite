@@ -50,3 +50,15 @@ def test_ambiguous_title_requires_same_folder_and_verified_season():
     rule=proof.candidate(release,naming.parse(release))
     assert rule and rule.provider_id==79481 and rule.episode==63
     assert not proof.candidate(release.replace('动漫','剧集'),naming.parse(release))
+
+
+def test_release_number_and_season_must_agree():
+    path='/cloud/不死者之王 (2015)/Season 2/[ReinForce] Overlord II 01 (BDRip 1920x1080 x264 FLAC).mkv'
+    rule=proof.candidate(path,naming.parse(path))
+    assert rule and (rule.provider_id,rule.season,rule.episode)==(64196,2,1)
+    other=path.replace('II','III')
+    assert proof.candidate(other,naming.parse(other)) is None
+    path='/pack/刀剑神域第二季.Sword.Art.Online.II.S01.1080p/Sword.Art.Online.II.S01E03.1080p.mkv'
+    rule=proof.candidate(path,naming.parse(path))
+    assert rule and (rule.provider_id,rule.season,rule.episode)==(45782,2,3)
+    assert not proof.candidate(path.replace('第二季','第一季'),naming.parse(path))
