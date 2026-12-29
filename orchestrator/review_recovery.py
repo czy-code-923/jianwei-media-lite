@@ -13,14 +13,13 @@ from psycopg.types.json import Jsonb
 from . import db, recognition
 from .security import digest
 
-KEY = 'review_recovery_105'
+KEY = 'review_recovery_110'
 PAGE = 160
 BATCH = 40
 
 
 def enqueue(conn, lanes):
-    from . import nfo_evidence
-
+    from . import nfo_evidence,release_proof
     saved = conn.execute('SELECT value FROM settings WHERE key=%s', (KEY,)).fetchone()
     state = saved['value'] if saved else {
         'examined': 0, 'submitted': 0, 'nfo_submitted': 0, 'trials': {}, 'done': False,
@@ -28,6 +27,8 @@ def enqueue(conn, lanes):
     if state['done']:
         return False
 
+    prior=conn.execute("SELECT value->>'done'='true' AS done FROM settings WHERE key='review_recovery_105'").fetchone()
+    previous_done=bool(prior and prior['done'])
     rows = conn.execute("""SELECT r.* FROM intake_readiness i JOIN resources r USING(id)
         JOIN connectors c ON c.id=r.connector_id
         WHERE i.id>%s AND i.recognition='manual' AND i.snapshot_version=to_jsonb(%s::int)
@@ -39,7 +40,7 @@ def enqueue(conn, lanes):
           AND r.labels->'recognition'->>'reason'=ANY(%s)
         ORDER BY i.id LIMIT %s""", (
             uuid.UUID(state['cursor']) if state.get('cursor') else uuid.UUID(int=0),
-            recognition.RECOGNITION_VERSION, list(recognition.EVIDENCE_REASONS), PAGE,
+            recognition.RECOGNITION_VERSION, list(recognition.EVIDENCE_REASONS|recognition.ORDER_REASONS), PAGE,
         )).fetchall()
     selected = []
     confirmed = {}
@@ -47,7 +48,10 @@ def enqueue(conn, lanes):
     for row in rows:
         state['cursor'] = str(row['id'])
         state['examined'] += 1
-        path = nfo_evidence.candidate(row)
+        notice=row['labels']['recognition']
+        order=release_proof.candidate(row['path'],notice.get('parsed') or {})
+        if not order and (previous_done or notice['reason'] in recognition.ORDER_REASONS):continue
+        path = None if order else nfo_evidence.candidate(row)
         if path:
             # Let the first lookup finish before admitting the rest of a
             # masked directory. One further sample tolerates one bad file.
@@ -63,7 +67,7 @@ def enqueue(conn, lanes):
                 selected.append(str(row['id']))
                 break
             nfo_count += 1
-        elif not recognition.retry_evidence(row):
+        elif not order and not recognition.retry_evidence(row):
             continue
         selected.append(str(row['id']))
         if len(selected) >= BATCH:

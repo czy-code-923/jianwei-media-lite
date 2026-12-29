@@ -1,6 +1,7 @@
 """Persistent, bounded cloud recognition; uncertain filenames remain manual."""
 import json,re,time,uuid
 from pathlib import Path
+from typing import Literal
 from fastapi import Depends,HTTPException
 from pydantic import BaseModel,Field
 from psycopg.types.json import Jsonb
@@ -13,6 +14,11 @@ RECOGNITION_VERSION=15
 # Re-evaluate only the specific kinds of uncertainty a stronger path now
 # resolves. Missing provider episodes, tied results, specials and replaced
 # content must not be retried merely because the parser changed.
+ORDER_REASONS=frozenset({
+    '资料源没有该季集，保留原名并等待人工核实',
+    '资料源未收录命名中指定的季，请核实季数',
+    '资料源 tmdb 返回同名多部，请手动指定，未使用后续资料源猜测',
+})
 EVIDENCE_REASONS=frozenset({
     '已按资料源优先级检索，未唯一确认片名；请手动指定资料',
     '文件夹与文件名片名不一致，需人工选择，不自动格式化',
@@ -72,7 +78,7 @@ def identify(resource,options=None):
     if resource['labels'].get('content_changed'):return mark(resource,'manual','此路径的文件内容已替换，请先手动确认资料身份；未复用旧封面或映射')
     if resource['emby_item_id'] and resource['verified_at']:return {'state':'skipped','reason':'已入库，未重复匹配或刮削'}
     if title_identity.sample(resource['path']):return mark(resource,'skipped','样片或预告文件不作为正片自动入库')
-    if resource['identity'].get('media_id') and not options.get('identity'):return {'state':'matched','identity':media.normalize_identity(resource['identity']),'reason':'沿用已确认资料'}
+    if media.valid_identity(resource['identity']) and not options.get('identity'):return {'state':'matched','identity':media.normalize_identity(resource['identity']),'reason':'沿用已确认资料'}
     if Path(resource['path']).suffix.lower() in media.AUDIO:
         from . import music
         identity=music.identify_local(resource);meta=media.metadata(identity,Path(resource['path']).stem)
@@ -97,6 +103,19 @@ def identify(resource,options=None):
     if parsed.get('season')==0 and not options.get('identity'):
         return mark(resource,'manual','特别篇 S00 的编号需单独核对，不映射到正片季',parsed=parsed)
     from . import metadata_policy,nfo_evidence
+    from . import release_proof
+    proof=None
+    if not options.get('identity') and not (primary or {}).get('media_id'):
+        proof=release_proof.candidate(resource['path'],parsed)
+        if proof and (options.get('source') not in (None,'',proof.source)
+                      or not options.get('source') and metadata_policy.order()[0] not in ('tmdb',proof.source)
+                      or not db.connectors(proof.source)):
+            proof=None
+        if proof and not proof.corroborated(resource):
+            return mark(resource,'manual','同名作品缺少同目录的完整季集证据，保留待确认',parsed=parsed)
+        if proof:
+            parsed=parsed|proof.identity()|{'episode':proof.episode,'title':proof.canonical,'series_anchor':None}
+            primary=None
     hint={}
     if (not options.get('identity') and not options.get('source') and not parsed.get('media_id')
             and not parsed.get('manual_reason') and parsed.get('season') and parsed.get('episode')
@@ -167,6 +186,8 @@ def identify(resource,options=None):
             return mark(resource,'manual','资料源未收录命名中指定的季，请核实季数',parsed=parsed)
         identity.pop('season')
         meta=media.metadata(identity,parsed['title'])
+    if proof and not proof.confirms(meta):
+        return mark(resource,'manual','发行版与资料源的作品、季名、集数或分集标题不一致，请人工核对',parsed=parsed)
     if hint and not nfo_evidence.verify(resource,parsed,hint,meta):
         return mark(resource,'manual','目录资料与线上剧名、首播年、资料编号或实际季集不符',parsed=parsed)
     leaf=parsed.get('file_evidence') or parsed.get('file_title')
@@ -195,8 +216,8 @@ def identify(resource,options=None):
     proposed=naming.standard_name(meta,identity,Path(resource['path']).name)
     if not proposed:return mark(resource,'manual','无法生成明确季集的标准整理名，请手动指定')
     with db.tx() as c:
-        changed=c.execute("UPDATE resources SET identity=%s,asset_key=%s,labels=(labels-'recognition_notice')||%s,updated_at=now() WHERE id=%s AND path=%s AND size=%s AND identity=%s AND retired_at IS NULL RETURNING id",
-          (Jsonb(identity),media.asset_key(identity),Jsonb({'title':meta['_title'],'recognition':{'state':'matched','reason':'资料与季集已核实；标准名仅用于SSD整理和STRM','proposed_name':proposed}}),resource['id'],resource['path'],resource['size'],Jsonb(resource['identity']))).fetchone()
+        changed=c.execute("UPDATE resources SET identity=%s,asset_key=%s,labels=(labels-'recognition_notice')||%s,updated_at=now() WHERE id=%s AND path=%s AND size=%s AND identity=%s AND retired_at IS NULL AND available AND missing_since IS NULL AND emby_item_id='' AND provider_hash=%s AND NOT labels ?| array['content_changed','invalid_media'] RETURNING id",
+          (Jsonb(identity),media.asset_key(identity),Jsonb({'title':meta['_title'],'recognition':{'state':'matched','reason':'资料与季集已核实；标准名仅用于SSD整理和STRM','proposed_name':proposed}}),resource['id'],resource['path'],resource['size'],Jsonb(resource['identity']),resource.get('provider_hash',''))).fetchone()
     if not changed:return {'state':'skipped','reason':'匹配过程中记录被手动修改，未覆盖新设置'}
     return {'state':'matched','identity':identity,'proposed_name':proposed,'reason':'影视身份与季集已确认'}
 
@@ -210,7 +231,7 @@ def equivalent(resource,*,report_pending=False):
         rows=c.execute("""SELECT r.*,EXISTS(SELECT 1 FROM jobs j WHERE j.state NOT IN ('completed','cancelled')
             AND j.context->'files' @> jsonb_build_array(jsonb_build_object('id',r.id::text))) AS pending_original
           FROM resources r WHERE id<>%s AND provider_hash=%s AND size=%s AND asset_key=%s
-          AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels?'invalid_media' AND (expires_at IS NULL OR expires_at>now())
+          AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels ?| array['invalid_media','stream_mismatch'] AND (expires_at IS NULL OR expires_at>now())
           AND NOT labels ?| array['content_changed','library_detached']
           ORDER BY (labels ? 'owned_replica'),updated_at LIMIT 101""",(resource['id'],resource['provider_hash'],resource['size'],resource['asset_key'])).fetchall()
     if len(rows)>100:return None
@@ -228,7 +249,7 @@ def verified_copy(resource,conn=None):
         with db.tx() as c:return verified_copy(resource,c)
     copies=conn.execute("""SELECT identity,asset_key,emby_item_id,emby_source_id FROM resources WHERE id<>%s
       AND provider_hash=%s AND size=%s AND connector_id IS NOT NULL AND available AND retired_at IS NULL AND verified_at IS NOT NULL
-      AND emby_item_id<>'' AND NOT labels?'invalid_media' AND (expires_at IS NULL OR expires_at>now()) LIMIT 101""",
+      AND emby_item_id<>'' AND NOT labels ?| array['invalid_media','stream_mismatch'] AND (expires_at IS NULL OR expires_at>now()) LIMIT 101""",
       (resource['id'],resource['provider_hash'],resource['size'])).fetchall()
     if len(copies)>100:return None
     from . import library_routes
@@ -245,7 +266,7 @@ def alias_one():
           AND r.emby_item_id='' AND r.provider_hash<>'' AND NOT r.labels?'disc_image'
           AND coalesce((r.labels->>'alias_retry_at')::bigint,0)<extract(epoch FROM now())
           AND EXISTS (SELECT 1 FROM resources p WHERE p.id<>r.id AND p.provider_hash=r.provider_hash
-            AND p.size=r.size AND p.available AND p.retired_at IS NULL AND p.verified_at IS NOT NULL AND NOT p.labels?'invalid_media'
+            AND p.size=r.size AND p.available AND p.retired_at IS NULL AND p.verified_at IS NOT NULL AND NOT p.labels ?| array['invalid_media','stream_mismatch']
             AND p.emby_item_id<>'' AND (p.expires_at IS NULL OR p.expires_at>now()))
           ORDER BY r.updated_at LIMIT 1""").fetchone()
         if not row:return False
@@ -316,7 +337,7 @@ def queue_resource(rid,merge_only=False,automatic=False):
             fields=('connector_id','path','size','provider_hash','asset_key','identity','emby_item_id','emby_source_id','mapping_version')
             if (not fresh or not primary or not fresh['available'] or fresh['retired_at'] or not primary['verified_at']
                     or any(fresh[k]!=resource[k] or primary[k]!=other[k] for k in fields)
-                    or any(set(row['labels'])&{'invalid_media','content_changed','library_detached'} for row in (primary,fresh))):
+                    or any(set(row['labels'])&{'invalid_media','stream_mismatch','content_changed','library_detached'} for row in (primary,fresh))):
                 raise HTTPException(409,'资源映射已变化，未归并')
             c.execute('UPDATE resources SET emby_item_id=%s,emby_source_id=%s,verified_at=now(),labels=labels||%s,mapping_version=mapping_version+1 WHERE id=%s',(other['emby_item_id'],other['emby_source_id'],Jsonb(labels),rid))
             # The cache key includes resource ID and mapping_version. Other streams stay warm.
@@ -341,9 +362,41 @@ def queue_resource(rid,merge_only=False,automatic=False):
             if saved.get('remote_path')==resource['path'] and saved.get('account')==str(resource['connector_id']):c.execute("UPDATE feed_entries SET job_id=%s,state='importing',identity=%s WHERE id=%s",(job['id'],Jsonb(identity),feed['id']))
     return {'ok':True,'id':str(job['id']),'message':'已提交校验、刮削与增量入库'+(' · '+library['name'] if library else '')}
 
+# Evaluate expiry and the ISO policy at query time. Pages, totals and batch
+# selection must describe the same set, including after a restart.
+QUEUE_OPEN="""(n.expires_at IS NULL OR n.expires_at>now()) AND
+    (NOT n.cloud_iso OR coalesce((SELECT value->>'mode' FROM settings WHERE key='disc_policy'),'process')='process')"""
+QUEUE_SCOPE=f"NOT n.source_missing AND (n.pending OR n.unmatched) AND {QUEUE_OPEN}"
+IMPORTED_SCOPE="NOT n.source_missing AND n.mapped AND (n.expires_at IS NULL OR n.expires_at>now())"
+
+
+def resource_filter(status,category='',q=''):
+    filters={'all':'NOT n.source_missing','missing':'n.source_missing',
+             'pending':f'n.pending AND {QUEUE_OPEN}','unmatched':f'n.unmatched AND {QUEUE_OPEN}',
+             'damaged':'NOT n.source_missing AND n.damaged','imported':IMPORTED_SCOPE}
+    where=filters.get(status,'false')
+    args=[]
+    if category:
+        where+=" AND n.category=%s"
+        args.append(category)
+    if q:
+        term=q[:200]
+        op='LIKE' if all('\u4e00'<=ch<='\u9fff' for ch in term) else 'ILIKE'
+        where+=f" AND (n.path {op} %s OR n.identity_text {op} %s OR n.title {op} %s)"
+        args.extend(['%'+term+'%']*3)
+    return where,args
+
+
+def batch_scope(options):
+    if options.get('rescrape_mapped'):return IMPORTED_SCOPE
+    status=options.get('status','all')
+    return QUEUE_SCOPE if status=='all' else resource_filter(status)[0]
+
+
 class AutoOrganize(BaseModel):
     ids:list[uuid.UUID]=Field(default_factory=list,max_length=100)
     all_pending:bool=False
+    status:Literal['all','pending','unmatched']='all'
     organize:bool=True
     category:str=Field(default='',max_length=50)
     q:str=Field(default='',max_length=200)
@@ -358,19 +411,21 @@ def submit(body,automatic=False):
     if body.identity:
         if not media.valid_identity(body.identity) or body.identity.get('media_type') not in ('tv','movie'):raise HTTPException(400,'批量绑定需有效TMDB/TVDB作品身份')
         if any(k not in ('source','media_id','media_type','season','category','metadata_links') for k in body.identity):raise HTTPException(400,'批量仅绑定作品与季数；每个文件的集数独立识别')
-    if body.rescrape_mapped and (body.all_pending or not body.ids or body.identity or body.source):raise HTTPException(400,'重刮资料仅接受明确选择的资源，不重新匹配身份')
+    if body.rescrape_mapped and (body.status!='all' or body.all_pending or not body.ids or body.identity or body.source):raise HTTPException(400,'重刮资料仅接受明确选择的资源，不重新匹配身份')
     if body.refresh_identity and (not body.rescrape_mapped or len(body.ids)!=1 or not media.valid_identity(body.refresh_identity)):
         raise HTTPException(400,'只能为明确选择的一项已入库资源刷新资料')
     options={'source':body.source,'identity':body.identity,'automatic':automatic}
+    if body.status!='all':options['status']=body.status
     if body.rescrape_mapped:
         options['rescrape_mapped']=True
         if body.refresh_identity:options['refresh_identity']=body.refresh_identity
     with db.tx() as c:
-        needle='%'+body.q+'%'
-        rows=c.execute("""SELECT id FROM resources WHERE retired_at IS NULL AND available AND ((%s AND emby_item_id<>'' AND verified_at IS NOT NULL) OR (NOT %s AND emby_item_id='')) AND (%s OR id=ANY(%s))
-          AND (%s='' OR coalesce(identity->>'category',labels->>'category')=%s)
-          AND (NOT %s OR path ILIKE %s OR identity::text ILIKE %s OR labels->>'title' ILIKE %s)
-          ORDER BY updated_at,id LIMIT 1000""",(body.rescrape_mapped,body.rescrape_mapped,body.all_pending,body.ids,body.category,body.category,body.all_pending,needle,needle,needle)).fetchall()
+        where,args=resource_filter('all',body.category,body.q if body.all_pending else '')
+        if not body.all_pending:
+            where+=' AND n.id=ANY(%s)'
+            args.append(body.ids)
+        rows=c.execute(f"""SELECT n.id FROM resource_search_names n WHERE {where} AND {batch_scope(options)}
+          ORDER BY n.updated_at,n.id LIMIT 1000""",args).fetchall()
         ids=[str(x['id']) for x in rows]
         if not ids:return {'ok':True,'skipped':True,'message':'所选资源中没有可重刮的已入库项' if body.rescrape_mapped else '没有待识别或待入库资源'}
         key=digest(json.dumps([sorted(ids),body.organize,options],sort_keys=True))
@@ -434,12 +489,15 @@ def one(manual_only=False):
             except Exception:pass
     keeper=threading.Thread(target=heartbeat,daemon=True);keeper.start();resource=None
     try:
-        with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
+        options=batch.get('options') or {}
+        with db.tx() as c:
+            resource=c.execute(f"""SELECT r.* FROM resources r JOIN resource_search_names n ON n.id=r.id
+                WHERE r.id=%s AND r.available AND r.retired_at IS NULL AND r.missing_since IS NULL
+                AND NOT r.labels ?| array['primary_deleted','mapping_quarantine'] AND {batch_scope(options)}""",(rid,)).fetchone()
         from .disc_policy import holds
-        if not resource:result={'state':'skipped','reason':'资源已移除'}
+        if not resource:result={'state':'skipped','reason':'资源已移除或不再符合本批次筛选条件'}
         elif holds(resource):result={'state':'skipped','reason':'按网盘 ISO 策略暂停识别及入库'}
         else:
-            options=batch.get('options') or {}
             if options.get('rescrape_mapped'):
                 if not resource['emby_item_id'] or not resource['verified_at'] or resource['labels'].get('content_changed'):
                     result={'state':'skipped','reason':'资源身份或映射需要核对，未重刮'}

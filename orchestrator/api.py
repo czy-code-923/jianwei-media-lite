@@ -481,7 +481,7 @@ def retry(jid:uuid.UUID):
             c.execute("UPDATE outbox SET sent_at=now() WHERE job_id=%s AND sent_at IS NULL AND payload->>'stage'='failed'",(jid,))
             c.execute("UPDATE requests SET status='accepted',updated_at=now() WHERE job_id=%s AND status='failed' AND archived_at IS NULL",(jid,))
         patch={'manual_run':True,'run_now':True,'run_now_requested_at':now}
-        c.execute("UPDATE jobs SET state=%s,attempt=%s,last_error=%s,next_run=now(),context=context||%s,updated_at=now() WHERE id=%s",
+        c.execute("UPDATE jobs SET state=%s,attempt=%s,last_error=%s,next_run=now(),context=(context-'codec_review')||%s,updated_at=now() WHERE id=%s",
                   (state,0 if resetting else job['attempt'],'' if resetting else job['last_error'],Jsonb(patch),jid))
         if job['context'].get('dian_feed_id'):
             fid=uuid.UUID(job['context']['dian_feed_id'])
@@ -543,30 +543,19 @@ def restore_request_record(key:str):
         db.audit('request_restore','已恢复求片同步记录，不重新下单',key,conn=c)
     return {'ok':True}
 
-IMPORTED_RESOURCE="r.available AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND NOT r.labels?'invalid_media' AND (r.expires_at IS NULL OR r.expires_at>now())"
-
 @app.get('/api/resources',dependencies=[Depends(admin)])
 def resources(page:int=1,status:str='all',category:str='',q:str=''):
     page=max(1,min(page,10000))
-    filters={'all':'NOT source_missing','missing':'source_missing',
-             'pending':'NOT source_missing AND pending','unmatched':'NOT source_missing AND unmatched',
-             'imported':'NOT source_missing AND mapped AND (expires_at IS NULL OR expires_at>now())'}
-    where=filters.get(status,'false')
-    args=[]
-    if category:
-        where+=" AND category=%s"
-        args.append(category)
-    if q:
-        term=q[:200]
-        op='LIKE' if all('\u4e00'<=ch<='\u9fff' for ch in term) else 'ILIKE'
-        where+=f" AND (path {op} %s OR identity_text {op} %s OR title {op} %s)"
-        args.extend(['%'+term+'%']*3)
+    where,args=recognition.resource_filter(status,category,q)
     with db.tx() as c:
-        total,ids=_page_ids(c,'resource_search_names','updated_at',where,args,page,status not in ('all','missing') or category or q)
+        total,ids=_page_ids(c,'resource_search_names n','updated_at',where,args,page,status not in ('all','missing') or category or q)
         rows=c.execute(f"""SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,
             ({subtitles.CHECKABLE}) AS subtitle_enabled,(NOT r.available AND r.missing_since IS NOT NULL) AS source_missing,
             p.state AS repair_state,p.error AS repair_error,
-            ({IMPORTED_RESOURCE}) AS imported FROM resources r LEFT JOIN connectors c ON c.id=r.connector_id
+            ({recognition.IMPORTED_SCOPE}) AS imported,coalesce(r.expires_at<=now(),false) AS expired,
+            n.damaged,n.cloud_iso,CASE WHEN {recognition.QUEUE_OPEN}
+                THEN CASE WHEN n.pending THEN 'pending' WHEN n.unmatched THEN 'unmatched' END END AS queue_status
+            FROM resources r JOIN resource_search_names n ON n.id=r.id LEFT JOIN connectors c ON c.id=r.connector_id
             LEFT JOIN subtitle_jobs s ON s.resource_id=r.id AND {subtitles.CHECKABLE}
             LEFT JOIN resource_repairs p ON p.resource_id=r.id AND (r.missing_since IS NOT NULL OR r.labels?'mapping_quarantine')
             WHERE r.id=ANY(%s) AND r.retired_at IS NULL

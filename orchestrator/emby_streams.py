@@ -1,15 +1,15 @@
 """Public, session-bound stream references for native Emby media sources."""
 import re
 import time
-from urllib.parse import urlencode,urlsplit
+from urllib.parse import unquote,urlencode,urlsplit
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from . import db
 from .security import seal,unseal
 
 ITEM=r'[A-Za-z0-9_-]{1,100}'
-EXTENSIONS=('mkv','mp4','m4v','avi','mov','ts','m2ts','vob','webm','mpg','mpeg','wmv','asf','flv','flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape')
-AUDIO=frozenset(('flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape'))
+EXTENSIONS=('mkv','mp4','m4v','avi','mov','ts','m2ts','vob','webm','mpg','mpeg','wmv','asf','flv','flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape','dsf')
+AUDIO=frozenset(('flac','mp3','m4a','aac','wav','ogg','opus','alac','aiff','ape','dsf'))
 ORIGINAL=re.compile(r'(Videos?|Audio)/('+ITEM+r')/(?:stream|original)(?:\.('+'|'.join(EXTENSIONS)+r'))?|Items/('+ITEM+r')/Download|Audio/('+ITEM+r')/universal',re.I)
 SUBTITLE=re.compile(r'(?:Videos?|Items)/('+ITEM+r')/('+ITEM+r')/Subtitles/(\d{1,5})(?:/\d{1,19})?/Stream\.(srt|vtt|ass|ssa|sub|idx|sup|ttml|smi)',re.I)
 SUBTITLE_EXT={'subrip':'srt','srt':'srt','webvtt':'vtt','vtt':'vtt','ass':'ass','ssa':'ssa','vobsub':'sub','pgssub':'sup','microdvd':'sub'}
@@ -64,9 +64,63 @@ def hide_chapters(value):
     return value
 
 
+def source_anchor(source,resource,*,legacy=False):
+    """True for the exact Lite STRM target, None for native paths, False for other URLs."""
+    path=source.get('Path') or ''
+    if not isinstance(path,str):return False
+    if path.startswith('/') and not path.startswith('//') and '/internal/source/' not in path:return None
+    if not path:return None
+    labels=resource.get('labels') or {}
+    anchor=labels.get('strm_anchor') or labels.get('replica_of') or resource.get('id')
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',str(anchor)):return False
+    try:url=urlsplit(path)
+    except ValueError:return False
+    if url.scheme!='http' or url.fragment:return False
+    if legacy and (url.netloc,url.path) in {
+            ('local','/'+str(anchor)),('jianwei-scheduler','/internal/source/'+str(anchor))}:return True
+    if url.netloc!='lite:8080':return False
+    prefix='/media/internal/source/'+str(anchor)+'/'
+    if not url.path.startswith(prefix):return False
+    name=unquote(url.path[len(prefix):])
+    return name not in ('','.','..') and not re.search(r'[/\\\x00-\x1f]',name)
+
+
+def mapped_source(sources,native,resource,*,repair=False):
+    """A matching parent path cannot authorize an unrelated or ambiguous version."""
+    matches=[s for s in sources if s.get('Path')==native or source_anchor(s,resource,legacy=repair) is True
+             or (not repair and len(sources)==1 and not s.get('Path'))]
+    if len(matches)!=1:return None
+    selected=matches[0]
+    if sum(s.get('Id')==selected.get('Id') for s in sources)!=1:return None
+    return selected
+
+
+def probe_source(sources,resource):
+    """Only a unique matching STRM with an exact length can replace a provisional native ID."""
+    from .disc import projection
+    expected=resource['emby_source_id']
+    candidates=[]
+    for source in sources:
+        anchor=source_anchor(source,resource)
+        if expected and source.get('Id')==expected:
+            if anchor is False:return None
+            candidates.append(source)
+        elif anchor is True:
+            candidates.append(source)
+    if len(candidates)!=1:return None
+    source=candidates[0]
+    if not isinstance(source.get('Id'),str) or not re.fullmatch(ITEM,source['Id']):return None
+    if sum(s.get('Id')==source['Id'] for s in sources)!=1:return None
+    if source['Id']!=expected:
+        view=projection(resource)
+        if source.get('Size')!=(view['length'] if view else resource['size']):return None
+    return source
+
+
 def verified_probe(source,resource):
     """Keep bounded, portable track data from a successful native probe."""
     from .disc import projection
+    if resource.get('id') and source_anchor(source,resource) is False:return {}
     view=projection(resource)
     if source.get('Size') and source['Size']!=(view['length'] if view else resource['size']):
         return {}

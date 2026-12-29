@@ -11,7 +11,8 @@ SCAN_PAGE_MIN=20
 SCAN_PAGE_MAX=200
 intake_wake=threading.Event()
 
-UNMAPPED="""available AND retired_at IS NULL AND emby_item_id='' AND connector_id IS NOT NULL"""
+UNMAPPED=f"""available AND retired_at IS NULL AND emby_item_id='' AND connector_id IS NOT NULL
+    AND id IN (SELECT n.id FROM resource_search_names n WHERE {recognition.QUEUE_SCOPE})"""
 FILE_CHANGED="""labels->'automation_snapshot' IS DISTINCT FROM jsonb_build_array(path,size,provider_hash,identity,%s::int)"""
 # Hash the active identifiers once. Keep stale, missing and malformed links
 # eligible for re-evaluation instead of casting untrusted label text to UUID.
@@ -113,7 +114,9 @@ def intake_status(cfg, queue):
         counts=c.execute("""WITH pending AS (SELECT snapshot_version IS DISTINCT FROM to_jsonb(%s::int) AS changed,
             linked_job IN (SELECT id::text FROM jobs WHERE NOT cancel_requested
                 AND state NOT IN ('completed','failed','cancelled')) AS in_job,
-            coalesce(retry_at,0)<extract(epoch FROM now()) AS ready,disc,recognition,retry_at FROM intake_readiness),
+            coalesce(retry_at,0)<extract(epoch FROM now()) AS ready,disc,recognition,retry_at FROM intake_readiness
+              WHERE id IN (SELECT n.id FROM resource_search_names n WHERE (n.pending OR n.unmatched)
+                AND (n.expires_at IS NULL OR n.expires_at>now()))),
             available AS (SELECT * FROM pending WHERE %s OR NOT disc)
             SELECT count(*) FILTER (WHERE changed AND NOT in_job AND ready) AS eligible,
                 count(*) FILTER (WHERE NOT changed AND recognition='manual') AS review,

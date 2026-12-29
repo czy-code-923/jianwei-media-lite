@@ -4,7 +4,7 @@ import sys
 from playwright.sync_api import sync_playwright
 from orchestrator.resource_budget import BROWSER_ARGS
 
-def verify_refresh(page,name):
+def verify_refresh(page,name,*,partial=False):
     page.wait_for_function("""name => {
         const panel=document.querySelector('#content')
         return panel.dataset.view===name && !panel.hasAttribute('aria-busy')
@@ -12,8 +12,61 @@ def verify_refresh(page,name):
     page.locator('#refresh').click()
     page.wait_for_function("""() => !document.querySelector('#refresh').disabled &&
         !document.querySelector('#content').hasAttribute('aria-busy')""")
-    assert '已刷新' in page.locator('#toast').text_content(),name
+    expected='部分内容暂未更新' if partial else '已刷新'
+    assert expected in page.locator('#toast').text_content(),name
     assert not page.locator('#content [data-panel][aria-busy=true]').count(),name
+
+
+def verify_partial_refresh(page):
+    def unavailable(route):
+        route.fulfill(status=503,json={'detail':'临时不可用（界面测试）'})
+
+    for endpoint,views in [('system/status',('sites','system','gateway')),('lite/emby/users',('users',))]:
+        pattern='**/api/'+endpoint
+        page.route(pattern,unavailable)
+        try:
+            for name in views:
+                page.goto('http://lite:8080/#'+name)
+                verify_refresh(page,name,partial=True)
+                assert '临时不可用（界面测试）' in page.locator('#content [role=alert]').first.inner_text(),name
+                if name=='sites':
+                    assert '浏览器状态暂不可读' in page.locator('#content').inner_text()
+                if name=='gateway':
+                    assert not page.locator('[data-action=domain]').count()
+                    page.locator('[data-action=playback-startup]').click()
+                    page.locator('#cancel').click()
+        finally:
+            page.unroute(pattern,unavailable)
+        page.locator('#content [data-action=retry-page]').click()
+        page.locator('#content [data-action=retry-page]').wait_for(state='detached')
+        verify_refresh(page,views[-1])
+
+
+def verify_search_and_logout(page):
+    page.route('**/api/lite/discovery?*',lambda route:route.fulfill(json={'items':[]}))
+    page.goto('http://lite:8080/#search')
+    form=page.locator('#title-discovery')
+    form.locator('[name=q]').fill('剧集测试')
+    form.locator('[name=kind]').select_option('tv')
+    form.locator('button').click()
+    page.locator('#title-results p').wait_for()
+    page.goto('http://lite:8080/#requests')
+    page.locator('#content [data-action=request]').first.wait_for()
+    page.goto('http://lite:8080/#search')
+    page.locator('#title-results p').wait_for()
+    assert form.locator('[name=kind]').input_value()=='tv'
+    page.locator('#global-search input').fill('全局测试')
+    page.locator('#global-search input').press('Enter')
+    assert form.locator('[name=kind]').input_value()=='all'
+    assert form.locator('[name=q]').input_value()=='全局测试'
+    page.route('**/api/lite/logout',lambda route:route.fulfill(status=503,json={'detail':'退出失败'}))
+    page.locator('#logout').click()
+    for attempt in range(2):
+        if attempt:
+            page.reload()
+        page.get_by_role('button',name='重试退出').wait_for()
+        assert page.locator('#shell').is_hidden()
+        assert not page.locator('#content').text_content()
 
 
 credentials=json.load(sys.stdin)
@@ -100,6 +153,12 @@ with sync_playwright() as p:
     page.get_by_role('button',name='关闭浏览器',exact=True).click()
     page.get_by_role('dialog').get_by_text('停止接收新采集。',exact=False).wait_for()
     page.locator('#cancel').click()
+    verify_partial_refresh(page)
+    verify_search_and_logout(page)
+    page.unroute('**/api/lite/logout')
+    page.get_by_role('button',name='重试退出').click()
+    page.locator('#login-form').wait_for()
+    assert not any(cookie['name'] in ('jw_admin','jw_member') for cookie in page.context.cookies())
     # Release the admin renderer and snapshots before opening the independent
     # household session in the same resource-limited collector sandbox.
     page.close()

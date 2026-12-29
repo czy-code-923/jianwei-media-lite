@@ -192,6 +192,10 @@ def response(body,admit=None,alternate=False):
             if not disc.exact_range(upstream,start,end,row['size']):raise HTTPException(503,'ISO 原盘上游未返回准确的字节范围')
         timeouts['read']=45
         if upstream.status_code not in (200,206,416):raise HTTPException(503,'网盘代理暂不可用，请稍后重试')
+        if not view and not native and body.method=='GET':
+            from .media_file_check import relay_mismatch
+            if relay_mismatch(ticket,row,upstream):
+                raise HTTPException(503,'网盘返回的内容与已核验的原文件大小不匹配')
         if native and upstream.status_code in (200,206):
             if upstream.status_code==206:
                 span=re.fullmatch(r'bytes (\d{1,19})-(\d{1,19})/(\d{1,19})',upstream.headers.get('content-range',''))
@@ -335,7 +339,12 @@ def response(body,admit=None,alternate=False):
         if not view and (not isinstance(error,HTTPException) or error.status_code==503):
             with db.tx() as c:
                 status=getattr(upstream,'status_code',None)
-                if ticket.get('system_probe') and status not in (401,403,429):
+                source_conflict=isinstance(error,HTTPException) and error.detail=='网盘返回的内容与已核验的原文件大小不匹配'
+                if source_conflict:
+                    c.execute('DELETE FROM link_cache WHERE connector_id=%s AND cache_key=%s',
+                              (ticket['connector'],ticket.get('cache_key','')))
+                    db.audit('source_length_conflict','上游返回的媒体文件大小不符，未将错误内容交给播放器',ticket['resource'],conn=c)
+                elif ticket.get('system_probe') and status not in (401,403,429):
                     # A malformed file, a slow CDN node or a rejected range during
                     # ffprobe must not disable the user's entire playback drive.
                     c.execute("""INSERT INTO operation_leases(key,owner,expires_at)

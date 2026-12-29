@@ -101,3 +101,25 @@ def test_recovery_honours_pause_priority_and_page_limits(drive, monkeypatch):
         assert automation.one(expedite=True)
         assert finish() == ids[index:index + 2]
     assert db.setting(review_recovery.KEY)['submitted'] == 5
+
+
+def test_prior_review_does_not_repeat_but_can_admit_new_order(drive,monkeypatch):
+    from orchestrator import media,naming
+    db.save_setting('review_recovery_105',{'done':True})
+    add(drive,1)
+    path='/cloud/火影忍者(2002)/Season 2/S02E03.mp4'
+    rid=add(drive,2,path=path)
+    notice={'state':'manual','reason':'资料源没有该季集，保留原名并等待人工核实','parsed':naming.parse(path)}
+    with db.tx() as c:
+        c.execute("UPDATE resources SET labels=labels||%s WHERE id=%s",(Jsonb({'recognition':notice}),rid))
+        c.execute("INSERT INTO connectors(id,kind,name,enabled) VALUES(%s,'tmdb','tmdb',true)",(uuid.uuid4(),))
+    assert automation.one(expedite=True)
+    assert finish()==[rid]
+    with db.tx() as c:
+        resource=c.execute('SELECT * FROM resources WHERE id=%s',(rid,)).fetchone()
+    meta={'id':46260,'name':'火影忍者','_title':'火影忍者','first_air_date':'2002-10-03','genres':[{'id':16}],
+          '_season':{'season_number':2,'episodes':[{'episode_number':n} for n in range(53,105)]}}
+    monkeypatch.setattr(media,'metadata',lambda *a,**k:meta)
+    result=recognition.identify(resource)
+    assert result['state']=='matched' and result['identity']['episode']==55
+    assert result['identity']['season']==2 and result['identity']['media_id']==46260

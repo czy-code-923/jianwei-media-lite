@@ -359,7 +359,35 @@ ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS media_type text;
 -- A missing timestamp alone can be a grace-period observation. A disabled
 -- account alone is also not proof of a missing file.
 ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS source_missing boolean NOT NULL DEFAULT false;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS damaged boolean NOT NULL DEFAULT false;
+ALTER TABLE resource_search_names ADD COLUMN IF NOT EXISTS cloud_iso boolean NOT NULL DEFAULT false;
+
+-- Keep the matching and import queues disjoint even for legacy or incomplete
+-- identities. An old identity is not evidence for a replacement file.
+CREATE OR REPLACE FUNCTION jw_resource_stage(v_available boolean,v_missing timestamptz,
+ v_item text,v_identity jsonb,v_labels jsonb) RETURNS text LANGUAGE SQL IMMUTABLE AS $$
+ SELECT CASE
+   WHEN v_labels ?| array['invalid_media','stream_mismatch'] THEN 'damaged'
+   WHEN NOT v_available OR v_missing IS NOT NULL OR v_item<>''
+     OR v_labels ?| array['primary_deleted','mapping_quarantine'] THEN ''
+   WHEN v_labels?'content_changed' THEN 'unmatched'
+   -- Keep auxiliary links consistent with media.valid_identity before reuse.
+   WHEN v_identity?'metadata_links' AND jsonb_typeof(v_identity->'metadata_links')<>'object' THEN 'unmatched'
+   WHEN v_identity?'metadata_links' AND EXISTS (
+     SELECT 1 FROM jsonb_each_text(v_identity->'metadata_links') AS l
+     WHERE l.value IS NULL OR CASE l.key
+       WHEN 'bangumi' THEN l.value !~ '^[1-9][0-9]{0,9}$'
+       WHEN 'tvmaze' THEN coalesce(v_identity->>'media_type','') NOT IN ('tv','series') OR l.value !~ '^[1-9][0-9]{0,9}$'
+       WHEN 'openlibrary' THEN l.value !~ '^OL[0-9]{1,12}W$'
+       ELSE true END) THEN 'unmatched'
+   WHEN (v_identity->>'source' IN ('tmdb','tvdb') AND btrim(v_identity->>'media_id') ~ '^0*[1-9][0-9]*$')
+     OR (v_identity->>'source' IN ('local_music','musicbrainz') AND v_identity->>'media_type'='music'
+         AND v_identity->>'media_id' ~* '^([a-f0-9]{32}|[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})$')
+     THEN 'pending'
+   ELSE 'unmatched' END
+$$;
 CREATE OR REPLACE FUNCTION jw_resource_search_name() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE stage text;
 BEGIN
   IF NEW.retired_at IS NOT NULL THEN
     IF TG_OP='UPDATE' AND OLD.retired_at IS NULL THEN
@@ -367,32 +395,39 @@ BEGIN
     END IF;
     RETURN NULL;
   END IF;
-  INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type,source_missing)
+  stage:=jw_resource_stage(NEW.available,NEW.missing_since,NEW.emby_item_id,NEW.identity,NEW.labels);
+  INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type,source_missing,damaged,cloud_iso)
     VALUES(NEW.id,NEW.path,NEW.identity::text,NEW.labels->>'title',NEW.updated_at,coalesce(NEW.identity->>'category',NEW.labels->>'category'),
-      NEW.emby_item_id='' OR NEW.labels?'invalid_media',NOT NEW.identity?'media_id',
-      NEW.available AND NEW.verified_at IS NOT NULL AND NEW.emby_item_id<>'' AND NOT NEW.labels?'invalid_media',
-      NEW.expires_at,NEW.emby_item_id,NEW.emby_source_id,NEW.identity->>'media_type',NOT NEW.available AND NEW.missing_since IS NOT NULL)
+      stage='pending',stage='unmatched',
+      NEW.available AND NEW.verified_at IS NOT NULL AND NEW.emby_item_id<>'' AND stage<>'damaged',
+      NEW.expires_at,NEW.emby_item_id,NEW.emby_source_id,NEW.identity->>'media_type',NOT NEW.available AND NEW.missing_since IS NOT NULL,
+      stage='damaged',NEW.connector_id IS NOT NULL AND lower(NEW.path) LIKE '%.iso')
     ON CONFLICT(id) DO UPDATE SET path=excluded.path,identity_text=excluded.identity_text,title=excluded.title,
       updated_at=excluded.updated_at,category=excluded.category,pending=excluded.pending,unmatched=excluded.unmatched,
       mapped=excluded.mapped,expires_at=excluded.expires_at,item=excluded.item,source=excluded.source,media_type=excluded.media_type,
-      source_missing=excluded.source_missing;
+      source_missing=excluded.source_missing,damaged=excluded.damaged,cloud_iso=excluded.cloud_iso;
   RETURN NULL;
 END $$;
 DROP TRIGGER IF EXISTS jw_search_name ON resources;
 CREATE TRIGGER jw_search_name AFTER INSERT OR UPDATE OF path,identity,labels,retired_at,updated_at,available,missing_since,verified_at,
-  emby_item_id,emby_source_id,expires_at ON resources FOR EACH ROW EXECUTE FUNCTION jw_resource_search_name();
+  emby_item_id,emby_source_id,expires_at,connector_id ON resources FOR EACH ROW EXECUTE FUNCTION jw_resource_search_name();
 -- On upgrade only rewrite absent or stale projection rows, not the entire catalog.
-INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type,source_missing)
+INSERT INTO resource_search_names (id,path,identity_text,title,updated_at,category,pending,unmatched,mapped,expires_at,item,source,media_type,source_missing,damaged,cloud_iso)
   SELECT id,path,identity::text,labels->>'title',updated_at,coalesce(identity->>'category',labels->>'category'),
-    emby_item_id='' OR labels?'invalid_media',NOT identity?'media_id',
-    available AND verified_at IS NOT NULL AND emby_item_id<>'' AND NOT labels?'invalid_media',
-    expires_at,emby_item_id,emby_source_id,identity->>'media_type',NOT available AND missing_since IS NOT NULL FROM resources r
+    stage='pending',stage='unmatched',
+    available AND verified_at IS NOT NULL AND emby_item_id<>'' AND stage<>'damaged',
+    expires_at,emby_item_id,emby_source_id,identity->>'media_type',NOT available AND missing_since IS NOT NULL,
+    stage='damaged',is_iso FROM resources r CROSS JOIN LATERAL (
+      SELECT jw_resource_stage(r.available,r.missing_since,r.emby_item_id,r.identity,r.labels) AS stage,
+        r.connector_id IS NOT NULL AND lower(r.path) LIKE '%.iso' AS is_iso OFFSET 0) s
   WHERE retired_at IS NULL AND NOT EXISTS (SELECT 1 FROM resource_search_names n WHERE n.id=r.id AND n.updated_at IS NOT NULL
-    AND n.source_missing=(NOT r.available AND r.missing_since IS NOT NULL))
+    AND n.source_missing=(NOT r.available AND r.missing_since IS NOT NULL)
+    AND n.pending=(s.stage='pending') AND n.unmatched=(s.stage='unmatched')
+    AND n.damaged=(s.stage='damaged') AND n.cloud_iso=s.is_iso)
   ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,category=excluded.category,pending=excluded.pending,
     unmatched=excluded.unmatched,mapped=excluded.mapped,expires_at=excluded.expires_at,item=excluded.item,
     source=excluded.source,media_type=excluded.media_type,path=excluded.path,title=excluded.title,identity_text=excluded.identity_text,
-    source_missing=excluded.source_missing;
+    source_missing=excluded.source_missing,damaged=excluded.damaged,cloud_iso=excluded.cloud_iso;
 CREATE INDEX IF NOT EXISTS search_names_by_presence ON resource_search_names(source_missing,updated_at DESC,id DESC);
 DROP INDEX IF EXISTS search_names_page;
 CREATE INDEX IF NOT EXISTS search_versions ON resource_search_names(item,source,expires_at) INCLUDE (media_type) WHERE mapped;

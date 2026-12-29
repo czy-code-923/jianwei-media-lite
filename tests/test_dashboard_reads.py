@@ -25,7 +25,8 @@ def test_lists_search_and_count_before_enrichment(isolated):
         assert fetch(page=3,q='电影')=={'items':[],'total':total,'page':3,'page_size':first['page_size']}
     assert api.jobs(q='FILM-33')['total']==1
     assert api.jobs(state='failed')['total']==0
-    assert api.resources(status='pending',category='Cinema',q='/SHOWS/2.')['total']==1
+    assert api.resources(status='unmatched',category='Cinema',q='/SHOWS/2.')['total']==1
+    assert api.resources(status='pending',category='Cinema',q='/SHOWS/2.')['total']==0
     assert api.resources(status='invalid')['total']==0
     assert api.resources(category='missing')['total']==0
 
@@ -69,7 +70,8 @@ def test_projection_keeps_expiry_category_and_invalid_status(isolated):
         c.execute("UPDATE resources SET labels=labels||'{\"invalid_media\":true}'::jsonb WHERE size=11")
         c.execute("UPDATE resources SET available=false WHERE size=12")
     assert api.resources(status='imported')['total']==0
-    assert api.resources(status='pending')['total']==1
+    assert api.resources(status='damaged')['total']==1
+    assert api.resources(status='pending')['total']==0
     assert api.resources(status='unmatched')['total']==0
 
 

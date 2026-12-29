@@ -923,11 +923,17 @@ def step(job):
                 return
             # Emby's file notifications are debounced. Once that first window
             # elapses, look up the exact physical folder without paging its children.
+            if notify_missing_paths(emby,library,ctx,native_paths):
+                raise Deferred('Emby 正在识别本次新增文件',retry_after=60)
             if library and time.time()-ctx.get('paths_notified_at',0)>=60:
                 refresh_import_root(emby,library,native_paths,register_new=True)
             raise Deferred('Emby 正在识别本次新增文件',retry_after=30)
         if identity['media_type']=='tv':
-            parent=series_for_paths(found,native_paths)
+            try:parent=series_for_paths(found,native_paths)
+            except Deferred:
+                if not any(item.get('Path') and all(p.startswith(item['Path'].rstrip('/')+'/') for p in native_paths) for item in found):
+                    notify_missing_paths(emby,library,ctx,native_paths)
+                raise
             from .episode_lookup import lookup
             mapped=lookup(emby,parent['Id'],identity.get('season'),native_paths=native_paths)
         else:
@@ -940,22 +946,35 @@ def step(job):
                     raise Deferred('同一入库路径对应多个 Emby 条目，等待完成对账',retry_after=60)
                 by_path[path]=item
         if len(by_path)!=len(native_paths):
+            missing=native_paths-set(by_path)
             if identity['media_type']=='tv' and time.time()-ctx.get('paths_notified_at',0)>=90:
-                refresh_missing_episodes(emby,parent,native_paths-set(by_path),int(identity.get('season') or 0))
+                refresh_missing_episodes(emby,parent,missing,int(identity.get('season') or 0))
+            elif identity['media_type']=='movie':
+                notify_missing_paths(emby,library,ctx,missing)
             raise Deferred('等待 Emby 识别已整理文件的准确路径',retry_after=60)
         if identity['media_type']=='tv':
             present={int(x.get('IndexNumber',0)) if identity.get('season') else int(x.get('ParentIndexNumber',0))*100000+int(x.get('IndexNumber',0)) for x in by_path.values()}
             if not set(ctx['expected']).issubset(present):raise Deferred('Emby 尚未按正确季集识别本次文件',retry_after=120)
+        from .emby_streams import mapped_source
         imported=[]
         with db.tx() as c:
-            for f,path in zip(ctx['files'],organized):
-                native=emby_paths([path])[0]
-                match=by_path[native]
-                if identity['media_type']=='movie' and not imported:parent=match
-                imported.append(match)
-                sources=match.get('MediaSources') or []
-                source=next((s for s in sources if s.get('Path')==native or str(f['id']) in (s.get('Path') or '')),sources[0] if len(sources)==1 else {})
-                if len(sources)>1 and not source:raise Deferred('Emby 已识别媒体但版本路径尚未核实',retry_after=60)
+            anchors={str(r['id']):r['anchor'] for r in c.execute("""SELECT id,
+                coalesce(labels->>'strm_anchor',labels->>'replica_of') AS anchor
+                FROM resources WHERE id=ANY(%s::uuid[])""",([f['id'] for f in ctx['files']],))}
+        bindings=[]
+        for f,path in zip(ctx['files'],organized):
+            native=emby_paths([path])[0]
+            match=by_path[native]
+            if identity['media_type']=='movie' and not imported:parent=match
+            imported.append(match)
+            sources=match.get('MediaSources') or []
+            source=mapped_source(sources,native,{'id':anchors.get(str(f['id'])) or f['id']})
+            if sources and not source:
+                notify_missing_paths(emby,library,ctx,{native})
+                raise Deferred('Emby 已识别媒体但版本路径尚未核实',retry_after=60)
+            bindings.append((f,match,sources,source or {}))
+        with db.tx() as c:
+            for f,match,sources,source in bindings:
                 probe=match|{'MediaSources':[source],'MediaStreams':source.get('MediaStreams',[])} if source else match
                 labels=media.native_labels(media.quality(f['name']),probe)|{'primary_source':bool(source and sources and source.get('Id')==sources[0].get('Id'))}
                 item_id,source_id=str(match['Id']),str(source.get('Id') or '')
@@ -980,8 +999,26 @@ def step(job):
         finish_import(job,emby,meta)
 
 
+def notify_missing_paths(emby,library,ctx,missing):
+    """Re-announce only existing unmatched files, at most twice per import."""
+    now=int(time.time())
+    attempts=ctx.get('path_notify_retries',0)
+    if (not library or attempts>=2 or now-ctx.get('paths_notified_at',0)<90
+            or attempts and now-ctx.get('path_retry_at',0)<300):return False
+    files=[]
+    for path in ctx.get('organized',[]):
+        if emby_paths([path])[0] in missing and local_path(path,[config.ROOT/'library'],exists=False).is_file():
+            files.append(path)
+            if len(files)>=50:break
+    if not files:return False
+    ctx.update(path_notify_retries=attempts+1,path_retry_at=now)
+    notify_new_files(emby,library,files)
+    return True
+
+
 def resume_mapped_import(job,emby,library,meta):
     """Use exact persisted native mappings instead of enumerating a whole series again."""
+    from .emby_streams import mapped_source
     identity,ctx=job['identity'],job['context']
     files,paths=ctx.get('files') or [],ctx.get('organized') or []
     if (not ctx.get('mapping_refreshed') or not ctx.get('emby_id') or not library or
@@ -1011,9 +1048,8 @@ def resume_mapped_import(job,emby,library,meta):
     for f,row,path in zip(files,resources,expected_paths):
         item=items.get(row['emby_item_id'],{})
         if item.get('Type')!=('Episode' if identity['media_type']=='tv' else 'Movie'):return False
-        source=next((s for s in item.get('MediaSources') or [] if s.get('Id')==row['emby_source_id']),None)
-        if not source or path not in (item.get('Path'),source.get('Path')):return False
-        if len(item.get('MediaSources') or [])>1 and source.get('Path')!=path:return False
+        source=mapped_source(item.get('MediaSources') or [],path,row)
+        if not source or source.get('Id')!=row['emby_source_id'] or path not in (item.get('Path'),source.get('Path')):return False
         if identity['media_type']=='tv':
             season,number=int(item.get('ParentIndexNumber') or 0),int(item.get('IndexNumber') or 0)
             if (not season or not number or item.get('SeriesId') and str(item['SeriesId'])!=str(ctx['emby_id'])
@@ -1028,7 +1064,7 @@ def resume_mapped_import(job,emby,library,meta):
 
 
 def finish_import(job,emby,meta,known_sources=None):
-    from .emby_streams import verified_probe,has_primary_track,AUDIO
+    from .emby_streams import verified_probe,has_primary_track,AUDIO,probe_source
     from .adapters import NoMediaTracks
     from . import probe_guard
     identity,ctx=job['identity'],job['context']
@@ -1040,7 +1076,7 @@ def finish_import(job,emby,meta,known_sources=None):
         return
     native_call=False
     for f in ctx['files']:
-        with db.tx() as c:resource=c.execute("""SELECT id,connector_id,emby_item_id,emby_source_id,labels,size,provider_hash,path FROM resources
+        with db.tx() as c:resource=c.execute("""SELECT id,connector_id,emby_item_id,emby_source_id,labels,size,provider_hash,path,mapping_version FROM resources
             WHERE id=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL
               AND labels->>'content_changed' IS DISTINCT FROM 'true'""",(f['id'],)).fetchone()
         if not resource or not resource['emby_item_id']:raise Deferred('等待文件映射提交后再探测媒体',retry_after=60)
@@ -1060,28 +1096,32 @@ def finish_import(job,emby,meta,known_sources=None):
                 return
             try:
                 with probe_guard.target(resource):
-                    info=emby.probe(resource['emby_item_id'],resource['emby_source_id'])
-            except NoMediaTracks:
-                from .media_file_check import check_after_no_tracks
-                check_after_no_tracks(resource)
-                raise
+                    info=emby.probe(resource['emby_item_id'],resource['emby_source_id'],resource=resource)
+            except NoMediaTracks as error:
+                from .media_file_check import probe_failed
+                probe_failed(ctx,resource,error.safe_message)
             native_call=True
-            source=next((s for s in info['MediaSources'] if s.get('Id')==resource['emby_source_id'] and verified_probe(s,resource)),None)
-            if not source:
-                # Emby may replace provisional STRM source IDs after probing.
-                exact=[s for s in info['MediaSources'] if f['id'] in s.get('Path','') and verified_probe(s,resource) and int(s.get('Size') or 0)==int(f['size'])]
-                if len(exact)==1:source=exact[0]
-        if not source or not (proof:=verified_probe(source,resource)):raise Deferred('原生媒体版本仍在更新，等待重新探测',retry_after=60)
+            source=probe_source(info['MediaSources'],resource)
+        if not source or not (proof:=verified_probe(source,resource)):
+            from .media_file_check import probe_failed
+            probe_failed(ctx,resource,'Emby 返回的文件大小或音视频轨道不符')
+        ctx.pop('codec_review',None)
         labels=media.native_labels({}, {'MediaSources':[source]})|{'playback_tracks':proof}
         new_source=str(source.get('Id') or resource['emby_source_id'])
         with db.tx() as c:
-            changed=c.execute("""UPDATE resources SET labels=(labels-'probe_zero'-'invalid_media')||%s,emby_source_id=%s,
+            changed=c.execute("""UPDATE resources SET labels=(labels-'probe_zero'-'invalid_media'-'stream_mismatch')||%s,emby_source_id=%s,
               mapping_version=mapping_version+CASE WHEN emby_source_id<>%s THEN 1 ELSE 0 END
               WHERE id=%s AND available AND retired_at IS NULL AND verified_at IS NOT NULL AND emby_item_id=%s AND emby_source_id=%s AND size=%s AND provider_hash=%s
               AND labels->>'content_changed' IS DISTINCT FROM 'true' RETURNING id""",(Jsonb(labels),new_source,new_source,f['id'],resource['emby_item_id'],resource['emby_source_id'],resource['size'],resource['provider_hash'])).fetchone()
             if not changed:raise Deferred('媒体版本在探测期间变化，请重新确认',retry_after=30)
             if new_source!=resource['emby_source_id']:
-                c.execute("UPDATE resources SET emby_source_id=%s,mapping_version=mapping_version+1 WHERE labels->>'replica_of'=%s AND emby_item_id=%s AND emby_source_id=%s",(new_source,f['id'],resource['emby_item_id'],resource['emby_source_id']))
+                c.execute("""UPDATE resources r SET emby_source_id=%s,mapping_version=r.mapping_version+1
+                    FROM resources p WHERE p.id=%s AND r.labels->>'replica_of'=p.id::text
+                    AND r.emby_item_id=%s AND r.emby_source_id=%s AND r.asset_key=p.asset_key
+                    AND r.size=p.size AND r.provider_hash=p.provider_hash AND length(p.provider_hash) IN (40,64)
+                    AND r.available AND r.retired_at IS NULL AND r.verified_at IS NOT NULL
+                    AND NOT r.labels ?| array['content_changed','invalid_media','library_detached']""",
+                    (new_source,f['id'],resource['emby_item_id'],resource['emby_source_id']))
                 # The changed mappings have new versioned link keys; unrelated
                 # streams must not lose their cached links during imports.
         completed.append(f['id'])

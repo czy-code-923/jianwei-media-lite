@@ -438,7 +438,12 @@ class OpenList(Adapter):
             if int(data.get('code',500)) in (404,500) and 'failed to get file: object not found' in str(data.get('message','')).lower():
                 raise CloudObjectMissing()
             raise UpstreamError('无法取得网盘代理引用',int(data.get('code',500)))
-        result=data.get('data') or {}
+        return self.proxy_reference(path,data.get('data') or {})
+
+    def proxy_reference(self,path,result):
+        # A fresh fs/get with an already verified fingerprint also carries
+        # the sign. Reuse it inside that one check instead of issuing fs/get
+        # twice and racing the account throttle or a replacement at the path.
         # OpenList performs vendor-specific authentication/header handling. The
         # signed reference and its management token never reach the client.
         return {'url':self.base+'/p'+quote(self.path(path),safe='/')+'?sign='+quote(result.get('sign',''),safe=''),'headers':{'Authorization':self.secret.get('token','')},'host':self.host,'allow_private':bool(self.cfg.get('allow_private'))}
@@ -684,7 +689,7 @@ class Emby(Adapter):
     def changed(self, paths):
         self.api('POST','/Library/Media/Updated',json={'Updates':[{'Path':p,'UpdateType':'Created'} for p in paths[:100]]})
 
-    def probe(self,item_id,source_id=''):
+    def probe(self,item_id,source_id='',*,resource=None):
         from .background_budget import busy,playback_active
         if busy(reclaim_clean_cache=True):raise Deferred('主机繁忙，媒体探测稍后继续，优先保障播放',retry_after=60)
         # STRM streams are probed by PlaybackInfo, not by a metadata refresh.
@@ -697,8 +702,15 @@ class Emby(Adapter):
             if not owner:raise Deferred('缺少可用于媒体探测的 Emby 管理用户',retry_after=600)
             result=self.api('POST','/Items/'+str(item_id)+'/PlaybackInfo',json={'UserId':owner['Id'],'IsPlayback':True,'EnableDirectPlay':True,'EnableDirectStream':False,'EnableTranscoding':False,'AutoOpenLiveStream':False,**({'MediaSourceId':source_id} if source_id else {})},timeout=90).json()
         sources=result.get('MediaSources') or []
-        if source_id:sources=[s for s in sources if s.get('Id')==source_id]
-        from .emby_streams import has_primary_track
+        from .emby_streams import has_primary_track,probe_source
+        if resource is not None and sources and not result.get('ErrorCode'):
+            if str(resource['emby_item_id'])!=str(item_id) or resource['emby_source_id']!=source_id:
+                raise Deferred('探测的条目或媒体版本已变化，等待重新核对',retry_after=60)
+            selected=probe_source(sources,resource)
+            if not selected:
+                raise NoMediaTracks('Emby 返回的媒体版本无法唯一对应原文件，等待重新核对',retry_after=300)
+            sources=[selected]
+        elif source_id:sources=[s for s in sources if s.get('Id')==source_id]
         if result.get('ErrorCode') or not sources or not any(has_primary_track(s.get('MediaStreams')) or has_primary_track(s.get('MediaStreams'),audio=True) for s in sources):
             raise NoMediaTracks('Emby 尚未取得真实媒体编码信息，保留资源并稍后重试',retry_after=300)
         return {'Id':str(item_id),'MediaSources':sources}
