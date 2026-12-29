@@ -144,19 +144,38 @@ def one(manual_only=False):
     return True
 
 def subscriptions(manual_only=False):
-    from .background_budget import playback_active
+    from . import playback_intake
     import time
     from datetime import datetime,timezone
     from zoneinfo import ZoneInfo
     from .security import redacted_error
     from . import subscription_dispatch,subscription_plan,subscription_windows
     with db.tx() as c:
-        if playback_active(c):return False
+        if not c.execute("""SELECT 1 FROM subscriptions WHERE archived_at IS NULL
+            AND (lease_until IS NULL OR lease_until<now()) AND (manual_requested OR (enabled AND NOT %s))
+            AND next_run<=now() LIMIT 1""",(manual_only,)).fetchone():
+            # Reconciliation also repairs stale queued dispatches between polls.
+            from .background_budget import playback_active
+            if not playback_active(c):subscription_dispatch.reconcile(c)
+            return False
+        c.execute('SELECT pg_advisory_xact_lock(67922241)')
+        status=playback_intake.decision(c)
+        if status['mode']=='hold':return False
         subscription_dispatch.reconcile(c)
-        row=c.execute('SELECT * FROM subscriptions WHERE archived_at IS NULL AND (lease_until IS NULL OR lease_until<now()) AND (manual_requested OR (enabled AND NOT %s)) AND next_run<=now() ORDER BY next_run FOR UPDATE SKIP LOCKED LIMIT 1',(manual_only,)).fetchone()
+        # A scheduled window tick only creates/updates local jobs. Do not wait
+        # for a cloud slot just to record which episode is due.
+        paced=status['mode']!='idle'
+        row=c.execute("""SELECT * FROM subscriptions WHERE archived_at IS NULL
+            AND (lease_until IS NULL OR lease_until<now()) AND (manual_requested OR (enabled AND NOT %s))
+            AND next_run<=now() AND (%s OR (policy->'window'->>'start_local' IS NOT NULL AND NOT manual_requested))
+            ORDER BY next_run FOR UPDATE SKIP LOCKED LIMIT 1""",(manual_only,not paced or
+            (status['mode']=='direct' and playback_intake.ready(status) and not playback_intake.following(c)))).fetchone()
         if not row:
             return False
+        remote=paced and (not row['policy'].get('window') or row['manual_requested'])
+        if remote:playback_intake.reserve(c,status)
         c.execute("UPDATE subscriptions SET lease_until=now()+interval '5 minutes',manual_requested=false WHERE id=%s",(row['id'],))
+    token=playback_intake.active.set(status['mode'] if remote else '')
     try:
         window=row['policy'].get('window')
         if window and not row['manual_requested']:
@@ -166,6 +185,7 @@ def subscriptions(manual_only=False):
         from .automation import settings
         api_interval=int(row['policy'].get('api_interval_seconds') or settings()['api_seconds'])
         refresh=time.time()-float(row['policy'].get('_metadata_checked',0))>=api_interval
+        if remote:playback_intake.checkpoint()
         meta=media.metadata(identity,row['title'],force=refresh)
         today=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
         seasons=[meta['_season']] if meta.get('_season') else meta.get('_seasons',[])
@@ -225,6 +245,14 @@ def subscriptions(manual_only=False):
             c.execute("UPDATE subscriptions SET next_run=CASE WHEN manual_requested THEN now() ELSE coalesce(to_timestamp(%s),now()+interval_seconds*interval '1 second') END,last_error='',last_checked=now(),last_count=%s,lease_until=NULL WHERE id=%s",(window_next,len(episodes),row['id']))
             db.audit('subscription','已核实播出集数，重复剧集自动去重',row['id'],{'episodes':len(episodes)},conn=c)
     except Exception as e:
+        from .adapters import Deferred
+        if remote and isinstance(e,Deferred):
+            with db.tx() as c:
+                c.execute("""UPDATE subscriptions SET lease_until=NULL,
+                    next_run=CASE WHEN revision=%s AND NOT manual_requested THEN now()+%s*interval '1 second' ELSE next_run END,
+                    manual_requested=manual_requested OR (revision=%s AND %s)
+                    WHERE id=%s""",(row['revision'],max(15,e.retry_after),row['revision'],row['manual_requested'],row['id']))
+            return True
         with db.tx() as c:
             c.execute("""UPDATE subscriptions SET lease_until=NULL,
               next_run=CASE WHEN revision=%s AND NOT manual_requested THEN now()+interval '30 minutes' ELSE next_run END,
@@ -232,5 +260,7 @@ def subscriptions(manual_only=False):
               last_error=CASE WHEN revision=%s THEN %s ELSE last_error END WHERE id=%s""",
               (row['revision'],row['revision'],row['manual_requested'],row['revision'],redacted_error(e),row['id']))
         db.audit('subscription_error',redacted_error(e),row['id'])
+    finally:
+        playback_intake.active.reset(token)
     return True
 

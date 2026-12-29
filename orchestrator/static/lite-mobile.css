@@ -94,13 +94,35 @@
   #app .selection-bar { padding: 5px 9px; gap: 4px 9px; }
   #app .select-page input, #app [data-row-select] { width: 20px; height: 20px; margin: 0; }
   #app .table-wrap tr:has([data-row-select]:checked) { background: var(--accent-bg); border-color: var(--accent); }
-  #app .family-hero > div, #app .family-metric { min-width: 0; }
+  #app .family-hero { border: 0; padding: 0 0 14px; gap: 10px; }
+  #app .family-hero > div, #app .family-metric { min-width: 0; overflow-wrap: anywhere; }
+  #app .family-hero h2 { font-size: 1.12rem; margin: 2px 0 0; }
   #app .family-hero-actions { flex-shrink: 0; }
+  #app .family-metric { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  #app .family-metric svg { grid-area: 1 / 2 / 3 / 3; color: var(--accent); }
+  #app .family-metric strong { font-size: clamp(1.1rem, 5vw, 1.5rem); font-variant-numeric: tabular-nums; }
   #app .family-dashboard > .card { margin: 0; }
   #app .family-dashboard .card-header { min-height: var(--touch); margin-bottom: 4px; }
-  #app .family-panel-body { scroll-padding: 8px; scrollbar-color: var(--control, var(--line)) transparent; }
+  #app .family-panel-body { min-width: 0; scrollbar-color: var(--control, var(--line)) transparent; }
   #app .family-panel-body > .empty { display: grid; place-items: center; height: 100%; }
   #app :is(.family-recent, .family-requests) { gap: 0; }
+  #app .family-dashboard .media-cell-text { flex: 1; gap: 4px; }
+  #app .family-dashboard .media-cell-text small { color: var(--muted); font-size: .83rem; line-height: 1.4; }
+  #app .family-request small :is(time, span) { display: inline-block; }
+  #app .family-request-title { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; align-items: center; }
+  #app .family-request-title strong { flex: 1 0 min(6rem, 100%); min-width: 0; }
+  #app .family-status {
+    padding: 2px 7px;
+    font-size: .78rem;
+    color: var(--accent);
+    background: var(--accent-bg);
+    border-radius: 6px;
+    overflow-wrap: anywhere;
+  }
+  #app .family-status[data-tone=warning] { color: var(--danger); background: var(--soft); }
+  #app .family-status[data-tone=cancelled] { color: var(--muted); background: var(--soft); }
+  #app .family-progress progress { height: 6px; }
+  #app .household-playback .playback-url { font-size: .86rem; text-wrap: balance; }
   #app :is(.family-media, .family-request) {
     padding: 11px 2px;
     border: 0;
@@ -111,8 +133,8 @@
 
 @media (min-width: 741px) and (max-width: 900px) {
   #app .family-dashboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #app .family-dashboard > .card { height: clamp(320px, calc(100dvh - 455px), 680px); }
   #app .overview-list:last-of-type { grid-column: 1 / -1; }
-  #app .overview-grid .queue-chart { gap: 4px; }
   /* Use the existing mobile summary to keep actions and covers on screen. */
   #app .media-table-compact thead {
     position: absolute;
@@ -163,22 +185,38 @@
   #app .overview-grid :is(.overview-queue, .overview-capacity, .overview-list) { grid-column: 1 / -1; }
   #app .overview-status { gap: 12px; }
   #app .overview-status p { font-size: .85rem; }
-  #app .overview-grid .queue-chart {
-    min-width: 0;
-    padding-inline: 0;
-    grid-template-columns: minmax(0, 1.35fr) repeat(5, minmax(0, 1fr)) minmax(0, 1.7fr);
-    gap: 2px;
-  }
-  #app .queue-chart li { grid-template-rows: auto 68px auto; text-align: center; }
-  #app .queue-chart .chart-track { height: 68px; width: 20px; }
-  #app .queue-chart small { font-size: .77rem; text-wrap: balance; }
   #app .family-dashboard { gap: 12px; }
-  #app .family-dashboard > .card { height: clamp(250px, 33dvh, 320px); padding-block: 8px 12px; }
-  #app .family-hero { gap: 16px; padding: 16px; }
-  #app .family-hero h2 { margin-block: 6px; }
+  #app .family-dashboard > .card { height: auto; padding-block: 8px 12px; }
+  #app .family-dashboard > .card:has(.family-recent > :nth-child(3)) h2::after {
+    content: '横向滑动 →';
+    display: inline-block;
+    margin-inline-start: 10px;
+    font-size: .75rem;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  #app .family-panel-body { overflow: visible; overscroll-behavior: auto; }
+  #app .family-panel-body:has(.family-recent > :nth-child(3)) {
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scroll-snap-type: x proximity;
+  }
+  #app .family-recent:has(> :nth-child(3)) {
+    grid-template-columns: none;
+    grid-template-rows: repeat(2, auto);
+    grid-auto-columns: min(90%, 20rem);
+    grid-auto-flow: column;
+    column-gap: 12px;
+  }
+  #app .family-media { scroll-snap-align: start; }
+  #app .family-hero h2 { font-size: 1rem; }
+  #app .family-hero .family-kicker { display: none; }
   #app .family-hero-actions button { font-size: .95rem; }
-  #app .family-metric { padding: 12px 8px; }
+  #app .family-metric { grid-template-columns: minmax(0, 1fr); padding: 12px 8px; }
+  #app .family-metric svg { display: none; }
   #app .family-metric span { font-size: .79rem; }
+  #app[data-role=member] #content[data-view=security] .actions { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 5.4rem),1fr)); }
+  #app[data-role=member] #content[data-view=security] .actions button { min-width: 0; padding-inline: 5px; }
 
   #app .table-wrap tbody tr { grid-template-columns: minmax(0, 1fr); padding: 11px 12px; }
   #app .table-wrap tbody td { min-width: 0; }

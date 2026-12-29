@@ -99,8 +99,13 @@ type Subscription = { id?: string; title: string; detail: string; label: string;
 type Connection = { id: string; name: string; status: string; normal?: boolean; latency?: string; checked?: string }
 type Summary = {
   paused: boolean; worker: string; resources: number; free: number; completed: number; errors: number;
-  memory?: { used: number; working?: number; total: number; host: number; cpu: string };
-  pipeline: [string, number][]; pipelineDescription: string; jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
+  memory?: { used: number; working?: number; total: number; percent: number; host: number | string; cpu: string; sampled: string };
+  pipeline: [string, number][];
+  flow: {
+    total: number; states: [string, number | string][]; peak: number; notes: string[];
+    pace: { title: string; policy: string; activity: string[] };
+  };
+  jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
 }
 
 function OverviewMedia({ title, thumbnail, detail }: { title: string; thumbnail?: string; detail?: string }) {
@@ -111,7 +116,7 @@ function OverviewMedia({ title, thumbnail, detail }: { title: string; thumbnail?
 }
 
 function Overview({ value }: { value: Summary }) {
-  const highest = Math.max(1, ...value.pipeline.slice(0,-1).map(([, n]) => n))
+  const { memory, flow, pipeline } = value
   const metrics = [
     { Icon: Clapperboard, label: '已入库资源', count: value.resources, link: '#resources' },
     { Icon: HardDrive, label: '可用空间', count: `${value.free} GiB`, link: '#storage' },
@@ -120,7 +125,7 @@ function Overview({ value }: { value: Summary }) {
   ]
   return <div className="overview-grid grid grid-cols-12">
     <section className="card overview-status col-span-12">
-      <div><h2>自动调度 <span className="overview-badge">{value.paused ? '已暂停' : '运行中'}</span></h2><p className="muted">工作器 {value.worker}</p></div>
+      <div><h2>自动调度 <span className="overview-badge" data-paused={value.paused}>{value.paused ? '已暂停' : '运行中'}</span></h2><p className="muted">工作器上报 {value.worker}</p></div>
       <div className="actions"><button data-action="request" className="primary"><Plus size={16}/>创建求片</button><button data-action="pause">{value.paused ? '恢复自动任务' : '暂停自动任务'}</button></div>
     </section>
     {metrics.map(({ Icon, label, count, link }) => <a className="card overview-metric" href={link} key={label}>
@@ -128,17 +133,38 @@ function Overview({ value }: { value: Summary }) {
     </a>)}
     <section className="card overview-queue">
       <div className="card-header"><h2>任务流水线</h2><a href="#jobs">查看任务 <ArrowUpRight size={14}/></a></div>
-      <p className="pipeline-description">{value.pipelineDescription}</p>
-      <div className="queue-scroll" tabIndex={0} aria-label="流水线各状态的任务量"><ol className="queue-chart">
-        {value.pipeline.map(([label, count], index) => <li key={label}>
-          <strong>{count}</strong>{index === value.pipeline.length-1 ? <span className="queue-complete-mark" aria-hidden="true">✓</span> : <svg className="chart-track" viewBox="0 0 24 80" aria-hidden="true"><rect x="0" y={80-count/highest*80} width="24" height={count/highest*80} rx="4"/></svg>}<small>{label}</small>
+      <div className="flow-summary">
+        <span><strong>{flow.total}</strong> 未结束</span>
+        <dl>{flow.states.map(([label, n]) => <div key={label}><dt>{label}</dt><dd>{n}</dd></div>)}</dl>
+      </div>
+      <ol className="flow-stages" aria-label="各阶段任务数，不含阻塞">
+        {pipeline.map(([label, count]) => <li key={label}>
+          <span>{label}</span><strong>{count}</strong>
+          <progress aria-hidden="true" value={count} max={flow.peak}/>
         </li>)}
-      </ol></div>
+      </ol>
+      <details className="flow-info">
+        <summary>
+          <span className="flow-mode"><b>{flow.pace.title||'调度说明'}</b>{flow.pace.policy}</span>
+          {flow.pace.activity.length>0 && <span className="flow-recent"><span>近 10 分钟</span>
+            {flow.pace.activity.map(line => <span key={line}>{line}</span>)}
+          </span>}
+        </summary>
+        <p>{flow.notes.join('　')}</p>
+      </details>
     </section>
     <section className="card overview-capacity">
-      <div className="card-header"><h2>共享资源预算</h2>{value.memory && <button data-action="resource-budget">调整</button>}</div>
-      {value.memory ? <><strong>{value.memory.used} <small>/ {value.memory.total} MiB</small></strong><progress value={value.memory.used} max={value.memory.total} aria-label="Lite 已用内存"/>
-        <dl>{value.memory.working!=null && <div><dt title="上方总占用含缓存。工作集扣除非活跃文件页和可回收内核缓存。">工作集估算</dt><dd>{value.memory.working} MiB</dd></div>}<div><dt>服务组 CPU 限额</dt><dd>{value.memory.cpu} 核</dd></div><div><dt>宿主机可用内存</dt><dd>{value.memory.host} MiB</dd></div></dl></> : <p className="muted">等待主机管理器上报。</p>}
+      <div className="card-header"><h2>共享资源预算</h2>{memory && <button data-action="resource-budget"><SlidersHorizontal size={14}/>调整预算</button>}</div>
+      {memory ? <>
+        <div className="memory-reading"><strong>{memory.used} <small>/ {memory.total} MiB</small></strong><span>{memory.percent}%</span></div>
+        <progress value={memory.used} max={memory.total} aria-label="Lite 已用内存，含缓存"/>
+        <dl>
+          {memory.working!=null && <div><dt title="工作集扣除非活跃文件页和可回收内核缓存。">工作集估算</dt><dd>{memory.working} MiB</dd></div>}
+          <div><dt>宿主机可用内存</dt><dd>{memory.host} MiB</dd></div>
+          <div><dt>服务组 CPU 限额</dt><dd>{memory.cpu} 核</dd></div>
+        </dl>
+        <p className="memory-stamp">含缓存 · 采样于 {memory.sampled}</p>
+      </> : <p className="overview-empty">等待主机管理器上报。</p>}
     </section>
     <section className="card overview-list">
       <div className="card-header"><h2>近期任务</h2><a href="#jobs">查看全部 <ArrowUpRight size={14}/></a></div>

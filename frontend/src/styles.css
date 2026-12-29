@@ -154,24 +154,18 @@ body:has(.modern-ui) { background: var(--page); }
 .overview-grid { gap: 13px; }
 .overview-grid .card { margin: 0; }
 .overview-status { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
-.overview-status h2 { display: flex; align-items: center; gap: 9px; margin-bottom: 4px; }
+.overview-status > div:first-child { display:flex; flex-wrap:wrap; align-items:center; gap:4px 16px; }
+.overview-status h2 { display: flex; align-items: center; gap: 9px; }
+.overview-status p { font-size: .84rem; }
 .overview-badge { background: var(--accent-bg); color: var(--accent); border-radius: 5px; padding: 2px 7px; font-size: .74rem; }
+.overview-badge[data-paused=true] { color: var(--muted); background: var(--soft); }
 .overview-metric { grid-column: span 3; color: var(--ink); }
 .overview-metric > span { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: .85rem; }
 .overview-metric:hover { border-color: var(--accent); }
 .metric-arrow { margin-left: auto; }
-.overview-metric strong, .overview-capacity > strong { font-size: 1.6rem; display: block; margin-top: 6px; }
+.overview-metric strong { font-size: 1.6rem; display: block; margin-top: 6px; }
 .overview-queue { grid-column: span 8; }
 .overview-capacity { grid-column: span 4; }
-.queue-scroll { overflow-x: auto; }
-.queue-chart { list-style: none; margin: 0; padding: 4px; display: grid; grid-template-columns: repeat(7, minmax(43px, 1fr)); gap: 7px; }
-.queue-chart li { display: grid; gap: 5px; justify-items: center; }
-.queue-complete-mark { color:var(--accent); background:var(--accent-bg); align-self:center; display:grid; place-items:center; width:28px; height:28px; border-radius:50%; }
-.chart-track { width: 24px; height: 80px; border-radius: 5px; background: var(--soft); fill: var(--accent); }
-.overview-capacity dl { margin-bottom: 0; }
-.overview-capacity dl > div { display: flex; justify-content: space-between; gap: 8px; margin: 7px 0; font-size: .82rem; }
-.overview-capacity dt { color: var(--muted); }
-.overview-capacity dd { margin: 0; }
 .overview-list { grid-column: span 4; }
 .overview-list ul { margin: 0; padding: 0; list-style: none; }
 .overview-list li { display: flex; justify-content: space-between; gap: 7px; padding: 8px 0; border-top: 1px solid var(--line); font-size: .84rem; overflow-wrap: anywhere; }
@@ -215,7 +209,6 @@ body:has(.modern-ui) { background: var(--page); }
   .global-search { width: clamp(78px, 26vw, 148px); }
   .global-search svg { display: none; }
   .overview-metric, .overview-capacity, .overview-queue, .overview-list { grid-column: span 12; }
-  .queue-chart { min-width: 335px; }
   .overview-grid { gap: 9px; }
   .modern-ui .card-header > .actions { width: 100%; justify-content: flex-start; }
   .modern-ui #content .actions > button, .modern-ui #content .row-actions > button,

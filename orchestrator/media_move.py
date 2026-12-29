@@ -86,7 +86,8 @@ def move(rid, account, directory, *, create_directory=False, allow_alternate=Fal
                               WHERE id=%s AND path=%s AND mapping_version=%s AND retired_at IS NULL RETURNING labels""",
                               (target,Jsonb({'previous_path':old}),fid or resource['provider_file_id'],sha or resource['provider_hash'],rid,old,resource['mapping_version'])).fetchone()
         if not updated:raise Deferred('资源映射已变化，重新核对后再试',retry_after=30)
-        claim.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
+        # The cache key includes resource id and mapping_version. The bump
+        # above invalidates this path without disturbing other viewers.
         if updated['labels'].get('mapping_quarantine') and enqueue({'id':rid},conn=claim,cooldown=0):
             claim.execute("UPDATE resource_repairs SET context=context||'{\"applied\":true}'::jsonb WHERE resource_id=%s",(rid,))
         db.audit('resource_move','已核对网盘新位置，保留原 Emby 媒体与版本编号',rid,conn=claim)

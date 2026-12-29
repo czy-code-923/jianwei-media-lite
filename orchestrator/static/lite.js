@@ -187,12 +187,24 @@ function updateLookupOptions(menu,kind){
   menu.replaceChildren(...metadataOptions(kind).map(([id,name])=>new Option(name,id)));
   menu.value=[...menu.options].some(option=>option.value===value)?value:'auto';
 }
+function budgetSummary(b){
+  const mib=x=>Math.round(Number(x)/1048576);
+  const used=mib(b.memory_current_bytes),total=mib(b.memory_limit_bytes);
+  if(!b.shared_ready||!Number.isFinite(used)||!(total>0))return;
+  return {used,total,percent:Math.round(100*used/total),
+    working:mib(b.memory_working_set_bytes??b.memory_current_bytes),
+    host:b.host_available_bytes==null?'—':mib(b.host_available_bytes),cpu:b.cpus??'—',
+    sampled:date(b.at?Number(b.at)*1000:Date.now()).slice(-8)};
+}
 function resourceCard(b){
-  const active=b.shared_ready;
-  const used=Math.round(Number(b.memory_current_bytes)/1048576), limit=Math.round(Number(b.memory_limit_bytes)/1048576);
-  return card('共享资源预算',active?
-    `<div class="capacity-row"><b>${used} <small>/ ${limit} MiB</small></b><span>${esc(b.cpus)} 核</span></div><progress max="${limit}" value="${used}" aria-label="Lite 已用内存"></progress><p class="muted">含缓存，工作集约 ${Math.round(Number(b.memory_working_set_bytes??b.memory_current_bytes)/1048576)} MiB。宿主机可用约 ${Math.round(Number(b.host_available_bytes)/1048576)} MiB。限额只作用于 Lite 服务组。</p>`:
-    '<p class="muted">等待主机管理器上报资源信息。</p>',active?btn('调整预算','resource-budget'):'');
+  const memory=budgetSummary(b);
+  return card('共享资源预算',memory?
+    `<div class="memory-reading"><strong>${memory.used} <small>/ ${memory.total} MiB</small></strong><span>${memory.percent}%</span></div>
+     <progress max="${memory.total}" value="${memory.used}" aria-label="Lite 已用内存，含缓存"></progress>
+     <dl><div><dt>工作集估算</dt><dd>${memory.working} MiB</dd></div><div><dt>宿主机可用内存</dt><dd>${memory.host} MiB</dd></div>
+     <div><dt>服务组 CPU 限额</dt><dd>${esc(memory.cpu)} 核</dd></div></dl>
+     <p class="memory-stamp">含缓存 · 采样于 ${esc(memory.sampled)}</p>`:
+    '<p class="muted">等待主机管理器上报资源信息。</p>',memory?btn('调整预算','resource-budget'):'','overview-capacity');
 }
 function domainLinks(d){
   const setting=d.domain||{};
@@ -603,33 +615,43 @@ setInterval(()=>{if(!document.hidden)updateScanTimes()},1000);
 setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
 let queueRefreshing=null;
-function pacingDescription(pacing,state='',stale=false){
-  if(!pacing)return '';
+function pacingInfo(pacing={},state='',stale=false){
   const {mode,reason,interval_seconds:interval,retry_seconds:retry,steps_10m:steps,last_step_at:last}=pacing;
-  const lines=[], now=Date.now(), today=date(now).slice(0,10);
+  const now=Date.now(), today=date(now).slice(0,10);
   const clock=value=>{
     const stamp=date(value);
     return stamp.startsWith(today)?stamp.slice(-8):stamp;
   };
   const outdated=stale||pacing.stale||mode==='stale'||state==='worker_stale';
   const limited=mode==='direct'||mode==='proxy';
-  if(outdated)lines.push('工作器状态已过期，等待重新上报');
-  else if(mode==='paused')lines.push(reason||'自动入库已暂停');
-  else if(state==='paused')lines.push('自动调度已暂停');
+  let title='',policy='',review='';
+  if(outdated)title='工作器状态已过期，等待重新上报';
+  else if(mode==='paused')title=reason||'自动入库已暂停';
+  else if(state==='paused')title='自动调度已暂停';
   else if(!['disabled','outside_window','follow_priority'].includes(state)){
-    const review=retry>0?'　预计\u00a0'+clock(now+retry*1000)+'\u00a0再评估':'';
-    if(mode==='hold')lines.push('播放保护 · '+(reason||'自动入库暂缓')+review);
-    if(limited)lines.push((mode==='proxy'?'代理':'直连')+'播放保护 · '+
-      (interval>0?'每 '+interval+' 秒最多 1 步':'低速调度')+(review||'　等待下轮评估'));
+    if(mode==='hold'){title='播放保护';policy=reason||'自动入库暂缓'}
+    if(limited){
+      title=(mode==='proxy'?'代理':'直连')+'播放保护';
+      policy=interval>0?'每 '+interval+' 秒最多 1 步':'低速调度';
+    }
+    if(limited||mode==='hold')review=retry>0?'预计\u00a0'+clock(now+retry*1000)+'\u00a0再评估':limited?'等待下轮评估':'';
   }
-  // These are measured steps in the paced lane, not completed episodes.
+  const activity=[];
   if(Number.isInteger(steps)&&(steps>0||limited||mode==='hold')){
-    lines.push('近 10 分钟低速推进 '+steps+' 步'+(last?'　最近推进\u00a0'+clock(last):''));
+    activity.push('低速推进 '+steps+' 步');
     if(Number.isInteger(pacing.mapping_checks_10m)&&Number.isInteger(pacing.completed_10m)){
-      lines.push('其中核对映射 '+pacing.mapping_checks_10m+' 项 · 完成任务 '+pacing.completed_10m+' 项');
-      if(limited)lines.push('已入库按映射版本去重，缺少编码信息的任务等播放空闲后核验。');
+      activity.push('核对映射 '+pacing.mapping_checks_10m+' 项','完成任务 '+pacing.completed_10m+' 项');
     }
   }
+  return {title,policy,review,activity,limited,last:last?'最近推进\u00a0'+clock(last):''};
+}
+function pacingDescription(pacing,state='',stale=false){
+  if(!pacing)return '';
+  const {title,policy,review,activity,last,limited}=pacingInfo(pacing,state,stale);
+  const lines=[];
+  if(title)lines.push([title,policy].filter(Boolean).join(' · ')+(review?'　'+review:''));
+  if(activity.length)lines.push('近 10 分钟 '+activity.join(' · ')+(last?'　'+last:''));
+  if(limited)lines.push('已入库按映射版本去重，缺少编码信息的任务等播放空闲后核验。');
   return lines.join('\n');
 }
 function renderQueue(queue){
@@ -721,44 +743,97 @@ function mediaCell(identity,content,poster=''){
 const mediaRecord=(title,detail='',extra='')=>`<div class="record-content"><strong>${esc(title)}</strong>${detail?`<small>${esc(detail)}</small>`:''}${extra}</div>`;
 const mobileRecord=html=>`<small class="mobile-record-detail">${html}</small>`;
 const recordTime=value=>value?`<time datetime="${esc(value)}">${esc(date(value))}</time>`:'—';
-const pipelineStages=[['阻塞','blocked'],['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库阶段','importing']];
-function pipelinePresentation(data){
-  const active=pipelineStages.map(([label,key])=>[label,Number(data?.stages?.[key])||0]);
-  const total=active.reduce((sum,[,count])=>sum+count,0);
-  const blocked=data?.blocked??data?.stages?.blocked??0;
-  const summary=[total?'未结束 '+total+' 项':'当前没有待处理或执行中的任务。'];
-  if(total&&data.running!=null&&data.deferred!=null){
-    // Older servers reported only active leases and future next_run times.
-    const queued=data.queued??Math.max(0,total-data.running-data.deferred-blocked);
-    summary[0]+=' · 此刻执行 '+data.running+' 项';
-    summary.push('排队 '+queued+' · 定时等待 '+data.deferred+' · 阻塞待处理 '+blocked);
-  }
-  const description=[...summary,pacingDescription(data?.pacing)].filter(Boolean).join('\n');
-  return {pipeline:[...active,['今日完成',data?.completed_today||0]],pipelineDescription:description};
+function pipelinePresentation(data={}){
+  const n=data.stages||{}, pace=pacingInfo(data.pacing||{});
+  const stages=[['检索',n.searching||0],['下载',n.downloading||0],['上传',n.uploading||0],['文件校验',n.verifying||0]];
+  // Codec verification is part of importing. Never count it twice.
+  if(Number.isInteger(data.awaiting_codec)){
+    const codec=Math.max(0,Math.min(n.importing||0,data.awaiting_codec));
+    stages.push(['整理入库',(n.importing||0)-codec],['编码核验',codec]);
+  }else stages.push(['入库阶段',n.importing||0]);
+  const total=stages.reduce((sum,[,count])=>sum+count,n.blocked||0);
+  const blocked=data.blocked??n.blocked??0;
+  const queued=data.queued??(data.running!=null&&data.deferred!=null?Math.max(0,total-data.running-data.deferred-blocked):'—');
+  const states=[['执行中',data.running??'—'],['排队',queued],['定时等待',data.deferred??'—'],['阻塞',blocked]];
+  const notes=[pace.review,pace.last].filter(Boolean);
+  notes.push('已入库资源按 Emby 映射版本去重，今日完成按已走完全部步骤的任务计数。');
+  if(data.pacing?.mode==='direct')notes.push('直链播放稳定且资源充足时，优先检索和入库云端直存的单集求片与追新。');
+  if(data.pacing?.mode==='proxy')notes.push('代理播放期间只做轻量识别和本地整理。');
+  if(pace.limited||data.pacing?.mode==='hold')notes.push('整季检索、新增 PT 下载和需要读取视频的编码核验会等到播放空闲。');
+  return {pipeline:stages,flow:{total,states,pace,notes,peak:Math.max(1,...stages.map(([,n])=>n))}};
 }
 function pipelineMarkup(data){
-  const {pipeline,pipelineDescription}=pipelinePresentation(data);
-  return `<p class="pipeline-description">${esc(pipelineDescription)}</p><ol class="pipeline">${pipeline.map(([label,n])=>`<li><span>${label}</span><strong>${n}</strong></li>`).join('')}</ol>`;
+  const {pipeline,flow:{total,states,pace,notes,peak}}=pipelinePresentation(data);
+  return `<div class="flow-summary"><span><strong>${total}</strong> 未结束</span>
+      <dl>${states.map(([label,n])=>`<div><dt>${label}</dt><dd>${esc(n)}</dd></div>`).join('')}</dl></div>
+    <ol class="flow-stages" aria-label="各阶段任务数，不含阻塞">
+      ${pipeline.map(([label,n])=>`<li><span>${label}</span><strong>${esc(n)}</strong><progress aria-hidden="true" value="${esc(n)}" max="${peak}"></progress></li>`).join('')}
+    </ol>
+    <details class="flow-info"><summary>
+      <span class="flow-mode"><b>${esc(pace.title||'调度说明')}</b>${esc(pace.policy)}</span>
+      ${pace.activity.length?`<span class="flow-recent"><span>近 10 分钟</span>${pace.activity.map(line=>`<span>${esc(line)}</span>`).join('')}</span>`:''}
+    </summary><p>${esc(notes.join('　'))}</p></details>`;
 }
 function resourceTitle(path){
   const parts=String(path||'').split('/');const name=parts.pop();
   return `<div class="record-content resource-title"><strong>${esc(name)}</strong><small title="${esc(path)}">${esc(parts.join('/')+'/')}</small></div>`;
 }
+// The member dashboard uses the current viewer's catalog and requests only.
 function familyOverview(d){
   const c=d.counts||{};
   const recent=d.recent.map(x=>{
     const kind=({Movie:'电影',Series:'剧集',Episode:'单集'})[x.type]||x.type;
-    const episodeIdentity={media_type:'tv',season:x.season,episode:x.episode,...x.identity};
+    const episodeIdentity={...x.identity,media_type:'tv',season:x.season??x.identity?.season,episode:x.episode??x.identity?.episode};
     const genericEpisode=/^(?:第\s*\d+\s*[集话]|Episode\s*\d+|S\d+E\d+)$/i.test(x.title||'');
-    const subtitle=x.series?[mediaScope(episodeIdentity),genericEpisode?'':x.title].filter(Boolean).join(' · '):kind;
-    return `<article class="family-media">${mediaCell(x.identity,`<strong>${esc(x.series||x.title)}</strong><small>${esc(subtitle)}</small>`)}</article>`;
+    const subtitle=x.series?[mediaScope(episodeIdentity),genericEpisode?'':x.title].filter(Boolean).join(' · '):[kind,x.year].filter(Boolean).join(' · ');
+    const title=esc(x.series||x.title);
+    return `<article class="family-media">${mediaCell(x.identity,`<strong>${title}</strong><small>${esc(subtitle)}</small>`)}</article>`;
   }).join('');
-  const requests=d.requests.map(x=>`<article class="family-request">${mediaCell(x.identity,`<strong>${esc(x.title)}</strong><small>${requestStatusCell(x)}${x.completed_at?' · '+recordTime(x.completed_at):''}</small>`)}<div class="family-progress">${progress(x.progress||0)}</div></article>`).join('');
-  return `<section class="card family-hero"><div><p class="family-kicker">家庭媒体库</p><h2>欢迎回来，${esc(me.username)}</h2><p>查找作品、提交求片，随时了解入库进展。</p></div><div class="family-hero-actions"><a class="family-primary" href="#search">查找作品</a>${btn('提交求片','request')}</div></section><div class="family-metrics">${[['已入库资源',d.library_total??'—'],['进行中的求片',(c.accepted||0)+(c.downloading||0)],['已完成求片',c.completed||0]].map(([label,value])=>`<article class="card family-metric"><span>${label}</span><strong>${esc(value)}</strong></article>`).join('')}</div><div class="family-dashboard">${card('最近入库',`<div class="family-panel-body" tabindex="0" aria-label="最近入库列表">${recent?`<div class="family-recent">${recent}</div>`:'<div class="empty">暂时没有新的入库作品。</div>'}</div>`)} ${card('我的求片',`<div class="family-panel-body" tabindex="0" aria-label="我的求片列表">${requests?`<div class="family-requests">${requests}</div>`:'<div class="empty">暂时没有求片记录。</div>'}</div>`,'<a href="#requests">查看全部 →</a>')}</div>`;
+  const requests=d.requests.map(x=>{
+    const done=terminalJob.has(x.status);
+    const tone=x.status==='completed'?'complete':x.status==='failed'||x.state==='blocked'?'warning':x.status==='cancelled'?'cancelled':'active';
+    const clock=x.next_review_at?`复查 ${recordTime(x.next_review_at)}<span>（北京时间）</span>`:x.completed_at?recordTime(x.completed_at):'';
+    const subtitle=[x.identity?.media_type?esc(mediaScope(x.identity)):'',clock].filter(Boolean).join(' · ');
+    const status=requestStatus(x);
+    const label=status===stateNames.importing&&Object.hasOwn(importStages,x.progress)?importStages[x.progress]:status;
+    const detail=`<div class="family-request-title"><strong>${esc(x.title)}</strong><span class="family-status" data-tone="${tone}">${esc(label)}</span></div>
+      ${subtitle?`<small>${subtitle}</small>`:''}
+      ${!done?`<div class="family-progress">${progress(x.progress||0)}</div>`:''}`;
+    return `<article class="family-request">${mediaCell(x.identity,detail)}</article>`;
+  }).join('');
+  const metrics=[
+    ['已入库资源',d.library_total,'M3 4v16M8 4v16M13 4v16M17 5l4 14'],
+    ['求片进行中',(c.accepted||0)+(c.downloading||0),'M12 7v5l3 2M21 12a9 9 0 1 1-9-9m5 1.5.1.1M20 8l.1.1'],
+    ['已完成求片',c.completed||0,'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M8 12l3 3 5-6']
+  ].map(([label,value,path])=>`<article class="card family-metric">
+    <span>${label}</span><strong>${value==null?'—':esc(value)}</strong>
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>
+  </article>`).join('');
+  const panel=(label,content,action='')=>card(label,`<div class="family-panel-body" tabindex="0" aria-label="${label}列表">${content}</div>`,action);
+  return `<section class="family-hero">
+    <div><p class="family-kicker">家庭媒体库</p><h2 title="${esc(me.username)}">欢迎回来，${esc(me.username)}</h2></div>
+    <div class="family-hero-actions"><a class="family-primary" href="#search">查找作品</a>${btn('提交求片','request')}</div>
+  </section>
+  <div class="family-metrics">${metrics}</div>
+  <div class="family-dashboard">
+    ${panel('最近入库',recent?`<div class="family-recent">${recent}</div>`:'<div class="empty">暂时没有新的入库作品。</div>')}
+    ${panel('我的求片',requests?`<div class="family-requests">${requests}</div>`:'<div class="empty">暂时没有求片记录。</div>','<a href="#requests">查看全部 →</a>')}
+  </div>`;
+}
+
+function refreshFamilyOverview(node,html){
+  const focusable='.family-hero-actions > *, .family-panel-body, .family-dashboard a';
+  const current=[...node.querySelectorAll(focusable)].indexOf(document.activeElement);
+  const positions=[...node.querySelectorAll('.family-panel-body')].map(el=>[el.scrollLeft,el.scrollTop]);
+  node.innerHTML=html;
+  node.querySelectorAll('.family-panel-body').forEach((el,i)=>{
+    if(positions[i])el.scrollTo(...positions[i]);
+  });
+  if(current>=0)node.querySelectorAll(focusable)[current]?.focus({preventScroll:true});
 }
 document.addEventListener('error',event=>{if(event.target instanceof HTMLImageElement&&event.target.closest('.media-thumbnail'))event.target.hidden=true},true);
 const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),
-  detail:['追新 '+followEpisode(x),x.latest_episode!=null?`已入库 S${String(x.latest_season).padStart(2,'0')}E${String(x.latest_episode).padStart(2,'0')}`:'暂无已入库集数'].join(' · '),
+  detail:['追新 '+followEpisode(x),x.latest_episode!=null?'已入库 '+(x.latest_season!=null?'S'+String(x.latest_season).padStart(2,'0'):'')+'E'+String(x.latest_episode).padStart(2,'0'):'暂无已入库集数'].join(' · '),
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
 const overviewFollowRows=rows=>table(['剧集','追新进度','追新状态'],rows.map(x=>[mediaCell(x.identity,esc(x.title)),esc(x.detail),esc(x.label)]));
 let overviewModel=null, followRefreshing=false, pipelineRefreshing=false;
@@ -803,7 +878,11 @@ async function refreshOverviewPipeline(){
       if(Number.isInteger(pipeline.resources))overviewModel.resources=pipeline.resources;
       window.JianweiUI.showOverview($('#content'),overviewModel);
     }else if($('#overview-pipeline')){
-      $('#overview-pipeline').innerHTML=pipelineMarkup(pipeline);
+      const panel=$('#overview-pipeline'),expanded=panel.querySelector('details')?.open;
+      const focused=document.activeElement===panel.querySelector('summary');
+      panel.innerHTML=pipelineMarkup(pipeline);
+      if(expanded)panel.querySelector('details').open=true;
+      if(focused)panel.querySelector('summary').focus({preventScroll:true});
       for(const key of ['resources','completed_today']){
         const counter=$('#overview-'+key);
         if(counter&&Number.isInteger(pipeline[key]))counter.textContent=String(pipeline[key]);
@@ -1130,7 +1209,8 @@ function showPage(result,view,keepMarkup=false,manual=false){
   clearOverview();
   pageCount=result.listPaging?.max||1;
   if(!keepMarkup){
-    node.innerHTML=result.html;
+    if(view==='overview'&&me.role!=='admin'&&node.querySelector('.family-dashboard'))refreshFamilyOverview(node,result.html);
+    else node.innerHTML=result.html;
     compactActions(node);syncSelection();
   }
   for(const item of node.querySelectorAll('[data-panel]'))pending.push(fillPanel(item,loadController.signal));
@@ -1202,10 +1282,9 @@ else if(view==='overview'){
   const [d,r,connections]=await Promise.all([read('overview'),read('lite/status'),read('overview/connections')]);
   const links=overviewConnections(connections);
   if(n===loading&&window.JianweiUI){
-    const b=r.resource_budget||{}, mib=x=>Math.round(Number(x)/1048576);
     const model={
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
-      memory:b.shared_ready?{used:mib(b.memory_current_bytes),working:mib(b.memory_working_set_bytes??b.memory_current_bytes),total:mib(b.memory_limit_bytes),host:mib(b.host_available_bytes),cpu:b.cpus}:undefined,
+      memory:budgetSummary(r.resource_budget||{}),
       ...pipelinePresentation(d.pipeline||{stages:d.counts,completed_today:d.completed_today}),
       jobs:d.recent_jobs.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),label:x.awaiting_dispatch?'等待确认':jobStatus(x)})),
       subscriptions:overviewFollow(d.subscriptions),
@@ -1216,9 +1295,10 @@ else if(view==='overview'){
   }
   html=`<section class="dashboard-banner"><div><small>媒体工作台</small><h2>媒体库与入库进度</h2><p>${d.system.paused?'自动调度已暂停，仍可手动处理。':'自动调度正在运行。'}<span>工作器 ${d.worker_seen?date(d.worker_seen*1000):'等待启动'}</span></p></div><div class="actions">${btn('创建求片','request')}${btn(d.system.paused?'恢复自动任务':'暂停自动任务','pause')}</div></section>`+
     `<div class="stats">${[['已入库资源',d.resources,'resources'],['可用空间',d.free_gb+' GiB'],['今日完成',d.completed_today,'completed_today'],['自动任务',d.system.paused?'已暂停':'运行中']].map(([k,v,key])=>`<div class="stat card"><span>${k}</span><strong${key?' id="overview-'+key+'"':''}>${esc(v)}</strong></div>`).join('')}</div>`+
-    resourceCard(r.resource_budget||{})+`<div class="dashboard-grid">`+
-    card('任务流水线',`<div id="overview-pipeline">${pipelineMarkup(d.pipeline||{stages:d.counts,completed_today:d.completed_today})}</div>`+
-      table(['任务','状态','进度'],d.recent_jobs.map(x=>[mediaCell(x.identity,esc(x.title)),x.awaiting_dispatch?'等待确认':esc(jobStatus(x)),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
+    '<div class="overview-panels">'+
+    card('任务流水线',`<div id="overview-pipeline">${pipelineMarkup(d.pipeline||{stages:d.counts})}</div>`,`<a href="#jobs">查看任务 ↗</a>`,'overview-queue')+
+    resourceCard(r.resource_budget||{})+'</div><div class="dashboard-grid">'+
+    card('近期任务',table(['任务','状态','进度'],d.recent_jobs.map(x=>[mediaCell(x.identity,esc(x.title)),x.awaiting_dispatch?'等待确认':esc(jobStatus(x)),progress(x.progress)])),`<a href="#jobs">查看全部</a>`)+
     card('近期追新','<div id="overview-follow-rows">'+overviewFollowRows(overviewFollow(d.subscriptions))+'</div>',`<a href="#subscriptions">查看追新</a>`)+
     card('连接与刮削','<div id="overview-connection-rows">'+connectionRows(links)+'</div>'+list([['SSD 元数据目录',d.metadata_writable?'可写':'不可写'],['24 小时内错误',d.errors]]),`<a href="#audit">查看记录</a>`)+`</div>`;
 }

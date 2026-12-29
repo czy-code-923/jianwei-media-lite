@@ -498,10 +498,21 @@ def transfer_entry(entry):
         db.audit('share_transfer','分享文件转存与大小校验完成'+('，已排队入库' if job else '，等待确认资料编号'),entry['id'],conn=c)
     return True
 
+def _paced_share(c, manual_only, transfer):
+    from . import background_budget, playback_intake
+    if not background_budget.playback_active(c):return None,None
+    c.execute('SELECT pg_advisory_xact_lock(67922241)')
+    status=playback_intake.decision(c)
+    target=playback_intake.share_step(c,status,manual_only)
+    if not target or bool(target['entry_id'])!=transfer:return status,None
+    return status,target['entry_id' if transfer else 'feed_id']
+
+
 def transfer_one(manual_only=False,foreground_only=False):
-    from .background_budget import playback_active
+    from . import playback_intake
     with db.tx() as c:
-        if playback_active(c):return False
+        paced,target=_paced_share(c,manual_only,True)
+        if paced and not target:return False
         from .task_priority import follow_active
         foreground_only=foreground_only or follow_active(c,manual_only)
         entry=c.execute("""SELECT e.*,f.config,f.secret AS feed_secret,f.name AS feed_name,f.provider,f.kind FROM feed_entries e JOIN feeds f ON f.id=e.feed_id
@@ -510,9 +521,11 @@ def transfer_one(manual_only=False,foreground_only=False):
             AND (e.manual_run OR (NOT %s AND (f.enabled OR f.config->>'automatic_intake'='true') AND f.config->>'auto_transfer'='true'))
             AND (NOT %s OR e.manual_run OR f.config ? 'intake_job_id')
             AND e.state IN ('pending','transferring') AND e.next_run<=now() AND (e.lease_until IS NULL OR e.lease_until<now())
+            AND (%s::uuid IS NULL OR e.id=%s)
             ORDER BY (e.manual_run OR f.config ? 'intake_job_id') DESC,e.next_run FOR UPDATE OF e SKIP LOCKED LIMIT 1""",
-            (manual_only,foreground_only)).fetchone()
+            (manual_only,foreground_only,target,target)).fetchone()
         if not entry:return False
+        if paced and unseal(entry['secret']).get('source_path'):return False
         # Serialize daily reservation per feed; concurrent lanes must count
         # in-flight entries as well as completed transfers before admitting more.
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,211))',(str(entry['feed_id']),))
@@ -521,14 +534,17 @@ def transfer_one(manual_only=False,foreground_only=False):
             c.execute("UPDATE feed_entries SET next_run=date_trunc('day',now())+interval '1 day',error='已达到订阅日转存容量预算' WHERE id=%s",(entry['id'],))
             return True
         c.execute("UPDATE feed_entries SET lease_until=now()+interval '3 minutes',error='' WHERE id=%s",(entry['id'],))
+        if paced:playback_intake.reserve(c,paced)
     stop=threading.Event()
     def heartbeat():
         while not stop.wait(30):
             with db.tx() as c:c.execute("UPDATE feed_entries SET lease_until=now()+interval '3 minutes' WHERE id=%s",(entry['id'],))
     thread=threading.Thread(target=heartbeat,daemon=True);thread.start()
+    token=playback_intake.active.set('direct' if paced else '')
     try:
         from .task_priority import operation
-        with operation(entry['manual_run'] or entry['config'].get('intake_job_id') or (entry['config'].get('share_intake',False) and not entry['config'].get('automatic_intake'))):
+        with operation(not paced and (entry['manual_run'] or entry['config'].get('intake_job_id') or (entry['config'].get('share_intake',False) and not entry['config'].get('automatic_intake')))):
+            playback_intake.checkpoint()
             transfer_entry(entry)
         with db.tx() as c:c.execute("UPDATE feed_entries SET lease_until=NULL,next_run=now()+%s*interval '1 second' WHERE id=%s",(15 if entry['config'].get('share_intake') else 60,entry['id']))
     except Deferred as e:
@@ -539,13 +555,15 @@ def transfer_one(manual_only=False,foreground_only=False):
             c.execute("UPDATE feed_entries SET lease_until=NULL,next_run=now()+%s*interval '1 second',attempts=attempts+1,error=%s,state=CASE WHEN %s THEN 'review' ELSE state END WHERE id=%s",(delay,redacted_error(e),getattr(e,'permanent',False) or entry['attempts']>=9,entry['id']))
             if entry['attempts'] in (0,2,7):db.audit('transfer_error',redacted_error(e),entry['id'],conn=c)
     finally:
+        playback_intake.active.reset(token)
         stop.set();thread.join(timeout=1)
     return True
 
 def one(manual_only=False,foreground_only=False):
-    from .background_budget import playback_active
+    from . import playback_intake
     with db.tx() as c:
-        if playback_active(c):return False
+        paced,target=_paced_share(c,manual_only,False)
+        if paced and not target:return False
         from .task_priority import follow_active
         foreground_only=foreground_only or follow_active(c,manual_only)
         feed=c.execute("""SELECT * FROM feeds WHERE config->>'deleted' IS DISTINCT FROM 'true'
@@ -553,13 +571,17 @@ def one(manual_only=False,foreground_only=False):
             AND (manual_requested OR ((enabled OR (config->>'automatic_intake'='true' AND config->>'intake_scan_complete' IS DISTINCT FROM 'true')) AND NOT %s))
             AND (NOT %s OR manual_requested OR config ? 'intake_job_id')
             AND next_run<=now() AND (lease_until IS NULL OR lease_until<now())
+            AND (%s::uuid IS NULL OR id=%s)
             ORDER BY (manual_requested OR config ? 'intake_job_id') DESC,next_run FOR UPDATE SKIP LOCKED LIMIT 1""",
-            (manual_only,foreground_only)).fetchone()
+            (manual_only,foreground_only,target,target)).fetchone()
         if not feed:return False
         c.execute("UPDATE feeds SET lease_until=now()+interval '5 minutes',manual_requested=false WHERE id=%s",(feed['id'],))
+        if paced:playback_intake.reserve(c,paced)
+    token=playback_intake.active.set('direct' if paced else '')
     try:
         from .task_priority import operation
-        with operation(feed['manual_requested'] or feed['config'].get('intake_job_id') or (feed['config'].get('share_intake',False) and not feed['config'].get('automatic_intake'))):
+        with operation(not paced and (feed['manual_requested'] or feed['config'].get('intake_job_id') or (feed['config'].get('share_intake',False) and not feed['config'].get('automatic_intake')))):
+            playback_intake.checkpoint()
             delay=scan(feed)
         with db.tx() as c:
             updated=c.execute('SELECT config FROM feeds WHERE id=%s',(feed['id'],)).fetchone()
@@ -579,6 +601,8 @@ def one(manual_only=False,foreground_only=False):
                 state={'intake_scan_complete':True,'intake_scan_failure':'unavailable' if isinstance(e,ShareUnavailable) and not existing else 'review'}
             c.execute("UPDATE feeds SET next_run=now()+%s*interval '1 second',manual_requested=%s,lease_until=NULL,failures=failures+1,last_error=%s,config=config||%s WHERE id=%s",(delay,keep,redacted_error(e),Jsonb(state),feed['id']))
             db.audit('feed_error',redacted_error(e),feed['id'],conn=c)
+    finally:
+        playback_intake.active.reset(token)
     return True
 
 class Feed(BaseModel):

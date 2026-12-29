@@ -64,6 +64,19 @@ def prepare_browser():
     from . import background_budget, resource_budget
     if os.getenv('JW_RESOURCE_SHARED')!='1' or os.getenv('JW_TEST_MODE')=='disposable':return
     if background_budget.playback_active():
+        from . import playback_intake, queue_capacity
+        if playback_intake.active.get()=='direct':
+            # Never reclaim caches during a session. Leave 128 MiB in the
+            # shared slice and 256 MiB on the host beyond the collector budget.
+            try:playback_intake.checkpoint()
+            except Deferred as error:
+                # No browser request was sent. Release any reserved intent.
+                raise BrowserWaiting(error.safe_message,retry_after=error.retry_after) from None
+            room=resource_budget.snapshot(True,browser=True)
+            if (room.get('shared_ready') and not room.get('host_cpu_busy')
+                    and (room.get('shared_available_bytes') or 0)>=(416+128)*1024**2
+                    and (queue_capacity.host().get('memory_available_mib') or 0)>=416+256):
+                return
         raise BrowserWaiting('播放优先，癫影检索稍后继续',retry_after=45)
     budget=resource_budget.snapshot(True,browser=True)
     if not budget.get('shared_ready') or budget.get('shared_available_bytes',0)>=416*1024**2:return

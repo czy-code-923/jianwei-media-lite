@@ -291,9 +291,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
         c.execute('SELECT pg_advisory_xact_lock(67922241)')
         playback=playback_intake.decision(c)
         if playback['mode']!='idle':
-            can_run=playback_intake.allowed(c,playback,manual_only or foreground_only)
-            full=stage_admission(c,stage_limits)[0] if can_run else []
-            row=playback_intake.candidate(c,playback['mode'] if can_run else '',full,lock=True)
+            row,_=playback_intake.pick(c,playback,manual_only,stage_limits,lock=True,foreground_only=foreground_only)
             if not row:return None
             job=_lease(c,owner,row)
             if not row['cancel_requested']:
@@ -680,6 +678,12 @@ def _step(job):
             choice=select_storage([a for a in choices if a['id'] in targets and a['native_share']],job)
             if not choice:raise UpstreamError('请为癫影任务指定已授权的115主盘，未消耗解锁额度',permanent=True)
             target=choice['id']
+            if job.get('paced_intake'):
+                from . import playback_intake
+                with db.tx() as c:
+                    playback_intake.checkpoint(c)
+                    if str(target) in playback_intake.unavailable(c):
+                        raise Deferred('目标盘暂时没有空闲额度，尚未解锁，稍后继续',retry_after=45)
             from .dianying import CandidateChanged,UnlockBudgetExceeded
             if ctx.get('confirm_new_unlock') and not ctx.get('execution_confirmed'):
                 ctx['candidate']['dian_existing_only']=True
@@ -1348,7 +1352,7 @@ def work_once(owner,manual_only=False,foreground_only=False,*,stage_limits=None)
     token=probe_guard.job_id.set(job['id'])
     try:
         from .task_priority import operation
-        with operation(job['foreground'] or job['context'].get('share_origin',False)):
+        with operation(not job.get('paced_intake') and (job['foreground'] or job['context'].get('share_origin',False))):
             step(job)
     except Exception as e:
         permanent=isinstance(e,UpstreamError) and e.permanent

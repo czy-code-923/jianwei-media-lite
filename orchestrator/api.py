@@ -190,6 +190,7 @@ def task_pipeline(c):
         SELECT DISTINCT item,source FROM resource_search_names
         WHERE mapped AND (expires_at IS NULL OR expires_at>now())) versions""").fetchone()['count']
     rows=c.execute("""SELECT state,count(*) AS n,
+        count(*) FILTER (WHERE state='importing' AND progress IN (96,97)) AS codec,
         count(*) FILTER (WHERE lease_until>now() AND state<>'completed') AS running,
         count(*) FILTER (WHERE state NOT IN ('blocked','completed')
           AND COALESCE(lease_until<=now(),true) AND next_run>now()) AS deferred
@@ -205,6 +206,7 @@ def task_pipeline(c):
     deferred=sum(row['deferred'] for row in active)
     blocked=sum(row['n']-row['running'] for row in active if row['state']=='blocked')
     return {'stages':{row['state']:row['n'] for row in active},'completed_today':completed,'resources':resources,
+            'awaiting_codec':sum(row['codec'] for row in active),
             'running':running,'deferred':deferred,'blocked':blocked,'pacing':playback_intake.status(c),
             'queued':sum(row['n'] for row in active)-blocked-running-deferred}
 

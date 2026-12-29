@@ -49,20 +49,63 @@
     overflow-wrap: anywhere;
   }
   #content .overview-metric:is(:hover, :focus-visible) .metric-arrow { color: var(--accent); }
-  #content .overview-capacity > strong small { font-weight: 500; font-size: .92rem; }
+  #content .overview-status { padding-block: 12px; }
   #content .overview-list .card-header { margin-bottom: 10px; }
   #content .overview-list li { padding-block: 10px; font-size: .91rem; }
   #content .overview-list .connection-reading small { word-break: keep-all; }
 
+  #content .family-hero { padding: 0 0 16px; border: 0; }
   #content .family-hero > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+  #content .family-hero h2 { margin: 3px 0 0; font-size: 1.24rem; }
   #content .family-hero-actions { flex: none; }
   #content .family-primary:hover { text-decoration: underline; text-underline-offset: 3px; }
-  #content .family-panel-body { scrollbar-color: var(--control) transparent; }
+  #content .family-metric { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  #content .family-metric svg {
+    grid-area: 1 / 2 / 3 / 3;
+    width: 38px;
+    height: 38px;
+    padding: 9px;
+    color: var(--accent);
+    background: var(--accent-bg);
+    border-radius: 11px;
+  }
+  #content .family-dashboard .card-header { min-height: 28px; margin-bottom: 8px; }
+  #content .family-dashboard .card-header a:hover { text-decoration: underline; }
+  #content .family-panel-body { scrollbar-color: var(--control, var(--line)) transparent; padding-right: 6px; }
   #content .family-panel-body > .empty { display: grid; place-items: center; min-height: 100%; }
+  #content .family-recent { gap: 0 18px; }
   #content .family-requests { gap: 0; }
-  #content .family-request { padding: 12px 0; border: 0; border-radius: 0; }
-  #content .family-request:first-child { padding-top: 0; }
-  #content .family-request + .family-request { border-top: 1px solid var(--line); }
+  #content :is(.family-media, .family-request) {
+    padding: 10px 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+  #content .family-dashboard .media-cell { gap: 12px; }
+  #content .family-dashboard .media-cell-text { flex: 1; gap: 5px; }
+  #content .family-dashboard .media-cell-text small { color: var(--muted); line-height: 1.45; }
+  #content .family-request small :is(time, span) { display: inline-block; }
+  #content .family-request-title { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; align-items: center; }
+  #content .family-request-title strong { flex: 1 0 min(7rem, 100%); min-width: 0; }
+  #content .family-status {
+    padding: 2px 7px;
+    font-size: .78rem;
+    color: var(--accent);
+    background: var(--accent-bg);
+    border-radius: 6px;
+    overflow-wrap: anywhere;
+  }
+  #content .family-status[data-tone=warning] { color: var(--danger); background: var(--soft); }
+  #content .family-status[data-tone=cancelled] { color: var(--muted); background: var(--soft); }
+  #content .family-progress progress { height: 6px; }
+  #app[data-role=member] #content[data-view=security] {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr));
+    gap: 14px;
+  }
+  #app[data-role=member] #content[data-view=security] > .card { margin-bottom: 0; }
+  #app[data-role=member] #content[data-view=security] .card-header { align-items: start; flex-direction: column; }
+  #app[data-role=member] #content[data-view=security] .actions { justify-content: start; }
 }
 
 /* The fixed-layout subscription table needs room for three actions and the open menu. */
@@ -81,7 +124,6 @@
   #content .media-table .media-cell { gap: 9px; }
   #content:not([data-view=subscriptions]) .media-table .row-actions { flex-wrap: wrap; max-width: 225px; }
   #content .overview-metric > span { gap: 4px; }
-  #content .queue-chart { grid-template-columns: repeat(6, minmax(36px, 1fr)) minmax(54px, 1fr); gap: 4px; }
   #content .overview-list:last-of-type { grid-column: 1 / -1; }
   #content .family-dashboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

@@ -99,10 +99,12 @@ def ready_lanes(manual_only,stage_limits=None):
         if playback['mode']!='idle':
             # Submit at most one step. A fresh claim under the shared DB
             # admission lock rechecks playback, limits and the actual job.
-            can_run=playback_intake.allowed(c,playback,manual_only)
-            mode=playback['mode'] if can_run else ''
-            full=stage_admission(c,stage_limits)[0] if can_run else []
-            job=playback_intake.candidate(c,mode,full)
+            job,can_run=playback_intake.pick(c,playback,manual_only,stage_limits)
+            if not job and not can_run:
+                share=playback_intake.share_step(c,playback,manual_only)
+                if share:
+                    return dict(workflow_concurrency=0,recognition_concurrency=0,
+                                transfer_concurrency=int(bool(share['entry_id'])))
             batch=can_run and (not job or not job['cancel_requested'] and
                 playback_intake.STEPS[playback_intake.turn(c)]=='recognize') and playback_intake.batch(c)
             if batch:job=None

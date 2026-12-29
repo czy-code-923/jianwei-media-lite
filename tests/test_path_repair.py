@@ -122,8 +122,13 @@ def test_physical_move_refuses_same_size_collision_and_preserves_native_binding(
     assert not moves and row(rid)['path']==old
     objects.pop(target)
     original=row(rid)
+    with db.tx() as c:
+        c.execute("INSERT INTO link_cache VALUES('unrelated',%s,'fixture',now()+interval '1 minute',1)",(account['id'],))
     assert media_move.move(rid,account,directory)==target
     final=row(rid)
+    assert final['mapping_version']==original['mapping_version']+1
+    with db.tx() as c:
+        assert c.execute("SELECT 1 FROM link_cache WHERE cache_key='unrelated'").fetchone()
     assert len(moves)==1 and final['path']==target and final['available']
     assert final['emby_item_id']==original['emby_item_id'] and final['emby_source_id']==original['emby_source_id']
     assert media_move.move(rid,account,directory)==target and len(moves)==1

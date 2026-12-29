@@ -1,4 +1,4 @@
-"""One paced lane for existing, indexed files. Never relax playback_active()."""
+"""One paced lane shared by single episodes and automatic local intake."""
 from contextvars import ContextVar
 import os
 from . import background_budget, db, play_capacity, queue_capacity, resource_budget
@@ -84,7 +84,7 @@ def decision(c, *, queue=None, running=False):
             retry = 2
     if flags['relay']:
         return _state('proxy', '代理播放稳定，单路低速识别和本地整理，网盘校验和媒体探测等待空闲', retry)
-    return _state('direct', '直连稳定，轮流校验文件、整理、核对映射和同步封面，编码探测等空闲', retry)
+    return _state('direct', '直连稳定，云端单集优先，其余任务轮流校验、整理和核对映射，编码探测等空闲', retry)
 
 
 def unavailable(c):
@@ -117,8 +117,130 @@ def ready(state):
 def allowed(c, state, manual_only=False):
     if manual_only or not ready(state) or following(c):
         return False
+    # The queue is polled more often than subscriptions and share pages.
+    # Leave the next slot free for due work on the foreground timer.
+    if state['mode']=='direct' and (c.execute("""SELECT 1 FROM subscriptions
+        WHERE archived_at IS NULL AND (lease_until IS NULL OR lease_until<now())
+          AND (enabled OR manual_requested) AND next_run<=now()
+          AND (manual_requested OR policy->'window'->>'start_local' IS NULL) LIMIT 1""").fetchone()
+        or share_step(c,state)):
+        return False
     return bool(c.execute("""SELECT 1 FROM settings WHERE key='automation' AND value->>'auto_import'='true'
         AND EXISTS(SELECT 1 FROM settings WHERE key='system' AND value->>'paused'='false')""").fetchone())
+
+
+# Only explicit single-episode sources can run ahead of automatic backfill.
+# A manual retry alone cannot promote an arbitrary job (e.g. a whole season).
+EPISODE = """j.identity->>'media_type'='tv' AND j.identity->>'season' ~ '^[1-9][0-9]*$'
+    AND j.identity->>'episode' ~ '^[1-9][0-9]*$'
+    AND NOT j.identity ?| array['episode_start','episode_end']
+    AND j.policy->>'mode'='cloud_direct' AND NOT j.cancel_requested AND j.archived_at IS NULL
+    AND NOT j.context ?| array['uploaded','manual_files','duplicate_of','manual_attached']
+    AND j.context->>'dispatch_hold' IS DISTINCT FROM 'true'
+    AND j.context->>'subscription_scope_excluded' IS DISTINCT FROM 'true'
+    AND (j.policy->>'_request_origin'='true' OR j.policy ? '_subscription_id'
+      OR j.context ? 'search_result_id' OR EXISTS(
+        SELECT 1 FROM requests r WHERE r.job_id=j.id AND r.status IN ('accepted','downloading')))"""
+
+
+def episode(c, mode, full, *, lock=False):
+    """Never run PT, unconfirmed downloads, media probes or proxy drive I/O here."""
+    if mode not in ('direct','proxy'):
+        return None
+    direct=mode=='direct'
+    excluded=unavailable(c) if direct else []
+    return c.execute(f"""SELECT j.id,false AS cancel_requested,w.immediate AS run_now,true AS priority_episode
+        FROM job_workset w JOIN jobs j ON j.id=w.id
+        WHERE (w.foreground OR w.id IN (SELECT job_id FROM requests WHERE status IN ('accepted','downloading')))
+          AND w.state IN ('searching','verifying','importing') AND w.state=j.state AND w.progress=j.progress
+          AND w.next_run<=now() AND (w.lease_until IS NULL OR w.lease_until<now())
+          AND NOT w.held AND NOT w.omitted AND w.state<>ALL(%s::text[]) AND {EPISODE}
+          AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=j.asset_key
+            AND earlier.generation<j.generation AND earlier.cancel_requested
+            AND earlier.state NOT IN ('completed','failed','cancelled'))
+          AND ((%s AND j.state='searching'
+            AND (j.context?'dian_feed_id' OR w.immediate OR j.context->>'execution_confirmed'='true'
+              OR NOT j.policy?'_follow_window_until' OR
+              ((j.policy->>'_follow_window_until' IS NULL OR
+                (j.policy->>'_follow_window_until')::double precision>extract(epoch FROM now()))
+                AND EXISTS(SELECT 1 FROM subscriptions s WHERE s.id::text=j.policy->>'_subscription_id'
+                  AND s.enabled AND s.archived_at IS NULL)))
+            AND NOT EXISTS (SELECT 1 FROM feeds f WHERE f.id::text=j.context->>'dian_feed_id'
+                AND f.config->>'deleted' IS DISTINCT FROM 'true' AND
+                (f.config->>'intake_scan_complete' IS DISTINCT FROM 'true' OR EXISTS(
+                    SELECT 1 FROM feed_entries e WHERE e.feed_id=f.id AND e.state IN ('pending','transferring')))))
+          OR (j.state IN ('verifying','importing') AND j.progress<96
+            AND j.context->'files'->1 IS NULL AND j.context->'files'->0->>'connector_id' IS NOT NULL
+            AND lower(right(j.context->'files'->0->>'path',4))<>'.iso'
+            AND (%s OR (j.state='importing' AND j.progress<90 AND NOT j.context?'organized'
+              AND NOT j.context?'proxy_needs_replica_check' AND j.policy->>'organize_cloud' IS DISTINCT FROM 'true'))
+            AND (j.progress>=90 OR (j.state='importing' AND j.policy->>'organize_cloud' IS DISTINCT FROM 'true')
+              OR j.context->'files'->0->>'connector_id'<>ALL(%s::text[]))
+            AND EXISTS(SELECT 1 FROM resources r WHERE r.id=CASE WHEN j.context->'files'->0->>'id'
+                 ~* '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$' THEN (j.context->'files'->0->>'id')::uuid END
+              AND r.connector_id::text=j.context->'files'->0->>'connector_id'
+              AND r.identity->>'media_type'='tv' AND r.identity->>'source'=j.identity->>'source'
+              AND r.identity->>'media_id'=j.identity->>'media_id'
+              AND r.identity->>'season'=j.identity->>'season' AND r.identity->>'episode'=j.identity->>'episode'
+              AND r.identity->>'library_id' IS NOT DISTINCT FROM j.identity->>'library_id'
+              AND (j.state='verifying' OR r.verified_at IS NOT NULL)
+              AND r.available AND r.retired_at IS NULL AND r.missing_since IS NULL
+              AND (r.expires_at IS NULL OR r.expires_at>now()) AND lower(right(r.path,4))<>'.iso'
+              AND NOT r.labels ?| array['disc_image','invalid_media','content_changed','mapping_quarantine'])) )
+        ORDER BY w.immediate DESC,w.next_run,w.created_at,w.id LIMIT 1""" +
+        (' FOR UPDATE OF j SKIP LOCKED' if lock else ''),(full,direct,direct,excluded)).fetchone()
+
+
+def share_step(c, status, manual_only=False):
+    """One native share page or receive for the exact episode of its live owner."""
+    if manual_only or status['mode']!='direct' or not ready(status) or following(c):
+        return None
+    if not c.execute("SELECT 1 FROM job_workset WHERE state='searching' AND NOT held AND NOT omitted LIMIT 1").fetchone():
+        return None
+    return c.execute(f"""SELECT f.id AS feed_id,e.id AS entry_id
+        FROM job_workset w JOIN jobs j ON w.id=j.id
+        JOIN feeds f ON f.id::text=j.context->>'dian_feed_id' AND f.config->>'intake_job_id'=j.id::text
+        JOIN connectors a ON a.id::text=f.config->>'target_account' AND a.enabled AND a.kind='openlist'
+        LEFT JOIN LATERAL (
+            SELECT x.id FROM feed_entries x WHERE x.feed_id=f.id
+            AND f.config->>'intake_scan_complete'='true' AND x.state IN ('pending','transferring')
+            AND x.next_run<=now() AND (x.lease_until IS NULL OR x.lease_until<now())
+            AND (x.manual_run OR ((f.enabled OR f.config->>'automatic_intake'='true')
+              AND f.config->>'auto_transfer'='true'))
+            AND x.identity->>'episode'=j.identity->>'episode' AND x.identity->>'season'=j.identity->>'season'
+            AND x.identity->>'media_type'='tv' AND x.identity->>'source'=j.identity->>'source'
+            AND x.identity->>'media_id'=j.identity->>'media_id' AND lower(right(x.title,4))<>'.iso'
+            ORDER BY x.next_run,x.id LIMIT 1
+        ) e ON true
+        WHERE w.state='searching' AND j.state='searching' AND NOT w.held AND NOT w.omitted AND {EPISODE}
+          AND (w.lease_until IS NULL OR w.lease_until<now())
+          AND f.kind='share' AND f.provider='115' AND f.config->>'share_intake'='true'
+          AND f.config->>'deleted' IS DISTINCT FROM 'true' AND f.config->>'intake_scan_failure' IS NULL
+          AND f.config->>'collection_only'='true' AND coalesce(f.config->>'source_account','')=''
+          AND coalesce(f.config->>'source_path','')='' AND f.config->>'allow_server_copy' IS DISTINCT FROM 'true'
+          AND a.id::text<>ALL(%s::text[]) AND (f.lease_until IS NULL OR f.lease_until<now())
+          AND f.config->'identity'->>'episode_start'=j.identity->>'episode'
+          AND f.config->'identity'->>'episode_end'=j.identity->>'episode'
+          AND f.config->'identity'->>'season'=j.identity->>'season'
+          AND f.config->'identity'->>'media_type'='tv'
+          AND f.config->'identity'->>'source'=j.identity->>'source'
+          AND f.config->'identity'->>'media_id'=j.identity->>'media_id'
+          AND (e.id IS NOT NULL OR (f.config->>'intake_scan_complete' IS DISTINCT FROM 'true'
+            AND f.next_run<=now() AND (f.manual_requested OR f.enabled OR f.config->>'automatic_intake'='true')))
+        ORDER BY (e.id IS NOT NULL) DESC,w.next_run,w.id LIMIT 1""",(unavailable(c),)).fetchone()
+
+
+def pick(c, status, manual_only, stage_limits=None, *, lock=False, foreground_only=False):
+    from .queue_service import stage_admission
+    # Cancel requests do not need the playback budget.
+    cancel=candidate(c,'',[],lock=lock)
+    if cancel or manual_only or not ready(status) or following(c):
+        return cancel,False
+    full=stage_admission(c,stage_limits)[0]
+    first=episode(c,status['mode'],full,lock=lock)
+    if first or foreground_only or not allowed(c,status):
+        return first,False
+    return candidate(c,status['mode'],full,lock=lock),True
 
 
 def following(c):
@@ -158,7 +280,7 @@ def batch(c, *, lock=False):
 
 def candidate(c, mode, full, *, lock=False):
     # Restrict the actual jobs row as well as the small workset. Do not let
-    # a queued search, transfer, cloud move, disc, pack or probe slip in.
+    # a background search, transfer, cloud move, disc, pack or probe slip in.
     if mode not in ('direct','proxy'):
         return c.execute("""SELECT j.id,true AS cancel_requested,false AS run_now
             FROM job_workset w JOIN jobs j USING(id)

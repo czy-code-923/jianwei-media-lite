@@ -237,7 +237,7 @@ def test_pipeline_includes_pending_and_today_without_counting_archived_or_duplic
         c.execute("UPDATE jobs SET lease_until=now()+interval '2 minutes' WHERE asset_key='searching'")
         c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,next_run) VALUES(%s,'retry','Fixture','{}','{}','importing',now()+interval '5 minutes')",(uuid.uuid4(),))
     result=household.get('/api/overview/task-pipeline').json()
-    assert result=={'stages':{'blocked':1,'searching':1,'importing':1},'completed_today':1,'running':1,'resources':0,
+    assert result=={'stages':{'blocked':1,'searching':1,'importing':1},'completed_today':1,'running':1,'resources':0,'awaiting_codec':0,
                     'deferred':1,'queued':0,'blocked':1,'pacing':result['pacing']}
     assert result['pacing']['steps_10m']==0
     assert household.get('/api/overview').json()['pipeline']==result
