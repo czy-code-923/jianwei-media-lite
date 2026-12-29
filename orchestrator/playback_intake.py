@@ -274,7 +274,11 @@ def status(c, *, queue=None, cfg=None, paused=None):
             live=_state('paused','当前不在自动入库时段')
         elif live['mode']!='idle' and following(c):
             live=_state('hold','正在优先处理追新或前台任务')
-    recent=c.execute("""SELECT count(*) AS steps_10m, max(created_at) AS last_step_at
+    recent=c.execute("""SELECT count(*) AS steps_10m, max(created_at) AS last_step_at,
+        count(DISTINCT entity) FILTER (WHERE category='task' AND details->>'state'='importing'
+            AND details->>'progress'='95') AS mapping_checks_10m,
+        count(DISTINCT entity) FILTER (WHERE category='task' AND details->>'state'='completed'
+            AND details->>'progress'='100') AS completed_10m
         FROM audit WHERE created_at>=now()-interval '10 minutes' AND category IN ('task','paced_recognition')
           AND details->>'paced_intake' IN ('direct','proxy')""").fetchone()
     return live | recent | {'stale':queue['stale']}

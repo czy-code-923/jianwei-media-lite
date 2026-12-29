@@ -210,6 +210,15 @@ def test_overview_counts_unique_verified_live_media_versions(household):
     with db.tx() as c:
         c.execute("UPDATE resources SET emby_item_id='expired',expires_at=now()-interval '1 second' WHERE id=%s",(expired,))
     assert household.get('/api/overview').json()['resources']==1
+    path='/api/overview/task-pipeline'
+    assert household.get(path).json()['resources']==1
+    with db.tx() as c:
+        c.execute("UPDATE resources SET emby_source_id='alternate' WHERE id=%s",(replica,))
+    current=household.get(path).json()
+    assert current['resources']==2 and current['completed_today']==0
+    with db.tx() as c:
+        c.execute("UPDATE resources SET emby_source_id=(SELECT emby_source_id FROM resources WHERE id=%s) WHERE id=%s",(first,replica))
+    assert household.get(path).json()['resources']==1
     listing=household.get('/api/resources?status=imported').json()
     assert {r['id'] for r in listing['items']}=={str(first),str(replica)}
     assert all(row['imported'] for row in listing['items']) and str(pending) not in {row['id'] for row in listing['items']}
@@ -228,7 +237,7 @@ def test_pipeline_includes_pending_and_today_without_counting_archived_or_duplic
         c.execute("UPDATE jobs SET lease_until=now()+interval '2 minutes' WHERE asset_key='searching'")
         c.execute("INSERT INTO jobs(id,asset_key,title,identity,policy,state,next_run) VALUES(%s,'retry','Fixture','{}','{}','importing',now()+interval '5 minutes')",(uuid.uuid4(),))
     result=household.get('/api/overview/task-pipeline').json()
-    assert result=={'stages':{'blocked':1,'searching':1,'importing':1},'completed_today':1,'running':1,
+    assert result=={'stages':{'blocked':1,'searching':1,'importing':1},'completed_today':1,'running':1,'resources':0,
                     'deferred':1,'queued':0,'blocked':1,'pacing':result['pacing']}
     assert result['pacing']['steps_10m']==0
     assert household.get('/api/overview').json()['pipeline']==result

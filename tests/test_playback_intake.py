@@ -295,8 +295,20 @@ def test_paced_finish_reuses_only_proven_tracks_without_new_probe(drive,monkeypa
         assert bool(c.execute('SELECT labels FROM resources').fetchone()['labels'].get('playback_tracks'))==valid
         status=playback_intake.status(c,queue={'stale':False},cfg={'auto_import':True},paused=False)
         assert status['steps_10m']==1 and status['last_step_at'] and status['retry_seconds']>0
+        assert status['completed_10m']==int(valid) and status['mapping_checks_10m']==0
         assert not c.execute('SELECT * FROM account_leases').fetchone()
         assert playback_intake.status(c,queue={'stale':True})['mode']=='stale'
+
+
+def test_progress_summary_counts_mapping_separately(drive):
+    ids=[str(uuid.uuid4()) for _ in range(7)]
+    with db.tx() as c:
+        for entity,progress in zip(ids,[80,90,95,96,None,80,90]):
+            db.audit('task' if progress else 'paced_recognition','step',entity,
+                     {'paced_intake':'direct','state':'importing','progress':progress},conn=c)
+        db.audit('task','normal',ids[0],{'state':'completed','progress':100},conn=c)
+        status=playback_intake.status(c,queue={'stale':False},cfg={'auto_import':True},paused=False)
+        assert (status['steps_10m'],status['mapping_checks_10m'],status['completed_10m'])==(7,1,0)
 
 
 def test_dashboard_time_window_never_takes_second_connection(drive,monkeypatch):

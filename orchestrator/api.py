@@ -170,9 +170,6 @@ def overview():
     with db.tx() as c:
         states=c.execute('SELECT state,count(*) AS count FROM jobs WHERE archived_at IS NULL GROUP BY state').fetchall()
         counts={x['state']:x['count'] for x in states}
-        resources=c.execute("""SELECT count(*) AS count FROM (
-            SELECT DISTINCT item,source FROM resource_search_names
-            WHERE mapped AND (expires_at IS NULL OR expires_at>now())) versions""").fetchone()['count']
         outbox=c.execute('SELECT count(*) AS count FROM outbox WHERE sent_at IS NULL').fetchone()['count']
         errors=c.execute("SELECT count(*) AS count FROM audit WHERE created_at>now()-interval '24 hours' AND category LIKE '%error%'").fetchone()['count']
         audit=c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 12').fetchall()
@@ -181,12 +178,17 @@ def overview():
         accounts=c.execute("SELECT c.id,count(l.viewer) FILTER(WHERE l.expires_at>now()) AS active FROM connectors c LEFT JOIN playback_leases l ON l.connector_id=c.id GROUP BY c.id").fetchall()
         pipeline=task_pipeline(c)
     disk=shutil.disk_usage(config.ROOT)
-    return {'version':config.VERSION,'counts':counts,'resources':resources,'outbox':outbox,'errors':errors,
+    return {'version':config.VERSION,'counts':counts,'resources':pipeline['resources'],'outbox':outbox,'errors':errors,
             'free_gb':round(disk.free/1024**3,1),'total_gb':round(disk.total/1024**3,1),'system':db.system(),'audit':audit,
             'recent_jobs':recent,'subscriptions':subscriptions,'account_load':accounts,'completed_today':pipeline['completed_today'],'pipeline':pipeline,
             'worker_seen':db.setting('worker_seen',0),'metadata_writable':os.access(config.ROOT/'metadata',os.W_OK)}
 
 def task_pipeline(c):
+    # A mapped version can appear before its job finishes codec verification.
+    # Read the narrow index, never infer this total from stage transitions.
+    resources=c.execute("""SELECT count(*) AS count FROM (
+        SELECT DISTINCT item,source FROM resource_search_names
+        WHERE mapped AND (expires_at IS NULL OR expires_at>now())) versions""").fetchone()['count']
     rows=c.execute("""SELECT state,count(*) AS n,
         count(*) FILTER (WHERE lease_until>now() AND state<>'completed') AS running,
         count(*) FILTER (WHERE state NOT IN ('blocked','completed')
@@ -202,7 +204,7 @@ def task_pipeline(c):
     running=sum(row['running'] for row in active)
     deferred=sum(row['deferred'] for row in active)
     blocked=sum(row['n']-row['running'] for row in active if row['state']=='blocked')
-    return {'stages':{row['state']:row['n'] for row in active},'completed_today':completed,
+    return {'stages':{row['state']:row['n'] for row in active},'completed_today':completed,'resources':resources,
             'running':running,'deferred':deferred,'blocked':blocked,'pacing':playback_intake.status(c),
             'queued':sum(row['n'] for row in active)-blocked-running-deferred}
 

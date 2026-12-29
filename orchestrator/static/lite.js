@@ -625,6 +625,10 @@ function pacingDescription(pacing,state='',stale=false){
   // These are measured steps in the paced lane, not completed episodes.
   if(Number.isInteger(steps)&&(steps>0||limited||mode==='hold')){
     lines.push('近 10 分钟低速推进 '+steps+' 步'+(last?'　最近推进\u00a0'+clock(last):''));
+    if(Number.isInteger(pacing.mapping_checks_10m)&&Number.isInteger(pacing.completed_10m)){
+      lines.push('其中核对映射 '+pacing.mapping_checks_10m+' 项 · 完成任务 '+pacing.completed_10m+' 项');
+      if(limited)lines.push('已入库按映射版本去重，缺少编码信息的任务等播放空闲后核验。');
+    }
   }
   return lines.join('\n');
 }
@@ -796,8 +800,15 @@ async function refreshOverviewPipeline(){
     if(page!=='overview'||generation!==loading)return;
     if(overviewModel&&$('#content').hasAttribute('data-react-overview')){
       Object.assign(overviewModel,pipelinePresentation(pipeline),{completed:pipeline.completed_today});
+      if(Number.isInteger(pipeline.resources))overviewModel.resources=pipeline.resources;
       window.JianweiUI.showOverview($('#content'),overviewModel);
-    }else if($('#overview-pipeline'))$('#overview-pipeline').innerHTML=pipelineMarkup(pipeline);
+    }else if($('#overview-pipeline')){
+      $('#overview-pipeline').innerHTML=pipelineMarkup(pipeline);
+      for(const key of ['resources','completed_today']){
+        const counter=$('#overview-'+key);
+        if(counter&&Number.isInteger(pipeline[key]))counter.textContent=String(pipeline[key]);
+      }
+    }
   }catch{}finally{pipelineRefreshing=false}
 }
 setInterval(refreshOverviewPipeline,10000);
@@ -1204,7 +1215,7 @@ else if(view==='overview'){
     return true;
   }
   html=`<section class="dashboard-banner"><div><small>媒体工作台</small><h2>媒体库与入库进度</h2><p>${d.system.paused?'自动调度已暂停，仍可手动处理。':'自动调度正在运行。'}<span>工作器 ${d.worker_seen?date(d.worker_seen*1000):'等待启动'}</span></p></div><div class="actions">${btn('创建求片','request')}${btn(d.system.paused?'恢复自动任务':'暂停自动任务','pause')}</div></section>`+
-    `<div class="stats">${[['已入库资源',d.resources],['可用空间',d.free_gb+' GiB'],['今日完成',d.completed_today],['自动任务',d.system.paused?'已暂停':'运行中']].map(([k,v])=>`<div class="stat card"><span>${k}</span><strong>${esc(v)}</strong></div>`).join('')}</div>`+
+    `<div class="stats">${[['已入库资源',d.resources,'resources'],['可用空间',d.free_gb+' GiB'],['今日完成',d.completed_today,'completed_today'],['自动任务',d.system.paused?'已暂停':'运行中']].map(([k,v,key])=>`<div class="stat card"><span>${k}</span><strong${key?' id="overview-'+key+'"':''}>${esc(v)}</strong></div>`).join('')}</div>`+
     resourceCard(r.resource_budget||{})+`<div class="dashboard-grid">`+
     card('任务流水线',`<div id="overview-pipeline">${pipelineMarkup(d.pipeline||{stages:d.counts,completed_today:d.completed_today})}</div>`+
       table(['任务','状态','进度'],d.recent_jobs.map(x=>[mediaCell(x.identity,esc(x.title)),x.awaiting_dispatch?'等待确认':esc(jobStatus(x)),progress(x.progress)])),`<a href="#jobs">查看任务</a>`)+
