@@ -272,17 +272,33 @@ def transition(job, state, progress, context=None, wait=1, *, note=None):
             # The next window check can observe the committed completed job.
             pass
 
+def _lease(c,owner,row):
+    return c.execute(f"UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds',context=context-'run_now' WHERE id=%s RETURNING *,{FOREGROUND} AS foreground",
+                     (owner,row['id'])).fetchone()|{'manual_window_check':row['run_now']}
+
+
 def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
-    from .background_budget import playback_active,busy
+    from . import playback_intake
+    from .background_budget import busy
     from .queue_service import stage_admission,CODEC_ITEMS
     with db.tx() as c:
         # A priority job cannot preempt an in-flight ffprobe. Leave it due
         # instead of claiming it, losing the probe race and backing off 30 s.
         # Serialize just the short DB admission even with default stage limits.
         c.execute('SELECT pg_advisory_xact_lock(67922241)')
-        playing=playback_active(c)
+        playback=playback_intake.decision(c)
+        if playback['mode']!='idle':
+            can_run=playback_intake.allowed(c,playback,manual_only or foreground_only)
+            full=stage_admission(c,stage_limits)[0] if can_run else []
+            row=playback_intake.candidate(c,playback['mode'] if can_run else '',full,lock=True)
+            if not row:return None
+            job=_lease(c,owner,row)
+            if not row['cancel_requested']:
+                playback_intake.reserve(c,playback)
+                job['paced_intake']=playback['mode']
+            return job
         from .task_priority import follow_active
-        defer_auto=not playing and not manual_only and follow_active(c)
+        defer_auto=not manual_only and follow_active(c)
         full,free,items=stage_admission(c,stage_limits)
         probe_occupied=not free
         probe_busy=probe_occupied or (bool(stage_limits) and busy(reclaim_clean_cache=True))
@@ -295,7 +311,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
               SELECT job_id FROM requests WHERE job_id IS NOT NULL AND status IN ('accepted','downloading')
             ) AS priority FROM job_workset
             WHERE next_run<=now() AND (lease_until IS NULL OR lease_until<now())
-              AND (cancel_requested OR (state<>'blocked' AND state<>ALL(%s::text[]) AND NOT %s))
+              AND (cancel_requested OR (state<>'blocked' AND state<>ALL(%s::text[])))
               AND (NOT %s OR manual OR cancel_requested)) w
             WHERE (NOT %s OR priority OR cancel_requested)
               AND (NOT %s OR priority OR cancel_requested OR immediate OR NOT automatic)
@@ -306,7 +322,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
               (%s AND state='importing' AND progress IN (96,97)) DESC,
               next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
                 ELSE interval '0 seconds' END,created_at,id"""
-        params=(full,playing,manual_only,foreground_only,defer_auto,probe_occupied,probe_busy,prefer_probe)
+        params=(full,manual_only,foreground_only,defer_auto,probe_occupied,probe_busy,prefer_probe)
         if items:
             # Check mapped items lazily after sorting the small workset rows.
             projection=f"""SELECT id FROM ({projection} OFFSET 0) candidate
@@ -318,7 +334,7 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
         statement=f"""SELECT id,context->>'run_now'='true' AS run_now FROM jobs WHERE (state NOT IN ('completed','failed','cancelled','blocked') OR (state='blocked' AND cancel_requested))
           AND next_run<=now() AND (NOT %s OR context->>'manual_run'='true' OR cancel_requested) AND (lease_until IS NULL OR lease_until<now())
           AND archived_at IS NULL AND (cancel_requested OR state<>ALL(%s::text[]))
-          AND (NOT %s OR cancel_requested) AND (NOT %s OR cancel_requested OR {FOREGROUND})
+          AND (NOT %s OR cancel_requested OR {FOREGROUND})
           AND (NOT %s OR cancel_requested OR context->>'automatic_origin' IS DISTINCT FROM 'true'
             OR context->>'run_now'='true' OR {FOREGROUND})
           AND (NOT %s OR cancel_requested OR state<>'importing' OR progress NOT IN (96,97))
@@ -337,13 +353,12 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
             (%s AND state='importing' AND progress IN (96,97)) DESC,
             next_run - CASE WHEN state='importing' AND progress IN (96,97) THEN interval '3 minutes'
               ELSE interval '0 seconds' END,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1"""
-        args=(manual_only,full,playing,foreground_only,defer_auto,probe_occupied,bool(items),items,probe_busy,prefer_probe)
+        args=(manual_only,full,foreground_only,defer_auto,probe_occupied,bool(items),items,probe_busy,prefer_probe)
         row=c.execute(statement.replace('FROM jobs WHERE','FROM jobs WHERE id=%s AND',1),(first['id'],*args)).fetchone()
         if not row:row=c.execute(statement,args).fetchone()
         if not row:
             return None
-        return c.execute(f"UPDATE jobs SET lease_owner=%s,lease_until=now()+interval '120 seconds',context=context-'run_now' WHERE id=%s RETURNING *,{FOREGROUND} AS foreground",
-                         (owner,row['id'])).fetchone()|{'manual_window_check':row['run_now']}
+        return _lease(c,owner,row)
 
 def heartbeat(job, stop):
     while not stop.wait(25):
@@ -410,6 +425,18 @@ def advance_episode_range(job, chosen):
 
 
 def step(job):
+    from . import playback_intake
+    automatic=(job['context'].get('automatic_origin') and not job['cancel_requested'] and
+               not job.get('foreground') and job['state'] in ('verifying','importing'))
+    pacing=playback_intake.active.set(job.get('paced_intake') or ('idle' if automatic else ''))
+    try:
+        playback_intake.checkpoint()
+        return _step(job)
+    finally:
+        playback_intake.active.reset(pacing)
+
+
+def _step(job):
     with db.tx() as c:
         if c.execute("SELECT 1 FROM download_deletions WHERE job_id=%s AND state IN ('queued','detached')",(job['id'],)).fetchone():raise Deferred('本地源处理正在执行，任务等待安全完成',retry_after=30)
     if job['cancel_requested']:
@@ -871,8 +898,10 @@ def step(job):
             raise UpstreamError('资源覆盖不完整，未标记完成',permanent=True)
         transition(job,'importing',80,ctx)
     elif job['state']=='importing':
+        from . import playback_intake
         from .background_budget import playback_active
-        if playback_active():raise Deferred('播放优先，等待空闲后继续刮削和入库',retry_after=30)
+        paced=job.get('paced_intake')
+        if not paced and playback_active():raise Deferred('播放优先，等待空闲后继续刮削和入库',retry_after=30)
         refresh_file_references(job)
         from . import library_routes
         identity.update(library_routes.apply_job(job))
@@ -895,11 +924,22 @@ def step(job):
         if resume_mapped_import(job,emby,library,meta):return
         if codec_only:meta=media.metadata(identity,job['title'])
         if not ctx.get('organized'):
+            playback_intake.checkpoint()
             if job['policy'].get('organize_cloud'):
                 from . import libraries
                 for entry in ctx['files']:libraries.place_resource(job,entry,meta)
             ctx['organized']=media.organize(job,ctx['files'],meta)
-            notify_new_files(emby,library,ctx['organized'],ctx.pop('new_episode_folders',[]))
+            ctx['notify_when_idle']=True
+            if paced=='proxy':
+                # Preserve the exact paths; Emby notifications can start a
+                # scan. Resume with the usual scoped notification when idle.
+                transition(job,'importing',90,ctx)
+                return
+        if ctx.get('notify_when_idle'):
+            playback_intake.checkpoint()
+            notify_new_files(emby,library,ctx['organized'],ctx.get('new_episode_folders',[]))
+            ctx.pop('new_episode_folders',None)
+            ctx.pop('notify_when_idle',None)
             ctx['paths_notified']=True
             ctx['paths_notified_at']=int(time.time())
             transition(job,'importing',90,ctx)

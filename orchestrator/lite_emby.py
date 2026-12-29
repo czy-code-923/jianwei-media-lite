@@ -209,7 +209,18 @@ def playback_event_item(params, body):
     return item if re.fullmatch(emby_streams.ITEM,item) else ''
 
 
-def active_device(connector, user, session, item, *, stop=False, refresh=False, check=False, drive=None):
+def playback_motion(params, body):
+    try:event=json.loads(body) if body else {}
+    except (UnicodeError,ValueError):return False,None
+    if not isinstance(event,dict):return False,None
+    fields={k.lower():str(v) for k,v in [*params,*event.items()]}
+    ticks=fields.get('positionticks','')
+    position=int(ticks) if re.fullmatch(r'[0-9]{1,18}',ticks) else None
+    return fields.get('eventname','').lower() in ('seek','seeked','playbackseek'),position
+
+
+def active_device(connector, user, session, item, *, stop=False, refresh=False, check=False, drive=None,
+                  seeking=False,position=None):
     args=(connector,user['Id'],session['device_key'])
     viewer='emby:'+user['Id']+':'+session['device_key'][:24]
     with db.tx() as c:
@@ -217,7 +228,7 @@ def active_device(connector, user, session, item, *, stop=False, refresh=False, 
         if stop or refresh:
             items=[item]
             if item:
-                matched=play_capacity.event(c,viewer,item,stop=stop)
+                matched=play_capacity.event(c,viewer,item,stop=stop,seeking=seeking,position=position)
                 items.extend(r['item_id'] for r in matched)
                 if not stop:
                     from . import hot_pool
@@ -884,6 +895,8 @@ def install(app, admin):
                     item_id=playback_event_item(params,request_body)
                     if item_id:
                         stopped=path_lower.rstrip('/').endswith('/stopped')
-                        await run_in_threadpool(active_device,row['id'],user,session,item_id,stop=stopped,refresh=not stopped)
+                        seeking,position=playback_motion(params,request_body)
+                        await run_in_threadpool(active_device,row['id'],user,session,item_id,stop=stopped,refresh=not stopped,
+                            seeking=seeking or path_lower.rstrip('/')=='sessions/playing',position=position)
                 cache={'Cache-Control':'private, no-store'} if user and read_only else None
                 return Response(bytes(body), status_code=upstream.status_code, media_type=kind or 'application/json',headers=cache)

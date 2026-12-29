@@ -93,8 +93,19 @@ def stage_activity():
 def ready_lanes(manual_only,stage_limits=None):
     """Avoid assigning an execution slot to a queue with no due work."""
     from .task_priority import follow_active
-    from .background_budget import playback_active
+    from . import playback_intake
     with db.tx() as c:
+        playback=playback_intake.decision(c)
+        if playback['mode']!='idle':
+            # Submit at most one step. A fresh claim under the shared DB
+            # admission lock rechecks playback, limits and the actual job.
+            can_run=playback_intake.allowed(c,playback,manual_only)
+            mode=playback['mode'] if can_run else ''
+            full=stage_admission(c,stage_limits)[0] if can_run else []
+            job=playback_intake.candidate(c,mode,full)
+            batch=can_run and not job and playback_intake.batch(c)
+            return dict(workflow_concurrency=int(bool(job)),recognition_concurrency=int(bool(batch)),
+                        transfer_concurrency=0)
         defer_auto=not manual_only and follow_active(c)
         full,free,items=stage_admission(c,stage_limits)
         # Limit the projection by free slots, even for thousands of due probes.
@@ -103,7 +114,7 @@ def ready_lanes(manual_only,stage_limits=None):
             FROM job_workset WHERE next_run<=now()
               AND (lease_until IS NULL OR lease_until<now()) AND (state NOT IN ('completed','failed','cancelled','blocked')
                 OR state='blocked' AND cancel_requested)
-              AND (cancel_requested OR (NOT %s AND state<>ALL(%s::text[])))
+              AND (cancel_requested OR state<>ALL(%s::text[]))
               AND (NOT %s OR NOT automatic OR foreground OR immediate OR cancel_requested OR
                 id IN (SELECT job_id FROM requests WHERE status IN ('accepted','downloading')))
               AND (NOT %s OR manual OR cancel_requested))
@@ -117,7 +128,7 @@ def ready_lanes(manual_only,stage_limits=None):
               AND e.state IN ('pending','transferring') AND e.next_run<=now() AND (e.lease_until IS NULL OR e.lease_until<now())
               AND (NOT %s OR e.manual_run OR f.config ? 'intake_job_id')
               AND (e.manual_run OR (NOT %s AND (f.enabled OR f.config->>'automatic_intake'='true') AND f.config->>'auto_transfer'='true')))
-              AS transfer_concurrency""",(playback_active(c),full,defer_auto,manual_only,queue_capacity.MAX_TOTAL,
+              AS transfer_concurrency""",(full,defer_auto,manual_only,queue_capacity.MAX_TOTAL,
                  bool(items),items,free,manual_only or defer_auto,defer_auto,manual_only)).fetchone()
 
 
@@ -183,7 +194,10 @@ def start(owner):
                 try:
                     active=lanes.tick(owner)
                     if time.monotonic()-last>=10:
-                        db.save_setting('queue_activity',{'at':int(time.time()),'running':business_activity(),'threads':active,**lanes.capacity});last=time.monotonic()
+                        from . import playback_intake
+                        with db.tx() as c:playback=playback_intake.decision(c)
+                        db.save_setting('queue_activity',{'at':int(time.time()),'running':business_activity(),'threads':active,
+                                        'playback':playback,**lanes.capacity});last=time.monotonic()
                 except Exception as error:
                     report('queue-lanes',error)
                 lanes.wake.wait(2)

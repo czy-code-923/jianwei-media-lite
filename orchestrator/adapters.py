@@ -149,6 +149,7 @@ def account_slot(row, scope='api'):
 
 @contextmanager
 def _account_slot(row, scope='api',waiter=None,*,probe_waiter=None):
+    from . import playback_intake
     from .task_priority import manual
     from .mirror_runtime import urgent
     from .probe_guard import active as probing
@@ -174,6 +175,9 @@ def _account_slot(row, scope='api',waiter=None,*,probe_waiter=None):
             raise Deferred('本次目录页等待已有请求完成，保留分页稍后重试',retry_after=10)
         wait=0
         with db.tx() as c:
+            # Re-check after every wait, before holding the connector row or
+            # reserving any API rate budget. Foreground calls stay unchanged.
+            playback_intake.checkpoint(c,row,scope)
             live = c.execute('SELECT * FROM connectors WHERE id=%s FOR UPDATE', (row['id'],)).fetchone()
             checking_setup=(live and scope=='api' and setup_connector.get()==live['id']
                             and live['config'].get('managed_cloud') and live['config'].get('setup_stage')=='mounted'

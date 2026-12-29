@@ -104,7 +104,7 @@ def identify(resource,options=None):
     if parsed.get('season')==0 and not options.get('identity'):
         return mark(resource,'manual','特别篇 S00 的编号需单独核对，不映射到正片季',parsed=parsed)
     from . import metadata_policy,nfo_evidence
-    from . import release_proof
+    from . import release_proof, pokemon_release
     proof=None
     if not options.get('identity') and not (primary or {}).get('media_id'):
         proof=release_proof.candidate(resource['path'],parsed)
@@ -112,6 +112,9 @@ def identify(resource,options=None):
                       or not options.get('source') and metadata_policy.order()[0] not in ('tmdb',proof.source)
                       or not db.connectors(proof.source)):
             proof=None
+        if pokemon_release.edition(resource['path']) and not proof:
+            # Never fall back to a literal SxxExx for a different broadcast edit.
+            return mark(resource,'manual',pokemon_release.AMBIGUOUS,parsed=parsed)
         if proof and not proof.corroborated(resource):
             return mark(resource,'manual','同名作品缺少同目录的完整季集证据，保留待确认',parsed=parsed)
         if proof:
@@ -473,12 +476,18 @@ def install(app,admin):
 
 def one(manual_only=False):
     import threading
-    from .background_budget import playback_active
+    from . import playback_intake
     with db.tx() as c:
-        if playback_active(c):return False
-        from .task_priority import follow_active
-        manual_only=manual_only or follow_active(c)
-        batch=c.execute("SELECT * FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now() AND (NOT %s OR coalesce(options->>'automatic','false')<>'true') AND (lease_until IS NULL OR lease_until<now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1",(manual_only,)).fetchone()
+        c.execute('SELECT pg_advisory_xact_lock(67922241)')
+        playback=playback_intake.decision(c)
+        if playback['mode']!='idle':
+            if not playback_intake.allowed(c,playback,manual_only):return False
+            batch=playback_intake.batch(c,lock=True)
+            if batch:playback_intake.reserve(c,playback)
+        else:
+            from .task_priority import follow_active
+            manual_only=manual_only or follow_active(c)
+            batch=c.execute("SELECT * FROM resource_automation WHERE state IN ('queued','running') AND next_run<=now() AND (NOT %s OR coalesce(options->>'automatic','false')<>'true') AND (lease_until IS NULL OR lease_until<now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1",(manual_only,)).fetchone()
         if not batch:return False
         c.execute("UPDATE resource_automation SET state='running',lease_until=now()+interval '5 minutes' WHERE id=%s",(batch['id'],))
     rid=uuid.UUID(batch['ids'][batch['cursor']])
@@ -489,9 +498,11 @@ def one(manual_only=False):
                 with db.tx() as c:c.execute("UPDATE resource_automation SET lease_until=now()+interval '5 minutes' WHERE id=%s AND cursor=%s AND state='running'",(batch['id'],batch['cursor']))
             except Exception:pass
     keeper=threading.Thread(target=heartbeat,daemon=True);keeper.start();resource=None
+    options=batch.get('options') or {}
+    token=playback_intake.active.set(playback['mode'] if options.get('automatic') else '')
     try:
-        options=batch.get('options') or {}
         with db.tx() as c:
+            playback_intake.checkpoint(c)
             resource=c.execute(f"""SELECT r.* FROM resources r JOIN resource_search_names n ON n.id=r.id
                 WHERE r.id=%s AND r.available AND r.retired_at IS NULL AND r.missing_since IS NULL
                 AND NOT r.labels ?| array['primary_deleted','mapping_quarantine'] AND {batch_scope(options)}""",(rid,)).fetchone()
@@ -515,6 +526,7 @@ def one(manual_only=False):
                 try:
                     result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
                     if result['state']=='matched' and batch['organize']:
+                        playback_intake.checkpoint()
                         queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
                         if queued.get('review'):result=mark(resource|{'identity':result.get('identity',resource['identity'])},'manual',queued['message'])
                         else:result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
@@ -550,5 +562,7 @@ def one(manual_only=False):
             with db.tx() as c:c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s AND path=%s AND size=%s',(Jsonb({'automation_retry_at':int(time.time())+21600}),rid,resource['path'],resource['size']))
         with db.tx() as c:c.execute('UPDATE resource_automation SET cursor=cursor+1,results=results||%s,state=%s,lease_until=NULL,attempts=0,last_error=%s,updated_at=now() WHERE id=%s AND cursor=%s',(Jsonb([result]),'completed' if batch['cursor']+1==len(batch['ids']) else 'running',result['reason'],batch['id'],batch['cursor']))
         db.audit('recognition_error',result['reason'],rid)
-    finally:stop.set();keeper.join(timeout=1)
+    finally:
+        playback_intake.active.reset(token)
+        stop.set();keeper.join(timeout=1)
     return True

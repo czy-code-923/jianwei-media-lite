@@ -20,25 +20,37 @@ def usage(c,cid):
 def delivered(c,viewer,item,connector,source,mode):
     """Commit the real transport only after identity, origin and user admission."""
     row=c.execute("""UPDATE playback_leases SET delivery=%s,updated_at=now(),
+        intake_hold_until=CASE WHEN delivery<>%s THEN now()+interval '45 seconds' ELSE intake_hold_until END,
         expires_at=greatest(expires_at,now()+interval '180 seconds')
         WHERE viewer=%s AND item_id=%s AND connector_id=%s AND media_source_id=%s
-        AND expires_at>now() RETURNING created_at""",(mode,viewer,item,connector,source)).fetchone()
+        AND expires_at>now() RETURNING created_at""",(mode,mode,viewer,item,connector,source)).fetchone()
     if not row:
         raise HTTPException(409,'播放预留已释放或版本已切换，请重新播放')
     return row['created_at']
 
 
-def event(c,viewer,item,stop=False):
+def event(c,viewer,item,stop=False,*,seeking=False,position=None):
     """Emby reports either a grouped item or the owner of its selected version."""
     scope=""" WHERE viewer=%s AND (item_id=%s OR media_source_id IN
         (SELECT emby_source_id FROM resources WHERE emby_item_id=%s AND emby_source_id<>''))"""
+    params=(viewer,item,item)
     if stop:
         statement="DELETE FROM playback_leases"+scope
     else:
         # Delayed progress cannot reacquire a slot after another viewer was admitted.
+        # Heartbeats renew the lease without indefinitely extending startup.
+        # Some clients report a seek only as a jump in PositionTicks. Use
+        # the last position timestamp, not the latest proxy/URL heartbeat.
         statement="""UPDATE playback_leases SET state='playing',updated_at=now(),
+            intake_hold_until=CASE WHEN state<>'playing' OR %s OR (%s::bigint IS NOT NULL AND
+                last_position_ticks IS NOT NULL AND (%s::bigint<last_position_ticks-50000000
+                OR %s::bigint-last_position_ticks>(2*extract(epoch FROM now()-last_position_at)+10)*10000000))
+                THEN now()+interval '45 seconds' ELSE intake_hold_until END,
+            last_position_ticks=coalesce(%s::bigint,last_position_ticks),
+            last_position_at=CASE WHEN %s::bigint IS NOT NULL THEN now() ELSE last_position_at END,
             expires_at=now()+interval '180 seconds'"""+scope+" AND expires_at>now() AND (delivery<>'' OR state='playing')"
-    return c.execute(statement+' RETURNING item_id,media_source_id',(viewer,item,item)).fetchall()
+        params=(seeking,position,position,position,position,position,*params)
+    return c.execute(statement+' RETURNING item_id,media_source_id',params).fetchall()
 
 
 def renew_transfer(c,viewer,item,connector,created_at,device):

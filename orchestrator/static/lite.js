@@ -618,7 +618,7 @@ function renderQueue(queue){
   const memory=queue.memory_budget||{};
   const intake=queue.intake;
   const intakeLabel={paused:'全局已暂停',disabled:'自动入库已关闭',outside_window:'等待允许时段',worker_stale:'等待工作器上报',
-    playback_priority:'播放优先，暂缓自动入库',follow_priority:'追新优先，暂缓新批次，空闲后自动恢复',processing:'正在识别或入库',ready:'有新资源，等待调度',retry:'等待上游复查',
+    playback_priority:'播放优先，暂缓自动入库',playback_paced:'播放稳定，低速入库',follow_priority:'追新优先，暂缓新批次，空闲后自动恢复',processing:'正在识别或入库',ready:'有新资源，等待调度',retry:'等待上游复查',
     review:'待确认或需处理异常',scan_disabled:'网盘扫描已关闭',idle:'暂无符合条件的新资源'};
   const mib=value=>value==null?'—':`${Number(value)} MiB`;
   return `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>{
@@ -642,7 +642,13 @@ function renderQueue(queue){
     (throttled?`<p class="queue-runtime is-limited">${esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放'))}</p>`:'')+
     '<p class="queue-runtime">准入是当前并发上限。编码核验计入入库和业务总并发，播放优先。单盘额度可在<a href="#drives">网盘连接</a>的“网盘设置”中调整。</p>'+
     (intake?`<section class="queue-capacity"><section><h4>自动入库状态</h4>${list([
-      ['当前',intakeLabel[intake.state]||'等待状态'],['可识别与待确认',Number(intake.eligible)+' 项可识别 · '+Number(intake.review)+' 项待确认'],
+      ['当前',intakeLabel[intake.state]||'等待状态'],
+      ...(intake.playback && intake.playback.mode!=='idle'?[
+        ['播放让行',intake.playback.reason||'优先保障播放'],
+        ...(intake.state==='playback_paced' && intake.playback.interval_seconds>0?[['限速执行',
+          (intake.playback.mode==='proxy'?'代理':'直连')+'播放中，每 '+intake.playback.interval_seconds+' 秒最多推进一步'+
+          (intake.playback.retry_seconds>0?' · 约 '+intake.playback.retry_seconds+' 秒后重新评估':'')]]:[])]:[]),
+      ['可识别与待确认',Number(intake.eligible)+' 项可识别 · '+Number(intake.review)+' 项待确认'],
       ...(intake.review_recovery?[['待确认复查',String(intake.review_recovery.examined||0)+' 项已评估 · '+String(intake.review_recovery.submitted||0)+' 项已送核（含目录资料 '+String(intake.review_recovery.nfo_submitted||0)+' 项）']]:[]),
       ['异常与复查',Number(intake.blocked)+' 项阻塞 · '+Number(intake.waiting)+' 项待复查'],['下次上游复查',intake.retry_at?date(intake.retry_at*1000):'—']])}</section></section>`:'');
 }

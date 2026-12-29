@@ -86,7 +86,19 @@ SEASON=re.compile(r'(?i)(?:Season\s*|S)0*(\d+)(?:\s+\((\d{4})\))?')
 PAIR=re.compile(r'(?i)(?<![a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?![a-z0-9])')
 
 
+def new_evidence(path, p):
+    if not isinstance(p, dict) or p.get('media_id') or titles.sample(path):
+        return None
+    from . import pokemon_release, release_aliases
+    if pokemon_release.edition(path):
+        return pokemon_release.candidate(path, p)
+    return release_aliases.candidate(path, p)
+
+
 def candidate(path,p):
+    added = new_evidence(path, p)
+    if added:
+        return added
     # The volume itself is titled II. Its local S01 label is inside that
     # volume; the provider indexes it as season two of the original title.
     if (p.get('manual_reason')=='文件夹与文件名的季数冲突，需手动指定' and not p.get('media_id')

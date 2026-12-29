@@ -53,7 +53,11 @@ def _reserve(connector,item_id,viewer,media_source_id='',resource_id=None):
         own=c.execute('SELECT * FROM playback_leases WHERE viewer=%s AND item_id=%s FOR UPDATE',(viewer,item_id)).fetchone()
         live=own and str(own['connector_id'])==str(connector) and own['expires_at']>c.execute('SELECT now() AS n').fetchone()['n']
         if live:
-            c.execute("UPDATE playback_leases SET media_source_id=%s,expires_at=greatest(expires_at,now()+interval '90 seconds'),updated_at=now() WHERE viewer=%s AND item_id=%s",(media_source_id,viewer,item_id))
+            # Same-source URL renewal is not a seek. A source switch gets
+            # its own stabilization window even on an existing account.
+            c.execute("""UPDATE playback_leases SET media_source_id=%s,expires_at=greatest(expires_at,now()+interval '90 seconds'),
+                intake_hold_until=CASE WHEN media_source_id<>%s THEN now()+interval '45 seconds' ELSE intake_hold_until END,
+                updated_at=now() WHERE viewer=%s AND item_id=%s""",(media_source_id,media_source_id,viewer,item_id))
             return True
         # Switching a player before a start event must not leave its previous
         # unconfirmed URL occupying the only account slot for ninety seconds.
@@ -74,7 +78,11 @@ def _reserve(connector,item_id,viewer,media_source_id='',resource_id=None):
                 return None
             return False
         play_capacity.clear(c,connector,viewer,item_id)
-        c.execute("INSERT INTO playback_leases(viewer,item_id,connector_id,media_source_id,expires_at) VALUES(%s,%s,%s,%s,now()+interval '90 seconds') ON CONFLICT(viewer,item_id) DO UPDATE SET connector_id=excluded.connector_id,media_source_id=excluded.media_source_id,state='reserved',delivery='',created_at=now(),updated_at=now(),expires_at=excluded.expires_at",(viewer,item_id,connector,media_source_id))
+        c.execute("""INSERT INTO playback_leases(viewer,item_id,connector_id,media_source_id,expires_at)
+            VALUES(%s,%s,%s,%s,now()+interval '90 seconds') ON CONFLICT(viewer,item_id) DO UPDATE SET
+            connector_id=excluded.connector_id,media_source_id=excluded.media_source_id,state='reserved',delivery='',
+            intake_hold_until=NULL,last_position_ticks=NULL,last_position_at=NULL,created_at=now(),updated_at=now(),expires_at=excluded.expires_at""",
+            (viewer,item_id,connector,media_source_id))
         c.execute('INSERT INTO playback_starts(connector_id,item_id) VALUES(%s,%s)',(connector,item_id))
         return True
 
@@ -472,7 +480,7 @@ def playback(body:PlaybackEvent,x_jw_resolver:str=Header(default='')):
     if len(secret)<32 or not hmac.compare_digest(secret,x_jw_resolver):
         raise HTTPException(403,'内部网关验证失败')
     with db.tx() as c:
-        confirmed=play_capacity.event(c,body.viewer,body.item_id,stop=body.event=='stop')
+        confirmed=play_capacity.event(c,body.viewer,body.item_id,stop=body.event=='stop',seeking=body.event=='start')
         if body.event!='stop':
             from . import hot_pool
             for row in confirmed:hot_pool.record(c,body.viewer,row['item_id'],row['media_source_id'])

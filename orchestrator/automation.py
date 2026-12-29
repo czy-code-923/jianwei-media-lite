@@ -72,10 +72,11 @@ def in_window(cfg=None,hour=None):
     return start==end or (start<=hour<end if start<end else hour>=start or hour<end)
 
 def one(expedite=False):
-    from .background_budget import busy,playback_active
+    from . import playback_intake
+    from .background_budget import busy
     from .disc_policy import mode as disc_mode
     from .queue_capacity import configured
-    if busy() or playback_active():return False
+    if busy():return False
     cfg=settings()
     if not cfg['auto_import'] or db.system()['paused'] or not in_window(cfg):return False
     if not expedite and time.time()-db.setting('automation_last_submit',0)<60:return False
@@ -86,13 +87,27 @@ def one(expedite=False):
             return False
         c.execute('SELECT pg_advisory_xact_lock(67922151)')
         if c.execute("SELECT 1 FROM resource_automation WHERE state IN ('queued','running')").fetchone():return False
-        rows=c.execute(f"""SELECT * FROM resources WHERE {UNMAPPED} AND (%s OR NOT labels?'disc_image')
-          AND ({RETRY_READY}) AND ({FILE_CHANGED}) AND NOT ({IMPORT_ACTIVE})
-          ORDER BY (labels?'disc_image'),updated_at LIMIT 100""",(disc_mode()=='process',recognition.RECOGNITION_VERSION)).fetchall()
+        playback=playback_intake.decision(c)
+        paced=playback['mode']!='idle'
+        if paced:
+            if not playback_intake.ready(playback):return False
+            # Read only the compact projection. Do not start review recovery,
+            # a directory walk or a large full-resource sort while streaming.
+            rows=c.execute(f"""SELECT i.id FROM intake_readiness i JOIN resource_search_names n USING(id)
+                WHERE NOT i.disc AND NOT n.cloud_iso AND {recognition.QUEUE_SCOPE}
+                  AND coalesce(i.retry_at,0)<extract(epoch FROM now())
+                  AND i.snapshot_version IS DISTINCT FROM to_jsonb(%s::int)
+                  AND i.linked_job NOT IN (SELECT id::text FROM job_workset WHERE NOT cancel_requested)
+                LIMIT 4""",(recognition.RECOGNITION_VERSION,)).fetchall()
+            if not rows:return False
+        else:
+            rows=c.execute(f"""SELECT id FROM resources WHERE {UNMAPPED} AND (%s OR NOT labels?'disc_image')
+              AND ({RETRY_READY}) AND ({FILE_CHANGED}) AND NOT ({IMPORT_ACTIVE})
+              ORDER BY (labels?'disc_image'),updated_at LIMIT 100""",(disc_mode()=='process',recognition.RECOGNITION_VERSION)).fetchall()
         if not rows:
             from . import review_recovery
             return review_recovery.enqueue(c,configured(cfg)['recognition_concurrency'])
-    lanes=configured(cfg)['recognition_concurrency'];submitted=False
+    lanes=1 if paced else configured(cfg)['recognition_concurrency'];submitted=False
     for index in range(lanes):
         part=rows[index::lanes]
         if not part:continue
@@ -104,7 +119,7 @@ def one(expedite=False):
 
 def intake_status(cfg, queue):
     from .review_recovery import KEY as recovery_key
-    from .background_budget import playback_active
+    from . import playback_intake
     from .disc_policy import mode as disc_mode
     system=db.system()
     from .task_priority import follow_active
@@ -130,19 +145,21 @@ def intake_status(cfg, queue):
                 (SELECT count(*) FROM job_workset WHERE state IN ('verifying','scraping','importing')
                   AND NOT cancel_requested AND automatic) AS queued
             FROM available""",(recognition.RECOGNITION_VERSION,allow_disc,recovery_key)).fetchone()
+        playback=playback_intake.decision(c,queue=queue)
         if system['paused']:state='paused'
         elif not cfg['auto_import']:state='disabled'
         elif not allowed_window:state='outside_window'
         elif queue['stale']:state='worker_stale'
-        elif playback_active(c):state='playback_priority'
+        elif playback['mode']=='hold':state='playback_priority'
         elif follow_active(c):state='follow_priority'
+        elif playback['mode']!='idle':state='playback_paced'
         elif counts['queued']:state='processing'
         elif counts['eligible']:state='ready'
         elif counts['waiting']:state='retry'
         elif counts['review'] or counts['blocked']:state='review'
         elif not cfg['scan_enabled']:state='scan_disabled'
         else:state='idle'
-    return counts|{'state':state,'directory_limit':system['index_max_dirs'],
+    return counts|{'state':state,'directory_limit':system['index_max_dirs'],'playback':playback,
                    'last_submit':db.setting('automation_last_submit',0)}
 
 

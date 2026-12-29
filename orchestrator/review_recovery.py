@@ -13,7 +13,7 @@ from psycopg.types.json import Jsonb
 from . import db, recognition
 from .security import digest
 
-KEY = 'review_recovery_110'
+KEY = 'review_recovery_112'
 PAGE = 160
 BATCH = 40
 
@@ -29,6 +29,8 @@ def enqueue(conn, lanes):
 
     prior=conn.execute("SELECT value->>'done'='true' AS done FROM settings WHERE key='review_recovery_105'").fetchone()
     previous_done=bool(prior and prior['done'])
+    done_110 = conn.execute("SELECT value->>'done'='true' AS done FROM settings WHERE key='review_recovery_110'").fetchone()
+    only_new = bool(done_110 and done_110['done'])
     rows = conn.execute("""SELECT r.* FROM intake_readiness i JOIN resources r USING(id)
         JOIN connectors c ON c.id=r.connector_id
         WHERE i.id>%s AND i.recognition='manual' AND i.snapshot_version=to_jsonb(%s::int)
@@ -49,7 +51,9 @@ def enqueue(conn, lanes):
         state['cursor'] = str(row['id'])
         state['examined'] += 1
         notice=row['labels']['recognition']
-        order=release_proof.candidate(row['path'],notice.get('parsed') or {})
+        check = release_proof.new_evidence if only_new else release_proof.candidate
+        order=check(row['path'],notice.get('parsed') or {})
+        if only_new and not order:continue
         if not order and (previous_done or notice['reason'] in recognition.ORDER_REASONS):continue
         path = None if order else nfo_evidence.candidate(row)
         if path:

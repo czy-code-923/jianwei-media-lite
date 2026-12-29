@@ -123,3 +123,42 @@ def test_prior_review_does_not_repeat_but_can_admit_new_order(drive,monkeypatch)
     result=recognition.identify(resource)
     assert result['state']=='matched' and result['identity']['episode']==55
     assert result['identity']['season']==2 and result['identity']['media_id']==46260
+
+
+def test_upgrade_admits_only_new_release_evidence(drive, monkeypatch):
+    from orchestrator import media, naming, pokemon_release
+    from test_pokemon_release import path
+    db.save_setting('review_recovery_110', {'done': True})
+    old = '/cloud/火影忍者(2002)/Season 2/S02E03.mp4'
+    pending = [(1, old), (2, path(1, 94)), (3, path(4, 76)), (4, path(4, 143))]
+    with db.tx() as c:
+        c.execute("INSERT INTO connectors(id,kind,name,enabled) VALUES(%s,'tmdb','tmdb',true)", (uuid.uuid4(),))
+    for i, name in pending:
+        rid = add(drive, i, path=name)
+        notice = {'state':'manual','reason':'资料源没有该季集，保留原名并等待人工核实',
+                  'parsed':naming.parse(name)}
+        with db.tx() as c:
+            c.execute("UPDATE resources SET labels=labels||%s WHERE id=%s",
+                      (Jsonb({'recognition':notice}),rid))
+    assert automation.one(expedite=True)
+    assert finish() == [str(uuid.UUID(int=3))]
+    assert not automation.one(expedite=True)
+    with db.tx() as c:
+        resources = {r['id'].int:r for r in c.execute("SELECT * FROM resources").fetchall()}
+    for index in (2, 4):
+        held = recognition.identify(resources[index])
+        assert held['state']=='manual' and held['reason']==pokemon_release.AMBIGUOUS
+    assert recognition.identify(resources[3])['state']=='manual'
+    add(drive, 5, path=path(4, 1), fresh=True)
+    add(drive, 6, path=path(4, 144), fresh=True)
+    eps = [{'id': i, 'episode_number': i} for i in range(1, 50)]
+    meta = {'id':60572,'name':'宝可梦','_title':'宝可梦','first_air_date':'1997-04-01',
+            'genres':[{'id':16}], '_season':{'season_number':15,'episodes':eps}}
+    monkeypatch.setattr(media,'metadata',lambda *a,**kw:meta)
+    # Same count alone must never authorize renumbering.
+    assert recognition.identify(resources[3])['state']=='manual'
+    ids = ','.join(str(x['id']) for x in eps)
+    monkeypatch.setitem(pokemon_release.ORDERS, 15, pokemon_release.sha256(ids.encode()).hexdigest()[:24])
+    result = recognition.identify(resources[3])
+    assert result['state']=='matched'
+    assert result['identity']['season']==15 and result['identity']['episode']==28

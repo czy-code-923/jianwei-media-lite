@@ -65,6 +65,7 @@ def cache_path(url, variant=None):
     return local_path(config.ROOT/'metadata'/'_images'/(digest(key)+'.jpg'),[config.ROOT/'metadata'],exists=False)
 
 def fetch(url,path,replace=False,*,variant=None):
+    from . import playback_intake
     from .media import atomic_write
     from .adapters import Deferred
     if path.is_file() and not replace:
@@ -85,6 +86,9 @@ def fetch(url,path,replace=False,*,variant=None):
     except (OSError,ValueError):pass
     try:
         for hop in range(4):
+            if playback_intake.active.get()=='proxy':
+                raise Deferred('代理播放期间优先复用本地封面，等待空闲后下载新封面',retry_after=90)
+            playback_intake.checkpoint()
             endpoint(url,hosts=HOSTS)
             with httpx.Client(timeout=25,trust_env=False,follow_redirects=False) as client:
                 with client.stream('GET',url,headers={'User-Agent':'JianweiMedia/0.6 (self-hosted metadata)'}) as response:
@@ -95,6 +99,7 @@ def fetch(url,path,replace=False,*,variant=None):
                     for part in response.iter_bytes():
                         raw.extend(part)
                         if len(raw)>8*1024**2:raise ValueError('image exceeds budget')
+                    playback_intake.checkpoint()
                     content=jpeg(raw,variant);atomic_write(path,content);link_image(path,cache);storage_meter.unlink(failure,missing_ok=True);return True
     except Deferred:raise
     except Exception as error:
