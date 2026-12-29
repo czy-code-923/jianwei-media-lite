@@ -297,3 +297,24 @@ def test_paced_finish_reuses_only_proven_tracks_without_new_probe(drive,monkeypa
         assert status['steps_10m']==1 and status['last_step_at'] and status['retry_seconds']>0
         assert not c.execute('SELECT * FROM account_leases').fetchone()
         assert playback_intake.status(c,queue={'stale':True})['mode']=='stale'
+
+
+def test_dashboard_time_window_never_takes_second_connection(drive,monkeypatch):
+    db.save_setting('system', {'timezone':'Asia/Shanghai','paused':False})
+    db.save_setting('automation', {'auto_import':True,'window_enabled':True})
+    db.save_setting('queue_activity', {'at':int(__import__('time').time())})
+    with db.tx() as c:
+        def nested():
+            pytest.fail('second connection acquired during pipeline read')
+        monkeypatch.setattr(db,'tx',nested)
+        assert playback_intake.status(c)['mode']=='idle'
+
+
+def test_location_index_keeps_same_path_on_separate_drives(drive):
+    owner={'identity':IDENT}
+    path='/video/同名.mkv'
+    local=workflow.save_resource(owner,None,path,45)
+    remote=workflow.save_resource(owner,drive,path,60)
+    assert remote!=local
+    assert workflow.save_resource(owner,None,path,45)==local
+    assert workflow.save_resource(owner,drive,path,60)==remote

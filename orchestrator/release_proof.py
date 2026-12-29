@@ -27,7 +27,7 @@ class Order:
         from . import db
         sibling=str(PurePosixPath(resource['path']).with_name(self.witness))
         with db.tx() as conn:
-            return bool(conn.execute("""SELECT 1 FROM resources WHERE connector_id=%s AND path=%s
+            return bool(conn.execute("""SELECT 1 FROM resources WHERE connector_id=%s AND path COLLATE "C"=%s
                 AND available AND retired_at IS NULL AND missing_since IS NULL AND size>0
                 AND NOT labels ?| array['invalid_media','content_changed','library_detached'] LIMIT 1""",
                 (resource.get('connector_id'),sibling)).fetchone())

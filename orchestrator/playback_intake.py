@@ -260,9 +260,17 @@ def status(c, *, queue=None, cfg=None, paused=None):
                 "SELECT key,value FROM settings WHERE key IN ('system','automation')").fetchall()}
             paused=settings.get('system',{}).get('paused',False)
             cfg=automation.DEFAULTS|settings.get('automation',{})
+        # The caller holds a connection. Reading the system setting through
+        # db.system() here could exhaust the pool on concurrent page loads.
+        hour=None
+        if cfg.get('window_enabled'):
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            tz=c.execute("SELECT value->>'timezone' AS tz FROM settings WHERE key='system'").fetchone()
+            hour=datetime.now(ZoneInfo((tz or {}).get('tz') or 'Asia/Shanghai')).hour
         if paused or not cfg.get('auto_import',False):
             live=_state('paused','自动入库已暂停' if paused else '自动入库未开启')
-        elif cfg.get('window_enabled') and not automation.in_window(cfg):
+        elif cfg.get('window_enabled') and not automation.in_window(cfg,hour=hour):
             live=_state('paused','当前不在自动入库时段')
         elif live['mode']!='idle' and following(c):
             live=_state('hold','正在优先处理追新或前台任务')

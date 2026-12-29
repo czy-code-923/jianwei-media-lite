@@ -1321,7 +1321,13 @@ def save_resource(job, connector_id, path, size, *, file_name=None):
             identity['episode']=ep[1]
     key=media.asset_key(identity)
     with db.tx() as c:
-        old=c.execute('SELECT id FROM resources WHERE connector_id IS NOT DISTINCT FROM %s::uuid AND path=%s',(connector_id,path)).fetchone()
+        # Use the existing resource_location index for both cloud and local
+        # files. Keep the exact nullable owner check for the zero UUID case.
+        old=c.execute("""SELECT id FROM resources
+              WHERE COALESCE(connector_id,'00000000-0000-0000-0000-000000000000'::uuid)
+                  = COALESCE(%s::uuid,'00000000-0000-0000-0000-000000000000'::uuid)
+                AND path=%s AND connector_id IS NOT DISTINCT FROM %s::uuid""",
+              (connector_id,path,connector_id)).fetchone()
         if old:
             c.execute('UPDATE resources SET asset_key=%s,identity=%s,labels=labels||%s,size=%s,available=true,missing_since=NULL,verified_at=now(),mapping_version=mapping_version+1,updated_at=now() WHERE id=%s',
                       (key,Jsonb(identity),Jsonb(media.quality(path)),size,old['id']))

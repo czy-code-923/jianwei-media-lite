@@ -93,8 +93,10 @@ class EditionOrder(Order):
             groups.append({str(file.with_name(prefix + suffix)) for suffix in ('.mp4', '\x7f.mp4')})
         witnesses = sorted(set().union(*groups))
         with (db.tx() if connection is None else nullcontext(connection)) as conn:
+            # Match resource_cloud_path's collation. A default-collation ANY
+            # would read the entire drive once per episode in the queue.
             found = conn.execute("""SELECT path FROM resources
-                WHERE connector_id=%s AND path=ANY(%s) AND available AND size>0
+                WHERE connector_id=%s AND path COLLATE "C"=ANY(%s::text[]) AND available AND size>0
                 AND retired_at IS NULL AND missing_since IS NULL
                 AND (expires_at IS NULL OR expires_at>now())
                 AND NOT labels ?| array['invalid_media','content_changed','library_detached',
