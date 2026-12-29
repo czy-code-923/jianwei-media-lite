@@ -162,3 +162,61 @@ def test_upgrade_admits_only_new_release_evidence(drive, monkeypatch):
     result = recognition.identify(resources[3])
     assert result['state']=='matched'
     assert result['identity']['season']==15 and result['identity']['episode']==28
+
+
+@pytest.mark.parametrize('done', [True, False])
+def test_resume_after_mixed_edition_suffix_retries_only_provable_rejections(drive, done):
+    from orchestrator import naming, pokemon_release
+    from test_pokemon_release import path
+    prior = {'cursor': str(uuid.UUID(int=10)), 'done':done, 'trials':{}, 'submitted':7}
+    db.save_setting('review_recovery_112', prior)
+    db.save_setting('review_recovery_110', {'done':True})
+    ordinary = '资料源没有该季集，保留原名并等待人工核实'
+    prev = review_recovery.MISSING_SIBLING
+    def insert(num, name, reason):
+        notice = {'state':'manual','reason':reason,'parsed':naming.parse(name)}
+        return add(drive, num, path=name, recognition=notice)
+
+    def plain(n):
+        return path(2, n).replace('\x7f', '')
+
+    insert(1, path(2, 1), '手工保留')
+    insert(2, plain(188), '手工保留')
+    key = insert(3, plain(175), prev)
+    other = insert(4, path(2, 69), prev)
+    insert(5, path(2, 167), prev)  # split episode
+    insert(6, path(2, 66), ordinary)  # previously reviewed
+    insert(7, plain(35), prev)
+    insert(8, path(2, 35), prev)  # two valid paths for this number
+    insert(9, path(3, 88), prev)  # missing its own witnesses
+    unseen = insert(11, path(2, 100), ordinary)
+    assert automation.one(expedite=True)
+    assert finish() == sorted([key, other] + ([] if done else [unseen]))
+    assert not automation.one(expedite=True)
+    assert db.setting('review_recovery_112') == prior
+    with db.tx() as c:
+        row = c.execute("SELECT * FROM resources WHERE id=%s", (other,)).fetchone()
+        assert row['path'] == path(2, 69)
+        proof = pokemon_release.candidate(row['path'], naming.parse(row['path']))
+        assert proof.corroborated(row, connection=c)
+        c.execute("UPDATE resources SET available=false WHERE path=%s", (plain(188),))
+        assert not proof.corroborated(row, connection=c)
+
+
+def test_paced_review_does_not_skip_remainder_or_bypass_cooldown(drive, monkeypatch):
+    from orchestrator import naming,playback_intake
+    from test_pokemon_release import path
+    db.save_setting('review_recovery_110', {'done':True})
+    monkeypatch.setattr(playback_intake,'decision',lambda *a,**kw:playback_intake._state('direct',retry=20))
+    ids=[]
+    for num in range(1,7):
+        name=path(3,num)
+        ids.append(add(drive,num,path=name,recognition={'state':'manual',
+            'reason':'资料源没有该季集，保留原名并等待人工核实','parsed':naming.parse(name)}))
+    assert automation.one()
+    assert not recognition.one()
+    assert finish()==ids[:4]
+    assert not db.setting(review_recovery.KEY)['done']
+    assert automation.one(expedite=True)
+    assert finish()==ids[4:]
+    assert db.setting(review_recovery.KEY)['done']

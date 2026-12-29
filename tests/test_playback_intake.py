@@ -190,7 +190,7 @@ def test_no_heavy_or_manual_work_and_cancellation_still_wins(drive):
     assert workflow.claim('cancel',manual_only=True)['cancel_requested']
 
 
-def test_proxy_yields_at_capacity_and_on_memory_or_cloud_pressure(drive,monkeypatch):
+def test_proxy_yields_at_capacity_and_on_memory_but_local_work_is_drive_independent(drive,monkeypatch):
     start(drive,'proxy')
     assert decision()['mode']=='proxy'
     db.save_setting('stream_proxy',{'max_transfers':1})
@@ -201,12 +201,15 @@ def test_proxy_yields_at_capacity_and_on_memory_or_cloud_pressure(drive,monkeypa
     with db.tx() as c:
         c.execute('UPDATE proxy_transfers SET bytes=100')
         c.execute("UPDATE connectors SET config='{\"play_max_concurrent\":2}' WHERE kind='openlist'")
-    assert decision()['mode']=='hold'
+    assert decision()['mode']=='proxy'
     with db.tx() as c:
+        assert str(drive) in playback_intake.unavailable(c)
         c.execute("""UPDATE connectors SET config='{"play_max_concurrent":3}',
               circuit_until=now()+interval '1 minute' WHERE kind='openlist'""")
-    assert decision()['mode']=='hold'
-    with db.tx() as c:c.execute('UPDATE connectors SET circuit_until=NULL')
+    assert decision()['mode']=='proxy'
+    with db.tx() as c:
+        assert str(drive) in playback_intake.unavailable(c)
+        c.execute('UPDATE connectors SET circuit_until=NULL')
     monkeypatch.setattr(queue_capacity,'worker_memory',lambda:dict(stall_avg10=3))
     assert decision()['mode']=='hold'
     monkeypatch.setattr(queue_capacity,'worker_memory',lambda:{})
@@ -245,3 +248,52 @@ def test_proxy_never_reserves_cloud_slots_and_deferred_probes_stay_pending(drive
             assert not c.execute('SELECT 1 FROM operation_leases').fetchone()
             assert not c.execute('SELECT 1 FROM account_leases').fetchone()
     finally:playback_intake.active.reset(token)
+
+
+def test_paced_rotation_allows_mapping_and_artwork_not_probes(drive):
+    start(drive)
+    verify=job(drive,500)
+    organize=job(drive,501,'importing')
+    mapped=job(drive,502,'importing')
+    cover=job(drive,503,'importing')
+    waiting=job(drive,504,'importing')
+    with db.tx() as c:
+        for key,progress in [(mapped,90),(cover,95),(waiting,96)]:
+            extra={'organized':['/stream.strm'],'paths_notified':True}
+            if progress>=95:extra['mapping_refreshed']=True
+            c.execute('UPDATE jobs SET progress=%s,context=context||%s WHERE id=%s',(progress,Jsonb(extra),key))
+        for wanted in (verify,organize,mapped,cover):
+            row=playback_intake.candidate(c,'direct',[],lock=True)
+            assert row['id']==wanted
+            playback_intake.reserve(c,{'interval_seconds':30})
+        assert playback_intake.candidate(c,'proxy',[])['id']==organize
+        c.execute("UPDATE connectors SET next_allowed=now()+interval '5 minutes' WHERE id=%s",(drive,))
+        assert playback_intake.candidate(c,'direct',['importing']) is None
+        assert playback_intake.candidate(c,'direct',[])['id'] in (organize,mapped,cover)
+        c.execute("UPDATE jobs SET progress=96 WHERE state='importing'")
+        assert not playback_intake.candidate(c,'direct',[])
+
+
+@pytest.mark.parametrize('valid',[True,False])
+def test_paced_finish_reuses_only_proven_tracks_without_new_probe(drive,monkeypatch,valid):
+    from orchestrator import artwork,replicas
+    start(drive)
+    job(drive,510,'importing')
+    leased=workflow.claim('closing')
+    rid=leased['context']['files'][0]['id']
+    leased['context']['emby_id']='42'
+    with db.tx() as c:
+        c.execute("UPDATE resources SET emby_item_id='42',emby_source_id='77' WHERE id=%s",(rid,))
+    monkeypatch.setattr(artwork,'tracking',lambda *a:None)
+    monkeypatch.setattr(replicas,'plan_job',lambda *a:None)
+    known={rid:{'Id':'77','Size':100 if valid else 110,
+        'MediaStreams':[{'Type':'Video','Index':0,'Codec':'hevc'}]}}
+    workflow.finish_import(leased,object(),{},known)
+    with db.tx() as c:
+        row=c.execute('SELECT state,progress FROM jobs').fetchone()
+        assert (row['state'],row['progress']) == (('completed',100) if valid else ('importing',96))
+        assert bool(c.execute('SELECT labels FROM resources').fetchone()['labels'].get('playback_tracks'))==valid
+        status=playback_intake.status(c,queue={'stale':False},cfg={'auto_import':True},paused=False)
+        assert status['steps_10m']==1 and status['last_step_at'] and status['retry_seconds']>0
+        assert not c.execute('SELECT * FROM account_leases').fetchone()
+        assert playback_intake.status(c,queue={'stale':True})['mode']=='stale'

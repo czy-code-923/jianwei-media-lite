@@ -262,7 +262,10 @@ def transition(job, state, progress, context=None, wait=1, *, note=None):
             from . import notifications
             notifications.enqueue(c,job)
             c.execute("UPDATE feed_entries SET state='completed',error='' WHERE job_id=%s",(job['id'],))
-        if not unchanged_range:db.audit('task',message,job['id'],{'state':state,'progress':progress},conn=c)
+        details={'state':state,'progress':progress}
+        if job.get('paced_intake') and (state!=fresh['state'] or progress>fresh['progress']):
+            details['paced_intake']=job['paced_intake']
+        if not unchanged_range:db.audit('task',message,job['id'],details,conn=c)
     if state=='completed' and job['policy'].get('_subscription_id'):
         from . import subscription_windows
         from psycopg import Error
@@ -916,6 +919,21 @@ def _step(job):
         libraries.refresh_for_import(emby)
         library=libraries.binding(identity,meta)
         from . import duplicates
+        if paced=='proxy' and not ctx.get('organized') and len(ctx.get('files',[]))==1:
+            # A same-hash original can appear after queue_resource(). Leave
+            # both sides untouched until duplicate verification may stat them.
+            with db.tx() as c:
+                twin=c.execute("""SELECT 1 FROM resources r JOIN resources other ON other.asset_key=r.asset_key
+                    AND other.provider_hash=r.provider_hash AND other.size=r.size AND other.id<>r.id
+                    WHERE r.id=%s AND r.provider_hash<>'' AND other.available AND other.retired_at IS NULL
+                      AND (other.expires_at IS NULL OR other.expires_at>now()) AND other.emby_item_id<>''
+                      AND other.identity->>'library_id' IS NOT DISTINCT FROM r.identity->>'library_id'
+                    LIMIT 1""",(ctx['files'][0]['id'],)).fetchone()
+            if twin:
+                ctx['proxy_needs_replica_check']=True
+                raise Deferred('代理播放期间保留副本，稍后核对主副文件再整理',retry_after=5)
+        else:
+            ctx.pop('proxy_needs_replica_check',None)
         if duplicates.before_import(job):
             cleanup_uploaded(job)
             from . import replicas
@@ -937,6 +955,11 @@ def _step(job):
                 return
         if ctx.get('notify_when_idle'):
             playback_intake.checkpoint()
+            if ctx.get('artwork_when_idle'):
+                if playback_active():raise Deferred('等待播放结束后补齐封面再通知 Emby',retry_after=30)
+                media.finish_proxy_artwork(job,meta)
+                ctx.pop('artwork_when_idle',None)
+                playback_intake.checkpoint()
             notify_new_files(emby,library,ctx['organized'],ctx.get('new_episode_folders',[]))
             ctx.pop('new_episode_folders',None)
             ctx.pop('notify_when_idle',None)
@@ -1108,12 +1131,16 @@ def finish_import(job,emby,meta,known_sources=None):
     from .adapters import NoMediaTracks
     from . import probe_guard
     identity,ctx=job['identity'],job['context']
+    paced=job.get('paced_intake')=='direct' and len(ctx['files'])==1
     if not ctx.get('artwork_synced'):
         from . import artwork
         artwork.tracking(emby,ctx['emby_id'],identity,ctx['files'],meta)
         ctx['artwork_synced']=True
-        transition(job,'importing',96,ctx,1)
-        return
+        if not paced or not known_sources:
+            transition(job,'importing',96,ctx,1)
+            return
+        # The item query already returned the exact mapped source. Reuse
+        # proven tracks, never start a cloud probe to finish a paced job.
     native_call=False
     for f in ctx['files']:
         with db.tx() as c:resource=c.execute("""SELECT id,connector_id,emby_item_id,emby_source_id,labels,size,provider_hash,path,mapping_version FROM resources
@@ -1131,6 +1158,9 @@ def finish_import(job,emby,meta,known_sources=None):
         if f['id'] in completed:completed.remove(f['id'])
         source=(known_sources or {}).get(str(f['id']))
         if not source or source.get('Id')!=resource['emby_source_id'] or not verified_probe(source,resource):
+            if paced:
+                transition(job,'importing',96,ctx,1)
+                return
             if native_call:
                 transition(job,'importing',97,ctx,1)
                 return

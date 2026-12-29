@@ -71,23 +71,6 @@ def decision(c, *, queue=None, running=False):
         return _state('hold', '播放代理已达到并发上限')
     if reason := _pressure(queue):
         return _state('hold', reason)
-    drives = c.execute("""SELECT a.id,a.config,a.enabled,a.circuit_until>now() OR a.next_allowed>now()
-            AS backoff, (SELECT count(*) FROM account_leases WHERE connector_id=a.id AND
-                scope IN ('api','link') AND expires_at>now()) AS requests,
-            (SELECT count(*) FROM proxy_transfers WHERE connector_id=a.id AND expires_at>now()) AS transfers,
-            (SELECT count(*) FROM playback_starts WHERE connector_id=a.id AND created_at>now()-
-                coalesce((a.config->>'play_window_seconds')::int,60)*interval '1 second') AS starts
-        FROM connectors a WHERE a.id IN (SELECT connector_id FROM playback_leases WHERE expires_at>now())""").fetchall()
-    for row in drives:
-        cfg = row['config']
-        used = play_capacity.usage(c, row['id'])
-        limit = play_capacity.limits(cfg)[1]
-        if (not row['enabled'] or cfg.get('deleting') or cfg.get('deleted') or row['backoff'] or
-                row['requests'] >= int(cfg.get('concurrency', 1)) or
-                used['playing'] >= limit or not play_capacity.background_allowed(cfg, used) or
-                row['transfers'] >= int(cfg.get('relay_max_transfers') or limit) or
-                row['starts'] >= int(cfg.get('play_max_starts', 30))):
-            return _state('hold', '网盘处于退避、限速或已无可用并发，保留播放名额')
     retry = flags['remaining'] or 0
     if not running and retry <= 0:
         # Also covers long steps, stale workers with live leases and work
@@ -101,7 +84,30 @@ def decision(c, *, queue=None, running=False):
             retry = 2
     if flags['relay']:
         return _state('proxy', '代理播放稳定，单路低速识别和本地整理，网盘校验和媒体探测等待空闲', retry)
-    return _state('direct', '直连播放稳定，单路低速识别、校验和整理单个文件，媒体探测等待空闲', retry)
+    return _state('direct', '直连稳定，轮流校验文件、整理、核对映射和同步封面，编码探测等空闲', retry)
+
+
+def unavailable(c):
+    """Account gates are per drive. Local-only work consumes no cloud slots."""
+    excluded = []
+    drives = c.execute("""SELECT a.id,a.config,a.enabled,a.circuit_until>now() OR a.next_allowed>now()
+            AS backoff, (SELECT count(*) FROM account_leases WHERE connector_id=a.id AND
+                scope IN ('api','link') AND expires_at>now()) AS requests,
+            (SELECT count(*) FROM proxy_transfers WHERE connector_id=a.id AND expires_at>now()) AS transfers,
+            (SELECT count(*) FROM playback_starts WHERE connector_id=a.id AND created_at>now()-
+                coalesce((a.config->>'play_window_seconds')::int,60)*interval '1 second') AS starts
+        FROM connectors a WHERE a.kind='openlist' AND a.enabled""").fetchall()
+    for row in drives:
+        cfg = row['config']
+        used = play_capacity.usage(c, row['id'])
+        limit = play_capacity.limits(cfg)[1]
+        if (not row['enabled'] or cfg.get('deleting') or cfg.get('deleted') or row['backoff'] or
+                row['requests'] >= int(cfg.get('concurrency', 1)) or
+                used['playing'] >= limit or not play_capacity.background_allowed(cfg, used) or
+                row['transfers'] >= int(cfg.get('relay_max_transfers') or limit) or
+                row['starts'] >= int(cfg.get('play_max_starts', 30))):
+            excluded.append(str(row['id']))
+    return excluded
 
 
 def ready(state):
@@ -109,19 +115,36 @@ def ready(state):
 
 
 def allowed(c, state, manual_only=False):
-    from .task_priority import follow_active
-    if manual_only or not ready(state) or follow_active(c):
+    if manual_only or not ready(state) or following(c):
         return False
     return bool(c.execute("""SELECT 1 FROM settings WHERE key='automation' AND value->>'auto_import'='true'
         AND EXISTS(SELECT 1 FROM settings WHERE key='system' AND value->>'paused'='false')""").fetchone())
 
 
+def following(c):
+    # A due browser job that cannot run until playback ends must not lock
+    # out a safe file step. Always yield to a real foreground lease.
+    return c.execute("""SELECT EXISTS(SELECT 1 FROM subscriptions WHERE lease_until>now())
+        OR EXISTS(SELECT 1 FROM job_workset WHERE foreground AND lease_until>now())
+        OR EXISTS(SELECT 1 FROM feeds WHERE lease_until>now()) AS active""").fetchone()['active']
+
+
+STEPS = ('verify', 'organize', 'map', 'artwork', 'recognize')
+
+
+def turn(c):
+    row=c.execute("SELECT value FROM settings WHERE key='intake_paced_turn'").fetchone()
+    return int(row['value']) % len(STEPS) if row else 0
+
+
 def reserve(c, state):
-    # Both claimants hold the same short admission lock as the probe lane.
-    # Save the interval in the same transaction as the durable work lease.
+    # Advance the stage cursor together with the durable work lease.
     c.execute("""INSERT INTO operation_leases(key,owner,expires_at)
         VALUES(%s,'intake',now()+%s*interval '1 second')
-        ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at""", (PACE_KEY, state['interval_seconds']))
+        ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at,owner=excluded.owner""",
+        (PACE_KEY, state['interval_seconds']))
+    c.execute("""INSERT INTO settings(key,value) VALUES('intake_paced_turn',to_jsonb(%s::int))
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()""", ((turn(c)+1)%len(STEPS),))
 
 
 def batch(c, *, lock=False):
@@ -136,15 +159,46 @@ def batch(c, *, lock=False):
 def candidate(c, mode, full, *, lock=False):
     # Restrict the actual jobs row as well as the small workset. Do not let
     # a queued search, transfer, cloud move, disc, pack or probe slip in.
-    return c.execute("""SELECT j.id,j.cancel_requested,false AS run_now FROM job_workset w JOIN jobs j ON j.id=w.id
+    if mode not in ('direct','proxy'):
+        return c.execute("""SELECT j.id,true AS cancel_requested,false AS run_now
+            FROM job_workset w JOIN jobs j USING(id)
+            WHERE w.cancel_requested AND j.cancel_requested AND j.archived_at IS NULL
+            AND w.next_run<=now() AND (j.lease_until IS NULL OR j.lease_until<now())
+            AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=j.asset_key
+              AND earlier.generation<j.generation AND earlier.cancel_requested
+              AND earlier.state NOT IN ('completed','failed','cancelled'))
+            ORDER BY w.next_run,w.created_at LIMIT 1""" +
+            (' FOR UPDATE OF j SKIP LOCKED' if lock else '')).fetchone()
+    direct=mode=='direct'
+    excluded=unavailable(c) if direct else []
+    preferred=STEPS[turn(c)]
+    # Sort the narrow workset first. Only de-TOAST a job and acquire its
+    # row lock when the ordered cursor actually reaches that candidate.
+    return c.execute("""SELECT pick.* FROM (
+        SELECT w.id,w.state,w.progress FROM job_workset w
         WHERE w.next_run<=now() AND (w.lease_until IS NULL OR w.lease_until<now())
-          AND j.next_run<=now() AND (j.lease_until IS NULL OR j.lease_until<now()) AND j.archived_at IS NULL
-          AND (w.cancel_requested OR (%s AND w.automatic AND NOT w.held AND NOT w.omitted AND NOT w.manual
-            AND NOT w.foreground AND NOT w.immediate AND w.progress<90 AND w.state=ANY(%s::text[])
+          AND (w.cancel_requested OR (w.automatic AND NOT w.held AND NOT w.omitted AND NOT w.manual
+            AND NOT w.foreground AND NOT w.immediate AND w.state=ANY(%s::text[])
+            AND (w.progress<90 OR (%s AND w.progress IN (90,95) AND w.state='importing'))
             AND w.state<>ALL(%s::text[])))
+        ORDER BY w.cancel_requested DESC,
+            ((CASE WHEN w.state='verifying' THEN 'verify' WHEN w.progress=90 THEN 'map'
+                WHEN w.progress=95 THEN 'artwork' ELSE 'organize' END)=%s) DESC,
+            w.next_run,w.created_at LIMIT ALL
+        ) w CROSS JOIN LATERAL (
+          SELECT j.id,j.cancel_requested,false AS run_now FROM jobs j WHERE j.id=w.id
+          AND j.next_run<=now() AND (j.lease_until IS NULL OR j.lease_until<now()) AND j.archived_at IS NULL
           AND (j.cancel_requested OR (j.state=w.state AND j.progress=w.progress
             AND j.context->>'automatic_origin'='true'
-            AND NOT j.context ?| array['candidate','mapping_refreshed','organized','uploaded','dian_feed_id']
+            AND NOT j.context ?| array['candidate','uploaded','dian_feed_id']
+            AND (%s OR NOT j.context?'proxy_needs_replica_check')
+            AND (j.state<>'verifying' OR j.context->'files'->0->>'connector_id'<>ALL(%s::text[]))
+            AND ((j.progress<90 AND NOT j.context ?| array['mapping_refreshed','organized'])
+              OR (j.state='importing' AND j.context->'organized'->>0 IS NOT NULL
+                AND j.context->'organized'->1 IS NULL AND NOT j.context?'notify_when_idle'
+                AND ((j.progress=90 AND j.context->>'paths_notified'='true')
+                 OR (j.progress=95 AND j.context->>'mapping_refreshed'='true'
+                    AND NOT j.context?'artwork_synced'))))
             AND j.policy->>'mode'='cloud_direct' AND j.policy->>'organize_cloud'='false'
             AND (j.identity->>'media_type' IN ('movie','music') OR (j.identity->>'media_type'='tv'
                 AND j.identity->>'episode' IS NOT NULL AND NOT j.identity ?| array['episode_start','episode_end']))
@@ -159,9 +213,8 @@ def candidate(c, mode, full, *, lock=False):
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=j.asset_key
             AND earlier.generation<j.generation AND earlier.cancel_requested
             AND earlier.state NOT IN ('completed','failed','cancelled'))
-        ORDER BY w.cancel_requested DESC,w.next_run,w.created_at LIMIT 1""" +
-        (' FOR UPDATE OF j SKIP LOCKED' if lock else ''),
-        (mode in ('direct','proxy'), ['verifying','importing'] if mode=='direct' else ['importing'],full)).fetchone()
+          LIMIT 1""" + (' FOR UPDATE OF j SKIP LOCKED' if lock else '') + ') pick LIMIT 1',
+        (['verifying','importing'] if direct else ['importing'],direct,full,preferred,direct,excluded)).fetchone()
 
 
 def checkpoint(c=None, row=None, scope='api'):
@@ -183,5 +236,37 @@ def checkpoint(c=None, row=None, scope='api'):
     if row is None:
         return
     if (scope != 'api' or row['kind'] == 'openlist' and
-            (mode != 'direct' or not play_capacity.background_allowed(row['config'], play_capacity.usage(c, row['id'])))):
+            (mode != 'direct' or not play_capacity.background_allowed(row['config'], play_capacity.usage(c, row['id']))
+             or c.execute("""SELECT count(*)>=coalesce((SELECT (config->>'play_max_starts')::int
+                  FROM connectors WHERE id=%s),30) AS capped FROM playback_starts
+                  WHERE connector_id=%s AND created_at>now()-%s*interval '1 second'""",
+                  (row['id'],row['id'],int(row['config'].get('play_window_seconds',60)))).fetchone()['capped'])):
         raise Deferred('播放优先，网盘校验等待空闲容量', retry_after=60)
+
+
+def status(c, *, queue=None, cfg=None, paused=None):
+    """Use the worker's pressure sample, fresh leases and committed progress."""
+    from . import automation
+    if queue is None:
+        sample=c.execute("""SELECT value, coalesce((value->>'at')::bigint,0)<extract(epoch FROM now())-30 AS stale
+            FROM settings WHERE key='queue_activity'""").fetchone()
+        queue={'stale':not sample or sample['stale'], 'activity':sample['value'] if sample else {}}
+    live=decision(c,queue=queue)
+    if queue['stale']:
+        live=_state('stale','工作进程心跳过期，调度状态待更新')
+    else:
+        if paused is None:
+            settings={r['key']:r['value'] for r in c.execute(
+                "SELECT key,value FROM settings WHERE key IN ('system','automation')").fetchall()}
+            paused=settings.get('system',{}).get('paused',False)
+            cfg=automation.DEFAULTS|settings.get('automation',{})
+        if paused or not cfg.get('auto_import',False):
+            live=_state('paused','自动入库已暂停' if paused else '自动入库未开启')
+        elif cfg.get('window_enabled') and not automation.in_window(cfg):
+            live=_state('paused','当前不在自动入库时段')
+        elif live['mode']!='idle' and following(c):
+            live=_state('hold','正在优先处理追新或前台任务')
+    recent=c.execute("""SELECT count(*) AS steps_10m, max(created_at) AS last_step_at
+        FROM audit WHERE created_at>=now()-interval '10 minutes' AND category IN ('task','paced_recognition')
+          AND details->>'paced_intake' IN ('direct','proxy')""").fetchone()
+    return live | recent | {'stale':queue['stale']}

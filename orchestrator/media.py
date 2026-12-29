@@ -562,6 +562,12 @@ def _reserve_stream(base,entry,content):
 
 @tracked('organize')
 def organize(job, files, meta):
+    with _organize_guard(job):
+        return _organize(job,files,meta)
+
+
+@contextmanager
+def _organize_guard(job):
     # Independent queue lanes may target episodes of the same show. Serialize
     # its file decisions and manifest merge across processes; crash closes flock.
     import fcntl
@@ -573,17 +579,90 @@ def organize(job, files, meta):
     with os.fdopen(fd,'a') as guard:
         try:fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise Deferred('同一作品正在整理，稍后自动合并文件清单',retry_after=5)
-        return _organize(job,files,meta)
+        yield
+
+
+def _file_images(art,identity,target,base,ep,*,missing_only=False):
+    from . import artwork
+    roles=artwork.presentation_roles(art,identity)
+    def attach(image,path):
+        if image and image.is_file() and not (missing_only and path.exists()):
+            artwork.link_image(image,path)
+    if identity['media_type']=='movie':
+        # Emby ignores folder-wide art for some multi-movie directories.
+        for role,suffix in artwork.MOVIE_ART_SUFFIXES.items():
+            attach(roles.get(role),target.with_name(target.stem+suffix))
+        if not (base/'backdrop.jpg').exists():attach(roles.get('Backdrop'),base/'backdrop.jpg')
+    if identity['media_type']=='tv':
+        attach(art/('S%02dE%04d.jpg'%ep),target.with_name(target.stem+'-thumb.jpg'))
+        attach(roles['Backdrop'],base/'backdrop.jpg')
+
+
+def _folder_images(art,identity,meta,base,rich,*,missing_only=False):
+    from . import artwork
+    def attach(image,path):
+        if not (missing_only and path.exists()):artwork.link_image(image,path)
+    poster=config.ROOT/'metadata'/digest(asset_key(identity))/'poster.jpg'
+    if not poster.is_file() and art:poster=art/'poster.jpg'
+    if poster.is_file():attach(poster,base/'poster.jpg')
+    for season in ([meta['_season']] if meta.get('_season') else meta.get('_seasons',[])):
+        number=int(season.get('season_number',0));saved=config.ROOT/'metadata'/digest(asset_key(identity))/('season%02d-poster.jpg'%number)
+        if not saved.is_file():continue
+        attach(saved,base/('season%02d-poster.jpg'%number))
+        season_folder=base/('Season %02d'%number)
+        if season_folder.is_dir():
+            attach(saved,season_folder/'poster.jpg')
+            if missing_only and (season_folder/'season.nfo').exists():continue
+            detail=ET.Element('season');ET.SubElement(detail,'title').text=season.get('name') or '第'+str(number)+'季';ET.SubElement(detail,'seasonnumber').text=str(number)
+            if rich:ET.SubElement(detail,'plot').text=season.get('overview') or meta.get('overview','')
+            ET.SubElement(detail,'thumb',aspect='poster').text='poster.jpg'
+            atomic_write(season_folder/'season.nfo',ET.tostring(detail,encoding='utf-8',xml_declaration=True))
+
+
+def finish_proxy_artwork(job,meta):
+    """Bind missing artwork to the exact saved STRM, never reorganize it."""
+    from . import artwork,automation,playback_intake
+    ctx=job['context'];identity=job['identity']
+    if len(ctx['files'])!=1 or len(ctx['organized'])!=1:
+        raise UpstreamError('待补图文件与整理路径数量不一致，等待核实',permanent=True)
+    entry=ctx['files'][0]
+    target=local_path(ctx['organized'][0],[config.ROOT/'library'],exists=False)
+    ep=(int(identity['season']),int(identity['episode'])) if identity['media_type']=='tv' else None
+    base=target.parent
+    if ep and base.name=='Season %02d'%ep[0]:base=base.parent
+    def validate():
+        with db.tx() as c:
+            row=c.execute("""SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL
+                AND verified_at IS NOT NULL AND missing_since IS NULL AND (expires_at IS NULL OR expires_at>now())
+                AND NOT labels ?| array['content_changed','mapping_quarantine','invalid_media']""",(entry['id'],)).fetchone()
+        if (not row or row['labels'].get('library_path')!=str(target)
+                or str(row['connector_id'])!=str(entry.get('connector_id')) or row['size']!=entry['size']
+                or row['provider_hash']!=entry.get('provider_hash','') or asset_key(row['identity'])!=asset_key(identity)
+                or row['identity'].get('library_id')!=identity.get('library_id')
+                or target.suffix.lower()!='.strm' or not target.is_file() or target.stat().st_size>65536
+                or ('/internal/source/'+str(entry['id'])+'/').encode() not in target.read_bytes()):
+            raise UpstreamError('待补图的媒体版本或整理路径已变化，未覆盖现有文件',permanent=True)
+    with _organize_guard(job):
+        validate()
+        cfg=automation.settings()
+        if not cfg['media_artwork']:return
+        art=artwork.prepare(meta,identity,entry)
+        playback_intake.checkpoint()
+        validate()
+        _file_images(art,identity,target,base,ep,missing_only=True)
+        _folder_images(art,identity,meta,base,cfg['rich_metadata'],missing_only=True)
+
 
 def _organize(job,files,meta):
     identity=job['identity']
     folder=safe_name(meta['_title'])+' ['+identity.get('source','tmdb')+'id='+str(identity['media_id'])+']'
-    from . import libraries,artwork,automation
+    from . import libraries,artwork,automation,playback_intake
     settings=automation.settings()
     rich,covers=settings['rich_metadata'],settings['media_artwork']
     people_enabled=settings['people_images']
     base=libraries.location(identity,meta,folder)
     context=job.get('context')
+    later=covers and playback_intake.active.get()=='proxy'
     new_episode_folders=[]
     if context is not None and identity['media_type']=='tv' and not (base/'tvshow.nfo').is_file():
         new_episode_folders.append(str(base))
@@ -637,38 +716,13 @@ def _organize(job,files,meta):
             for key in ('episode_start','episode_end'):art_identity.pop(key,None)
             art_identity.update(season=ep[0],episode=ep[1])
         art=artwork.prepare(meta,art_identity,entry)
-        art_roles=artwork.presentation_roles(art,art_identity) if covers else {}
-        if covers and identity['media_type']=='movie':
-            # Emby ignores folder-wide art for some multi-movie directories.
-            for role,suffix in artwork.MOVIE_ART_SUFFIXES.items():
-                if (image:=art_roles.get(role)) and image.is_file():artwork.link_image(image,target.with_name(target.stem+suffix))
-            backdrop=art_roles.get('Backdrop')
-            if backdrop and backdrop.is_file() and not (base/'backdrop.jpg').exists():
-                artwork.link_image(backdrop,base/'backdrop.jpg')
-        if covers and identity['media_type']=='tv':
-            still=art/('S%02dE%04d.jpg'%ep)
-            if still.is_file():artwork.link_image(still,target.with_name(target.stem+'-thumb.jpg'))
-            series_image=art_roles['Backdrop']
-            if series_image.is_file():artwork.link_image(series_image,base/'backdrop.jpg')
+        if covers and not later:
+            _file_images(art,art_identity,target,base,ep if identity['media_type']=='tv' else None)
         paths.append(str(target))
         with db.tx() as c:
             c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(__import__('psycopg.types.json',fromlist=['Jsonb']).Jsonb({'library_path':str(target),'metadata_path':str(art),'category':libraries.classify(identity,meta)}),entry['id']))
     atomic_write(base/('album.nfo' if identity['media_type']=='music' else 'movie.nfo' if identity['media_type']=='movie' else 'tvshow.nfo'),nfo(meta,identity,size=sum(int(f['size']) for f in files) if identity['media_type']=='movie' else 0,rich=rich,covers=covers,people_enabled=people_enabled))
-    poster=config.ROOT/'metadata'/digest(asset_key(identity))/'poster.jpg'
-    if not poster.is_file() and paths:poster=art/'poster.jpg'
-    if covers and poster.is_file():
-        artwork.link_image(poster,base/'poster.jpg')
-    for season in ([meta['_season']] if meta.get('_season') else meta.get('_seasons',[])):
-        number=int(season.get('season_number',0));saved=config.ROOT/'metadata'/digest(asset_key(identity))/('season%02d-poster.jpg'%number)
-        if covers and saved.is_file():
-            artwork.link_image(saved,base/('season%02d-poster.jpg'%number))
-            season_folder=base/('Season %02d'%number)
-            if season_folder.is_dir():
-                artwork.link_image(saved,season_folder/'poster.jpg')
-                detail=ET.Element('season');ET.SubElement(detail,'title').text=season.get('name') or '第'+str(number)+'季';ET.SubElement(detail,'seasonnumber').text=str(number)
-                if rich:ET.SubElement(detail,'plot').text=season.get('overview') or meta.get('overview','')
-                ET.SubElement(detail,'thumb',aspect='poster').text='poster.jpg'
-                atomic_write(season_folder/'season.nfo',ET.tostring(detail,encoding='utf-8',xml_declaration=True))
+    if covers and not later:_folder_images(art if paths else None,identity,meta,base,rich)
     manifest=base/'resource-manifest.json';previous=json.loads(manifest.read_text(encoding='utf-8')).get('files',[]) if manifest.is_file() else []
     merged={f.get('id') or f['name']:f for f in previous}
     merged.update({f['id']:{'id':f['id'],'name':f['name'],'size':int(f['size']),'labels':quality(f['name'])} for f in files})
@@ -676,6 +730,7 @@ def _organize(job,files,meta):
     from . import subtitles
     for entry in files:subtitles.enqueue(uuid.UUID(entry['id']))
     if new_episode_folders:context['new_episode_folders']=new_episode_folders
+    if later:context['artwork_when_idle']=True
     return paths
 
 def cleanup(job, source, remote, resource_id, adapter):

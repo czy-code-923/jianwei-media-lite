@@ -603,6 +603,31 @@ setInterval(()=>{if(!document.hidden)updateScanTimes()},1000);
 setInterval(refreshScanTimes,12000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshScanTimes()});
 let queueRefreshing=null;
+function pacingDescription(pacing,state='',stale=false){
+  if(!pacing)return '';
+  const {mode,reason,interval_seconds:interval,retry_seconds:retry,steps_10m:steps,last_step_at:last}=pacing;
+  const lines=[], now=Date.now(), today=date(now).slice(0,10);
+  const clock=value=>{
+    const stamp=date(value);
+    return stamp.startsWith(today)?stamp.slice(-8):stamp;
+  };
+  const outdated=stale||pacing.stale||mode==='stale'||state==='worker_stale';
+  const limited=mode==='direct'||mode==='proxy';
+  if(outdated)lines.push('工作器状态已过期，等待重新上报');
+  else if(mode==='paused')lines.push(reason||'自动入库已暂停');
+  else if(state==='paused')lines.push('自动调度已暂停');
+  else if(!['disabled','outside_window','follow_priority'].includes(state)){
+    const review=retry>0?'　预计\u00a0'+clock(now+retry*1000)+'\u00a0再评估':'';
+    if(mode==='hold')lines.push('播放保护 · '+(reason||'自动入库暂缓')+review);
+    if(limited)lines.push((mode==='proxy'?'代理':'直连')+'播放保护 · '+
+      (interval>0?'每 '+interval+' 秒最多 1 步':'低速调度')+(review||'　等待下轮评估'));
+  }
+  // These are measured steps in the paced lane, not completed episodes.
+  if(Number.isInteger(steps)&&(steps>0||limited||mode==='hold')){
+    lines.push('近 10 分钟低速推进 '+steps+' 步'+(last?'　最近推进\u00a0'+clock(last):''));
+  }
+  return lines.join('\n');
+}
 function renderQueue(queue){
   const n=queue.stages||{},w=queue.waiting||{},s=queue.stale?{}:queue.stage_limits||queue.activity?.stage_limits||{};
   const lanes=queue.stale?{}:queue.effective||{};
@@ -617,13 +642,15 @@ function renderQueue(queue){
   const throttled=effective!=null&&effective<queue.configured_total;
   const memory=queue.memory_budget||{};
   const intake=queue.intake;
+  const pacing=pacingDescription(intake?.playback,intake?.state,queue.stale);
   const intakeLabel={paused:'全局已暂停',disabled:'自动入库已关闭',outside_window:'等待允许时段',worker_stale:'等待工作器上报',
-    playback_priority:'播放优先，暂缓自动入库',playback_paced:'播放稳定，低速入库',follow_priority:'追新优先，暂缓新批次，空闲后自动恢复',processing:'正在识别或入库',ready:'有新资源，等待调度',retry:'等待上游复查',
+    playback_priority:'播放优先，暂缓自动入库',playback_paced:'播放保护，低速调度',follow_priority:'追新优先，暂缓新批次，空闲后自动恢复',processing:'有识别或入库任务',ready:'有新资源，等待调度',retry:'等待上游复查',
     review:'待确认或需处理异常',scan_disabled:'网盘扫描已关闭',idle:'暂无符合条件的新资源'};
   const mib=value=>value==null?'—':`${Number(value)} MiB`;
-  return `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>{
+  return (pacing?`<p class="pipeline-description">${esc(pacing)}</p>`:'')+
+    `<div class="stats queue-stats">${stages.map(([label,count,pending,limit])=>{
     const detail=[];
-    if(pending!=null)detail.push('待处理 '+Number(pending));
+    if(pending!=null)detail.push('排队 '+Number(pending));
     if(limit!=null||pending!=null)detail.push('准入 '+(limit==null?'—':Number(limit)));
     return `<div class="queue-stat${!queue.stale&&count?' is-running':''}"><span>${label}</span><strong>${queue.stale?'—':Number(count)||0}</strong>${detail.length?`<small>${detail.join(' · ')}</small>`:''}</div>`;
   }).join('')}</div>`+
@@ -632,7 +659,7 @@ function renderQueue(queue){
       ['分项准入','任务 '+(lanes.workflow_concurrency??'—')+' · 识别 '+(lanes.recognition_concurrency??'—')+' · 转存 '+(lanes.transfer_concurrency??'—')],
       ['编码核验',codecStatus.join(' · ')],
       ...(codecReasons.length?[['核验限制',codecReasons.join('，')]]:[]),
-      ['延后复查',(w.deferred||0)+' 项 · 等待 Emby 识别 '+(w.emby_wait||0)+' 项'],
+      ['定时等待',(w.deferred||0)+' 项 · 等待 Emby 识别 '+(w.emby_wait||0)+' 项'],
       ['连接限流等待','任务 '+(w.account_wait||0)+' · 识别 '+(w.recognition_provider_wait||0)],
       ['入库阶段（含执行中）','文件检验 '+(w.file_pending||0)+' · 整理 '+(w.organize_pending||0)+' · Emby 映射 '+(w.mapping_pending||0)+' · 图片 '+(w.artwork_pending||0)+' · 编码核验 '+(w.codec_pending||0)],
       ['元数据配额等待','入库 '+(queue.waiting?.metadata_wait||0)+' · 识别 '+(queue.waiting?.recognition_metadata_wait||0)]])}</section>`+
@@ -640,17 +667,14 @@ function renderQueue(queue){
       ['Lite 共享预算','可用 '+mib(memory.shared_available_mib)+' · 上限 '+mib(memory.shared_limit_mib)],
       ['工作容器可用',mib(memory.worker_available_mib)],['Emby 容器可用',mib(memory.emby_available_mib)]])}</section></div>`+
     (throttled?`<p class="queue-runtime is-limited">${esc('当前限流 · '+(queue.reasons?.join('，')||'等待资源释放'))}</p>`:'')+
-    '<p class="queue-runtime">准入是当前并发上限。编码核验计入入库和业务总并发，播放优先。单盘额度可在<a href="#drives">网盘连接</a>的“网盘设置”中调整。</p>'+
+    '<p class="queue-runtime">各阶段显示当前执行数，步骤间隙可能为 0。准入是当前并发上限。编码核验计入入库和业务总并发，播放优先。单盘额度可在<a href="#drives">网盘连接</a>的“网盘设置”中调整。</p>'+
     (intake?`<section class="queue-capacity"><section><h4>自动入库状态</h4>${list([
       ['当前',intakeLabel[intake.state]||'等待状态'],
-      ...(intake.playback && intake.playback.mode!=='idle'?[
-        ['播放让行',intake.playback.reason||'优先保障播放'],
-        ...(intake.state==='playback_paced' && intake.playback.interval_seconds>0?[['限速执行',
-          (intake.playback.mode==='proxy'?'代理':'直连')+'播放中，每 '+intake.playback.interval_seconds+' 秒最多推进一步'+
-          (intake.playback.retry_seconds>0?' · 约 '+intake.playback.retry_seconds+' 秒后重新评估':'')]]:[])]:[]),
+      ...(intake.state==='playback_paced'&&!queue.stale&&!intake.playback?.stale&&intake.playback?.reason?
+        [['播放让行',intake.playback.reason]]:[]),
       ['可识别与待确认',Number(intake.eligible)+' 项可识别 · '+Number(intake.review)+' 项待确认'],
       ...(intake.review_recovery?[['待确认复查',String(intake.review_recovery.examined||0)+' 项已评估 · '+String(intake.review_recovery.submitted||0)+' 项已送核（含目录资料 '+String(intake.review_recovery.nfo_submitted||0)+' 项）']]:[]),
-      ['异常与复查',Number(intake.blocked)+' 项阻塞 · '+Number(intake.waiting)+' 项待复查'],['下次上游复查',intake.retry_at?date(intake.retry_at*1000):'—']])}</section></section>`:'');
+      ['异常与复查',Number(intake.blocked)+' 项阻塞待处理 · '+Number(intake.waiting)+' 项待复查'],['下次上游复查',intake.retry_at?date(intake.retry_at*1000):'—']])}</section></section>`:'');
 }
 async function refreshQueueActivity(){
   if(me?.role!=='admin'||page!=='automation'||document.hidden)return;
@@ -693,11 +717,19 @@ function mediaCell(identity,content,poster=''){
 const mediaRecord=(title,detail='',extra='')=>`<div class="record-content"><strong>${esc(title)}</strong>${detail?`<small>${esc(detail)}</small>`:''}${extra}</div>`;
 const mobileRecord=html=>`<small class="mobile-record-detail">${html}</small>`;
 const recordTime=value=>value?`<time datetime="${esc(value)}">${esc(date(value))}</time>`:'—';
-const pipelineStages=[['待处理','blocked'],['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库','importing']];
+const pipelineStages=[['阻塞','blocked'],['检索','searching'],['下载','downloading'],['上传','uploading'],['校验','verifying'],['入库阶段','importing']];
 function pipelinePresentation(data){
-  const active=pipelineStages.map(([label,key])=>[label,data?.stages?.[key]||0]);
+  const active=pipelineStages.map(([label,key])=>[label,Number(data?.stages?.[key])||0]);
   const total=active.reduce((sum,[,count])=>sum+count,0);
-  const description=total?`未结束 ${total} · 执行中 ${data?.running||0} · 延后调度 ${data?.deferred||0}`:'当前没有待处理或执行中的任务。';
+  const blocked=data?.blocked??data?.stages?.blocked??0;
+  const summary=[total?'未结束 '+total+' 项':'当前没有待处理或执行中的任务。'];
+  if(total&&data.running!=null&&data.deferred!=null){
+    // Older servers reported only active leases and future next_run times.
+    const queued=data.queued??Math.max(0,total-data.running-data.deferred-blocked);
+    summary[0]+=' · 此刻执行 '+data.running+' 项';
+    summary.push('排队 '+queued+' · 定时等待 '+data.deferred+' · 阻塞待处理 '+blocked);
+  }
+  const description=[...summary,pacingDescription(data?.pacing)].filter(Boolean).join('\n');
   return {pipeline:[...active,['今日完成',data?.completed_today||0]],pipelineDescription:description};
 }
 function pipelineMarkup(data){
@@ -760,7 +792,7 @@ async function refreshOverviewPipeline(){
   const generation=loading;
   pipelineRefreshing=true;
   try{
-    const pipeline=await api('overview/task-pipeline');
+    const pipeline=await api('overview/task-pipeline','GET',undefined,loadController.signal);
     if(page!=='overview'||generation!==loading)return;
     if(overviewModel&&$('#content').hasAttribute('data-react-overview')){
       Object.assign(overviewModel,pipelinePresentation(pipeline),{completed:pipeline.completed_today});
@@ -770,7 +802,7 @@ async function refreshOverviewPipeline(){
 }
 setInterval(refreshOverviewPipeline,10000);
 setInterval(refreshOverviewFollow,15000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshOverviewFollow()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){refreshOverviewFollow();refreshOverviewPipeline()}});
 let subscriptionRefreshing=false;
 async function refreshSubscriptionEpisodes(){
   if(me?.role!=='admin'||document.hidden||page!=='subscriptions'||archivedList||subscriptionRefreshing||$('#content').hasAttribute('aria-busy'))return;

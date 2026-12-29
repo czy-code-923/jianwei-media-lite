@@ -13,24 +13,37 @@ from psycopg.types.json import Jsonb
 from . import db, recognition
 from .security import digest
 
-KEY = 'review_recovery_112'
+KEY = 'review_recovery_113'
+MISSING_SIBLING = '同名作品缺少同目录的完整季集证据，保留待确认'
 PAGE = 160
 BATCH = 40
 
 
-def enqueue(conn, lanes):
-    from . import nfo_evidence,release_proof
+def enqueue(conn, lanes, *, paced=False):
+    from . import nfo_evidence,release_proof,pokemon_release
     saved = conn.execute('SELECT value FROM settings WHERE key=%s', (KEY,)).fetchone()
     state = saved['value'] if saved else {
         'examined': 0, 'submitted': 0, 'nfo_submitted': 0, 'trials': {}, 'done': False,
     }
     if state['done']:
         return False
+    # During stable playback only consider the new, indexed release evidence.
+    # No NFO lookups, directory scans or provider requests in the submitter.
+    page, limit = (24, 4) if paced else (PAGE, BATCH)
 
     prior=conn.execute("SELECT value->>'done'='true' AS done FROM settings WHERE key='review_recovery_105'").fetchone()
     previous_done=bool(prior and prior['done'])
     done_110 = conn.execute("SELECT value->>'done'='true' AS done FROM settings WHERE key='review_recovery_110'").fetchone()
     only_new = bool(done_110 and done_110['done'])
+    if paced and not only_new:
+        return False
+    # Continue from the last committed page. Reopen only the older, rejected
+    # sibling checks, never the other completed reviews or their NFO trials.
+    old = conn.execute("SELECT value FROM settings WHERE key='review_recovery_112'").fetchone()
+    previous = old['value'] if old else {}
+    resume = uuid.UUID(previous['cursor']) if previous.get('cursor') else uuid.UUID(int=0)
+    if old and not saved:
+        state['trials'] = previous.get('trials', {})
     rows = conn.execute("""SELECT r.* FROM intake_readiness i JOIN resources r USING(id)
         JOIN connectors c ON c.id=r.connector_id
         WHERE i.id>%s AND i.recognition='manual' AND i.snapshot_version=to_jsonb(%s::int)
@@ -39,10 +52,12 @@ def enqueue(conn, lanes):
           AND r.available AND r.retired_at IS NULL AND r.emby_item_id='' AND r.missing_since IS NULL
           AND (r.expires_at IS NULL OR r.expires_at>now()) AND NOT r.identity?'media_id'
           AND NOT r.labels ?| array['content_changed','library_detached','invalid_media','owned_replica']
-          AND r.labels->'recognition'->>'reason'=ANY(%s)
+          AND ((NOT %s AND i.id>%s AND r.labels->'recognition'->>'reason'=ANY(%s))
+            OR (r.labels->'recognition'->>'reason'=%s AND r.path LIKE '%%Pokemon.%%OurTV%%'))
         ORDER BY i.id LIMIT %s""", (
             uuid.UUID(state['cursor']) if state.get('cursor') else uuid.UUID(int=0),
-            recognition.RECOGNITION_VERSION, list(recognition.EVIDENCE_REASONS|recognition.ORDER_REASONS), PAGE,
+            recognition.RECOGNITION_VERSION, bool(previous.get('done')), resume,
+            list(recognition.EVIDENCE_REASONS|recognition.ORDER_REASONS), MISSING_SIBLING, page,
         )).fetchall()
     selected = []
     confirmed = {}
@@ -51,6 +66,14 @@ def enqueue(conn, lanes):
         state['cursor'] = str(row['id'])
         state['examined'] += 1
         notice=row['labels']['recognition']
+        if notice['reason'] == MISSING_SIBLING:
+            order = pokemon_release.candidate(row['path'], notice.get('parsed') or {})
+            if not order or not order.corroborated(row, connection=conn):
+                continue
+            selected.append(str(row['id']))
+            if len(selected) >= limit:
+                break
+            continue
         check = release_proof.new_evidence if only_new else release_proof.candidate
         order=check(row['path'],notice.get('parsed') or {})
         if only_new and not order:continue
@@ -74,10 +97,10 @@ def enqueue(conn, lanes):
         elif not order and not recognition.retry_evidence(row):
             continue
         selected.append(str(row['id']))
-        if len(selected) >= BATCH:
+        if len(selected) >= limit:
             break
     else:
-        if len(rows) < PAGE:
+        if len(rows) < page:
             state['done'] = True
             state['trials'] = {}
 

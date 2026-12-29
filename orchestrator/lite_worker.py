@@ -131,7 +131,7 @@ def run(stop):
                     continue
                 if due.get(name, 0) > time.monotonic() and not (name=='auto-import' and automation.intake_wake.is_set()):
                     continue
-                if name in ('poster-repair','library-covers','auto-import','subtitles'):
+                if name in ('poster-repair','library-covers','subtitles'):
                     from .task_priority import follow_active
                     restricted=manual_only()
                     with db.tx() as c:

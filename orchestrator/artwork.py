@@ -403,8 +403,12 @@ def series_backdrop(identity):
 def prepare(meta,identity,entry=None):
     from .media import atomic_write,asset_key
     from .automation import settings
+    from . import playback_intake
     directory=config.ROOT/'metadata'/digest(asset_key(identity))
-    if not settings()['media_artwork']:return directory
+    # A cold poster is not a failure to identify the title. During a relay
+    # keep metadata durable and leave image downloads, decoding and any
+    # fallback frame to the saved pre-notification step in the import job.
+    if playback_intake.active.get()=='proxy' or not settings()['media_artwork']:return directory
     directory.mkdir(parents=True,exist_ok=True)
     manifest=directory/'artwork.json';saved=json.loads(manifest.read_text()) if manifest.is_file() else {}
     roles={}

@@ -198,8 +198,13 @@ def task_pipeline(c):
       GROUP BY state""").fetchall()
     completed=next((row['n'] for row in rows if row['state']=='completed'),0)
     active=[row for row in rows if row['state']!='completed']
+    from . import playback_intake
+    running=sum(row['running'] for row in active)
+    deferred=sum(row['deferred'] for row in active)
+    blocked=sum(row['n']-row['running'] for row in active if row['state']=='blocked')
     return {'stages':{row['state']:row['n'] for row in active},'completed_today':completed,
-            'running':sum(row['running'] for row in active),'deferred':sum(row['deferred'] for row in active)}
+            'running':running,'deferred':deferred,'blocked':blocked,'pacing':playback_intake.status(c),
+            'queued':sum(row['n'] for row in active)-blocked-running-deferred}
 
 
 @app.get('/api/overview/task-pipeline',dependencies=[Depends(admin)])

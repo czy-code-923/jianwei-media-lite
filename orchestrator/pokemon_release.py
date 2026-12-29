@@ -4,6 +4,7 @@ Use TMDB aired season/episode numbers, never an episode group's list index.
 Different broadcast edits have the same total length in volume one. Where
 they disagree, or a pair of files represents one catalog item, do not guess.
 """
+from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -76,23 +77,32 @@ def edition(path):
 
 @dataclass(frozen=True)
 class EditionOrder(Order):
-    def corroborated(self, resource):
+    def corroborated(self, resource, *, connection=None):
         from . import db
         file = PurePosixPath(resource['path'])
         volume, episode = edition(file)
         last = EDITIONS[volume][1]
         # Only indexed sibling paths. No directory list or open of video files.
-        witnesses = [str(file.with_name(file.name.replace(f'E{episode:03d}.', f'E{n:03d}.', 1)))
-                     for n in (1, last) if n != episode]
-        with db.tx() as conn:
-            found = conn.execute("""SELECT DISTINCT path FROM resources
+        # Some copies of the second volume mix a literal DEL immediately
+        # before .mp4 and a plain suffix. Compare evidence only: never use a
+        # normalized path to fetch, move, merge or delete a resource.
+        stem = file.stem.removesuffix('\x7f')
+        groups = []
+        for n in {1, last, episode}:
+            prefix = stem.replace(f'E{episode:03d}.', f'E{n:03d}.', 1)
+            groups.append({str(file.with_name(prefix + suffix)) for suffix in ('.mp4', '\x7f.mp4')})
+        witnesses = sorted(set().union(*groups))
+        with (db.tx() if connection is None else nullcontext(connection)) as conn:
+            found = conn.execute("""SELECT path FROM resources
                 WHERE connector_id=%s AND path=ANY(%s) AND available AND size>0
                 AND retired_at IS NULL AND missing_since IS NULL
                 AND (expires_at IS NULL OR expires_at>now())
                 AND NOT labels ?| array['invalid_media','content_changed','library_detached',
                     'stream_mismatch','primary_deleted','mapping_quarantine']""",
                 (resource.get('connector_id'), witnesses)).fetchall()
-        return len(found) == len(witnesses)
+        paths = {row['path'] for row in found}
+        return (str(file) in paths and len(paths) == len(found) == len(groups)
+                and all(len(group & paths) == 1 for group in groups))
 
     def confirms(self, meta):
         if not super().confirms(meta):

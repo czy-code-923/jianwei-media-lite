@@ -339,7 +339,14 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
 .family-progress { color:var(--muted); display:flex; align-items:center; gap:8px; font-size:.78rem; font-variant-numeric:tabular-nums; }
 .family-progress progress { flex:1; width:100%; min-width:0; margin:0; }
 .recovery-code { padding:12px; border:1px solid var(--line); background:var(--soft); border-radius:8px; overflow-wrap:anywhere; user-select:text; }
-.pipeline-description { color:var(--muted); font-size:.82rem; margin:0 0 10px; }
+.pipeline-description {
+  color:var(--muted); font-size:.86rem; line-height:1.7; margin:0 0 10px;
+  white-space:pre-line; word-break:keep-all; overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
+}
+.overview-queue .pipeline-description::first-line,
+#overview-pipeline .pipeline-description::first-line { color:var(--ink); font-weight:600; }
+.queue-chart li { align-content:start; }
+.queue-chart li > strong { white-space:nowrap; font-size:clamp(.76rem,3.6vw,.95rem); font-variant-numeric:tabular-nums; }
 .pipeline { grid-template-columns:repeat(auto-fit,minmax(58px,1fr)); }
 .mobile-record-detail { display:none; }
 .workspace:has(.fill-panel) { display:flex; flex-direction:column; min-block-size:100vh; min-block-size:100dvh; }

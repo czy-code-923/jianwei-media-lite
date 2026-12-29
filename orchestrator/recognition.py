@@ -523,23 +523,66 @@ def one(manual_only=False):
                     rescrape_selected(Rescrape(title=title,identity=identity),rid)
                     result={'state':'completed','reason':'已刷新所选资源的元数据和封面'}
             else:
+                paced=playback_intake.active.get() in ('direct','proxy')
+                idle_reason=''
+                waiting_identity=resource['identity']
                 try:
-                    result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
-                    if result['state']=='matched' and batch['organize']:
+                    try:
+                        result=identify(resource,options) if options.get('source') or options.get('identity') else identify(resource)
+                    except Deferred:
+                        # Let all ordinary evidence (including release orders)
+                        # run first. Only an uncached masked-folder lookup
+                        # needs the idle-only NFO reader.
+                        from . import nfo_evidence
+                        if (not paced or not nfo_evidence.candidate(resource) or
+                                db.setting(nfo_evidence.key(resource),{}).get('until',0)>time.time()):raise
+                        idle_reason='等待播放结束后读取剧集目录资料并复核编号'
+                    if not idle_reason and result['state']=='matched' and batch['organize']:
                         playback_intake.checkpoint()
-                        queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
-                        if queued.get('review'):result=mark(resource|{'identity':result.get('identity',resource['identity'])},'manual',queued['message'])
-                        else:result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
+                        if playback_intake.active.get()=='proxy' and resource['provider_hash']:
+                            # identify() may just have attached the original's
+                            # identity. Check the saved row before any stat.
+                            with db.tx() as c:
+                                fresh=c.execute('SELECT * FROM resources WHERE id=%s',(rid,)).fetchone()
+                            if fresh and equivalent(fresh):
+                                waiting_identity=result.get('identity',waiting_identity)
+                                idle_reason='等待代理播放结束后核验主副文件大小和强散列'
+                        if not idle_reason:
+                            queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
+                            if queued.get('review'):result=mark(resource|{'identity':result.get('identity',resource['identity'])},'manual',queued['message'])
+                            else:result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
                 except MetadataIdentityMissing as error:
                     result=mark(resource,'manual',error.safe_message)
+                if idle_reason:
+                    # A single item waits, not the whole batch. Keep its
+                    # evidence and merge_only flag. Idle intake re-evaluates
+                    # the original resource, never an inferred replacement.
+                    with db.tx() as c:
+                        if not c.execute("""SELECT 1 FROM resource_automation WHERE id=%s AND cursor=%s
+                            AND state='running' FOR UPDATE""",(batch['id'],batch['cursor'])).fetchone():return False
+                        saved=c.execute("""UPDATE resources SET labels=(labels-'automation_snapshot')||%s
+                            WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s AND identity=%s
+                              AND mapping_version=%s AND available AND emby_item_id='' AND retired_at IS NULL
+                              AND missing_since IS NULL AND NOT labels ?| array['content_changed','mapping_quarantine']
+                            RETURNING id""",(Jsonb({'automation_wait_idle':idle_reason}),rid,resource['path'],
+                            resource['size'],resource['provider_hash'],Jsonb(waiting_identity),resource['mapping_version'])).fetchone()
+                        waiting={'id':str(rid),'path':resource['path'],'state':'waiting' if saved else 'skipped',
+                                 'reason':idle_reason if saved else '资源已变化，未修改新记录'}
+                        c.execute("""UPDATE resource_automation SET cursor=cursor+1,results=results||%s,
+                            state=%s,lease_until=NULL,attempts=0,last_error='',updated_at=now() WHERE id=%s""",
+                            (Jsonb([waiting]),'completed' if batch['cursor']+1==len(batch['ids']) else 'running',batch['id']))
+                    return True
         if result['state']=='manual':
             from . import title_identity
             title_identity.notice(resource,result['reason'])
         result.update(id=str(rid),path=resource['path'] if resource else '')
         if resource and not batch.get('options',{}).get('rescrape_mapped'):
-            with db.tx() as c:c.execute("UPDATE resources SET labels=labels||jsonb_build_object('automation_snapshot',jsonb_build_array(path,size,provider_hash,identity,%s::int)) WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s",(RECOGNITION_VERSION,rid,resource['path'],resource['size'],resource['provider_hash']))
+            with db.tx() as c:c.execute("UPDATE resources SET labels=(labels-'automation_wait_idle')||jsonb_build_object('automation_snapshot',jsonb_build_array(path,size,provider_hash,identity,%s::int)) WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s",(RECOGNITION_VERSION,rid,resource['path'],resource['size'],resource['provider_hash']))
         with db.tx() as c:
             next_cursor=batch['cursor']+1
+            if playback_intake.active.get() in ('direct','proxy') and result['state'] in ('matched','queued','merged'):
+                db.audit('paced_recognition','播放期间已完成单文件识别',rid,
+                         {'paced_intake':playback_intake.active.get()},conn=c)
             c.execute("UPDATE resource_automation SET cursor=%s,results=results||%s,state=%s,lease_until=NULL,attempts=0,last_error='',updated_at=now() WHERE id=%s AND cursor=%s",(next_cursor,Jsonb([result]),'completed' if next_cursor==len(batch['ids']) else 'running',batch['id'],batch['cursor']))
     except Deferred as error:
         with db.tx() as c:c.execute("UPDATE resource_automation SET lease_until=NULL,next_run=now()+%s*interval '1 second',last_error=%s,updated_at=now() WHERE id=%s",(min(3600,max(5,error.retry_after)),redacted_error(error),batch['id']))

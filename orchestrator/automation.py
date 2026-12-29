@@ -82,24 +82,27 @@ def one(expedite=False):
     if not expedite and time.time()-db.setting('automation_last_submit',0)<60:return False
     with db.tx() as c:
         from .task_priority import follow_active
-        if follow_active(c):
+        playback=playback_intake.decision(c)
+        paced=playback['mode']!='idle'
+        if (playback_intake.following(c) if paced else follow_active(c)):
             intake_wake.set()
             return False
         c.execute('SELECT pg_advisory_xact_lock(67922151)')
         if c.execute("SELECT 1 FROM resource_automation WHERE state IN ('queued','running')").fetchone():return False
-        playback=playback_intake.decision(c)
-        paced=playback['mode']!='idle'
         if paced:
-            if not playback_intake.ready(playback):return False
-            # Read only the compact projection. Do not start review recovery,
-            # a directory walk or a large full-resource sort while streaming.
+            if playback['mode']=='hold':return False
+            # Only enqueue here. Claiming still requires the shared paced
+            # lease, so the minute tick cannot override a 30/60s cooldown.
             rows=c.execute(f"""SELECT i.id FROM intake_readiness i JOIN resource_search_names n USING(id)
                 WHERE NOT i.disc AND NOT n.cloud_iso AND {recognition.QUEUE_SCOPE}
                   AND coalesce(i.retry_at,0)<extract(epoch FROM now())
+                  AND NOT EXISTS(SELECT 1 FROM resources r WHERE r.id=i.id AND r.labels?'automation_wait_idle')
                   AND i.snapshot_version IS DISTINCT FROM to_jsonb(%s::int)
                   AND i.linked_job NOT IN (SELECT id::text FROM job_workset WHERE NOT cancel_requested)
                 LIMIT 4""",(recognition.RECOGNITION_VERSION,)).fetchall()
-            if not rows:return False
+            if not rows:
+                from . import review_recovery
+                return review_recovery.enqueue(c,1,paced=True)
         else:
             rows=c.execute(f"""SELECT id FROM resources WHERE {UNMAPPED} AND (%s OR NOT labels?'disc_image')
               AND ({RETRY_READY}) AND ({FILE_CHANGED}) AND NOT ({IMPORT_ACTIVE})
@@ -145,13 +148,13 @@ def intake_status(cfg, queue):
                 (SELECT count(*) FROM job_workset WHERE state IN ('verifying','scraping','importing')
                   AND NOT cancel_requested AND automatic) AS queued
             FROM available""",(recognition.RECOGNITION_VERSION,allow_disc,recovery_key)).fetchone()
-        playback=playback_intake.decision(c,queue=queue)
+        playback=playback_intake.status(c,queue=queue,cfg=cfg,paused=system['paused'])
         if system['paused']:state='paused'
         elif not cfg['auto_import']:state='disabled'
         elif not allowed_window:state='outside_window'
         elif queue['stale']:state='worker_stale'
         elif playback['mode']=='hold':state='playback_priority'
-        elif follow_active(c):state='follow_priority'
+        elif playback['mode']=='idle' and follow_active(c):state='follow_priority'
         elif playback['mode']!='idle':state='playback_paced'
         elif counts['queued']:state='processing'
         elif counts['eligible']:state='ready'

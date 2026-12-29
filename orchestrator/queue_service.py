@@ -103,7 +103,9 @@ def ready_lanes(manual_only,stage_limits=None):
             mode=playback['mode'] if can_run else ''
             full=stage_admission(c,stage_limits)[0] if can_run else []
             job=playback_intake.candidate(c,mode,full)
-            batch=can_run and not job and playback_intake.batch(c)
+            batch=can_run and (not job or not job['cancel_requested'] and
+                playback_intake.STEPS[playback_intake.turn(c)]=='recognize') and playback_intake.batch(c)
+            if batch:job=None
             return dict(workflow_concurrency=int(bool(job)),recognition_concurrency=int(bool(batch)),
                         transfer_concurrency=0)
         defer_auto=not manual_only and follow_active(c)
