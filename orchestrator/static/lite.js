@@ -81,7 +81,10 @@ $('#global-search input')?.setAttribute('title','全局搜索片名 · 按 / 聚
 function renderNav(role) {
   if(window.JianweiUI){
     const groups=navGroups.map(([name,keys])=>({name,items:keys.filter(key=>role==='admin'||familyViews.has(key)).map(key=>({key,label:pageLabel(key,role)}))}));
-    window.JianweiUI.showNavigation($('#nav'),groups.filter(group=>group.items.length));
+    const visible=groups.filter(group=>group.items.length);
+    $('#nav').style.setProperty('--nav-groups',visible.length);
+    $('#nav').style.setProperty('--nav-items',visible.reduce((sum,g)=>sum+g.items.length,0));
+    window.JianweiUI.showNavigation($('#nav'),visible);
   } else $('#nav').innerHTML = navGroups.map(([label, links]) => {
     const visible = links.filter(key => role === 'admin' || familyViews.has(key));
     return visible.length ? '<div class="nav-group"><div class="nav-group-title">' + esc(label) + '</div>' +
@@ -835,8 +838,16 @@ function refreshFamilyOverview(node,html){
 }
 document.addEventListener('error',event=>{if(event.target instanceof HTMLImageElement&&event.target.closest('.media-thumbnail'))event.target.hidden=true},true);
 const overviewThumbnail=x=>me?.dashboard_thumbnails===false?null:thumbnailUrl(x.identity,x.poster_path);
+function overviewJobLabel(job){
+  const status=job.awaiting_dispatch?'等待确认':jobStatus(job);
+  const i=job.identity;
+  if(!['tv','series'].includes(i?.media_type)||!(i.episode||i.episode_start))return status;
+  const start=i.episode||i.episode_start;
+  const range=!i.episode&&i.episode_end&&i.episode_end!==start?'–'+i.episode_end:'';
+  return (i.season!=null?'S'+String(i.season).padStart(2,'0'):'')+'E'+String(start).padStart(2,'0')+range+' · '+status;
+}
 const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:overviewThumbnail(x),
-  detail:['追新 '+followEpisode(x),x.latest_episode!=null?'已入库 '+(x.latest_season!=null?'S'+String(x.latest_season).padStart(2,'0'):'')+'E'+String(x.latest_episode).padStart(2,'0'):'暂无已入库集数'].join(' · '),
+  detail:['追新 '+followEpisode(x).replace(/^第 (\d+) 季 · 第 (\d+) 集$/, '第$1季第$2集'),x.latest_episode!=null?'已入库 '+(x.latest_season!=null?'S'+String(x.latest_season).padStart(2,'0'):'')+'E'+String(x.latest_episode).padStart(2,'0'):'暂无已入库集数'].join(' · '),
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
 const overviewFollowRows=rows=>table(['剧集','追新进度','追新状态'],rows.map(x=>[mediaCell(x.identity,esc(x.title)),esc(x.detail),esc(x.label)]));
 let overviewModel=null, followRefreshing=false, pipelineRefreshing=false;
@@ -1289,7 +1300,7 @@ else if(view==='overview'){
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
       memory:budgetSummary(r.resource_budget||{}),
       ...pipelinePresentation(d.pipeline||{stages:d.counts,completed_today:d.completed_today}),
-      jobs:d.recent_jobs.map(x=>({...x,thumbnail:overviewThumbnail(x),label:x.awaiting_dispatch?'等待确认':jobStatus(x)})),
+      jobs:d.recent_jobs.map(x=>({...x,thumbnail:overviewThumbnail(x),label:overviewJobLabel(x)})),
       subscriptions:overviewFollow(d.subscriptions),
       connections:links,
     };

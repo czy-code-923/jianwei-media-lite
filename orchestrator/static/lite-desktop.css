@@ -28,6 +28,27 @@
   .modern-ui #sidebar .aside-foot a { padding: 5px 3px; font-size: .85rem; }
   .modern-ui:not(.sidebar-collapsed) .aside-foot a svg:last-child { margin-inline-start: auto; }
 
+  /* Budget the menu from its own available height, after the logo and help.
+     Use natural scrolling below the minimum hit size or with enlarged text. */
+  #app.modern-ui #sidebar { padding-block: 10px 6px; height:100dvh; }
+  #app.modern-ui #sidebar .brand { padding-block:2px 10px; }
+  #app.modern-ui #sidebar .aside-foot { padding-block:5px 0; }
+  #app.modern-ui #nav { container-type:size; min-height:0; padding-block:0; }
+  #app.modern-ui #nav .nav-group {
+    --group-height:clamp(19px, 4dvh - 10px, 36px);
+    margin:0; padding:0;
+  }
+  #app.modern-ui #nav .nav-group-title {
+    min-height:calc(var(--group-height) - 1px); font-size:.78rem; line-height:1.3; padding-block:1px;
+  }
+  #app.modern-ui.sidebar-collapsed #nav .nav-group { --group-height:1px; }
+  #app.modern-ui #nav a {
+    min-height:clamp(24px, (100cqh - var(--nav-groups) * var(--group-height)) / var(--nav-items), 48px);
+    line-height:1.4; padding-block:1px;
+  }
+  #app.modern-ui[data-role=member] #nav .nav-group { --group-height:38px; }
+  #app.modern-ui[data-role=member] #nav a { min-height:44px; }
+
   /* Shared alignment for ordinary tables and media tables, including bulk selection. */
   #content .table-wrap :is(th, td) { padding-inline: clamp(9px, 1vw, 14px); }
   #content .table-wrap th { font-size: .84rem; font-weight: 600; }
@@ -108,6 +129,63 @@
   #app[data-role=member] #content[data-view=security] .actions { justify-content: start; }
 }
 
+/* Fill the last row with the remaining viewport space. The lists can scroll
+   independently, and expanded scheduling notes always stay in normal flow. */
+@media (min-width: 901px) {
+  #workspace main:has(#content > .overview-grid) {
+    --overview-gap: clamp(9px, 1.35dvh, 16px);
+    --overview-pad: clamp(12px, 1.35vw, 21px);
+    padding-block: clamp(10px, 1.8dvh, 24px) 10px;
+    max-width: 1680px;
+  }
+  main:has(.overview-grid) .page-header { margin-bottom: var(--overview-gap); }
+  main:has(.overview-grid) .page-header > div { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
+  main:has(.overview-grid) .page-header h1 { font-size:1.45rem; }
+  main:has(.overview-grid) .page-header p { margin:0; }
+  #content:has(> .overview-grid) { display:flex; flex-direction:column; flex:1 0 auto; }
+  #content .overview-grid {
+    flex:1 0 auto; gap:var(--overview-gap);
+    grid-template-rows:auto auto auto 1fr;
+  }
+  #content .overview-grid .card { padding: clamp(10px, 1.45dvh, 20px) var(--overview-pad); }
+  #content .overview-grid .overview-status { padding-block:clamp(7px, .95dvh, 12px); }
+  #content .overview-grid .card-header { margin-bottom: 8px; }
+  #content .overview-grid .overview-list {
+    display:flex; flex-direction:column; min-width:0; min-height:220px;
+    padding-bottom:8px;
+  }
+  #content .overview-list ul {
+    display:flex; flex-direction:column; flex:1 0 0; height:0; min-height:0; container-type:size;
+    overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--line) transparent;
+  }
+  #content .overview-list li { flex:1 0 auto; padding-block:clamp(3px, 1.4cqh, 10px); }
+  #content .overview-list .media-thumbnail {
+    --poster:clamp(28px, 11cqh - 1px, 48px);
+    width:var(--poster); flex-basis:var(--poster); height:calc(var(--poster) * 1.5);
+  }
+  #content .overview-list .media-cell-text { line-height:1.4; gap:3px; }
+  #content .overview-list .overview-empty { flex:1; display:grid; place-items:center; }
+  #content .flow-stages { margin:12px 0; padding-block:10px; }
+  #content .overview-capacity > progress { margin:8px 0 10px; }
+  #content .memory-stamp { margin-top:8px; }
+}
+@media (min-width: 901px) and (max-height: 820px) {
+  #content .overview-grid .card-header { margin-bottom: 5px; }
+  #content .overview-grid .overview-metric { padding-block:9px; }
+  #content .overview-grid .overview-metric strong { font-size:1.48rem; margin-top:3px; }
+  #content .flow-stages { margin:8px 0; padding-block:7px; }
+  #content .flow-stages li { gap:2px; }
+  #content .overview-capacity dl { gap:4px; }
+}
+@media (min-width: 901px) and (max-height: 760px) {
+  #workspace main:has(#content > .overview-grid) { --overview-gap:8px; padding-block:8px; }
+  #content .overview-grid .card { padding-block:7px; }
+  #content .overview-grid .overview-list { min-height:205px; }
+  #content .overview-grid .overview-metric { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+  #content .overview-grid .overview-metric strong { margin-top:0; font-size:1.35rem; }
+  #content .overview-grid .metric-arrow { display:none; }
+}
+
 /* The fixed-layout subscription table needs room for three actions and the open menu. */
 @media (min-width: 1101px) {
   #content[data-view=subscriptions] .media-table th.action-column { width: 236px; }
@@ -124,6 +202,12 @@
   #content .media-table .media-cell { gap: 9px; }
   #content:not([data-view=subscriptions]) .media-table .row-actions { flex-wrap: wrap; max-width: 225px; }
   #content .overview-metric > span { gap: 4px; }
-  #content .overview-list:last-of-type { grid-column: 1 / -1; }
+  #content .overview-grid .overview-list { grid-column: span 4; }
+  #content .overview-grid .overview-metric strong { font-size:1.2rem; }
+  #content .overview-grid .card { padding-inline:10px; }
+  #content .overview-status > div:first-child { gap:4px 10px; }
+  #content .overview-list .connection-reading { flex-direction:column; align-items:flex-end; }
+  #content .flow-stages { padding:8px; gap:6px 14px; margin:8px 0; }
+  #content .overview-grid .overview-list { min-height:196px; }
   #content .family-dashboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

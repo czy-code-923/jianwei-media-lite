@@ -68,7 +68,12 @@ details label { margin-top: .75rem; }
 #nav a[aria-current=page] { color: #27448d; background: var(--accent-bg); font-weight: 700; }
 #nav a[aria-current=page]::before { content: ""; background: var(--accent); width: 3px; height: 14px; margin-right: 8px; border-radius: 4px; }
 .aside-foot { border-top: 1px solid var(--line); padding: 11px 8px 3px; font-size: .78rem; }
-.workspace { margin-left: 236px; min-width: 0; }
+.workspace {
+  margin-left: 236px; min-width: 0; min-height: 100vh; min-height: 100dvh;
+  display: flex; flex-direction: column;
+}
+.workspace main { display: flex; flex-direction: column; flex: 1 0 auto; width: 100%; margin: 0 auto; }
+.workspace main > footer { margin-top: auto; }
 .global-bar {
   position: sticky; top: 0; z-index: 3; display: flex; justify-content: space-between; align-items: center;
   gap: 8px; min-height: 58px; padding: 5px clamp(18px,3vw,37px);
@@ -481,8 +486,7 @@ label.settings-toggle { display: flex; justify-content: space-between; align-ite
 .family-dashboard > .card { display:flex; flex-direction:column; min-height:0; height:clamp(290px,39vh,390px); }
 .family-panel-body { flex:1; min-height:0; overflow:auto; scrollbar-width:thin; overscroll-behavior:contain; padding-inline-end:2px; }
 @media (min-width:901px) {
-  .workspace:has(.family-dashboard) { display:flex; flex-direction:column; min-height:100vh; min-height:100dvh; }
-  .workspace:has(.family-dashboard) main { display:flex; flex-direction:column; flex:1; width:100%; margin:0 auto; padding-bottom:12px; }
+  .workspace main { padding-bottom:12px; }
   #content:has(.family-dashboard) { display:flex; flex-direction:column; flex:1; }
   .family-dashboard { flex:1 0 0; grid-template-rows:minmax(0,1fr); min-height:260px; }
   .family-dashboard > .card { height:auto; margin-bottom:0; }
