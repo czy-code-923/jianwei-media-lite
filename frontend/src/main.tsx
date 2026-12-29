@@ -94,8 +94,8 @@ function Workspace() {
   </>
 }
 
-type Job = { id?: string; title: string; label: string; progress?: number; thumbnail?: string }
-type Subscription = { id?: string; title: string; detail: string; label: string; thumbnail?: string }
+type Job = { id?: string; title: string; label: string; progress?: number; thumbnail?: string | null }
+type Subscription = { id?: string; title: string; detail: string; label: string; thumbnail?: string | null }
 type Connection = { id: string; name: string; status: string; normal?: boolean; latency?: string; checked?: string }
 type Summary = {
   paused: boolean; worker: string; resources: number; free: number; completed: number; errors: number;
@@ -108,9 +108,11 @@ type Summary = {
   jobs: Job[]; subscriptions: Subscription[]; connections: Connection[];
 }
 
-function OverviewMedia({ title, thumbnail, detail }: { title: string; thumbnail?: string; detail?: string }) {
+function OverviewMedia({ title, thumbnail, detail }: { title: string; thumbnail?: string | null; detail?: string }) {
   return <span className="media-cell">
-    {thumbnail && <span className="media-thumbnail" aria-hidden="true"><img src={thumbnail} loading="lazy" decoding="async" alt="" width={42} height={63} onError={event => { event.currentTarget.hidden = true }}/></span>}
+    {thumbnail !== null && <span className="media-thumbnail" aria-hidden="true">
+      {thumbnail && <img key={thumbnail} src={thumbnail} loading="lazy" decoding="async" alt="" width={42} height={63} onError={event => { event.currentTarget.hidden = true }}/>}
+    </span>}
     <span className="media-cell-text"><strong>{title}</strong>{detail&&<small>{detail}</small>}</span>
   </span>
 }

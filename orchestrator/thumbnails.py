@@ -20,7 +20,9 @@ def metadata_folders(identity):
     base = {k: identity[k] for k in ('source','media_type','media_id')}
     variants = [identity]
     if base['media_type']=='tv':
-        variants.extend([base|{'season':identity.get('season',0)},base|{'season':0},base|{'season':1}])
+        # Whole-show metadata omits the season key. It is distinct from
+        # season 0 in asset_key, even in an otherwise identical identity.
+        variants.extend([base|{'season':identity.get('season',0)},base,base|{'season':0},base|{'season':1}])
     else:
         variants.append(base)
     visited=set()
@@ -61,13 +63,17 @@ def lookup(identity, poster=''):
 
 def _lookup(identity,poster):
     root=config.ROOT/'metadata'
+    filenames=['poster.jpg']
+    if identity['media_type']=='tv' and identity.get('season'):
+        filenames.append('season%02d-poster.jpg'%int(identity['season']))
     for folder in metadata_folders(identity):
-        try:
-            image=local_path(folder/'poster.jpg',[root])
-            if image.stat().st_size<=8*1024*1024 and (data:=shrink(image)):
-                return data
-        except (OSError,ValueError,GuardError,Image.DecompressionBombError):
-            pass
+        for filename in filenames:
+            try:
+                image=local_path(folder/filename,[root])
+                if image.stat().st_size<=8*1024*1024 and (data:=shrink(image)):
+                    return data
+            except (OSError,ValueError,GuardError,Image.DecompressionBombError):
+                pass
         if not poster and identity['source']=='tmdb':
             try:
                 path=local_path(folder/'metadata.json',[root])

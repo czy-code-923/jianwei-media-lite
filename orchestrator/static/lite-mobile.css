@@ -185,8 +185,9 @@
   #app .overview-grid :is(.overview-queue, .overview-capacity, .overview-list) { grid-column: 1 / -1; }
   #app .overview-status { gap: 12px; }
   #app .overview-status p { font-size: .85rem; }
-  #app .family-dashboard { gap: 12px; }
-  #app .family-dashboard > .card { height: auto; padding-block: 8px 12px; }
+  #app .family-dashboard { gap: 12px; --panel-height: 19rem; }
+  #app .family-dashboard:not(:has(.family-media:nth-child(2),.family-request:nth-child(2))) { --panel-height: 11.5rem; }
+  #app .family-dashboard > .card { height: var(--panel-height); padding-block: 8px 12px; }
   #app .family-dashboard > .card:has(.family-recent > :nth-child(3)) h2::after {
     content: '横向滑动 →';
     display: inline-block;
@@ -195,7 +196,7 @@
     font-weight: 400;
     color: var(--muted);
   }
-  #app .family-panel-body { overflow: visible; overscroll-behavior: auto; }
+  #app .family-panel-body { overflow: auto; overscroll-behavior: auto; }
   #app .family-panel-body:has(.family-recent > :nth-child(3)) {
     overflow-x: auto;
     overscroll-behavior-inline: contain;

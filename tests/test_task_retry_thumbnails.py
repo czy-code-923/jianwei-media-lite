@@ -43,3 +43,20 @@ def test_dashboard_poster_resizes_local_art_without_writing_cache(tmp_path,monke
     assert data and len(data)<20*1024
     with Image.open(io.BytesIO(data)) as image:assert image.size==(96,144)
     assert original.read_bytes()==before and list(folder.iterdir())==[original]
+
+
+def test_overview_reuses_whole_show_and_exact_season_only(tmp_path,monkeypatch):
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    series={'source':'tmdb','media_type':'tv','media_id':42}
+    folder=tmp_path/'metadata'/digest(media.asset_key(series))
+    folder.mkdir(parents=True)
+    Image.new('RGB',(300,450),'red').save(folder/'season01-poster.jpg')
+    Image.new('RGB',(300,450),'blue').save(folder/'season02-poster.jpg')
+    episode=series|{'season':2,'episode':7}
+    with Image.open(io.BytesIO(thumbnails.lookup(episode))) as image:
+        assert image.getpixel((0,0))[2]>245
+    Image.new('RGB',(300,450),'green').save(folder/'poster.jpg')
+    for identity in (episode,series|{'season':0}):
+        with Image.open(io.BytesIO(thumbnails.lookup(identity))) as image:
+            assert image.getpixel((0,0))[1]>120
+    assert len(list(folder.iterdir()))==3

@@ -738,7 +738,9 @@ function thumbnailUrl(identity,poster=''){
 }
 function mediaCell(identity,content,poster=''){
   const url=thumbnailUrl(identity,poster);
-  return '<div class="media-cell">'+(url?'<span class="media-thumbnail" aria-hidden="true"><img src="'+esc(url)+'" alt="" loading="lazy" decoding="async" width="42" height="63"></span>':'')+'<div class="media-cell-text">'+content+'</div></div>';
+  const image=url?'<img src="'+esc(url)+'" alt="" loading="lazy" decoding="async" width="42" height="63">':'';
+  const cover=me?.dashboard_thumbnails===false?'':'<span class="media-thumbnail" aria-hidden="true">'+image+'</span>';
+  return '<div class="media-cell">'+cover+'<div class="media-cell-text">'+content+'</div></div>';
 }
 const mediaRecord=(title,detail='',extra='')=>`<div class="record-content"><strong>${esc(title)}</strong>${detail?`<small>${esc(detail)}</small>`:''}${extra}</div>`;
 const mobileRecord=html=>`<small class="mobile-record-detail">${html}</small>`;
@@ -832,7 +834,8 @@ function refreshFamilyOverview(node,html){
   if(current>=0)node.querySelectorAll(focusable)[current]?.focus({preventScroll:true});
 }
 document.addEventListener('error',event=>{if(event.target instanceof HTMLImageElement&&event.target.closest('.media-thumbnail'))event.target.hidden=true},true);
-const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),
+const overviewThumbnail=x=>me?.dashboard_thumbnails===false?null:thumbnailUrl(x.identity,x.poster_path);
+const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:overviewThumbnail(x),
   detail:['追新 '+followEpisode(x),x.latest_episode!=null?'已入库 '+(x.latest_season!=null?'S'+String(x.latest_season).padStart(2,'0'):'')+'E'+String(x.latest_episode).padStart(2,'0'):'暂无已入库集数'].join(' · '),
   label:x.last_error?'需处理':x.enabled?'定时检查':'仅手动'}));
 const overviewFollowRows=rows=>table(['剧集','追新进度','追新状态'],rows.map(x=>[mediaCell(x.identity,esc(x.title)),esc(x.detail),esc(x.label)]));
@@ -1286,7 +1289,7 @@ else if(view==='overview'){
       paused:d.system.paused,worker:d.worker_seen?date(d.worker_seen*1000):'等待启动',resources:d.resources,free:d.free_gb,completed:d.completed_today,errors:d.errors,
       memory:budgetSummary(r.resource_budget||{}),
       ...pipelinePresentation(d.pipeline||{stages:d.counts,completed_today:d.completed_today}),
-      jobs:d.recent_jobs.map(x=>({...x,thumbnail:thumbnailUrl(x.identity),label:x.awaiting_dispatch?'等待确认':jobStatus(x)})),
+      jobs:d.recent_jobs.map(x=>({...x,thumbnail:overviewThumbnail(x),label:x.awaiting_dispatch?'等待确认':jobStatus(x)})),
       subscriptions:overviewFollow(d.subscriptions),
       connections:links,
     };
