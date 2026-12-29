@@ -241,6 +241,14 @@ def test_pipeline_includes_pending_and_today_without_counting_archived_or_duplic
                     'deferred':1,'queued':0,'blocked':1,'pacing':result['pacing']}
     assert result['pacing']['steps_10m']==0
     assert household.get('/api/overview').json()['pipeline']==result
+    with db.tx() as c:
+        fields=c.execute("""SELECT a.attname FROM pg_index i JOIN pg_attribute a
+            ON a.attrelid=i.indrelid AND a.attnum=ANY(i.indkey)
+            WHERE i.indexrelid='jobs_dashboard_stages'::regclass
+              AND i.indrelid='jobs'::regclass AND i.indisvalid AND i.indisready""").fetchall()
+        assert {'state','updated_at','archived_at','lease_until','next_run','progress'} <= {r['attname'] for r in fields}
+        c.execute("UPDATE jobs SET progress=96 WHERE asset_key='retry'")
+    assert household.get('/api/overview/task-pipeline').json()==dict(result,awaiting_codec=1)
 
 
 def test_request_completion_uses_event_time_and_member_library_total(household,monkeypatch):

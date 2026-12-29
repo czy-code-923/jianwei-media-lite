@@ -337,9 +337,12 @@ CREATE INDEX IF NOT EXISTS resources_versions ON resources (emby_item_id,emby_so
 CREATE INDEX IF NOT EXISTS automation_recent ON resource_automation (created_at DESC);
 CREATE INDEX IF NOT EXISTS automation_running ON resource_automation (state,next_run) WHERE state IN ('queued','running');
 CREATE INDEX IF NOT EXISTS audit_errors ON audit (created_at) WHERE category LIKE '%error%';
-CREATE INDEX IF NOT EXISTS jobs_dashboard_pipeline ON jobs (state,updated_at) INCLUDE (archived_at,lease_until,next_run)
+-- The codec counter reads progress. Without it, a large queue can force a
+-- heap scan and detoast job contexts even when the dashboard only needs counts.
+CREATE INDEX IF NOT EXISTS jobs_dashboard_stages ON jobs (state,updated_at) INCLUDE (archived_at,lease_until,next_run,progress)
   WHERE NOT cancel_requested AND NOT context?'duplicate_of'
     AND context->>'subscription_scope_excluded' IS DISTINCT FROM 'true';
+DROP INDEX IF EXISTS jobs_dashboard_pipeline;
 
 -- Substring search must also work for one/two-character names and arbitrary
 -- paths. Keep the three searchable values together, away from large labels.
