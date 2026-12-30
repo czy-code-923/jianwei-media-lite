@@ -217,6 +217,27 @@ def test_proxy_yields_at_capacity_and_on_memory_but_local_work_is_drive_independ
     assert decision()['mode']=='hold'
 
 
+def test_relay_requires_one_live_player_with_one_recent_real_transfer(drive):
+    start(drive,'proxy')
+    assert decision()['mode']=='proxy'
+    with db.tx() as c:
+        c.execute("""INSERT INTO playback_leases(viewer,item_id,connector_id,state,created_at,expires_at,delivery)
+            VALUES('second','2',%s,'playing',now()-interval '2 minutes',now()+interval '60 seconds','direct')""",(drive,))
+        assert playback_intake.decision(c)['mode']=='hold'
+        c.execute("DELETE FROM playback_leases WHERE viewer='second'")
+        c.execute("""INSERT INTO proxy_transfers(id,connector_id,viewer,bytes,expires_at)
+                     VALUES(%s,%s,'viewer',30000,now()+interval '60 seconds')""",(uuid.uuid4(),drive))
+        assert playback_intake.decision(c)['mode']=='hold'
+        c.execute('DELETE FROM proxy_transfers WHERE bytes=30000')
+        assert playback_intake.decision(c)['mode']=='proxy'
+        c.execute("UPDATE proxy_transfers SET expires_at=now()+interval '30 seconds'")
+        assert playback_intake.decision(c)['mode']=='hold'
+        c.execute("UPDATE proxy_transfers SET system_probe=true,expires_at=now()+interval '60 seconds'")
+        assert playback_intake.decision(c)['mode']=='hold'
+        c.execute('DELETE FROM proxy_transfers')
+        assert playback_intake.decision(c)['mode']=='hold'
+
+
 def test_mid_step_demand_releases_without_consuming_api_budget(drive,monkeypatch):
     start(drive)
     recognition.submit(recognition.AutoOrganize(ids=[file(drive)]),automatic=True)

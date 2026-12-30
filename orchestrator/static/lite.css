@@ -92,6 +92,9 @@ main { max-width: 1440px; margin: auto; min-width: 0; padding: 29px clamp(18px,3
 .card { min-width: 0; margin-bottom: 14px; padding: 18px; background: var(--white); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); }
 .card-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .actions, .pager { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.record-pager { display: flex; align-items: center; justify-content: flex-end; gap: 8px 12px; flex-wrap: wrap; margin-top: 12px; }
+.record-pager .page-jump { display: flex; align-items: center; gap: 6px; }
+.record-pager .page-jump input { width: 7em; min-height: 36px; padding: 5px 7px; text-align: center; }
 .actions:empty { display: none; }
 .card-header .actions button:first-child { color: var(--accent); background: #f0f4ff; border-color: #ccd8f5; }
 .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }

@@ -1,6 +1,7 @@
 """Run inside the optional collector against this disposable Lite instance."""
 import json
 import sys
+from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import sync_playwright
 from orchestrator.resource_budget import BROWSER_ARGS
 
@@ -40,6 +41,98 @@ def verify_partial_refresh(page):
         page.locator('#content [data-action=retry-page]').click()
         page.locator('#content [data-action=retry-page]').wait_for(state='detached')
         verify_refresh(page,views[-1])
+
+
+def verify_paging(page):
+    """Exercise the mounted list and nested batch pager without scheduling real jobs."""
+    posts=[]
+    def fixture(route):
+        url=urlsplit(route.request.url)
+        args=parse_qs(url.query)
+        number=int(args.get('page',['1'])[0])
+        data={'page':number,'page_size':30,'total':1001,'items':[]}
+        if url.path=='/api/jobs':
+            data['items']=[dict(id=str(number),title='任务'+str(number),state='completed',progress=100)]
+        elif url.path=='/api/resources':
+            cases=[dict(subtitle_priority=n) for n in (-1,0,1,2)]+[
+                dict(subtitle_state='completed'),dict(subtitle_state='failed'),
+                dict(subtitle_state='completed',labels={'subtitles':{'a':{'source_path':'/a.srt'}}})]
+            for i,case in enumerate(cases):
+                key=f'{number}-{i}'
+                data['items'].append(dict(id=key,path='/'+key+'.mkv',available=True,imported=True,
+                    connector_id='drive',labels={},subtitle_enabled=True,subtitle_state='queued')|case)
+        elif url.path=='/api/resources/automation':
+            data['items']=[dict(id='example',state='completed',cursor=80,total=80)]
+        elif url.path=='/api/resources/automation/example':
+            data.update(result_total=80,total=80,cursor=80,items=[dict(path='结果'+str(number),state='completed')])
+        elif url.path=='/api/resources/subtitles':
+            posts.append(route.request.post_data_json)
+            data={'ok':True}
+        else:
+            return route.fallback()
+        route.fulfill(json=data)
+
+    page.route('**/api/**',fixture)
+    original=page.viewport_size
+    try:
+        # Discard the previous navigation snapshots before applying the fixture.
+        page.goto('about:blank')
+        page.goto('http://lite:8080/#jobs')
+        pager=page.locator('#content .record-pager')
+        field=pager.get_by_role('spinbutton',name='跳转页码',exact=False)
+        page.locator('#query').fill('任务')
+        page.locator('#state').select_option('completed')
+        page.locator('#content:not([aria-busy])[data-filtered=yes] [data-row-select]').first.check()
+        for invalid in ('','0','1.5','35'):
+            field.fill(invalid)
+            field.press('Enter')
+            assert field.evaluate('el=>!el.validity.valid')
+        field.fill('34')
+        with page.expect_request('**/api/jobs?page=34&q=*&state=completed') as request:
+            field.press('Enter')
+        assert parse_qs(urlsplit(request.value.url).query)['q']==['任务']
+        page.locator('#content [data-current="34"]').wait_for()
+        assert pager.get_by_text('下一页').is_disabled()
+        assert '已选 1 项' in page.locator('[data-selected-count]').inner_text()
+        page.set_viewport_size({'width':360,'height':800})
+        page.goto('http://lite:8080/#resources')
+        page.locator('#content[data-view=resources] [data-current="1"]').wait_for()
+        for text in ('旧记录待核对字幕索引','等待扫描字幕目录','外挂字幕已匹配，等待同步','已预约重新检查字幕',
+                     '同目录索引已核对，未匹配到外挂字幕','字幕同步失败','已保存外挂字幕 1 个文件'):
+            page.get_by_text(text,exact=True).wait_for()
+        page.locator('[data-row-select]').first.check()
+        field.fill('17')
+        pager.get_by_text('跳转',exact=True).click()
+        page.locator('#content [data-current="17"]').wait_for()
+        page.locator('[data-row-select]').first.check()
+        assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth')
+        page.locator('[data-action=resource-batch-result]').first.click()
+        inner=page.locator('#dialog .record-pager')
+        inner.locator('input').fill('3')
+        inner.locator('input').press('Enter')
+        page.locator('#dialog').get_by_text('结果3',exact=True).wait_for()
+        assert pager.get_attribute('data-current')=='17'
+        assert inner.evaluate('el=>el.scrollWidth<=el.clientWidth')
+        page.locator('#cancel').click()
+        page.locator('[data-action=resource-batch]').click()
+        page.locator('#editor [name=resource_action]').select_option('subtitles')
+        assert page.locator('#editor [name=all_pending]').is_disabled()
+        page.locator('#editor [name=confirm]').check()
+        page.locator('#save').click()
+        page.locator('#dialog').wait_for(state='hidden')
+        assert posts==[{'ids':['1-0','17-0']}]
+        page.locator('#state').select_option('imported')
+        page.locator('[data-resource-scope=imported]').wait_for()
+        page.locator('[data-row-select]').last.check()
+        page.locator('[data-action=resource-batch]').click()
+        page.locator('#editor [name=resource_action]').select_option('subtitles')
+        page.locator('#editor [name=confirm]').check()
+        page.locator('#save').click()
+        page.locator('#dialog').wait_for(state='hidden')
+        assert posts[-1]=={'ids':['1-6']}
+    finally:
+        page.unroute('**/api/**',fixture)
+        page.set_viewport_size(original)
 
 
 def verify_search_and_logout(page):
@@ -153,6 +246,7 @@ with sync_playwright() as p:
     page.get_by_role('button',name='关闭浏览器',exact=True).click()
     page.get_by_role('dialog').get_by_text('停止接收新采集。',exact=False).wait_for()
     page.locator('#cancel').click()
+    verify_paging(page)
     verify_partial_refresh(page)
     verify_search_and_logout(page)
     page.unroute('**/api/lite/logout')

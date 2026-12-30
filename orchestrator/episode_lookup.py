@@ -34,6 +34,7 @@ def contains_number(item, number):
 
 def lookup(emby, series, season, *, native_paths=None, number=None, roots=None):
     """Do not materialize a series. Only retain entries for the current job."""
+    from . import playback_intake
     wanted = set(native_paths or ())
     if not wanted and not number:
         return []
@@ -72,7 +73,9 @@ def lookup(emby, series, season, *, native_paths=None, number=None, roots=None):
     missing = wanted.copy()
     start = 0
     seen = set()
-    for _ in range(PAGE_LIMIT):
+    # A relay step gets at most one fallback page after the exact path /
+    # number query. An incomplete season must never count as a missing file.
+    for _ in range(1 if playback_intake.proxy_episode.get() else PAGE_LIMIT):
         data = emby.api('GET', endpoint, params=params | {'StartIndex': start, 'Limit': PAGE}).json()
         rows = data.get('Items')
         if not isinstance(rows, list):

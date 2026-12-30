@@ -1,4 +1,5 @@
 from pathlib import Path
+import pytest
 
 from orchestrator import subtitles, db, config, background_budget
 from orchestrator.adapters import Deferred
@@ -79,3 +80,61 @@ def test_classify_existing_queue_and_resume_after_deferral(isolated,monkeypatch)
     with db.tx() as c:c.execute('UPDATE subtitle_jobs SET next_run=now() WHERE resource_id=%s',(rid,))
     assert subtitles.one() and len(calls)==3 and calls[2]==calls[1]
     assert job(rid)['state']=='completed' and len(row(rid)['labels']['subtitles'])==2
+
+
+def test_old_snapshot_only_covers_videos_seen_in_completed_scan(isolated):
+    a=account()
+    old=video(a)
+    new=video(a,'Other.S01E04.mkv',dict(SERIES,episode=4))
+    with db.tx() as c:
+        c.execute("""INSERT INTO index_cursors(connector_id,path,scan_started_at,last_success,scan_state)
+             VALUES(%s,'/A/Season_01',now()-interval '4 days',now()-interval '2 days','{"last_page":{"page":2}}')""",(a['id'],))
+        c.execute("UPDATE resources SET last_seen_at=now()-interval '3 days' WHERE id=%s",(old,))
+        c.execute("INSERT INTO subtitle_jobs(resource_id,priority) VALUES(%s,-1),(%s,-1)",(old,new))
+        assert subtitles.classify_pending(c)==2
+    assert job(old)['state']=='completed' and job(new)['state']=='queued'
+    with db.tx() as c:
+        started=c.execute("select now()-interval '1 day' t").fetchone()['t']
+        subtitles.scanned(c,a['id'],'/A/Season_01',started)
+    assert job(new)['state']=='completed'
+    subtitles.enqueue(new,manual=True)
+    with db.tx() as c:
+        subtitles.scanned(c,a['id'],'/A/Season_01',started)
+        subtitles.observe(c,a,'/A/Season_01/Animal.Kingdom.US.S01E03.chs.srt',{'size':3})
+    assert job(new)['priority']==2 and job(new)['state']=='queued'
+    assert job(old)['priority']==1 and job(old)['state']=='queued'
+
+
+def test_manual_refresh_after_import_pages_share_quota_and_resume(isolated,monkeypatch):
+    from orchestrator import scan_schedule
+    a=account()
+    rid=video(a)
+    folder='/A/Season_01'
+    pages=[]
+    def listing(self,path,page,*,refresh,per_page):
+        pages.append((path,page,refresh))
+        assert per_page==1
+        if len(pages)==1:return {'total':0,'content':None}
+        name='ignored.txt' if page==1 else 'Animal.Kingdom.US.S01E03.1080p.chs.ass'
+        return {'total':2,'content':[{'name':name,'size':7}]}
+    monkeypatch.setattr(scan_schedule,'limits',lambda *_:dict(pages_per_hour=10,page_size=1,spacing_seconds=15))
+    class FakeDrive:
+        list=listing
+    monkeypatch.setattr(subtitles,'OpenList',lambda _:FakeDrive())
+    subtitles.discover(a,folder)
+    subtitles.enqueue(rid,manual=True)
+    with pytest.raises(Deferred):
+        subtitles.discover(a,folder,requested=True)
+    assert len(pages)==1
+    db.save_setting('scan_account_budget',{})
+    with pytest.raises(Deferred):
+        subtitles.discover(a,folder,requested=True)
+    db.save_setting('scan_account_budget',{})
+    subtitles.discover(a,folder,requested=True)
+    subtitles.discover(a,folder,requested=True)
+    assert pages==[(folder,1,False),(folder,1,True),(folder,2,False)]
+    assert job(rid)['priority']==2
+    monkeypatch.setattr(subtitles,'read',lambda *_:b'english')
+    assert subtitles.one()
+    assert job(rid)['state']=='completed' and len(row(rid)['labels']['subtitles'])==1
+    assert len(pages)==3

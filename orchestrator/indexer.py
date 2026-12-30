@@ -115,6 +115,9 @@ def one(manual_only=False):
         if complete and bounded:
             reconcile.missing(c,row['id'],cursor['path'],started)
             directory_checks.snapshot(c,row['id'],cursor['path'],seen,started,fresh=refreshed)
+            if not capacity_skipped and not row['_revisit']:
+                from . import subtitles
+                subtitles.scanned(c,row['id'],cursor['path'],started)
         delay=120 if restart else limits['spacing_seconds'] if more else limits['revisit_seconds']
         saved={} if restart or complete else {'total':total,'page':cursor['page'],'page_size':page_size,'seen':sorted(seen) if bounded else names,'bounded':bounded}
         if refreshed and more and not restart:saved['refreshed']=True

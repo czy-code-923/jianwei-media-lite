@@ -5,6 +5,9 @@ from . import background_budget, db, play_capacity, queue_capacity, resource_bud
 
 
 active = ContextVar('paced_intake', default='')
+# Set only from the worker's locked admission result, never from job JSON.
+proxy_episode = ContextVar('proxy_episode', default=None)
+proxy_stat = ContextVar('proxy_stat', default=False)
 PACE_KEY = 'intake:playback'
 MIB = 1024**2
 
@@ -56,6 +59,9 @@ def decision(c, *, queue=None, running=False):
            AND NOT EXISTS(SELECT 1 FROM live p WHERE p.item_id=d.item_id AND
                 p.viewer='emby:'||d.user_id||':'||left(d.device_key,24))) AS starting,
         EXISTS(SELECT 1 FROM live WHERE delivery='proxy') AS relay,
+        (SELECT count(*) FROM live)=1 AND
+            (SELECT count(*) FROM proxy_transfers WHERE expires_at>now())=1 AND
+            EXISTS(SELECT 1 FROM proxy_transfers WHERE expires_at>now() AND NOT system_probe) AS single_relay,
         EXISTS(SELECT 1 FROM proxy_transfers t WHERE t.expires_at>now() AND NOT t.system_probe AND
             (t.bytes=0 OR t.expires_at<now()+interval '35 seconds' OR NOT EXISTS(SELECT 1 FROM live p WHERE p.viewer=t.viewer AND
                 p.connector_id=t.connector_id AND p.delivery='proxy'))) AS unstable,
@@ -69,6 +75,8 @@ def decision(c, *, queue=None, running=False):
         return _state('hold', '起播、拖动或播放尚未稳定，自动入库暂缓')
     if flags['full']:
         return _state('hold', '播放代理已达到并发上限')
+    if flags['relay'] and not flags['single_relay']:
+        return _state('hold', '代理播放尚未确认单路稳定传输，暂停入库')
     if reason := _pressure(queue):
         return _state('hold', reason)
     retry = flags['remaining'] or 0
@@ -83,11 +91,11 @@ def decision(c, *, queue=None, running=False):
                       AND expires_at>now()) AS occupied""").fetchone()['occupied']:
             retry = 2
     if flags['relay']:
-        return _state('proxy', '代理播放稳定，单路低速识别和本地整理，网盘校验和媒体探测等待空闲', retry)
+        return _state('proxy', '单路代理稳定，优先核实已索引的单集求片和追新，普通任务仅识别和本地整理，探测等空闲', retry)
     return _state('direct', '直连稳定，云端单集优先，其余任务轮流校验、整理和核对映射，编码探测等空闲', retry)
 
 
-def unavailable(c):
+def unavailable(c, drive=None):
     """Account gates are per drive. Local-only work consumes no cloud slots."""
     excluded = []
     drives = c.execute("""SELECT a.id,a.config,a.enabled,a.circuit_until>now() OR a.next_allowed>now()
@@ -96,7 +104,10 @@ def unavailable(c):
             (SELECT count(*) FROM proxy_transfers WHERE connector_id=a.id AND expires_at>now()) AS transfers,
             (SELECT count(*) FROM playback_starts WHERE connector_id=a.id AND created_at>now()-
                 coalesce((a.config->>'play_window_seconds')::int,60)*interval '1 second') AS starts
-        FROM connectors a WHERE a.kind='openlist' AND a.enabled""").fetchall()
+        FROM connectors a WHERE a.kind='openlist' AND a.enabled AND (%s::uuid IS NULL OR a.id=%s)""",
+        (drive,drive)).fetchall()
+    if drive and not drives:
+        return [str(drive)]
     for row in drives:
         cfg = row['config']
         used = play_capacity.usage(c, row['id'])
@@ -143,22 +154,52 @@ EPISODE = """j.identity->>'media_type'='tv' AND j.identity->>'season' ~ '^[1-9][
         SELECT 1 FROM requests r WHERE r.job_id=j.id AND r.status IN ('accepted','downloading')))"""
 
 
+EPISODE_RESOURCE = """r.identity->>'media_type'='tv' AND r.identity->>'source'=j.identity->>'source'
+    AND r.identity->>'media_id'=j.identity->>'media_id'
+    AND r.identity->>'season'=j.identity->>'season' AND r.identity->>'episode'=j.identity->>'episode'
+    AND r.identity->>'library_id' IS NOT DISTINCT FROM j.identity->>'library_id'
+    AND r.available AND r.retired_at IS NULL AND r.missing_since IS NULL
+    AND (r.expires_at IS NULL OR r.expires_at>now()) AND lower(right(r.path,4))<>'.iso'
+    AND NOT r.labels ?| array['disc_image','invalid_media','content_changed','mapping_quarantine']"""
+
+
 def episode(c, mode, full, *, lock=False):
-    """Never run PT, unconfirmed downloads, media probes or proxy drive I/O here."""
+    """Relay playback admits only an exact, already indexed cloud episode."""
     if mode not in ('direct','proxy'):
         return None
     direct=mode=='direct'
-    excluded=unavailable(c) if direct else []
-    return c.execute(f"""SELECT j.id,false AS cancel_requested,w.immediate AS run_now,true AS priority_episode
+    excluded=unavailable(c)
+    return c.execute(f"""SELECT j.id,false AS cancel_requested,w.immediate AS run_now,true AS priority_episode,
+            src.id AS indexed_id,coalesce(src.connector_id::text,j.context->'files'->0->>'connector_id') AS drive
         FROM job_workset w JOIN jobs j ON j.id=w.id
+        LEFT JOIN LATERAL (
+            SELECT r.id,r.connector_id FROM resources r JOIN connectors a ON a.id=r.connector_id
+            WHERE NOT %s AND j.state='searching' AND r.asset_key=j.asset_key AND {EPISODE_RESOURCE}
+              AND NOT r.identity?'joined_through' AND a.kind='openlist' AND a.enabled
+              AND r.connector_id::text<>ALL(%s::text[]) AND r.size>0
+            ORDER BY (r.emby_item_id<>'') DESC,r.verified_at DESC NULLS LAST,r.id LIMIT 1
+        ) src ON true
         WHERE (w.foreground OR w.id IN (SELECT job_id FROM requests WHERE status IN ('accepted','downloading')))
           AND w.state IN ('searching','verifying','importing') AND w.state=j.state AND w.progress=j.progress
           AND w.next_run<=now() AND (w.lease_until IS NULL OR w.lease_until<now())
           AND NOT w.held AND NOT w.omitted AND w.state<>ALL(%s::text[]) AND {EPISODE}
+          AND (NOT %s OR NOT j.context?'artwork_when_idle')
           AND NOT EXISTS(SELECT 1 FROM jobs earlier WHERE earlier.asset_key=j.asset_key
             AND earlier.generation<j.generation AND earlier.cancel_requested
             AND earlier.state NOT IN ('completed','failed','cancelled'))
-          AND ((%s AND j.state='searching'
+          AND (%s OR (
+            (j.policy->>'_request_origin'='true' OR j.policy ? '_subscription_id' OR EXISTS(
+                SELECT 1 FROM requests r WHERE r.job_id=j.id AND r.status IN ('accepted','downloading')))
+            AND NOT j.identity ?| array['joined_through','season_start','season_end']
+            AND NOT j.context ?| array['proxy_needs_replica_check','dian_feed_id']
+            AND j.policy->>'organize_cloud' IS DISTINCT FROM 'true'
+            AND (j.state<>'searching' OR (j.policy->>'upgrade' IS DISTINCT FROM 'true'
+              AND NOT j.context ?| array['candidate','selected_candidate']))
+            AND ((j.progress<95 AND NOT j.context?'mapping_refreshed') OR (NOT j.context?'artwork_when_idle' AND EXISTS(
+                SELECT 1 FROM settings WHERE key='automation' AND value->>'media_artwork'='false')))
+            AND (NOT j.context?'organized' OR (j.context->'organized'->>0 IS NOT NULL
+                AND j.context->'organized'->1 IS NULL))))
+          AND (((%s OR src.id IS NOT NULL) AND j.state='searching'
             AND (j.context?'dian_feed_id' OR w.immediate OR j.context->>'execution_confirmed'='true'
               OR NOT j.policy?'_follow_window_until' OR
               ((j.policy->>'_follow_window_until' IS NULL OR
@@ -172,23 +213,19 @@ def episode(c, mode, full, *, lock=False):
           OR (j.state IN ('verifying','importing') AND j.progress<96
             AND j.context->'files'->1 IS NULL AND j.context->'files'->0->>'connector_id' IS NOT NULL
             AND lower(right(j.context->'files'->0->>'path',4))<>'.iso'
-            AND (%s OR (j.state='importing' AND j.progress<90 AND NOT j.context?'organized'
-              AND NOT j.context?'proxy_needs_replica_check' AND j.policy->>'organize_cloud' IS DISTINCT FROM 'true'))
-            AND (j.progress>=90 OR (j.state='importing' AND j.policy->>'organize_cloud' IS DISTINCT FROM 'true')
+            AND ((%s AND (j.progress>=90 OR (j.state='importing' AND j.policy->>'organize_cloud' IS DISTINCT FROM 'true')))
               OR j.context->'files'->0->>'connector_id'<>ALL(%s::text[]))
             AND EXISTS(SELECT 1 FROM resources r WHERE r.id=CASE WHEN j.context->'files'->0->>'id'
                  ~* '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$' THEN (j.context->'files'->0->>'id')::uuid END
               AND r.connector_id::text=j.context->'files'->0->>'connector_id'
-              AND r.identity->>'media_type'='tv' AND r.identity->>'source'=j.identity->>'source'
-              AND r.identity->>'media_id'=j.identity->>'media_id'
-              AND r.identity->>'season'=j.identity->>'season' AND r.identity->>'episode'=j.identity->>'episode'
-              AND r.identity->>'library_id' IS NOT DISTINCT FROM j.identity->>'library_id'
+              AND {EPISODE_RESOURCE}
+              AND (%s OR (NOT r.identity?'joined_through' AND r.size>0 AND EXISTS(
+                SELECT 1 FROM connectors a WHERE a.id=r.connector_id AND a.kind='openlist' AND a.enabled)))
               AND (j.state='verifying' OR r.verified_at IS NOT NULL)
-              AND r.available AND r.retired_at IS NULL AND r.missing_since IS NULL
-              AND (r.expires_at IS NULL OR r.expires_at>now()) AND lower(right(r.path,4))<>'.iso'
-              AND NOT r.labels ?| array['disc_image','invalid_media','content_changed','mapping_quarantine'])) )
+              )) )
         ORDER BY w.immediate DESC,w.next_run,w.created_at,w.id LIMIT 1""" +
-        (' FOR UPDATE OF j SKIP LOCKED' if lock else ''),(full,direct,direct,excluded)).fetchone()
+        (' FOR UPDATE OF j SKIP LOCKED' if lock else ''),
+        (direct,excluded,full,direct,direct,direct,direct,excluded,direct)).fetchone()
 
 
 def share_step(c, status, manual_only=False):
@@ -355,7 +392,13 @@ def checkpoint(c=None, row=None, scope='api'):
     state = decision(c, running=True)
     if state['mode'] not in (mode, 'idle'):
         raise Deferred('播放优先，保留本项稍后继续', retry_after=45)
+    drive=proxy_episode.get()
+    if drive and drive in unavailable(c,drive):
+        raise Deferred('播放优先，单集所在网盘暂时没有空闲额度', retry_after=60)
     if row is None:
+        return
+    if (mode=='proxy' and scope=='api' and row['kind']=='openlist' and
+            proxy_stat.get() and drive==str(row['id'])):
         return
     if (scope != 'api' or row['kind'] == 'openlist' and
             (mode != 'direct' or not play_capacity.background_allowed(row['config'], play_capacity.usage(c, row['id']))

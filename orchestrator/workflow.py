@@ -298,6 +298,9 @@ def claim(owner,manual_only=False,foreground_only=False,*,stage_limits=None):
             if not row['cancel_requested']:
                 playback_intake.reserve(c,playback)
                 job['paced_intake']=playback['mode']
+                if playback['mode']=='proxy' and row.get('priority_episode'):
+                    job['proxy_episode']=row['drive']
+                    job['indexed_id']=row['indexed_id']
             return job
         from .task_priority import follow_active
         defer_auto=not manual_only and follow_active(c)
@@ -431,11 +434,60 @@ def step(job):
     automatic=(job['context'].get('automatic_origin') and not job['cancel_requested'] and
                not job.get('foreground') and job['state'] in ('verifying','importing'))
     pacing=playback_intake.active.set(job.get('paced_intake') or ('idle' if automatic else ''))
+    relay=playback_intake.proxy_episode.set(job.get('proxy_episode'))
     try:
         playback_intake.checkpoint()
         return _step(job)
     finally:
+        playback_intake.proxy_episode.reset(relay)
         playback_intake.active.reset(pacing)
+
+
+def _episode_stat(job,account,path):
+    """Permit one OpenList size check only on the admitted episode's drive."""
+    from . import playback_intake
+    token=playback_intake.proxy_stat.set(bool(job.get('proxy_episode')))
+    try:
+        return OpenList(account).stat(path)
+    finally:
+        playback_intake.proxy_stat.reset(token)
+
+
+def _indexed_episode(job,emby):
+    """Never fall through to provider search, unlock or transfer during a relay."""
+    from . import playback_intake
+    identity,ctx=job['identity'],job['context']
+    with db.tx() as c:
+        row=c.execute(f"""SELECT r.* FROM resources r JOIN jobs j ON j.asset_key=r.asset_key
+            WHERE j.id=%s AND r.id=%s AND r.connector_id=%s AND r.size>0
+              AND NOT r.identity?'joined_through' AND {playback_intake.EPISODE_RESOURCE}""",
+            (job['id'],job['indexed_id'],job['proxy_episode'])).fetchone()
+    if not row:
+        raise Deferred('单集索引已变化，等待重新核对',retry_after=60)
+    found=emby.find(identity)
+    if found:
+        if (len(found)!=1 or str(found[0]['Id'])!=row['emby_item_id'] or not row['verified_at']):
+            raise Deferred('Emby 已有该集，等待核实对应的文件映射',retry_after=60)
+        account=next((a for a in db.connectors('openlist') if a['id']==row['connector_id']),None)
+        if not account:raise Deferred('等待网盘连接恢复',retry_after=60)
+        check=_episode_stat(job,account,row['path'])
+        if check.get('is_dir') or int(check.get('size',-1))!=row['size']:
+            raise Deferred('已映射的单集大小未核实，等待重新核对',retry_after=60)
+        ctx['emby_id']=str(found[0].get('SeriesId') or found[0]['Id'])
+        if job['policy'].get('secondary_accounts'):
+            from . import replicas
+            ctx['files']=[resource_entry(row)]
+            replicas.plan_job(job)
+        transition(job,'completed',100,ctx)
+        return
+    entry=resource_entry(row)
+    entry['name']=media.entry_name(entry['name'],identity,job['title'])
+    expected=[int(identity['episode'])]
+    if not coverage([entry],identity,expected):
+        raise Deferred('单集文件名与索引不一致，等待重新核对',retry_after=60)
+    # The next paced step verifies this exact file once; no speculative stats.
+    ctx.update(files=[entry],expected=expected)
+    transition(job,'verifying',70,ctx)
 
 
 def _step(job):
@@ -460,6 +512,8 @@ def _step(job):
         raise UpstreamError('请先配置 Emby 连接',permanent=True)
     emby=adapter(emby_rows[0])
     if job['state']=='searching':
+        if job.get('proxy_episode'):
+            return _indexed_episode(job,emby)
         if ctx.get('dian_feed_id') and 'expected' in ctx:
             transferred=transferred_share_files(job)
             if transferred:
@@ -901,8 +955,8 @@ def _step(job):
         for f in ctx['files']:
             if f.get('connector_id'):
                 row=next(x for x in db.connectors('openlist') if str(x['id'])==f['connector_id'])
-                info=OpenList(row).stat(f['path'])
-                if int(info.get('size',-1))!=f['size']:
+                info=_episode_stat(job,row,f['path'])
+                if info.get('is_dir') or int(info.get('size',-1))!=f['size']:
                     raise UpstreamError('网盘校验失败，保留本地文件')
             else:
                 p=local_path(f['path'],[config.ROOT/'downloads',config.ROOT/'library',config.ROOT/'staging'])
@@ -916,6 +970,7 @@ def _step(job):
         from . import playback_intake
         from .background_budget import playback_active
         paced=job.get('paced_intake')
+        relay_episode=job.get('proxy_episode')
         if not paced and playback_active():raise Deferred('播放优先，等待空闲后继续刮削和入库',retry_after=30)
         refresh_file_references(job)
         from . import library_routes
@@ -951,6 +1006,13 @@ def _step(job):
             from . import replicas
             replicas.plan_job(job)
             transition(job,'completed',100,ctx);return
+        # A relay episode can have reached Emby before its artwork was ready.
+        # Preserve the saved paths and finish the existing idle-only step once.
+        if ctx.get('artwork_when_idle') and not relay_episode:
+            if playback_active():raise Deferred('等待播放结束后补齐封面',retry_after=30)
+            media.finish_proxy_artwork(job,meta)
+            ctx.pop('artwork_when_idle',None)
+            playback_intake.checkpoint()
         if resume_mapped_import(job,emby,library,meta):return
         if codec_only:meta=media.metadata(identity,job['title'])
         if not ctx.get('organized'):
@@ -960,18 +1022,13 @@ def _step(job):
                 for entry in ctx['files']:libraries.place_resource(job,entry,meta)
             ctx['organized']=media.organize(job,ctx['files'],meta)
             ctx['notify_when_idle']=True
-            if paced=='proxy':
+            if paced=='proxy' and not relay_episode:
                 # Preserve the exact paths; Emby notifications can start a
                 # scan. Resume with the usual scoped notification when idle.
                 transition(job,'importing',90,ctx)
                 return
         if ctx.get('notify_when_idle'):
             playback_intake.checkpoint()
-            if ctx.get('artwork_when_idle'):
-                if playback_active():raise Deferred('等待播放结束后补齐封面再通知 Emby',retry_after=30)
-                media.finish_proxy_artwork(job,meta)
-                ctx.pop('artwork_when_idle',None)
-                playback_intake.checkpoint()
             notify_new_files(emby,library,ctx['organized'],ctx.get('new_episode_folders',[]))
             ctx.pop('new_episode_folders',None)
             ctx.pop('notify_when_idle',None)
@@ -1000,6 +1057,11 @@ def _step(job):
             # elapses, look up the exact physical folder without paging its children.
             if notify_missing_paths(emby,library,ctx,native_paths):
                 raise Deferred('Emby 正在识别本次新增文件',retry_after=60)
+            if paced and library and time.time()-ctx.get('paths_notified_at',0)>=60:
+                # A library-root refresh cannot run during playback. Keep
+                # checking the scoped notification on the paced lane instead.
+                raise Deferred('播放保护中，等待 Emby 确认新增条目，仅核对本次文件',
+                               retry_after=60 if paced=='proxy' else 30)
             if library and time.time()-ctx.get('paths_notified_at',0)>=60:
                 refresh_import_root(emby,library,native_paths,register_new=True)
             raise Deferred('Emby 正在识别本次新增文件',retry_after=30)
@@ -1065,8 +1127,11 @@ def _step(job):
                 ctx.pop(key,None)
         ctx['emby_id']=str(parent['Id'])
         if identity['media_type']=='tv' and not ctx.get('season_covers_synced'):
-            media.sync_season_covers(emby,parent['Id'],identity)
-            ctx['season_covers_synced']=True
+            if relay_episode:
+                ctx['season_covers_synced']=False
+            else:
+                media.sync_season_covers(emby,parent['Id'],identity)
+                ctx['season_covers_synced']=True
         if not ctx.get('mapping_refreshed'):
             # STRM probing can precede its Emby ID mapping. Refresh only mapped
             # items once after committing the mapping, then await recognition.
@@ -1142,6 +1207,9 @@ def resume_mapped_import(job,emby,library,meta):
         sources[str(f['id'])]=source
     if identity['media_type']=='tv' and (not ctx.get('expected') or not set(ctx['expected']).issubset(episodes)):return False
     if identity['media_type']=='movie' and str(ctx['emby_id']) not in items:return False
+    if identity['media_type']=='tv' and ctx.get('season_covers_synced') is False and not job.get('proxy_episode'):
+        media.sync_season_covers(emby,ctx['emby_id'],identity)
+        ctx['season_covers_synced']=True
     finish_import(job,emby,meta,sources)
     return True
 
@@ -1151,9 +1219,11 @@ def finish_import(job,emby,meta,known_sources=None):
     from .adapters import NoMediaTracks
     from . import probe_guard
     identity,ctx=job['identity'],job['context']
-    paced=job.get('paced_intake')=='direct' and len(ctx['files'])==1
+    paced=(job.get('paced_intake')=='direct' or job.get('proxy_episode')) and len(ctx['files'])==1
     if not ctx.get('artwork_synced'):
-        from . import artwork
+        from . import artwork,automation
+        if job.get('proxy_episode') and (ctx.get('artwork_when_idle') or automation.settings()['media_artwork']):
+            raise Deferred('已核实 Emby 映射，等待播放结束后同步封面',retry_after=60)
         artwork.tracking(emby,ctx['emby_id'],identity,ctx['files'],meta)
         ctx['artwork_synced']=True
         if not paced or not known_sources:

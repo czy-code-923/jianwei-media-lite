@@ -66,12 +66,38 @@ def classify(c,r):
     if indexed(c,r):return 1
     # The page scanner has already observed every supported file. It will
     # enqueue newly added sidecars, including those in subtitle subfolders.
-    if not r['labels'].get('subtitles') and c.execute("""SELECT 1 FROM index_cursors
-        WHERE connector_id=%s AND path=%s AND page=1 AND failures=0 AND last_error=''
-        AND scan_state?'last_page' AND NOT capacity_blocked AND refresh_requested_at IS NULL
-        AND last_success>now()-interval '24 hours'""",
-        (r['connector_id'],posixpath.dirname(r['path']))).fetchone():return None
+    # A long revisit interval does not invalidate a complete directory scan.
+    # For older snapshots require proof this exact video was seen in the pass.
+    if not r['labels'].get('subtitles') and c.execute("""SELECT 1 FROM index_cursors i
+        JOIN resources v ON v.id=%s AND v.connector_id=i.connector_id AND v.path=%s
+        WHERE i.connector_id=%s AND i.path=%s AND i.page=1 AND i.failures=0 AND i.last_error=''
+        AND i.scan_state?'last_page' AND NOT i.capacity_blocked AND i.refresh_requested_at IS NULL
+        AND (i.last_success>now()-interval '24 hours'
+             OR v.last_seen_at BETWEEN i.scan_started_at AND i.last_success)""",
+        (r['id'],r['path'],r['connector_id'],posixpath.dirname(r['path']))).fetchone():return None
     return 0
+
+
+def scanned(c,cid,folder,started):
+    """Close ordinary negative checks in the scanner's own complete snapshot.
+
+    Changed subtitle files are already queued by observe(). Where a directory
+    has indexed tracks, match in the local classifier outside the scan lock.
+    Never supersede explicit checks, retries of real tracks or in-flight reads.
+    """
+    base=folder.rstrip('/')
+    dirs=[base.lower(),*(base.lower()+'/'+d for d in sorted(FOLDERS))]
+    tracks=c.execute("""SELECT 1 FROM subtitle_files WHERE connector_id=%s
+        AND lower(regexp_replace(path,'/[^/]+$',''))=ANY(%s) LIMIT 1""",(cid,dirs)).fetchone()
+    c.execute(f"""WITH pending AS (
+        SELECT s.resource_id FROM resources r JOIN subtitle_jobs s ON s.resource_id=r.id
+        WHERE r.connector_id=%s AND regexp_replace(r.path,'/[^/]+$','')=%s
+        AND r.last_seen_at>=%s AND {CHECKABLE} AND NOT r.labels?'subtitles'
+        AND s.state='queued' AND s.priority<=0 AND s.lease_until IS NULL
+        LIMIT 128 FOR UPDATE OF s SKIP LOCKED)
+        UPDATE subtitle_jobs s SET state=%s,priority=%s,error='',updated_at=now(),next_run=now()
+        FROM pending p WHERE s.resource_id=p.resource_id""",
+        (cid,base,started,'queued' if tracks else 'completed',-1 if tracks else 0))
 
 
 def enqueue(rid,*,manual=False):
@@ -96,7 +122,7 @@ def classify_pending(c):
     rows=c.execute(f"""SELECT r.id,r.connector_id,r.path,r.labels,r.identity,s.revision
         FROM subtitle_jobs s JOIN resources r ON r.id=s.resource_id
         WHERE s.state='queued' AND s.priority=-1 AND (s.lease_until IS NULL OR s.lease_until<now())
-        AND {CHECKABLE} ORDER BY s.next_run LIMIT 24 FOR UPDATE OF s SKIP LOCKED""").fetchall()
+        AND {CHECKABLE} ORDER BY s.next_run LIMIT 48 FOR UPDATE OF s SKIP LOCKED""").fetchall()
     for row in rows:
         level=classify(c,row)
         c.execute("""UPDATE subtitle_jobs SET priority=%s,state=%s,
@@ -106,30 +132,66 @@ def classify_pending(c):
     return len(rows)
 
 
+def _page_budget(account,rule):
+    """Share directory page quota with indexer, then use the normal API slot."""
+    from . import scan_schedule,background_budget
+    now=int(time.time());cid=str(account['id'])
+    with db.tx() as c:
+        c.execute('SELECT pg_advisory_xact_lock(67922156)')
+        if background_budget.playback_active(c):raise Deferred('播放优先，稍后检查字幕目录',retry_after=60)
+        row=c.execute("SELECT value FROM settings WHERE key='scan_account_budget'").fetchone()
+        gates=row['value'] if row else {}
+        gate=gates.get(cid,{})
+        turns=scan_schedule.recent(gate,now)
+        due=max(gate.get('next',0),turns[-1]+rule['spacing_seconds'] if turns else 0)
+        if len(turns)>=rule['pages_per_hour']:due=max(due,turns[0]+3600)
+        if due>now:raise Deferred('等待网盘目录扫描额度',retry_after=due-now+1)
+        gates[cid]=gate|{'turns':[*turns,now],'next':now+rule['spacing_seconds']}
+        c.execute("""INSERT INTO settings(key,value) VALUES('scan_account_budget',%s)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()""",(Jsonb(gates),))
+
+
 def discover(account,folder,*,requested=False):
-    # Per-directory gate, no force refresh, no recursive traversal. New index
-    # snapshots add sidecars independently, including files added after import.
+    """Read one bounded page, sharing the pass across videos in this folder."""
+    from . import scan_schedule,automation
     key='subtitle-dir:'+digest(str(account['id'])+'\0'+folder)
     gate=db.setting(key,{})
-    if time.time()-gate.get('seen',0)<(60 if requested else 21600):return
-    drive=OpenList(account);data=drive.list(folder,1);content=data.get('content')
-    if content is None and data.get('total')==0:content=[]
-    if not isinstance(content,list):raise UpstreamError('字幕目录快照尚未就绪')
-    folders=[]
+    if not gate.get('todo') and time.time()-gate.get('seen',0)<(60 if requested else 21600):
+        if not requested or gate.get('requested'):return
+    rule=scan_schedule.limits(account,automation.settings())
+    # A manual request must not adopt a stale cached automatic listing.
+    if requested and not gate.get('requested'):gate={}
+    requested=bool(requested or gate.get('todo') and gate.get('requested'))
+    todo=gate.get('todo') or [folder]
+    current=todo[0];page=gate.get('page',1)
+    width=gate.get('width',rule['page_size'])
+    _page_budget(account,rule)
+    with scan_schedule.page_turn(account):
+        data=OpenList(account).list(current,page,refresh=requested and page==1,per_page=width)
+    total=data.get('total');content=data.get('content')
+    if content is None and total==0:content=[]
+    if (not isinstance(content,list) or type(total)!=int or total<0
+            or len(content)!=min(width,total-(page-1)*width)
+            or gate.get('total',total)!=total):
+        db.save_setting(key,{})
+        raise Deferred('字幕目录分页变化或未读全，等待重新扫描',retry_after=120)
     with db.tx() as c:
         for entry in content:
             name=entry.get('name','')
             if not name or '/' in name or '\\' in name or name in ('.','..'):continue
-            if entry.get('is_dir') and name.casefold() in FOLDERS:folders.append(folder+'/'+name)
-            else:observe(c,account,folder+'/'+name,entry)
-    # Leave large directories to the existing persistent pagination scanner.
-    for subfolder in folders[:3]:
-        listing=drive.list(subfolder,1)
-        with db.tx() as c:
-            for entry in (listing.get('content') or [])[:100]:
-                name=entry.get('name','')
-                if name and '/' not in name and '\\' not in name and not entry.get('is_dir'):observe(c,account,subfolder+'/'+name,entry)
-    db.save_setting(key,{'seen':int(time.time())})
+            path=posixpath.join(current,name)
+            if entry.get('is_dir'):
+                if current==folder and name.casefold() in FOLDERS and path not in todo and len(todo)<=len(FOLDERS):
+                    todo.append(path)
+            else:observe(c,account,path,entry)
+    if total<=page*width:
+        todo.pop(0);page=0
+    if todo:
+        pending=dict(todo=todo,page=page+1,width=width,requested=requested)
+        if page:pending['total']=total
+        db.save_setting(key,pending)
+        raise Deferred('按网盘限流继续核对字幕目录下一页',retry_after=rule['spacing_seconds'])
+    db.save_setting(key,{'seen':int(time.time()),'requested':requested})
 
 
 def language(name):
@@ -326,6 +388,6 @@ def install(app,admin):
     def repair(body:Batch):
         with db.tx() as c:
             rows=c.execute(f"SELECT id FROM resources r WHERE id=ANY(%s) AND {CHECKABLE}",(body.ids,)).fetchall()
-        if not rows:return {'ok':True,'message':'没有可检查的映射，请先核对源文件和入库状态'}
+        if not rows:return {'ok':True,'skipped':True,'message':'没有可检查的映射，请先核对源文件和入库状态'}
         for row in rows:enqueue(row['id'],manual=True)
-        return {'ok':True,'message':'已排队检查 '+str(len(rows))+' 个资源的外挂字幕；按目录缓存与账号预算执行，不下载视频'}
+        return {'ok':True,'count':len(rows),'message':'已排队检查 '+str(len(rows))+' 个资源的外挂字幕。同目录合并刷新，按网盘限流执行，不下载视频。'}

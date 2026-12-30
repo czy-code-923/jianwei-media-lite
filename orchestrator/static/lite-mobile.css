@@ -254,6 +254,8 @@
   }
   #app .record-pager button { padding-inline: 9px; }
   #app .record-pager span { text-wrap: balance; }
+  #app .record-pager .page-jump { grid-column: 1 / -1; justify-content: center; }
+  #app .record-pager .page-jump input { min-height: var(--touch); font-size: 16px; }
 }
 
 @media (max-width: 520px) {

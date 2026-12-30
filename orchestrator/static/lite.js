@@ -147,6 +147,13 @@ function readSources(f){
 }
 function refreshFields(){
   const form=$('#editor');
+  if(form.elements.resource_action){
+    const organize=form.elements.resource_action.value==='organize';
+    for(const name of ['all_pending','organize','source']){
+      const input=form.elements[name];
+      if(input){input.disabled=!organize;input.closest('label').hidden=!organize;}
+    }
+  }
   const choice=form.querySelector('[data-source-choices]');
   if(choice)choice.hidden=form.elements.source_mode.value==='auto';
   const kind=form.querySelector('[data-connector-credentials]');
@@ -238,7 +245,7 @@ let sessionRevision=0, sessionProbe=null,logoutPending=false;
 const pagedViews=new Set(['jobs','requests','resources','audit','subscriptions']);
 const selectedRows=new Map();
 const selectionLimit=100;
-let pageCount=1, archivedList=false;
+let archivedList=false;
 let torrentRows=[], lookupQuery='', searchOptions={}, resourceQuery=null;
 let titleResults=[],titleQuery='',familyPoll=false;
 const lineModes={direct:'302 直连',proxy:'服务器代理',auto:'自动选择'};
@@ -551,12 +558,20 @@ function selectRows(inputs,checked){
   }
   syncSelection();
 }
-function paging(data){
+function paging(data,batch=''){
+  const current=Number(data.page)||pageNo;
   const size=Number(data.page_size)||30;
-  const total=Number.isFinite(data.total)?data.total:(pageNo-1)*size+data.items.length;
-  const max=Math.max(1,Math.ceil(total/size));
-  const label=`第 ${Math.min(pageNo,max)} / ${max} 页 · 共 ${total} 项`;
-  return {max,html:total>size?`<nav class="record-pager" aria-label="列表分页"><button type="button" data-action="previous-page" ${pageNo<=1?'disabled':''}>上一页</button><span>${label}</span><button type="button" data-action="next-page" ${pageNo>=max?'disabled':''}>下一页</button></nav>`:''};
+  const total=Number.isFinite(data.total)?data.total:(current-1)*size+data.items.length;
+  const limit=!batch&&['jobs','subscriptions'].includes(page)?100000:10000;
+  const max=Math.max(1,Math.min(limit,Math.ceil(total/size)));
+  const label=`第 ${Math.min(current,max)} / ${max} 页 · 共 ${total} 项`+(total>limit*size?'（已达翻页上限，请缩小筛选范围）':'');
+  return {max,html:max>1?`<nav class="record-pager" aria-label="${batch?'批次结果':'列表'}分页" data-current="${current}" data-batch="${esc(batch)}">
+    <button type="button" data-action="previous-page" ${current<=1?'disabled':''}>上一页</button>
+    <span>${label}</span>
+    <button type="button" data-action="next-page" ${current>=max?'disabled':''}>下一页</button>
+    <div class="page-jump"><input type="number" min="1" max="${max}" step="1" inputmode="numeric" enterkeyhint="go" placeholder="页码" aria-label="跳转页码（1 至 ${max}）">
+      ${btn('跳转','jump-page')}</div>
+  </nav>`:''};
 }
 const detail=x=>`<pre>${esc(JSON.stringify(x,null,2))}</pre>`;
 const timeDisplay=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
@@ -956,12 +971,19 @@ const terminalJob=new Set(['completed','failed','cancelled']);
 function subtitleSummary(row){
   if(!row.subtitle_enabled)return '';
   const saved=Object.keys(row.labels?.subtitles||{}).length;
-  const waiting=row.subtitle_state==='queued';
-  const status=row.subtitle_state==='failed'?'字幕需复查':!waiting?'':row.subtitle_running?'正在检查字幕':
-    row.subtitle_error?'等待重试':row.subtitle_priority===2?'已预约重新检查':
-    row.subtitle_priority===1?'已匹配，等待同步':'待核对字幕索引';
-  if(saved)return ['外挂字幕 '+saved+' 个文件',status].filter(Boolean).join(' · ');
-  return status||(row.subtitle_state==='completed'?'未匹配到外挂字幕':'');
+  const matched=row.subtitle_priority===1;
+  let status='';
+  if(row.subtitle_state==='failed')status='字幕同步失败';
+  else if(row.subtitle_state==='queued'){
+    if(row.subtitle_running)status=matched?'正在同步外挂字幕':'正在检查外挂字幕';
+    else if(row.subtitle_priority===-1)status='旧记录待核对字幕索引';
+    else if(row.subtitle_error)status='字幕同步等待重试';
+    else if(row.subtitle_priority===2)status='已预约重新检查字幕';
+    else status=matched?'外挂字幕已匹配，等待同步':'等待扫描字幕目录';
+  }else if(row.subtitle_state==='completed'&&!saved){
+    status=row.connector_id?'同目录索引已核对，未匹配到外挂字幕':'已检查，未匹配到外挂字幕';
+  }
+  return [saved?'已保存外挂字幕 '+saved+' 个文件':'',status].filter(Boolean).join(' · ');
 }
 function mediaScope(identity={}){
   identity=identity||{};
@@ -1231,7 +1253,6 @@ function showPage(result,view,keepMarkup=false,manual=false){
     return;
   }
   clearOverview();
-  pageCount=result.listPaging?.max||1;
   if(!keepMarkup){
     if(view==='overview'&&me.role!=='admin'&&node.querySelector('.family-dashboard'))refreshFamilyOverview(node,result.html);
     else node.innerHTML=result.html;
@@ -1649,7 +1670,7 @@ function showSearchResults(d){
       esc(x.site),esc(bytes(x.size)+' · '+(x.seeders||0)+' 做种'),x.download_blocked?esc(x.download_blocked):btn('确认获取','search-execute',x.id)
     ])));
 }
-async function action(a,id){
+async function action(a,id,button){
   if(a==='brand-name'||a==='brand-icon'){
     const emby=id==='emby',target=a==='brand-name'?'name':'icon';
     const value=await api('lite/branding'+(emby?'/emby?target='+target:''));
@@ -1950,7 +1971,7 @@ if(a==='batch-jobs'||a==='batch-subscriptions'){
 }
 if(a==='clear-selection'){selectedRows.clear();syncSelection();return}
 if(a==='toggle-archive-list'){archivedList=!archivedList;$('#state').value='';return resetPage()}
-if(a==='previous-page'||a==='next-page')return turnPage(a==='next-page'?1:-1);
+if(a==='previous-page'||a==='next-page'||a==='jump-page')return turnPage(button);
 if(a==='subscription'||a==='subscription-new'){
   const picked=a==='subscription-new'?metadataItems[Number(id)]:null;
   const x=(!picked&&windowItems.find(x=>x.id===id))||{title:picked?.title||'',identity:{source:picked?.source||'tmdb',media_type:'tv',media_id:picked?.media_id,metadata_links:picked?.metadata_links,season:1},policy:{},enabled:true};
@@ -2093,15 +2114,19 @@ if(a==='resource-batch'){
   const imported=status==='imported',pending=status==='pending',all=status==='all';
   const providers=pending||imported?[]:(await api('lite/metadata-sources')).items.filter(row=>row.configured);
   const label=mappingStates[status]||'待匹配和待入库';
-  const hint=imported?'只刷新已勾选的已入库资源。':pending?'入库时沿用已确认的资料。':all?'识别与入库只处理待匹配和待入库资源。重刮只处理已勾选的已入库资源。':'仅处理尚未确认作品的资源。';
+  const hint=all||imported?(all?'识别与入库只处理待匹配和待入库资源。':'')+'刷新资料和检查外挂字幕仅处理勾选的已入库资源，每次最多 '+selectionLimit+' 项。':pending?'入库时沿用已确认的资料。':'仅处理尚未确认作品的资源。';
   return modal('批量处理资源',`<p>已勾选 ${ids.length} 项。${hint}</p>`+
-    (all?select('resource_action','操作',[['organize','识别与入库'],['rescrape','刷新已入库资料']],'organize'):'')+
+    (all||imported?select('resource_action','操作',[...(all?[['organize','识别与入库']]:[]),['rescrape','刷新已入库资料'],['subtitles','检查外挂字幕']],all?'organize':'rescrape'):'')+
     (imported?'':field('all_pending','处理当前筛选下的全部'+label+'资源（最多 1000 项）',!ids.length,'checkbox'))+
     (pending||imported?'':field('organize','识别通过后自动入库',true,'checkbox')+
       select('source','匹配资料源',[['','按现有优先级'],...providers.map(row=>[row.id,row.name+(row.canonical?'':' · 辅助确认')])],''))+
     field('confirm','确认提交此批次',false,'checkbox'),f=>{
       if(!f.has('confirm')||(!f.has('all_pending')&&!ids.length))throw Error('请选择处理范围并确认');
       const all_pending=f.has('all_pending');
+      if(f.get('resource_action')==='subtitles'){
+        if(!ids.length||ids.length>selectionLimit||all_pending)throw Error('请明确勾选 1 至 '+selectionLimit+' 项已入库资源');
+        return api('resources/subtitles','POST',{ids}).then(result=>{if(!result.skipped)selectedRows.clear();return result});
+      }
       if(imported||f.get('resource_action')==='rescrape'){
         if(!ids.length||all_pending)throw Error('重刮只接受明确勾选的资源，请关闭所有待处理项');
         return api('resources/auto-organize','POST',{ids,rescrape_mapped:true}).then(result=>{if(!result.skipped)selectedRows.clear();return result});
@@ -2113,12 +2138,7 @@ if(a==='resource-batch'){
     });
 }
 if(a==='resource-batch-result'){
-  const [batch,page='1']=id.split('/');
-  const result=await api('resources/automation/'+batch+'?page='+page);
-  return modal('自动识别与入库结果',list([['处理进度',`${result.cursor}/${result.total}`],['结果数',result.result_total]])+
-    table(['文件','结果','说明'],result.items.map(x=>[esc(x.path),esc(processStates[x.state]||x.state),esc(x.reason)]))+
-    (result.page>1?btn('上一页','resource-batch-result',batch+'/'+(result.page-1)):'')+
-    (result.page*result.page_size<result.result_total?btn('下一页','resource-batch-result',batch+'/'+(result.page+1)):''));
+  return batchResult(id,1,button);
 }
 if(a==='resource-batch-cancel')return api('resources/automation/'+id+'/cancel','POST',{});
 if(a==='relocate'){
@@ -2605,7 +2625,7 @@ document.addEventListener('change',e=>{
     const all=document.querySelector('#editor [name=all_libraries]');
     if(all)all.checked=false;
   }
-  if(['kind','source_mode','subscription_mode','follow_schedule','window_end_mode','media_type','mode','regional','regional_source','inherit_primary','show_household_password','all_accounts','visibility_mode'].includes(e.target.name))refreshFields();
+  if(['kind','resource_action','source_mode','subscription_mode','follow_schedule','window_end_mode','media_type','mode','regional','regional_source','inherit_primary','show_household_password','all_accounts','visibility_mode'].includes(e.target.name))refreshFields();
   if(e.target.name==='gateway_id'){
     const drive=gatewayRows.find(x=>x.id===e.target.value);
     if(drive)$('#drive-play-settings').innerHTML=driveSettings(drive.config);
@@ -2616,7 +2636,7 @@ document.addEventListener('change',e=>{
 });
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;if(b.dataset.action==='domain-alias-remove'){b.closest('.domain-alias').remove();return;}b.disabled=true;
   const pending=setTimeout(()=>b.setAttribute('aria-busy','true'),180);
-  try{const d=await action(b.dataset.action,b.dataset.id);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{clearTimeout(pending);b.removeAttribute('aria-busy');b.disabled=false}});
+  try{const d=await action(b.dataset.action,b.dataset.id,b);if(d&&!$('#dialog').open){toast(d.message||'操作已记录');await load()}}catch(err){toast(err.message)}finally{clearTimeout(pending);b.removeAttribute('aria-busy');b.disabled=false}});
 $('#login-form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('lite/login','POST',Object.fromEntries(new FormData(e.target)));e.target.elements.password.value='';await boot()}catch(err){$('#login-error').textContent=err.message}finally{b.disabled=false}};
 const sessionConnectionPanel=document.createElement('section');
 sessionConnectionPanel.className='login-card';
@@ -2656,12 +2676,44 @@ async function signOut(){
 }
 $('#logout').onclick=signOut;
 function resetPage(){pageNo=1;selectedRows.clear();return load()}
-function turnPage(direction){
-  const next=pageNo+direction;
-  if(next<1||next>pageCount||$('#content').hasAttribute('aria-busy'))return;
-  pageNo=next;
-  return load();
+async function batchResult(batch,next,source){
+  const result=await api('resources/automation/'+batch+'?page='+next);
+  if(!source.isConnected||Boolean(source.closest('#dialog'))!==$('#dialog').open)return;
+  const pager=paging({...result,total:result.result_total},batch);
+  if(next>pager.max)return batchResult(batch,pager.max,source);
+  modal('自动识别与入库结果',list([['处理进度',`${result.cursor}/${result.total}`],['结果数',result.result_total]])+
+    table(['文件','结果','说明'],result.items.map(x=>[esc(x.path),esc(processStates[x.state]||x.state),esc(x.reason)]))+pager.html);
 }
+async function turnPage(button){
+  const pager=button.closest('.record-pager');
+  if(pager.closest('[aria-busy=true]'))return;
+  const input=pager.querySelector('input'),current=Number(pager.dataset.current),max=Number(input.max);
+  const jump=button.dataset.action==='jump-page';
+  const next=jump?input.valueAsNumber:current+(button.dataset.action==='next-page'?1:-1);
+  if(!Number.isSafeInteger(next)||next<1||next>max||(jump&&!/^\d+$/.test(input.value))){
+    input.setCustomValidity('请输入 1 至 '+max+' 之间的整数页码');
+    input.reportValidity();input.select();return;
+  }
+  if(next===current)return;
+  pager.setAttribute('aria-busy','true');
+  try{
+    if(pager.dataset.batch)await batchResult(pager.dataset.batch,next,pager);
+    else{pageNo=next;await load();}
+    const mounted=pager.dataset.batch?$('#dialog[open] .record-pager'):$('#content .record-pager');
+    if(mounted&&mounted!==pager&&mounted.dataset.current===String(next)&&mounted.dataset.batch===pager.dataset.batch){
+      const title=mounted.closest('dialog,.card')?.querySelector('h2');
+      if(title){title.tabIndex=-1;title.focus({preventScroll:true});title.scrollIntoView({block:'start'});}
+    }
+  }finally{pager.removeAttribute('aria-busy')}
+}
+document.addEventListener('input',event=>{
+  if(event.target.matches('.page-jump input'))event.target.setCustomValidity('');
+});
+document.addEventListener('keydown',event=>{
+  if(event.key!=='Enter'||event.isComposing||!event.target.matches('.page-jump input'))return;
+  event.preventDefault();
+  event.target.closest('.page-jump').querySelector('button').click();
+});
 $('#content').addEventListener('change',event=>{
   const input=event.target;
   if(input.matches('[data-row-select]'))selectRows([input],input.checked);
@@ -2758,7 +2810,7 @@ $('#global-search')?.addEventListener('submit',event=>{
   }
 });
 setInterval(async()=>{
-  if(familyPoll||document.hidden||!me||$('#shell').hidden||$('#dialog').open||$('#content').hasAttribute('aria-busy'))return;
+  if(familyPoll||document.hidden||!me||$('#shell').hidden||$('#dialog').open||$('#content').hasAttribute('aria-busy')||$('.record-pager:focus-within'))return;
   if((['overview','gateway'].includes(page)&&me.role!=='admin')||page==='requests'){
     familyPoll=true;
     try{await load({passive:true})}finally{familyPoll=false;}

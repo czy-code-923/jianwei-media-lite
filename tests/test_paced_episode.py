@@ -121,32 +121,39 @@ def advance(jid,real=False):
             c.execute("UPDATE operation_leases SET expires_at=now() WHERE key=%s",(playback_intake.PACE_KEY,))
             c.execute("UPDATE connectors SET next_allowed=now()")
             return
+        mode=playback_intake.decision(c)['mode']
         seconds=c.execute("""SELECT extract(epoch FROM (greatest(next_run,
             (SELECT expires_at FROM operation_leases WHERE key=%s AND %s))-now())) AS wait
-            FROM jobs WHERE id=%s""",(playback_intake.PACE_KEY,playback_intake.decision(c)['mode']!='idle',
+            FROM jobs WHERE id=%s""",(playback_intake.PACE_KEY,mode!='idle',
                                     jid)).fetchone()['wait']
-    assert seconds<35
+    assert seconds<(65 if mode=='proxy' else 35)
     time.sleep(max(0,float(seconds))+.05)
+    if mode=='proxy':
+        # Simulate ongoing playback heartbeats between real paced steps.
+        with db.tx() as c:
+            c.execute("UPDATE proxy_transfers SET bytes=bytes+20000000,expires_at=now()+interval '60 seconds'")
+            c.execute("UPDATE playback_leases SET expires_at=now()+interval '180 seconds'")
 
 
 @pytest.mark.parametrize('mode,origin,tracks',[
     ('idle','request',True),('idle','follow',True),
     ('direct','request',False),('direct','follow',True),
     ('direct','search',True),('direct','linked',True),
+    ('proxy','request',False),('proxy','follow',True),('proxy','linked',True),
 ])
 def test_single_episode_timing(drive,server,tmp_path,mode,origin,tracks):
     real=os.environ.get('JW_PACED_EPISODE_REALTIME')=='1'
     server['tracks']=tracks
     backlog=job(drive,999)
     jid,rid=queue_episode(drive,origin)
-    lookup=mode=='direct' and origin in ('request','follow')
+    lookup=mode!='idle' and origin in ('request','follow')
     if lookup:
         with db.tx() as c:
             c.execute("UPDATE jobs SET state='searching',progress=0,context='{}' WHERE id=%s",(jid,))
-    if mode=='direct':start(drive)
+    if mode!='idle':start(drive,mode)
     started=time.monotonic()
     events={}
-    expected=[80,90,95,100 if tracks and mode=='direct' else 96]
+    expected=[80,90,95,100 if tracks and mode!='idle' else 96]
     if lookup:expected.insert(0,70)
     if mode=='idle':expected.append(100)
     for index,progress in enumerate(expected):
@@ -167,10 +174,11 @@ def test_single_episode_timing(drive,server,tmp_path,mode,origin,tracks):
                 assert workflow.emby_paths([stream])[0] in server['changes']
                 pipeline=api.task_pipeline(c)
                 assert (pipeline['resources'],pipeline['awaiting_codec'],pipeline['completed_today'])==(1,0,0)
-        if mode=='direct':
-            assert 0<decision()['retry_seconds']<=30
+        if mode!='idle':
+            pace=60 if mode=='proxy' else 30
+            assert pace-10<decision()['retry_seconds']<=pace
             assert not workflow.claim('second-worker')
-    assert server['reads']==1+int(lookup)
+    assert server['reads']==1+int(lookup and mode=='direct')
     with db.tx() as c:
         pipeline=api.task_pipeline(c)
         assert pipeline['resources']==1 and pipeline['completed_today']==int(tracks)
@@ -181,7 +189,9 @@ def test_single_episode_timing(drive,server,tmp_path,mode,origin,tracks):
     if not tracks:
         # During playback no ffprobe. A native track becomes available later.
         assert current['state']=='importing'
-        with db.tx() as c:play_capacity.event(c,'viewer','1',stop=True)
+        with db.tx() as c:
+            play_capacity.event(c,'viewer','1',stop=True)
+            c.execute('DELETE FROM proxy_transfers')
         server['tracks']=True
         advance(jid,real)
         assert workflow.work_once('resumed')
@@ -194,30 +204,141 @@ def test_single_episode_timing(drive,server,tmp_path,mode,origin,tracks):
         print('existing episode',origin,mode,'stage seconds',events,flush=True)
 
 
-def test_proxy_keeps_new_episode_local_until_idle(drive,server,tmp_path):
+def test_proxy_maps_before_idle_artwork_without_rewriting_files(drive,server,tmp_path,monkeypatch):
+    from orchestrator import artwork
+    db.save_setting('automation',{'auto_import':True,'media_artwork':True})
     jid,_=queue_episode(drive,'request',verified=True)
     start(drive,'proxy')
-    assert workflow.work_once('local')
+    calls=[]
+    monkeypatch.setattr(media,'finish_proxy_artwork',lambda *a:calls.append('local'))
+    monkeypatch.setattr(media,'sync_season_covers',lambda *a:calls.append('season'))
+    monkeypatch.setattr(artwork,'tracking',lambda *a:calls.append('artwork'))
+    assert workflow.work_once('notify')
+    stream,=(tmp_path/'library').rglob('*.strm')
+    assert workflow.emby_paths([stream])[0] in server['changes']
+    advance(jid)
+    assert workflow.work_once('map')
     with db.tx() as c:
         current=c.execute('SELECT * FROM jobs WHERE id=%s',(jid,)).fetchone()
-        assert current['progress']==90 and current['context']['notify_when_idle']
-    assert list((tmp_path/'library').rglob('*.strm'))
-    assert not server['changes'] and not server['reads']
+        assert current['progress']==95 and current['context']['artwork_when_idle']
+        assert current['context']['mapping_refreshed'] and not current['context'].get('artwork_synced')
+    assert not calls and not server['reads']
     advance(jid)
     assert not workflow.claim('still-playing')
+    next_episode=EPISODE|{'episode':7}
+    next_id=resource('/drive/Fixture.S01E07.mkv',identity=next_episode,account=drive)
+    with db.tx() as c:
+        next_job=workflow.create_job('Fixture',next_episode,
+            {'mode':'cloud_direct','organize_cloud':False,'_request_origin':True},conn=c)
+        assert playback_intake.episode(c,'direct',[])['id']==next_job['id']
+    leased=workflow.claim('next-episode')
+    assert leased['id']==next_job['id'] and leased['indexed_id']==next_id
+    assert not workflow.claim('same-second')
+    with db.tx() as c:
+        play_capacity.event(c,'viewer','1',stop=True)
+        c.execute('DELETE FROM proxy_transfers')
+    monkeypatch.setattr(media,'organize',lambda *a:pytest.fail('repeated STRM'))
+    assert workflow.work_once('idle')
+    assert calls==['local','season','artwork']
+    with db.tx() as c:
+        assert not c.execute('SELECT context FROM jobs WHERE id=%s',(jid,)).fetchone()['context'].get('artwork_when_idle')
 
 
-@pytest.mark.parametrize('guard',['proxy','starting','seeking','backoff','reserve'])
-def test_no_foreground_stat_under_pressure(drive,server,guard):
+def test_proxy_exact_path_miss_cannot_enumerate_or_assume_missing():
+    from orchestrator import episode_lookup
+    from test_episode_lookup import Native,episode
+    emby=Native()
+    token=playback_intake.proxy_episode.set(str(uuid.uuid4()))
+    try:
+        with pytest.raises(adapters.Deferred,match='未读全'):
+            episode_lookup.lookup(emby,'show',1,native_paths={episode(1117)['Path']})
+        assert len(emby.requests)==2 and emby.requests[-1][1]['StartIndex']==0
+    finally:
+        playback_intake.proxy_episode.reset(token)
+
+
+@pytest.mark.parametrize('mode',['proxy','direct'])
+@pytest.mark.parametrize('guard',['starting','seeking','backoff','reserve','api','starts'])
+def test_no_foreground_stat_under_pressure(drive,server,guard,mode):
     queue_episode(drive,'follow')
-    start(drive,'proxy' if guard=='proxy' else 'direct',stable=guard!='starting')
+    start(drive,mode,stable=guard!='starting')
     with db.tx() as c:
         if guard=='seeking':play_capacity.event(c,'viewer','1',seeking=True)
         if guard=='backoff':c.execute("UPDATE connectors SET circuit_until=now()+interval '5 minutes' WHERE id=%s",(drive,))
         if guard=='reserve':c.execute("""UPDATE connectors SET config=config||'{"play_max_concurrent":2}' WHERE id=%s""",(drive,))
+        if guard=='api':c.execute("UPDATE connectors SET next_allowed=now()+interval '2 minutes' WHERE id=%s",(drive,))
+        if guard=='starts':c.execute("""UPDATE connectors SET config=config||'{"play_max_starts":1}' WHERE id=%s""",(drive,))
     assert not queue_service.ready_lanes(False)['workflow_concurrency']
     assert not workflow.work_once('limited')
     assert not server['changes'] and not server['reads']
+
+
+def test_proxy_only_uses_spare_capacity_on_the_episode_drive(drive,server):
+    viewer=uuid.uuid4()
+    with db.tx() as c:
+        c.execute("""INSERT INTO connectors(id,kind,name,enabled,config) VALUES
+            (%s,'openlist','watch',true,'{"play_max_concurrent":2,"relay_max_transfers":1}')""",(viewer,))
+    start(viewer,'proxy')
+    jid,_=queue_episode(drive,'follow')
+    with db.tx() as c:
+        assert str(viewer) in playback_intake.unavailable(c)
+        assert playback_intake.episode(c,'proxy',[])['id']==jid
+    assert workflow.work_once('other-drive')
+    assert server['reads']==1
+    with db.tx() as c:
+        c.execute("UPDATE connectors SET config=config||'{\"play_max_concurrent\":2}' WHERE id=%s",(drive,))
+        c.execute("UPDATE playback_leases SET connector_id=%s",(drive,))
+        c.execute("UPDATE proxy_transfers SET connector_id=%s",(drive,))
+    advance(jid)
+    assert not workflow.work_once('same-drive')
+    assert not server['changes']
+
+
+def test_proxy_rechecks_slot_at_stat_and_drops_permission_after_deferral(drive,server,monkeypatch):
+    queue_episode(drive,'follow')
+    start(drive,'proxy')
+    row=db.connectors('openlist')[0]
+    original=workflow.OpenList.stat
+    def interrupted(cloud,path):
+        assert playback_intake.proxy_stat.get() and playback_intake.proxy_episode.get()==str(drive)
+        with db.tx() as c:play_capacity.demand(c,drive,'next','2')
+        return original(cloud,path)
+    monkeypatch.setattr(workflow.OpenList,'stat',interrupted)
+    assert workflow.work_once('yield')
+    assert not playback_intake.proxy_episode.get() and not playback_intake.proxy_stat.get()
+    assert not server['reads'] and not server['changes']
+    with db.tx() as c:
+        current=c.execute('SELECT state,attempt,lease_until FROM jobs').fetchone()
+        assert current==dict(state='verifying',attempt=0,lease_until=None)
+        assert c.execute('SELECT next_allowed FROM connectors WHERE id=%s',(drive,)).fetchone()['next_allowed']==row['next_allowed']
+        assert not c.execute('SELECT 1 FROM account_leases').fetchone()
+
+
+def test_proxy_never_searches_unlocks_or_admits_heavy_jobs(drive,server,monkeypatch):
+    from orchestrator import sources
+    monkeypatch.setattr(sources,'collect',lambda *a,**k:pytest.fail('external search'))
+    jid,rid=queue_episode(drive,'request')
+    start(drive,'proxy')
+    with db.tx() as c:
+        for patch in ({'organize_cloud':True},{'mode':'upload_then_delete'}):
+            c.execute('UPDATE jobs SET policy=policy||%s WHERE id=%s',(Jsonb(patch),jid))
+            assert not playback_intake.episode(c,'proxy',[])
+            c.execute("""UPDATE jobs SET policy=policy||'{"organize_cloud":false,"mode":"cloud_direct"}'""")
+        for stage in ('downloading','uploading'):
+            c.execute('UPDATE jobs SET state=%s WHERE id=%s',(stage,jid))
+            assert not playback_intake.episode(c,'proxy',[])
+        c.execute("UPDATE jobs SET state='searching',progress=0,context='{}' WHERE id=%s",(jid,))
+        assert playback_intake.episode(c,'proxy',[])['indexed_id']==rid
+        for extra in ({'candidate':{'kind':'cloud_share'}},{'selected_candidate':{}},{'dian_feed_id':str(uuid.uuid4())}):
+            c.execute('UPDATE jobs SET context=%s WHERE id=%s',(Jsonb(extra),jid))
+            assert not playback_intake.episode(c,'proxy',[])
+        c.execute("UPDATE jobs SET context='{}' WHERE id=%s",(jid,))
+        for invalid in ({'episode':7},{'season':2},{'library_id':'private'},{'joined_through':7}):
+            c.execute('UPDATE resources SET identity=%s WHERE id=%s',(Jsonb(EPISODE|invalid),rid))
+            assert not playback_intake.episode(c,'proxy',[])
+        c.execute('DELETE FROM resources WHERE id=%s',(rid,))
+    assert not workflow.work_once('no-index')
+    assert not server['reads'] and not server['changes']
 
 
 def test_priority_requires_exact_single_episode(drive):
