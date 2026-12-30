@@ -1414,6 +1414,12 @@ def save_resource(job, connector_id, path, size, *, file_name=None):
             identity={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
             identity['episode']=ep[1]
     key=media.asset_key(identity)
+    labels=media.quality(path)
+    # The resource commit precedes transition() persisting the verified file
+    # list. Reserve this exact resource across that gap, including multi-file
+    # requests. A finished job ID no longer blocks intake.
+    if connector_id and job.get('id') and not (job.get('context') or {}).get('automatic_origin'):
+        labels={**labels,'intake_job_id':str(job['id'])}
     with db.tx() as c:
         # Use the existing resource_location index for both cloud and local
         # files. Keep the exact nullable owner check for the zero UUID case.
@@ -1424,11 +1430,11 @@ def save_resource(job, connector_id, path, size, *, file_name=None):
               (connector_id,path,connector_id)).fetchone()
         if old:
             c.execute('UPDATE resources SET asset_key=%s,identity=%s,labels=labels||%s,size=%s,available=true,missing_since=NULL,verified_at=now(),mapping_version=mapping_version+1,updated_at=now() WHERE id=%s',
-                      (key,Jsonb(identity),Jsonb(media.quality(path)),size,old['id']))
+                      (key,Jsonb(identity),Jsonb(labels),size,old['id']))
             return old['id']
         rid=uuid.uuid4()
         c.execute('INSERT INTO resources(id,asset_key,connector_id,path,size,identity,labels,verified_at) VALUES(%s,%s,%s,%s,%s,%s,%s,now())',
-                  (rid,key,connector_id,path,size,Jsonb(identity),Jsonb(media.quality(path))))
+                  (rid,key,connector_id,path,size,Jsonb(identity),Jsonb(labels)))
         return rid
 
 def work_once(owner,manual_only=False,foreground_only=False,*,stage_limits=None):

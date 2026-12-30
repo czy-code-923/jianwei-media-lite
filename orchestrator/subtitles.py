@@ -94,7 +94,7 @@ def scanned(c,cid,folder,started):
         WHERE r.connector_id=%s AND regexp_replace(r.path,'/[^/]+$','')=%s
         AND r.last_seen_at>=%s AND {CHECKABLE} AND NOT r.labels?'subtitles'
         AND s.state='queued' AND s.priority<=0 AND s.lease_until IS NULL
-        LIMIT 128 FOR UPDATE OF s SKIP LOCKED)
+        LIMIT 1024 FOR UPDATE OF s SKIP LOCKED)
         UPDATE subtitle_jobs s SET state=%s,priority=%s,error='',updated_at=now(),next_run=now()
         FROM pending p WHERE s.resource_id=p.resource_id""",
         (cid,base,started,'queued' if tracks else 'completed',-1 if tracks else 0))

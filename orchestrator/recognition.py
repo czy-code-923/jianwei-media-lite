@@ -352,6 +352,28 @@ def alias_one():
         db.audit('resource_alias_retry',redacted_error(error),row['id'])
     return True
 
+def pending_intake(c,rid):
+    """A foreground job and a scan have different job keys, even for one file."""
+    current=c.execute("""SELECT labels->>'intake_job_id' AS linked,emby_item_id,verified_at
+        FROM resources WHERE id=%s AND available AND retired_at IS NULL FOR UPDATE""",(rid,)).fetchone()
+    if not current or current['emby_item_id'] and current['verified_at']:
+        return {'skipped':True,'ok':True,'message':'资源已入库或已移除，未重复提交'}
+    linked=current['linked']
+    if linked and c.execute("""SELECT 1 FROM job_workset WHERE id::text=%s
+            AND NOT cancel_requested AND state IN ('verifying','scraping','importing','uploading')""",(linked,)).fetchone():
+        owner=linked
+    else:
+        # Match jobs_pending_files, including a non-first episode of a pack.
+        job=c.execute("""SELECT j.id FROM jobs j JOIN job_workset w ON w.id=j.id
+            WHERE j.state NOT IN ('completed','cancelled') AND j.context->'files' @> %s
+              AND NOT w.cancel_requested AND w.state IN ('verifying','scraping','importing','uploading')
+            LIMIT 1""",(Jsonb([{'id':str(rid)}]),)).fetchone()
+        if not job:return None
+        owner=str(job['id'])
+        c.execute("UPDATE resources SET labels=labels||%s WHERE id=%s",(Jsonb({'intake_job_id':owner}),rid))
+    return {'skipped':True,'ok':True,'pending_intake':True,'id':owner,'message':'该文件已有入库任务，沿用原任务'}
+
+
 def queue_resource(rid,merge_only=False,automatic=False):
     with db.tx() as c:resource=c.execute('SELECT * FROM resources WHERE id=%s AND available AND retired_at IS NULL',(rid,)).fetchone()
     if not resource:raise HTTPException(404,'资源不存在、不可用或已移除')
@@ -417,6 +439,7 @@ def queue_resource(rid,merge_only=False,automatic=False):
     entry=workflow.resource_entry(resource)
     entry['name']=naming.standard_name(meta,identity,entry['name']) or media.entry_name(entry['name'],identity,title)
     with db.tx() as c:
+        if automatic and (pending:=pending_intake(c,rid)):return pending
         policy={'mode':'local' if local else 'cloud_direct','organize_cloud':False,'upgrade':bool(resource['labels'].get('library_detached') or resource['labels'].get('reindex_return'))}
         job=workflow.create_job(title,identity,policy,resource_id=rid,conn=c)
         fresh=c.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(job['id'],)).fetchone()
@@ -569,8 +592,10 @@ def one(manual_only=False):
             resource=c.execute(f"""SELECT r.* FROM resources r JOIN resource_search_names n ON n.id=r.id
                 WHERE r.id=%s AND r.available AND r.retired_at IS NULL AND r.missing_since IS NULL
                 AND NOT r.labels ?| array['primary_deleted','mapping_quarantine'] AND {batch_scope(options)}""",(rid,)).fetchone()
+            pending=pending_intake(c,rid) if resource and options.get('automatic') and not options.get('rescrape_mapped') else None
         from .disc_policy import holds
         if not resource:result={'state':'skipped','reason':'资源已移除或不再符合本批次筛选条件'}
+        elif pending:result={'state':'skipped','reason':pending['message'],'job_id':pending.get('id')}
         elif holds(resource):result={'state':'skipped','reason':'按网盘 ISO 策略暂停识别及入库'}
         else:
             if options.get('rescrape_mapped'):
@@ -612,6 +637,7 @@ def one(manual_only=False):
                                 idle_reason='等待代理播放结束后核验主副文件大小和强散列'
                         if not idle_reason:
                             queued=queue_resource(rid,automatic=True) if options.get('automatic') else queue_resource(rid)
+                            if queued.get('pending_intake'):pending=queued
                             if queued.get('review'):result=mark(resource|{'identity':result.get('identity',resource['identity'])},'manual',queued['message'])
                             else:result.update(state='merged' if queued.get('merged') else 'skipped' if queued.get('skipped') else 'queued',reason=queued['message'],job_id=queued.get('id'))
                 except MetadataIdentityMissing as error:
@@ -639,7 +665,7 @@ def one(manual_only=False):
             from . import title_identity
             title_identity.notice(resource,result['reason'])
         result.update(id=str(rid),path=resource['path'] if resource else '')
-        if resource and not batch.get('options',{}).get('rescrape_mapped'):
+        if resource and not pending and not batch.get('options',{}).get('rescrape_mapped'):
             with db.tx() as c:c.execute("UPDATE resources SET labels=(labels-'automation_wait_idle')||jsonb_build_object('automation_snapshot',jsonb_build_array(path,size,provider_hash,identity,%s::int)) WHERE id=%s AND path=%s AND size=%s AND provider_hash=%s",(RECOGNITION_VERSION,rid,resource['path'],resource['size'],resource['provider_hash']))
         with db.tx() as c:
             next_cursor=batch['cursor']+1

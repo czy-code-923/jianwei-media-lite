@@ -76,6 +76,38 @@ def test_identify_exact_unique_title_and_reject_ambiguity(monkeypatch):
     monkeypatch.setattr(catalog,'search',lambda *a,**k:{'items':[{'id':1,'title':'同名片'},{'id':2,'title':'同名片'}]})
     assert recognition.identify(row(original))['state']=='manual' and not row(original)['identity']
 
+def test_request_owns_file_during_verification_and_wait_for_emby(monkeypatch):
+    from orchestrator import libraries
+    account=source('openlist')
+    ident=TV|{'episode':166}
+    job=workflow.create_job('仙逆',ident,{'_request_origin':True})
+    with db.tx() as c:c.execute("UPDATE jobs SET state='verifying',progress=70 WHERE id=%s",(job['id'],))
+    rid=workflow.save_resource(job,account,'/drive/S01E166.mkv',100)
+    assert row(rid)['labels']['intake_job_id']==str(job['id'])
+    with db.tx() as c:
+        assert recognition.pending_intake(c,rid)['id']==str(job['id'])
+        # An older row can be missing the link, and a pack need not start
+        # with the selected episode. No worker lease while waiting for Emby.
+        c.execute("UPDATE resources SET labels=labels-'intake_job_id' WHERE id=%s",(rid,))
+        c.execute("UPDATE jobs SET state='importing',progress=90,context=%s WHERE id=%s",
+                  (Jsonb({'files':[{'id':str(uuid.uuid4())},{'id':str(rid)}]}),job['id']))
+    batch=recognition.submit(recognition.AutoOrganize(ids=[rid]),automatic=True)
+    monkeypatch.setattr(recognition,'identify',lambda *a:pytest.fail('scan restarted identification'))
+    assert recognition.one()
+    with db.tx() as c:
+        result=c.execute("SELECT results FROM resource_automation WHERE id=%s",(batch['id'],)).fetchone()['results'][0]
+        assert result['state']=='skipped' and result['job_id']==str(job['id'])
+        assert c.execute("SELECT count(*) n FROM jobs").fetchone()['n']==1
+    assert 'automation_snapshot' not in row(rid)['labels']
+    monkeypatch.setattr(media,'metadata',lambda *a:META)
+    monkeypatch.setattr(libraries,'binding',lambda *a:None)
+    assert recognition.queue_resource(rid,automatic=True)['pending_intake']
+    other=resource('/drive/S01E166.4k.mkv',ident,account,size=200)
+    assert not recognition.queue_resource(other,automatic=True).get('skipped')
+    with db.tx() as c:c.execute("UPDATE jobs SET state='cancelled' WHERE id=%s",(job['id'],))
+    assert not recognition.queue_resource(rid,automatic=True).get('skipped')
+
+
 def test_late_copy_reuses_mapping_without_extra_job_or_strm(monkeypatch):
     a=source('openlist');b=source('openlist');sha='a'*40
     primary=resource('/main/Film.mp4',IDENT,a,sha,mapped=True,labels={'library_path':'/data/library/Film.strm'})

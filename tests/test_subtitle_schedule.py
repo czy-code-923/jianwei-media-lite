@@ -105,6 +105,20 @@ def test_old_snapshot_only_covers_videos_seen_in_completed_scan(isolated):
     assert job(old)['priority']==1 and job(old)['state']=='queued'
 
 
+def test_completed_multi_page_season_reconciles_beyond_first_128(isolated):
+    a=account()
+    with db.tx() as c:
+        c.execute("""WITH inserted AS (
+              INSERT INTO resources(id,connector_id,path,asset_key,size,labels,emby_item_id,last_seen_at)
+              SELECT gen_random_uuid(),%s,'/A/Season_01/E'||n||'.mkv','episode-'||n,100,
+                     jsonb_build_object('library_path','/library/E'||n||'.strm'),n::text,now()
+              FROM generate_series(1,185) AS n RETURNING id)
+            INSERT INTO subtitle_jobs(resource_id,priority) SELECT id,0 FROM inserted""",(a['id'],))
+        started=c.execute("SELECT now() t").fetchone()['t']
+        subtitles.scanned(c,a['id'],'/A/Season_01',started)
+        assert c.execute("SELECT count(*) n FROM subtitle_jobs WHERE state='completed'").fetchone()['n']==185
+
+
 def test_manual_refresh_after_import_pages_share_quota_and_resume(isolated,monkeypatch):
     from orchestrator import scan_schedule
     a=account()
