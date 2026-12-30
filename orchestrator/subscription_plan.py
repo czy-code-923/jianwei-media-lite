@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
-from . import media
+from . import media, joined_episode
 
 SELECTION_KEYS=('start_episode','subscription_mode','collection_only','quality','upgrade_quality','source_mode','site_ids')
 RESUMABLE_CANCELLED="""state='cancelled' AND policy ? '_subscription_id' AND identity ? 'episode'
@@ -100,7 +100,15 @@ def completed_is_current(last,subscription):
     return previous.get('_subscription_id')==str(subscription['id']) and int(previous.get('_selection_revision',0))>=revision
 
 def mapped_versions(c,identity):
-    return c.execute("SELECT r.* FROM resources r LEFT JOIN connectors a ON a.id=r.connector_id WHERE r.asset_key=%s AND coalesce(r.identity->>'library_id','')=%s AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND (r.connector_id IS NULL OR a.enabled)", (media.asset_key(identity),str(identity.get('library_id') or ''))).fetchall()
+    # Up to three indexed lookups: the individual episode plus the two
+    # possible adjacent pairs. Never use a range request as evidence.
+    keys=[media.asset_key(identity)]
+    if identity.get('episode') and not identity.get('joined_through'):
+        episode=int(identity['episode'])
+        for first in (episode-1,episode):
+            candidate=identity|{'episode':first,'joined_through':first+1}
+            if joined_episode.span(candidate):keys.append(media.asset_key(candidate))
+    return c.execute("SELECT r.* FROM resources r LEFT JOIN connectors a ON a.id=r.connector_id WHERE r.asset_key=ANY(%s) AND coalesce(r.identity->>'library_id','')=%s AND r.available AND r.retired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at>now()) AND r.verified_at IS NOT NULL AND r.emby_item_id<>'' AND (r.connector_id IS NULL OR a.enabled)", (keys,str(identity.get('library_id') or ''))).fetchall()
 
 def sufficient(rows,policy):
     return bool(rows) and (not policy.get('upgrade_quality') or max(media.resolution_rank(r['labels'].get('resolution','unknown')) for r in rows)>=media.resolution_rank(policy.get('quality','2160p')))
@@ -124,7 +132,8 @@ def annotate_progress(c,subscriptions,default_quality, *, target_count=1):
         season,episode=(str(identity.get(key,'')) for key in ('season','episode'))
         if not (season.isdecimal() and episode.isdecimal()):continue
         series=(identity['source'],str(identity['media_id']),str(identity.get('library_id') or ''))
-        mapped.setdefault(series,{}).setdefault((int(season),int(episode)),[]).append(row)
+        for n in joined_episode.numbers(identity):
+            mapped.setdefault(series,{}).setdefault((int(season),n),[]).append(row)
     for subscription in subscriptions:
         identity=subscription['identity'];policy=subscription['policy']
         season=int(identity.get('season') or 0);start=int(policy.get('start_episode',1))

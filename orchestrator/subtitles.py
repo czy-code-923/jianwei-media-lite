@@ -30,32 +30,88 @@ def observe(c,account,path,entry):
     if not changed:return
     parent=Path(path).parent
     if parent.name.casefold() in FOLDERS:parent=parent.parent
-    prefix=parent.as_posix().rstrip('/')+'/'
     resources=c.execute(f"""SELECT id,path,identity,labels FROM resources r WHERE connector_id=%s
-        AND {SOURCE_READY} AND emby_item_id<>''
-        AND starts_with(path,%s) AND position('/' in substring(path from length(%s)+1))=0
-        ORDER BY id LIMIT 1000""",(account['id'],prefix,prefix)).fetchall()
+        AND {SOURCE_READY} AND (emby_item_id<>'' OR labels?'library_path')
+        AND regexp_replace(path,'/[^/]+$','')=%s
+        ORDER BY id LIMIT 1000""",(account['id'],parent.as_posix().rstrip('/'))).fetchall()
     matched=[r['id'] for r in resources if matches(r,path)]
     if matched:
-        c.execute("""INSERT INTO subtitle_jobs(resource_id) SELECT unnest(%s::uuid[])
+        c.execute("""INSERT INTO subtitle_jobs(resource_id,priority) SELECT unnest(%s::uuid[]),1
             ON CONFLICT(resource_id) DO UPDATE SET state='queued',next_run=now(),error='',attempts=0,
-            revision=subtitle_jobs.revision+1""",(matched,))
+            priority=greatest(subtitle_jobs.priority,1),revision=subtitle_jobs.revision+1""",(matched,))
 
 
 
-def enqueue(rid):
+def indexed(c,r):
+    parent=posixpath.dirname(r['path']).rstrip('/')
+    dirs=[parent.lower(),*(parent.lower()+'/'+d for d in sorted(FOLDERS))]
+    files=c.execute("""SELECT path,size,fingerprint FROM subtitle_files WHERE connector_id=%s
+        AND lower(regexp_replace(path,'/[^/]+$',''))=ANY(%s)
+        ORDER BY path LIMIT 1001""",(r['connector_id'],dirs)).fetchall()
+    if len(files)>1000:
+        # Large seasons must not lose episodes after the first thousand files.
+        from .joined_episode import span
+        identity=r.get('identity') or {}
+        episode=identity.get('episode')
+        if episode and not span(identity):
+            files=c.execute("""SELECT path,size,fingerprint FROM subtitle_files WHERE connector_id=%s
+                AND lower(regexp_replace(path,'/[^/]+$',''))=ANY(%s)
+                AND regexp_replace(path,'^.*/','') ~ %s ORDER BY path LIMIT 1000""",
+                (r['connector_id'],dirs,r'(^|[^0-9])0*'+str(int(episode))+r'([^0-9]|$)')).fetchall()
+    return [f for f in files if matches(r,f['path'])][:24]
+
+
+def classify(c,r):
+    if not r['connector_id']:return 0
+    if indexed(c,r):return 1
+    # The page scanner has already observed every supported file. It will
+    # enqueue newly added sidecars, including those in subtitle subfolders.
+    if not r['labels'].get('subtitles') and c.execute("""SELECT 1 FROM index_cursors
+        WHERE connector_id=%s AND path=%s AND page=1 AND failures=0 AND last_error=''
+        AND scan_state?'last_page' AND NOT capacity_blocked AND refresh_requested_at IS NULL
+        AND last_success>now()-interval '24 hours'""",
+        (r['connector_id'],posixpath.dirname(r['path']))).fetchone():return None
+    return 0
+
+
+def enqueue(rid,*,manual=False):
     with db.tx() as c:
-        c.execute(f"""INSERT INTO subtitle_jobs(resource_id) SELECT id FROM resources r WHERE id=%s AND {SOURCE_READY}
-            ON CONFLICT(resource_id) DO UPDATE SET state='queued',next_run=now(),error='',attempts=0
-            WHERE subtitle_jobs.state IN ('completed','failed')""",(rid,))
+        r=c.execute(f"SELECT id,connector_id,path,labels,identity FROM resources r WHERE id=%s AND {SOURCE_READY} FOR UPDATE",(rid,)).fetchone()
+        if not r:return
+        level=2 if manual else classify(c,r)
+        if level is None:
+            c.execute("""INSERT INTO subtitle_jobs(resource_id,state) VALUES(%s,'completed')
+                ON CONFLICT(resource_id) DO UPDATE SET state='completed',priority=0,error='',updated_at=now()
+                WHERE subtitle_jobs.priority<=0 AND subtitle_jobs.lease_until IS NULL""",(rid,))
+            return
+        c.execute("""INSERT INTO subtitle_jobs(resource_id,priority) VALUES(%s,%s)
+            ON CONFLICT(resource_id) DO UPDATE SET state='queued',next_run=now(),error='',attempts=0,
+            revision=subtitle_jobs.revision+1,priority=greatest(subtitle_jobs.priority,excluded.priority)
+            WHERE subtitle_jobs.state IN ('completed','failed') OR subtitle_jobs.priority<excluded.priority""",(rid,level))
 
 
-def discover(account,folder):
+def classify_pending(c):
+    # A bounded, local-only migration. No drive calls and no bulk UPDATE of
+    # video rows. A concurrent observe() always wins via its newer revision.
+    rows=c.execute(f"""SELECT r.id,r.connector_id,r.path,r.labels,r.identity,s.revision
+        FROM subtitle_jobs s JOIN resources r ON r.id=s.resource_id
+        WHERE s.state='queued' AND s.priority=-1 AND (s.lease_until IS NULL OR s.lease_until<now())
+        AND {CHECKABLE} ORDER BY s.next_run LIMIT 24 FOR UPDATE OF s SKIP LOCKED""").fetchall()
+    for row in rows:
+        level=classify(c,row)
+        c.execute("""UPDATE subtitle_jobs SET priority=%s,state=%s,
+            error=CASE WHEN %s THEN '' ELSE error END,updated_at=now()
+            WHERE resource_id=%s AND revision=%s""",
+            (level or 0,'completed' if level is None else 'queued',level is None,row['id'],row['revision']))
+    return len(rows)
+
+
+def discover(account,folder,*,requested=False):
     # Per-directory gate, no force refresh, no recursive traversal. New index
     # snapshots add sidecars independently, including files added after import.
     key='subtitle-dir:'+digest(str(account['id'])+'\0'+folder)
     gate=db.setting(key,{})
-    if time.time()-gate.get('seen',0)<21600:return
+    if time.time()-gate.get('seen',0)<(60 if requested else 21600):return
     drive=OpenList(account);data=drive.list(folder,1);content=data.get('content')
     if content is None and data.get('total')==0:content=[]
     if not isinstance(content,list):raise UpstreamError('字幕目录快照尚未就绪')
@@ -94,9 +150,15 @@ def matches(resource,path):
     original=Path(resource['path']);sub=Path(path)
     if sub.parent!=original.parent and not(sub.parent.parent==original.parent and sub.parent.name.casefold() in FOLDERS):return False
     from .release_names import normalize,scope,titles,title_matches
+    from . import joined_episode
     def norm(s):return re.sub(r'[\W_]+','',normalize(s).casefold())
-    if sub.stem.casefold()==original.stem.casefold() or sub.stem.casefold().startswith(original.stem.casefold()+'.'):return True
     identity=resource.get('identity') or {}
+    pair=joined_episode.span(identity)
+    if pair and not joined_episode.matches(identity,sub.name):return False
+    if sub.stem.casefold()==original.stem.casefold() or sub.stem.casefold().startswith(original.stem.casefold()+'.'):return True
+    if pair:
+        return joined_episode.matches(identity,original.name) and any(
+            name and title_matches(sub.stem,name) for name in titles(original.stem))
     expected=(identity.get('season'),identity.get('episode')) if identity.get('episode') else media.episode_number(original.name)
     hint=scope(sub.stem)
     if hint.get('pack') or hint.get('conflict'):return False
@@ -153,10 +215,14 @@ def process(resource,discover_missing=True):
     target=local_path(mapping,[config.ROOT/'library']);cid=resource['connector_id'];folder=posixpath.dirname(resource['path'])
     account=next((a for a in db.connectors('openlist') if a['id']==cid),None) if cid else None
     if cid and not account:raise Deferred('字幕来源账号已停用，保留待处理记录',retry_after=600)
-    if account and discover_missing:discover(account,folder)
     if account:
-        with db.tx() as c:files=c.execute('SELECT * FROM subtitle_files WHERE connector_id=%s AND path LIKE %s ORDER BY path LIMIT 1000',(cid,folder.replace('%','\\%').replace('_','\\_')+'/%')).fetchall()
-        files=[f for f in files if matches(resource,f['path'])][:24]
+        if discover_missing and resource.get('priority')==2:discover(account,folder,requested=True)
+        elif discover_missing and resource.get('priority')!=1:discover(account,folder)
+        with db.tx() as c:
+            if 'revision' in resource:
+                stamp=c.execute('SELECT revision FROM subtitle_jobs WHERE resource_id=%s',(resource['id'],)).fetchone()
+                if stamp and resource.get('priority')!=1:resource['_checked_revision']=stamp['revision']
+            files=indexed(c,resource)
     else:
         original=local_path(resource['path'],[config.ROOT/'downloads',config.ROOT/'staging',config.ROOT/'library'])
         folders=[original.parent,*[p for p in original.parent.iterdir() if p.is_dir() and not p.is_symlink() and p.name.casefold() in FOLDERS][:3]]
@@ -173,12 +239,15 @@ def process(resource,discover_missing=True):
         stem=Path(f['path']).with_suffix('')
         if suffix=='.idx' and stem not in bitmaps:continue
         tags=language(suffix_text);name=target.stem+'.'+'.'.join([track,*tags])+suffix;dest=target.with_name(name)
-        if prior.get('fingerprint')==f['fingerprint'] and prior.get('local_path') and Path(prior['local_path']).is_file():continue
+        old=Path(prior.get('local_path') or '.')
+        if (prior.get('fingerprint')==f['fingerprint'] and old.parent==target.parent
+                and old.name.startswith(target.stem+'.'+track+'.') and old.is_file() and not old.is_symlink()):continue
         raw=read(account,f['path'],f['size']) if account else local_path(f['path'],[original.parent]).read_bytes()
         if suffix=='.sub' and stem not in pairs and raw.startswith(b'\x00\x00\x01'):continue
         if suffix in {'.srt','.ass','.ssa','.vtt'} or suffix=='.sub' and stem not in pairs:
             text=None
-            for encoding in ('utf-8-sig','utf-16','gb18030','big5'):
+            encodings=('utf-16',) if raw.startswith((b'\xff\xfe',b'\xfe\xff')) else ('utf-8-sig','gb18030','big5')
+            for encoding in encodings:
                 try:text=raw.decode(encoding);break
                 except (UnicodeError,LookupError):continue
             if text is None or '\x00' in text:raise UpstreamError('字幕文本编码未识别，请手动核对',permanent=True)
@@ -189,9 +258,12 @@ def process(resource,discover_missing=True):
         with db.tx() as c:
             check_mapping(c,resource)
             media.atomic_write(dest,raw)
-        saved[key]={'fingerprint':f['fingerprint'],'local_path':str(dest),'source_path':f['path'],'bytes':len(raw)};changed+=1
-    patch={'subtitles':saved,'subtitles_checked_at':int(time.time())}
-    if changed:patch['subtitles_notified_at']=0
+            saved[key]={'fingerprint':f['fingerprint'],'local_path':str(dest),'source_path':f['path'],'bytes':len(raw)}
+            # Save a verified track before the next cloud request can defer.
+            c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',
+                      (Jsonb({'subtitles':saved,'subtitles_notified_at':0}),resource['id']))
+        changed+=1
+    patch={'subtitles_checked_at':int(time.time())}
     with db.tx() as c:
         check_mapping(c,resource)
         c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb(patch),resource['id']))
@@ -199,7 +271,9 @@ def process(resource,discover_missing=True):
         rows=db.connectors('emby')
         if rows:
             media_refresh(rows[0],resource['emby_item_id'],target)
-            with db.tx() as c:c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({'subtitles_notified_at':int(time.time())}),resource['id']))
+            with db.tx() as c:
+                check_mapping(c,resource)
+                c.execute('UPDATE resources SET labels=labels||%s WHERE id=%s',(Jsonb({'subtitles_notified_at':int(time.time())}),resource['id']))
     return changed
 
 
@@ -215,17 +289,22 @@ def one():
     if busy():return False
     with db.tx() as c:
         if playback_active(c):return False
+        classify_pending(c)
         row=c.execute(f"""SELECT s.*,r.id,r.path,r.identity,r.connector_id,r.emby_item_id,r.labels,r.mapping_version
             FROM subtitle_jobs s JOIN resources r ON r.id=s.resource_id
             WHERE s.state='queued' AND s.next_run<=now() AND (s.lease_until IS NULL OR s.lease_until<now())
-            AND {CHECKABLE} ORDER BY s.next_run FOR UPDATE OF s SKIP LOCKED LIMIT 1""").fetchone()
+            AND s.priority>=0 AND {CHECKABLE} ORDER BY s.priority DESC,s.next_run FOR UPDATE OF s SKIP LOCKED LIMIT 1""").fetchone()
         if not row:return False
         c.execute("UPDATE subtitle_jobs SET lease_until=now()+interval '3 minutes' WHERE resource_id=%s",(row['resource_id'],))
     try:
-        n=process(row)
+        if row['priority']==0 and row['connector_id']:
+            with db.tx() as c:row['priority']=classify(c,row)
+        n=0 if row['priority'] is None else process(row)
         with db.tx() as c:
             c.execute("""UPDATE subtitle_jobs SET state=CASE WHEN revision=%s THEN 'completed' ELSE 'queued' END,
-                error='',lease_until=NULL,updated_at=now() WHERE resource_id=%s""",(row['revision'],row['resource_id']))
+                priority=CASE WHEN revision=%s THEN 0 ELSE priority END,
+                error='',lease_until=NULL,updated_at=now() WHERE resource_id=%s""",
+                (row.get('_checked_revision',row['revision']),row.get('_checked_revision',row['revision']),row['resource_id']))
             if n:db.audit('subtitles_imported','外挂字幕已按STRM标准名保存SSD并定向刷新Emby',row['resource_id'],{'count':n},conn=c)
     except Exception as error:
         waiting=isinstance(error,Deferred);attempt=row['attempts']+(not waiting)
@@ -248,5 +327,5 @@ def install(app,admin):
         with db.tx() as c:
             rows=c.execute(f"SELECT id FROM resources r WHERE id=ANY(%s) AND {CHECKABLE}",(body.ids,)).fetchall()
         if not rows:return {'ok':True,'message':'没有可检查的映射，请先核对源文件和入库状态'}
-        for row in rows:enqueue(row['id'])
+        for row in rows:enqueue(row['id'],manual=True)
         return {'ok':True,'message':'已排队检查 '+str(len(rows))+' 个资源的外挂字幕；按目录缓存与账号预算执行，不下载视频'}

@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from psycopg.types.json import Jsonb
-from . import config, db, media
+from . import config, db, media, joined_episode
 from .adapters import adapter, UpstreamError, Deferred, OpenList
 from .security import local_path, redacted_error, safe_name, seal
 
@@ -159,6 +159,7 @@ def retry_share_source(job,reason,*,unavailable=False,partial=False):
 def create_job(title, identity, policy=None, conn=None,resource_id=None,hold_for_dispatch=False, *, recheck_completed=False, context=None,
                adopt_held_follow=False):
     if not media.valid_identity(identity):raise ValueError('需要有效且独立的影视或音乐资料身份')
+    if 'joined_through' in identity and not resource_id:raise ValueError('合并集仅允许从已核对的单个文件入库')
     if not identity.get('media_id') or identity.get('source') not in ('tmdb','tvdb','musicbrainz','local_music'):
         raise ValueError('需要确认 TMDB/TVDB 编号')
     if identity.get('media_type') not in ('movie','tv','series','music'):
@@ -536,6 +537,9 @@ def _step(job):
             expected=set(ctx['expected'])
             for resource in existing:
                 bound=resource['identity']
+                # An import by a single episode must never rewrite the joined
+                # file's identity. Its verified Emby item covers both episodes.
+                if joined_episode.span(bound):continue
                 ep=(int(bound['season']),int(bound['episode'])) if bound.get('season') and bound.get('episode') else media.episode_number(Path(resource['path']).name)
                 if identity['media_type']=='tv' and (not ep or not media.season_in_scope(identity,ep[0])):
                     continue
@@ -885,6 +889,10 @@ def _step(job):
         transition(job,'verifying',75,ctx)
     elif job['state']=='verifying':
         refresh_file_references(job)
+        if 'joined_through' in identity and (len(ctx['files'])!=1
+                or not joined_episode.matches(identity,ctx['files'][0]['name'])
+                or not joined_episode.matches(identity,ctx['files'][0]['path'])):
+            raise UpstreamError('合并集文件名和季集范围不匹配，未覆盖原资源',permanent=True)
         if 'expected' not in ctx:
             # Explicit episodes and movies don't consult season metadata for
             # coverage. Load it at import, after the remote size check.
@@ -1021,6 +1029,10 @@ def _step(job):
             raise Deferred('等待 Emby 识别已整理文件的准确路径',retry_after=60)
         if identity['media_type']=='tv':
             present={int(x.get('IndexNumber',0)) if identity.get('season') else int(x.get('ParentIndexNumber',0))*100000+int(x.get('IndexNumber',0)) for x in by_path.values()}
+            if 'joined_through' in identity:
+                if len(by_path)!=1 or not joined_episode.native_matches(identity,next(iter(by_path.values()))):
+                    raise Deferred('等待 Emby 核实合并集的首尾集号，尚未完成映射',retry_after=120)
+                present.add(int(identity['joined_through']))
             if not set(ctx['expected']).issubset(present):raise Deferred('Emby 尚未按正确季集识别本次文件',retry_after=120)
         from .emby_streams import mapped_source
         imported=[]
@@ -1123,6 +1135,10 @@ def resume_mapped_import(job,emby,library,meta):
                     or identity.get('season') and season!=int(identity['season'])
                     or str(row['identity'].get('season'))!=str(season) or str(row['identity'].get('episode'))!=str(number)):return False
             episodes.add(number if identity.get('season') else season*100000+number)
+            if row['identity'].get('joined_through')!=identity.get('joined_through'):return False
+            if 'joined_through' in identity:
+                if len(files)!=1 or not joined_episode.native_matches(identity,item):return False
+                episodes.add(int(identity['joined_through']))
         sources[str(f['id'])]=source
     if identity['media_type']=='tv' and (not ctx.get('expected') or not set(ctx['expected']).issubset(episodes)):return False
     if identity['media_type']=='movie' and str(ctx['emby_id']) not in items:return False
@@ -1277,6 +1293,9 @@ def stage_upload(job,source,expected):
 def coverage(files, identity, expected):
     if identity['media_type'] in ('movie','music'):
         return bool(files)
+    if 'joined_through' in identity:
+        return (len(files)==1 and joined_episode.matches(identity,files[0]['name'])
+                and set(expected)==set(joined_episode.numbers(identity)))
     return bool(expected) and set(expected).issubset({ep[1] if identity.get('season') else ep[0]*100000+ep[1] for f in files if (ep:=media.episode_number(f['name'])) and (not identity.get('season') or ep[0]==int(identity['season']))})
 
 def resource_entry(r):
@@ -1304,7 +1323,8 @@ def refresh_file_references(job):
         identity=job['identity']
         if any(str(identity.get(k,''))!=str(r['identity'].get(k,'')) for k in ('source','media_id','media_type')):
             raise Deferred('资源资料身份已变更，请核对原任务；未覆盖新资料',retry_after=300)
-        if any(identity.get(k) and identity[k]!=r['identity'].get(k) for k in ('season','episode')):
+        if (any(identity.get(k) and identity[k]!=r['identity'].get(k) for k in ('season','episode'))
+                or identity.get('joined_through')!=r['identity'].get('joined_through')):
             raise Deferred('资源季集已变更，请核对任务范围；未使用其他剧集',retry_after=300)
         if entry.get('provider_hash') and entry['provider_hash']!=r['provider_hash']:
             raise Deferred('资源强散列已变更，未沿用旧校验凭证',retry_after=300)

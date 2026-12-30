@@ -10,6 +10,23 @@ from .adapters import OpenList,Deferred,UpstreamError,MetadataIdentityMissing
 from .security import digest,redacted_error
 
 RECOGNITION_VERSION=15
+PACK_REVIEW='单文件标注合集或多集范围，需人工确认实际季集，不按第一集入库'
+REGION_REVIEW='文件名标注的发行地区与资料源片名、产地或季集不符，请核对版本'
+
+
+def regional_release(primary):
+    from .series_release import regional_title
+    if (not primary or primary.get('media_type')!='tv' or not primary.get('season')
+            or not primary.get('episode') or primary.get('media_id')):return None
+    return regional_title(primary.get('file_evidence'))
+
+
+def download_ad(resource):
+    # A download-site bumper can be a valid video. Only skip the small, explicit
+    # advertising filenames. Do not delete or discard normal titles with URLs.
+    stem=Path(resource['path']).stem
+    return bool(0<resource.get('size',0)<=8*1024*1024 and re.fullmatch(
+        r'(?i)(?:【更多(?:高清)?(?:电视剧集|剧集打包|剧集)下载请访问\s+www\.[a-z0-9.-]+\.[a-z]{2,12}】)+',stem))
 
 # Re-evaluate only the specific kinds of uncertainty a stronger path now
 # resolves. Missing provider episodes, tied results, specials and replaced
@@ -26,6 +43,22 @@ EVIDENCE_REASONS=frozenset({
     '剧名、年份、发布别名或季数未能交叉核实，保留原文件待确认',
     '已识别剧名，但单个文件缺少明确集数；请手动指定季集',
 })
+
+
+def new_filename_evidence(row):
+    """Admit just the unreviewed filename formats, without provider I/O."""
+    notice=row['labels']['recognition']
+    parsed=notice.get('parsed') or {}
+    if not isinstance(parsed,dict) or parsed.get('media_id') or parsed.get('release_region'):return False
+    if notice['reason']==PACK_REVIEW:
+        from . import joined_episode
+        return bool(joined_episode.parse(row['path']))
+    if notice['reason'] not in EVIDENCE_REASONS:return False
+    if download_ad(row):return True
+    from .series_release import regional_title
+    if not regional_title(parsed.get('file_evidence')):return False
+    leaf=naming.file_evidence(row['path'])
+    return bool(regional_release(leaf) and leaf['season']==parsed.get('season') and leaf['episode']==parsed.get('episode'))
 
 
 def retry_evidence(resource:dict)->str:
@@ -78,6 +111,7 @@ def identify(resource,options=None):
     from . import title_identity
     if resource['labels'].get('content_changed'):return mark(resource,'manual','此路径的文件内容已替换，请先手动确认资料身份；未复用旧封面或映射')
     if resource['emby_item_id'] and resource['verified_at']:return {'state':'skipped','reason':'已入库，未重复匹配或刮削'}
+    if download_ad(resource):return mark(resource,'skipped','下载站广告短片，不作为正片入库')
     if title_identity.sample(resource['path']):return mark(resource,'skipped','样片或预告文件不作为正片自动入库')
     if media.valid_identity(resource['identity']) and not options.get('identity'):return {'state':'matched','identity':media.normalize_identity(resource['identity']),'reason':'沿用已确认资料'}
     if Path(resource['path']).suffix.lower() in media.AUDIO:
@@ -107,7 +141,8 @@ def identify(resource,options=None):
     from . import release_proof, pokemon_release
     proof=None
     if not options.get('identity') and not (primary or {}).get('media_id'):
-        proof=release_proof.candidate(resource['path'],parsed)
+        # Edition-specific renumbering describes one episode, never a pair.
+        if not parsed.get('joined_through'):proof=release_proof.candidate(resource['path'],parsed)
         if proof and (options.get('source') not in (None,'',proof.source)
                       or not options.get('source') and metadata_policy.order()[0] not in ('tmdb',proof.source)
                       or not db.connectors(proof.source)):
@@ -133,26 +168,42 @@ def identify(resource,options=None):
         source=options.get('source')
         return metadata_policy.match(evidence,source) if source else metadata_policy.match(evidence)
     matched=None;filename_match=False;file_reason=''
-    anchor=None if options.get('identity') or (primary or {}).get('media_id') else parsed.get('series_anchor')
-    if anchor:
-        # Use the dated directory to choose a candidate, never to erase a
-        # contradictory filename or to infer a different season/episode.
-        year=anchor.get('year') or anchor['season_year']
-        candidate=parsed|{'title':anchor['name'],'year':year,'year_candidates':[year],'file_title':''}
-        matched,reason=match_evidence(candidate)
-        if not matched:return mark(resource,'manual',reason,parsed=parsed)
-        parsed=candidate
-    elif primary and not options.get('identity'):
+    regional=regional_release(primary) if not options.get('identity') else None
+    anchor=None if options.get('identity') or (primary or {}).get('media_id') or regional else parsed.get('series_anchor')
+    # For an ordinary dated directory try a self-contained, dated episode
+    # release first. Retain the stricter broadcast-order and fansub checks.
+    standalone=primary and primary.get('season') and primary.get('episode') and primary.get('year')
+    if (primary and not options.get('identity') and
+            (not anchor or standalone and not (anchor.get('broadcast_year') or anchor.get('season_year')))):
         if primary.get('media_id'):
             parsed=primary;filename_match=True
         else:
             # Avoid a second localized query for the common identical title.
             evidence=primary|{'title':primary.get('file_evidence') or primary['title'],'file_title':''}
+            if regional:
+                # Search by the actual release title, not the name of a pack.
+                # Keep the edition as an independent mandatory check. A dated
+                # directory may break a tie only when its entire title agrees.
+                base,region=regional
+                evidence.update(title=base,release_region=region)
             if (not primary.get('season') and primary.get('episode') and not parsed.get('manual_reason')
                     and title_identity.key(primary['title'])==title_identity.key(parsed['title'])):
                 evidence['season']=parsed.get('season')
             matched,file_reason=match_evidence(evidence)
-            if matched:parsed=evidence;filename_match=True
+            if regional and not matched:
+                if (not primary.get('year') and parsed.get('year') and
+                        title_identity.key(parsed.get('title_evidence'))==title_identity.key(base)):
+                    evidence.update(year=parsed['year'],year_candidates=[parsed['year']])
+                    matched,file_reason=match_evidence(evidence)
+                if not matched:return mark(resource,'manual',file_reason,parsed=evidence)
+            if matched:parsed=evidence;filename_match=True;anchor=None
+    if anchor:
+        # A directory may still disambiguate a release if the leaf is incomplete.
+        year=anchor.get('year') or anchor['season_year']
+        candidate=parsed|{'title':anchor['name'],'year':year,'year_candidates':[year],'file_title':''}
+        matched,reason=match_evidence(candidate)
+        if not matched:return mark(resource,'manual',reason,parsed=parsed)
+        parsed=candidate
     selected=options.get('identity') or {}
     if parsed.get('manual_reason') and (selected.get('season') or selected.get('media_type')=='movie'):
         parsed=naming.parse('/'+Path(resource['path']).name)
@@ -169,6 +220,7 @@ def identify(resource,options=None):
         identity.update(options['identity'])
         # Episode is always per-file, never stamp an entire batch as episode 1.
         identity.pop('episode',None)
+        identity.pop('joined_through',None)
     if not identity.get('media_id'):
         evidence=parsed|{'title':parsed.get('title_evidence') or parsed['title'],'file_title':parsed.get('file_evidence') or parsed.get('file_title')}
         if not matched:
@@ -195,7 +247,12 @@ def identify(resource,options=None):
     if hint and not nfo_evidence.verify(resource,parsed,hint,meta):
         return mark(resource,'manual','目录资料与线上剧名、首播年、资料编号或实际季集不符',parsed=parsed)
     leaf=parsed.get('file_evidence') or parsed.get('file_title')
-    if anchor:
+    if regional:
+        from . import series_release
+        if (str(meta.get('id'))!=str(identity['media_id']) or not series_release.region_matches(meta,region)
+                or not title_identity.compatible(base,meta,identity)):
+            return mark(resource,'manual',REGION_REVIEW,parsed=parsed)
+    elif anchor:
         from . import series_release
         if not series_release.confirms(anchor,leaf,meta,proof_identity):
             return mark(resource,'manual','剧名、年份、发布别名或季数未能交叉核实，保留原文件待确认',parsed=parsed)
@@ -211,7 +268,13 @@ def identify(resource,options=None):
         identity['episode']=int(parsed['episode'])
         from .artwork import season_metadata
         season=season_metadata(meta,int(identity['season']))
-        if not any(int(e.get('episode_number',0))==identity['episode'] for e in season.get('episodes',[])):
+        from . import joined_episode
+        if parsed.get('joined_through'):
+            identity['joined_through']=parsed['joined_through']
+            if not joined_episode.matches(identity,resource['path']):
+                return mark(resource,'manual','连集文件的季集与指定资料冲突，请核对编号',parsed=parsed)
+        episodes={int(e.get('episode_number',0)) for e in season.get('episodes',[])}
+        if not episodes.issuperset(joined_episode.numbers(identity)):
             return mark(resource,'manual','资料源没有该季集，保留原名并等待人工核实',parsed=parsed)
     if not options.get('identity',{}).get('category') and any(meta.get(k) for k in ('genres','origin_country','production_countries','original_language')):
         identity['category']=libraries.classify({k:v for k,v in identity.items() if k!='category'},meta)

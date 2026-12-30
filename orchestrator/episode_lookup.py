@@ -27,6 +27,11 @@ def episode_matches(item, series, season):
     return not season or int(item.get('ParentIndexNumber') or season) == season
 
 
+def contains_number(item, number):
+    first = int(item.get('IndexNumber') or 0)
+    return first == number or (first > 0 and number == first + 1 and str(item.get('IndexNumberEnd')) == str(number))
+
+
 def lookup(emby, series, season, *, native_paths=None, number=None, roots=None):
     """Do not materialize a series. Only retain entries for the current job."""
     wanted = set(native_paths or ())
@@ -60,7 +65,7 @@ def lookup(emby, series, season, *, native_paths=None, number=None, roots=None):
             if len(rows) == 1 and episode_matches(rows[0], series, season):
                 if wanted and wanted <= paths(rows[0]):
                     return rows
-                if number and int(rows[0].get('IndexNumber') or 0) == number and in_library(rows[0], roots):
+                if number and contains_number(rows[0], number) and in_library(rows[0], roots):
                     return rows
 
     matched = []
@@ -87,7 +92,7 @@ def lookup(emby, series, season, *, native_paths=None, number=None, roots=None):
                 if hits:
                     matched.append(item)
                     missing.difference_update(hits)
-            elif int(item.get('IndexNumber') or 0) == number and in_library(item, roots):
+            elif contains_number(item, number) and in_library(item, roots):
                 matched.append(item)
         start += len(rows)
         if (wanted and not missing) or (number and matched):

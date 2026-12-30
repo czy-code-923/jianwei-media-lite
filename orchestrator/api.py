@@ -237,7 +237,9 @@ def overview_subscriptions(c):
       )
       SELECT recent.*,latest.season AS latest_season,latest.episode AS latest_episode
       FROM recent LEFT JOIN LATERAL (
-        SELECT (r.identity->>'season')::int AS season,(r.identity->>'episode')::int AS episode
+        SELECT (r.identity->>'season')::int AS season,
+          CASE WHEN r.identity->>'joined_through'=((r.identity->>'episode')::int+1)::text
+               THEN (r.identity->>'episode')::int+1 ELSE (r.identity->>'episode')::int END AS episode
         FROM resources r
         WHERE r.retired_at IS NULL AND r.available AND r.emby_item_id<>''
           AND (r.expires_at IS NULL OR r.expires_at>now())
@@ -559,6 +561,7 @@ def resources(page:int=1,status:str='all',category:str='',q:str=''):
     with db.tx() as c:
         total,ids=_page_ids(c,'resource_search_names n','updated_at',where,args,page,status not in ('all','missing') or category or q)
         rows=c.execute(f"""SELECT r.*,c.name AS account,s.state AS subtitle_state,s.error AS subtitle_error,
+            s.priority AS subtitle_priority,s.lease_until>now() AS subtitle_running,
             ({subtitles.CHECKABLE}) AS subtitle_enabled,(NOT r.available AND r.missing_since IS NOT NULL) AS source_missing,
             p.state AS repair_state,p.error AS repair_error,
             ({recognition.IMPORTED_SCOPE}) AS imported,coalesce(r.expires_at<=now(),false) AS expired,

@@ -96,7 +96,13 @@ def parse(path):
     explicit=media.episode_number(stem)
     scope=media.release_scope(stem)
     if scope.get('conflict'):return {'manual_reason':'发布名的季集标记冲突，需人工核实'}
-    if scope.get('pack') and scope.get('start')!=scope.get('end'):return {'manual_reason':'单文件标注合集或多集范围，需人工确认实际季集，不按第一集入库'}
+    joined=None
+    if scope.get('pack') and scope.get('start')!=scope.get('end'):
+        from . import joined_episode
+        joined=joined_episode.parse(filename)
+        if not joined or joined!=(scope.get('season'),scope.get('start'),scope.get('end')):
+            return {'manual_reason':'单文件标注合集或多集范围，需人工确认实际季集，不按第一集入库'}
+        explicit=joined[:2]
     if explicit and (series_release.EP_VARIANT.search(filename) or series_release.REPEATED_NUMBER.search(PurePosixPath(filename).stem)):
         # The canonical parser stops after a full SxxEyy. An independent EP,
         # 第N集, 1xNN, or season token may still contradict a variant spelling.
@@ -197,6 +203,7 @@ def parse(path):
     result['year_candidates']=list(dict.fromkeys(x for x in [result['year'],*(parent_years[:1])] if x))
     if season_override:result['season_evidence']='同片名完整发布文件夹季标冲突，采用文件明确SxxEyy并继续核实资料源季集'
     if tagged:result.update(source=tagged[-1][0].lower(),media_id=int(tagged[-1][1]))
+    if joined:result['joined_through']=joined[2]
     if anchor:=series_release.evidence(parts,result):result['series_anchor']=anchor
     return result
 
@@ -205,6 +212,10 @@ def standard_name(meta,identity,original):
     if identity.get('media_type')=='tv':
         if not identity.get('episode') or not identity.get('season'):return None
         title+=' - S%02dE%02d'%(int(identity['season']),int(identity['episode']))
+        if identity.get('joined_through'):
+            from . import joined_episode
+            if not joined_episode.span(identity):return None
+            title+='-E%02d'%int(identity['joined_through'])
     else:
         year=str(meta.get('release_date') or meta.get('first_air_date') or identity.get('year') or '')[:4]
         if year.isdigit():title+=' ('+year+')'

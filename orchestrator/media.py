@@ -8,7 +8,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
-from . import storage_meter
+from . import storage_meter, joined_episode
 from . import config, db
 from .adapters import Adapter, UpstreamError, Deferred
 from .security import digest, local_path, safe_name
@@ -20,6 +20,7 @@ DISC_IMAGES = {'.iso'}
 DISC_IMAGE_NOTE = '已发现 ISO 原盘，将自动识别作品并核对原盘中的正片。原盘保留在网盘。'
 
 def valid_identity(identity):
+    if 'joined_through' in identity and not joined_episode.span(identity):return False
     links=identity.get('metadata_links',{})
     if not isinstance(links,dict) or any(key not in ('bangumi','tvmaze','openlibrary')
             or key=='tvmaze' and identity.get('media_type') not in ('tv','series')
@@ -76,6 +77,7 @@ def season_identity(identity, number):
 
 def asset_key(identity):
     base=':'.join(str(identity.get(k,'')) for k in ('source','media_id','media_type','season','episode'))
+    if pair:=joined_episode.span(identity):base+=':joined-'+str(pair[2])
     if identity.get('season_start'):base+=f":seasons-{identity['season_start']}-{identity['season_end']}"
     if identity.get('episode_start') or identity.get('episode_end'):base+=':'+str(identity.get('episode_start',''))+'-'+str(identity.get('episode_end',''))
     return base
@@ -86,6 +88,14 @@ def episode_number(name):
     if value.get('season') is not None and value.get('start') and not value.get('pack'):
         return value['season'],value['start']
     return None
+
+
+def file_episode(name,identity):
+    """Use the leading episode for naming/art only after verifying the pair."""
+    if 'joined_through' in identity:
+        if joined_episode.matches(identity,name):return int(identity['season']),int(identity['episode'])
+        return None
+    return episode_number(name)
 
 def release_scope(name):
     from .release_names import scope
@@ -166,6 +176,7 @@ def candidate_scope(candidate):
     return label or file_scope
 
 def entry_name(name,identity,title):
+    if joined_episode.span(identity):return name
     if identity.get('media_type')=='tv' and identity.get('episode') and not episode_number(name):
         return safe_name(title)+'.S'+str(int(identity.get('season') or 1)).zfill(2)+'E'+str(int(identity['episode'])).zfill(2)+Path(name).suffix.lower()
     return name
@@ -353,16 +364,17 @@ def episode_snapshot(data,identity):
     season=data.get('_season') or {}
     entries=season.get('episodes') or []
     if len(entries)<100 or str(season.get('season_number'))!=str(identity['season']):return data
-    target=[x for x in entries if str(x.get('episode_number'))==str(identity['episode'])
+    wanted={str(n) for n in joined_episode.numbers(identity)}
+    target=[x for x in entries if str(x.get('episode_number')) in wanted
             and str(x.get('season_number',identity['season']))==str(identity['season'])]
-    if len(target)!=1:return data
+    if len(target)!=len(wanted) or {str(x['episode_number']) for x in target}!=wanted:return data
     return data|{'_season':season|{'episodes':target},'_single_episode_snapshot':True}
 
 
 def from_season(identity,cast):
     if not (identity.get('source')=='tmdb' and identity.get('media_type')=='tv'
             and identity.get('season') and identity.get('episode') and not identity.get('metadata_links')):return None
-    parent={k:v for k,v in identity.items() if k!='episode'}
+    parent={k:v for k,v in identity.items() if k not in ('episode','joined_through')}
     path=config.ROOT/'metadata'/digest(asset_key(parent))/'metadata.json'
     try:
         stat=path.stat()
@@ -458,7 +470,7 @@ def expected_episodes(meta, identity):
     if identity.get('media_type') in ('movie','music'):
         return set()
     if identity.get('episode'):
-        return {int(identity['episode'])}
+        return set(joined_episode.numbers(identity))
     if identity.get('season') and identity.get('episode_start') and identity.get('episode_end'):
         return set(range(int(identity['episode_start']),int(identity['episode_end'])+1))
     from datetime import datetime
@@ -496,10 +508,15 @@ def sync_season_covers(emby,series_id,identity,force=False):
 def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True, people_enabled=False):
     kind='album' if identity.get('media_type')=='music' else 'movie' if identity.get('media_type')=='movie' else 'episodedetails' if filename else 'tvshow'
     root=ET.Element(kind)
-    episode=episode_number(filename) if filename else None
+    episode=file_episode(filename,identity) if filename else None
+    pair=joined_episode.span(identity) if episode else None
     season_meta=meta.get('_season') or next((s for s in meta.get('_seasons',[]) if episode and s.get('season_number')==episode[0]),{})
     episode_meta=next((x for x in season_meta.get('episodes',[]) if episode and int(x.get('episode_number',0))==episode[1]),{})
-    ET.SubElement(root,'title').text=episode_meta.get('name') or (meta['_title']+' 第'+str(episode[1])+'集' if episode else meta['_title'])
+    label=episode_meta.get('name') or (meta['_title']+' 第'+str(episode[1])+'集' if episode else meta['_title'])
+    if pair:
+        other=next((x for x in season_meta.get('episodes',[]) if int(x.get('episode_number',0))==pair[2]),{})
+        label=label+' / '+(other.get('name') or '第'+str(pair[2])+'集')
+    ET.SubElement(root,'title').text=label
     if rich:ET.SubElement(root,'plot').text=episode_meta.get('overview') or meta.get('overview','')
     original=meta.get('original_title') or meta.get('original_name')
     if original:ET.SubElement(root,'originaltitle').text=original
@@ -525,11 +542,10 @@ def nfo(meta, identity, filename=None,size=0, *, rich=True, covers=True, people_
     provider_id=episode_meta.get('id') if filename else identity['media_id']
     if provider_id:
         ET.SubElement(root,'uniqueid',type='MusicBrainzReleaseGroup' if identity.get('source')=='musicbrainz' else identity.get('source','tmdb'),default='true').text=str(provider_id)
-    if filename:
-        ep=episode_number(filename)
-        if ep:
-            ET.SubElement(root,'season').text=str(ep[0])
-            ET.SubElement(root,'episode').text=str(ep[1])
+    if episode:
+        ET.SubElement(root,'season').text=str(episode[0])
+        ET.SubElement(root,'episode').text=str(episode[1])
+        if pair:ET.SubElement(root,'episodenumberend').text=str(pair[2])
     return ET.tostring(root,encoding='utf-8',xml_declaration=True)
 
 def _reserve_stream(base,entry,content):
@@ -671,7 +687,7 @@ def _organize(job,files,meta):
     for entry in files:
         filename=safe_name(entry['name'])
         if identity['media_type']=='tv':
-            ep=episode_number(filename)
+            ep=file_episode(filename,identity)
             if not ep or (identity.get('season') and ep[0]!=int(identity['season'])):
                 raise UpstreamError('剧集文件没有明确的季集标记，需人工整理',permanent=True)
         season_dir=base/('Season %02d'%ep[0]) if identity['media_type']=='tv' else base
@@ -726,7 +742,7 @@ def _organize(job,files,meta):
     manifest=base/'resource-manifest.json';previous=json.loads(manifest.read_text(encoding='utf-8')).get('files',[]) if manifest.is_file() else []
     merged={f.get('id') or f['name']:f for f in previous}
     merged.update({f['id']:{'id':f['id'],'name':f['name'],'size':int(f['size']),'labels':quality(f['name'])} for f in files})
-    atomic_write(manifest,json.dumps({'identity':{k:v for k,v in identity.items() if k!='episode'},'files':list(merged.values())},ensure_ascii=False,indent=2).encode())
+    atomic_write(manifest,json.dumps({'identity':{k:v for k,v in identity.items() if k not in ('episode','joined_through')},'files':list(merged.values())},ensure_ascii=False,indent=2).encode())
     from . import subtitles
     for entry in files:subtitles.enqueue(uuid.UUID(entry['id']))
     if new_episode_folders:context['new_episode_folders']=new_episode_folders

@@ -90,7 +90,7 @@ def run(stop):
         ('deleted-library-folders', 30, libraries.refresh_deleted_directories, True),
         ('source-cleanup', 30, seed_sources.one, True),
         ('mapping', 60, mappings.one, True),
-        ('subtitles', 15, subtitles.one, True),
+        ('subtitles', 4, subtitles.one, True),
         ('mirrors', 30, mirror_service.tick, False),
         ('primary-lifecycle', 120, primary_lifecycle.watch, False),
         ('directory-checks', 6, directory_checks.one, False),

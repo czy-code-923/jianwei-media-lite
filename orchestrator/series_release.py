@@ -19,6 +19,22 @@ EP_VARIANT=re.compile(r'(?i)(?<![a-z0-9])(S\d{1,3})[ ._-]*EP(?=\d{1,4}(?![a-z0-9
 REPEATED_NUMBER=re.compile(r'(?i)(?<![a-z0-9])(S\d{1,3}E\d{1,4})\s+-\s+\1$')
 
 
+def regional_title(title):
+    """A PT edition suffix is evidence, not a generic word to strip."""
+    if not isinstance(title,str):return None
+    # GB is also a subtitle encoding marker, so only UK denotes this edition.
+    m=re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9 '&:.-]{1,98}?)\s+(US|UK|AU|NZ|CA)",title)
+    if not m or not re.search('[a-zA-Z]',m[1]):return None
+    # Avoid treating THIS IS US and THE LAST OF US as editions of shorter works.
+    if m[2]=='US' and re.search(r'(?i)\b(?:is|of|to|for|from|with|between|among|like|against|all)$',m[1]):return None
+    return m[1],('GB' if m[2]=='UK' else m[2])
+
+
+def region_matches(meta,region):
+    countries=meta.get('origin_country')
+    return isinstance(countries,list) and len(countries)==1 and countries[0]==region
+
+
 def season_directory(value,outer):
     """A technical subfolder is transparent only below a dated work."""
     ordinary=SEASON_DIR.fullmatch(value)

@@ -13,7 +13,7 @@ from psycopg.types.json import Jsonb
 from . import db, recognition
 from .security import digest
 
-KEY = 'review_recovery_113'
+KEY = 'review_recovery_119'
 MISSING_SIBLING = '同名作品缺少同目录的完整季集证据，保留待确认'
 PAGE = 160
 BATCH = 40
@@ -42,8 +42,11 @@ def enqueue(conn, lanes, *, paced=False):
     old = conn.execute("SELECT value FROM settings WHERE key='review_recovery_112'").fetchone()
     previous = old['value'] if old else {}
     resume = uuid.UUID(previous['cursor']) if previous.get('cursor') else uuid.UUID(int=0)
-    if old and not saved:
-        state['trials'] = previous.get('trials', {})
+    last = conn.execute("SELECT value FROM settings WHERE key='review_recovery_113'").fetchone()
+    prior_pass = last['value'] if last else {}
+    prior_cursor = uuid.UUID(prior_pass['cursor']) if prior_pass.get('cursor') else uuid.UUID(int=0)
+    if not saved:
+        state['trials'] = prior_pass.get('trials',previous.get('trials',{}))
     rows = conn.execute("""SELECT r.* FROM intake_readiness i JOIN resources r USING(id)
         JOIN connectors c ON c.id=r.connector_id
         WHERE i.id>%s AND i.recognition='manual' AND i.snapshot_version=to_jsonb(%s::int)
@@ -51,13 +54,16 @@ def enqueue(conn, lanes, *, paced=False):
           AND c.enabled AND c.kind='openlist' AND c.config->>'deleted' IS DISTINCT FROM 'true'
           AND r.available AND r.retired_at IS NULL AND r.emby_item_id='' AND r.missing_since IS NULL
           AND (r.expires_at IS NULL OR r.expires_at>now()) AND NOT r.identity?'media_id'
-          AND NOT r.labels ?| array['content_changed','library_detached','invalid_media','owned_replica']
-          AND ((NOT %s AND i.id>%s AND r.labels->'recognition'->>'reason'=ANY(%s))
-            OR (r.labels->'recognition'->>'reason'=%s AND r.path LIKE '%%Pokemon.%%OurTV%%'))
+          AND NOT r.labels ?| array['content_changed','library_detached','invalid_media','owned_replica','mapping_quarantine','primary_deleted']
+          AND ((NOT %s AND i.id>%s AND ((NOT %s AND i.id>%s AND r.labels->'recognition'->>'reason'=ANY(%s))
+                OR (r.labels->'recognition'->>'reason'=%s AND r.path LIKE '%%Pokemon.%%OurTV%%')))
+            OR r.labels->'recognition'->>'reason'=%s AND r.path ~* 'S[0-9]+E[0-9]+E[0-9]+[^/]*$'
+            OR r.labels->'recognition'->>'reason'=ANY(%s) AND r.path ~ '((US|UK|AU|NZ|CA)[ ._()-]|下载请访问)[^/]*$')
         ORDER BY i.id LIMIT %s""", (
             uuid.UUID(state['cursor']) if state.get('cursor') else uuid.UUID(int=0),
-            recognition.RECOGNITION_VERSION, bool(previous.get('done')), resume,
-            list(recognition.EVIDENCE_REASONS|recognition.ORDER_REASONS), MISSING_SIBLING, page,
+            recognition.RECOGNITION_VERSION, bool(prior_pass.get('done')), prior_cursor,
+            bool(previous.get('done')), resume, list(recognition.EVIDENCE_REASONS|recognition.ORDER_REASONS),
+            MISSING_SIBLING, recognition.PACK_REVIEW, list(recognition.EVIDENCE_REASONS), page,
         )).fetchall()
     selected = []
     confirmed = {}
@@ -66,6 +72,13 @@ def enqueue(conn, lanes, *, paced=False):
         state['cursor'] = str(row['id'])
         state['examined'] += 1
         notice=row['labels']['recognition']
+        if recognition.new_filename_evidence(row):
+            selected.append(str(row['id']))
+            if len(selected)>=limit:break
+            continue
+        if (prior_pass.get('done') or row['id']<=prior_cursor or notice['reason']==recognition.PACK_REVIEW
+                or notice['reason']!=MISSING_SIBLING and (previous.get('done') or row['id']<=resume)):
+            continue
         if notice['reason'] == MISSING_SIBLING:
             order = pokemon_release.candidate(row['path'], notice.get('parsed') or {})
             if not order or not order.corroborated(row, connection=conn):

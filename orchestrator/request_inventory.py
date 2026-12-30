@@ -2,7 +2,7 @@
 import json
 import time
 from psycopg.types.json import Jsonb
-from . import config,db,media,tracking,workflow
+from . import config,db,media,tracking,workflow,joined_episode
 from .security import digest,local_path
 
 MAX_RESOURCES=2000
@@ -34,7 +34,7 @@ def cached_metadata(identity,imports):
 def expected(identity,imports):
     if identity['media_type']=='movie':return {None}
     season=int(identity.get('season') or 0)
-    if identity.get('episode'):return {(season,int(identity['episode']))}
+    if identity.get('episode'):return {(season,n) for n in joined_episode.numbers(identity)}
     start=int(identity.get('episode_start') or 0);end=int(identity.get('episode_end') or start)
     if season and start and end:return {(season,n) for n in range(start,end+1)}
     meta=cached_metadata(identity,imports)
@@ -81,16 +81,20 @@ def match(c,job):
         parent=proofs.get(str(resource['id']))
         if not parent:continue
         rid=resource['identity']
-        try:key=None if ident['media_type']=='movie' else (int(rid.get('season') or 0),int(rid.get('episode') or 0))
+        try:
+            keys={None} if ident['media_type']=='movie' else {
+                (int(rid.get('season') or 0),n) for n in joined_episode.numbers(rid)}
         except (ValueError,TypeError):continue
-        if key not in needed or key in covered:continue
+        missing=(keys & needed)-covered.keys()
+        if not missing:continue
         # Movie import must point at this exact native version. Series parents
         # come from the already completed workflow's validated parent ID.
         if ident['media_type']=='movie' and parent!=resource['emby_item_id']:continue
-        covered.setdefault(key,resource['id']);parents.add(parent)
+        for key in missing:covered[key]=resource['id']
+        parents.add(parent)
     if not covered or len(parents)!=1:return None
     return {'expected':len(needed),'covered':len(covered),'complete':needed.issubset(covered),
-            'emby_id':next(iter(parents)),'resource_ids':sorted(str(x) for x in covered.values())}
+            'emby_id':next(iter(parents)),'resource_ids':sorted({str(x) for x in covered.values()})}
 
 def one():
     policy=tracking.dispatch_policy()

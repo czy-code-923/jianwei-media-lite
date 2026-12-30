@@ -222,6 +222,12 @@ CREATE TABLE IF NOT EXISTS subtitle_files(connector_id uuid NOT NULL REFERENCES 
 CREATE TABLE IF NOT EXISTS subtitle_jobs(resource_id uuid PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,state text NOT NULL DEFAULT 'queued',error text NOT NULL DEFAULT '',attempts integer NOT NULL DEFAULT 0,next_run timestamptz NOT NULL DEFAULT now(),lease_until timestamptz,updated_at timestamptz NOT NULL DEFAULT now());
 ALTER TABLE subtitle_jobs ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS subtitle_jobs_due ON subtitle_jobs(next_run) WHERE state='queued';
+-- -1 = existing queue not yet classified, 0 = discovery, 1 = known sidecar, 2 = requested
+ALTER TABLE subtitle_jobs ADD COLUMN IF NOT EXISTS priority smallint NOT NULL DEFAULT -1;
+ALTER TABLE subtitle_jobs ALTER COLUMN priority SET DEFAULT 0;
+CREATE INDEX IF NOT EXISTS subtitle_priority_due ON subtitle_jobs(priority DESC,next_run) WHERE state='queued';
+CREATE INDEX IF NOT EXISTS subtitle_directory ON subtitle_files(connector_id,lower(regexp_replace(path,'/[^/]+$','')));
+CREATE INDEX IF NOT EXISTS subtitle_siblings ON resources(connector_id,regexp_replace(path,'/[^/]+$','')) WHERE available AND retired_at IS NULL;
 CREATE TABLE IF NOT EXISTS mirror_demands(source_id uuid PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,reason text NOT NULL,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
 
 ALTER TABLE mirror_demands ADD COLUMN IF NOT EXISTS next_run timestamptz NOT NULL DEFAULT now();

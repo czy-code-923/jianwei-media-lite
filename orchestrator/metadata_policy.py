@@ -70,6 +70,17 @@ def exact(values,parsed,source):
                 meta=media.metadata(ident,parsed['title']);hit=title_identity.compatible(leaf,meta,ident)
             if hit:narrowed.append(value)
         if narrowed:matches=narrowed
+    if source in ('tmdb','tvdb') and parsed.get('release_region') and 1<len(matches)<=4:
+        # Resolve remakes only from explicit provider origin, never language,
+        # folder country, or a missing season on a competing search result.
+        from .series_release import region_matches
+        regional=[]
+        for value in matches:
+            meta=value if value.get('origin_country') else media.search_metadata(
+                {'source':source,'media_type':'tv','media_id':int(value['id'])},parsed['title'])
+            if not meta.get('origin_country') or len(meta['origin_country'])!=1:return matches
+            if region_matches(meta,parsed['release_region']):regional.append(value)
+        if regional:matches=regional
     if (source=='tmdb' and parsed['media_type']=='tv' and parsed.get('category') in
             {'japanese_animation','chinese_animation','other_animation'} and 1<len(matches)<=4):
         # Only exclude an untyped result when its provider explicitly lists

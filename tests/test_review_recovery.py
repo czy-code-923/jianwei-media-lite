@@ -220,3 +220,27 @@ def test_paced_review_does_not_skip_remainder_or_bypass_cooldown(drive, monkeypa
     assert automation.one(expedite=True)
     assert finish()==ids[4:]
     assert db.setting(review_recovery.KEY)['done']
+
+
+def test_filename_upgrade_reopens_only_unverified_region_pair_and_bumper(drive):
+    from orchestrator import naming,title_identity
+    previous={'done':True,'submitted':15,'cursor':str(uuid.UUID(int=30))}
+    db.save_setting('review_recovery_113',previous)
+    db.save_setting('review_recovery_110',{'done':True})
+    path='/drive/Show.2016.S01/Show.US.S01E03.1080p.mkv'
+    notice={'state':'manual','reason':title_identity.CONFLICT,'parsed':naming.parse(path)}
+    pack={'state':'manual','reason':recognition.PACK_REVIEW}
+    regional=add(drive,1,path=path,recognition=notice)
+    pair=add(drive,2,path=path.replace('E03','E01E02'),recognition=pack)
+    ad=add(drive,3,path='/drive/【更多电视剧集下载请访问 www.DDHDTV.com】.MKV',recognition=notice)
+    add(drive,4,path=path.replace('E03','E01-E02'),recognition=pack)
+    add(drive,5,path=path.replace('E03','E01E03'),recognition=pack)
+    add(drive,6,path=path.replace('/drive/','/other/'),recognition=notice,content_changed=True)
+    add(drive,7,path=path.replace('E03','E04'),recognition=notice)
+    add(drive,8,path=path.replace('.US.','.'),recognition=notice)
+    add(drive,9,path=path.replace('/drive/','/held/'),recognition=notice,mapping_quarantine=True)
+    assert automation.one(expedite=True)
+    assert finish()==[regional,pair,ad]
+    assert db.setting('review_recovery_113')==previous
+    assert not automation.one(expedite=True)
+    assert db.setting(review_recovery.KEY)['done']

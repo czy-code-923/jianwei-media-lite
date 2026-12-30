@@ -843,7 +843,7 @@ function overviewJobLabel(job){
   const i=job.identity;
   if(!['tv','series'].includes(i?.media_type)||!(i.episode||i.episode_start))return status;
   const start=i.episode||i.episode_start;
-  const range=!i.episode&&i.episode_end&&i.episode_end!==start?'–'+i.episode_end:'';
+  const range=i.joined_through?'–'+i.joined_through:!i.episode&&i.episode_end&&i.episode_end!==start?'–'+i.episode_end:'';
   return (i.season!=null?'S'+String(i.season).padStart(2,'0'):'')+'E'+String(start).padStart(2,'0')+range+' · '+status;
 }
 const overviewFollow=rows=>rows.map(x=>({...x,thumbnail:overviewThumbnail(x),
@@ -953,11 +953,21 @@ function viewerChoices(users,lid){
 }
 const progress=value=>`<progress max="100" value="${Math.min(100,Math.max(0,Number(value)||0))}"></progress> ${Number(value)||0}%`;
 const terminalJob=new Set(['completed','failed','cancelled']);
+function subtitleSummary(row){
+  if(!row.subtitle_enabled)return '';
+  const saved=Object.keys(row.labels?.subtitles||{}).length;
+  const waiting=row.subtitle_state==='queued';
+  const status=row.subtitle_state==='failed'?'字幕需复查':!waiting?'':row.subtitle_running?'正在检查字幕':
+    row.subtitle_error?'等待重试':row.subtitle_priority===2?'已预约重新检查':
+    row.subtitle_priority===1?'已匹配，等待同步':'待核对字幕索引';
+  if(saved)return ['外挂字幕 '+saved+' 个文件',status].filter(Boolean).join(' · ');
+  return status||(row.subtitle_state==='completed'?'未匹配到外挂字幕':'');
+}
 function mediaScope(identity={}){
   identity=identity||{};
   const season=identity.season?'第 '+identity.season+' 季':identity.season_start?'第 '+identity.season_start+'–'+identity.season_end+' 季':'全部季';
   if(!['tv','series'].includes(identity.media_type))return identity.media_type==='music'?'音乐':'电影';
-  if(identity.episode)return season+' · 第 '+identity.episode+' 集';
+  if(identity.episode)return season+' · 第 '+identity.episode+(identity.joined_through?'–'+identity.joined_through:'')+' 集';
   if(identity.episode_start)return season+' · 第 '+identity.episode_start+(identity.episode_end&&identity.episode_end!==identity.episode_start?'–'+identity.episode_end:'')+' 集';
   return season;
 }
@@ -1420,8 +1430,7 @@ else if(view==='resources'){
     const canMatch=x.available&&!pathHold&&!discHold&&!x.expired&&!x.emby_item_id;
     const canImport=x.available&&!pathHold&&!discHold&&!x.expired&&!x.damaged&&(x.imported||x.queue_status);
     const state=x.source_missing?mappingStates.missing:x.damaged?mappingStates.damaged:pathHold?'源文件待核对':x.expired?'副本已过期':discHold?(iso.mode==='delete'?'等待 ISO 删除':'保留 ISO · 跳过入库'):x.imported?(disc?'原盘正片已入库':mappingStates.imported):!x.available?'待修复':mappingStates[x.queue_status]||'待核验';
-    const subtitleCount=Object.keys(x.labels?.subtitles||{}).length;
-    const subtitle=!x.subtitle_enabled?'':x.subtitle_state==='queued'?'字幕待检查':x.subtitle_state==='failed'?'字幕需复查':subtitleCount?'外挂字幕 '+subtitleCount+' 个文件':'';
+    const subtitle=subtitleSummary(x);
     const detail=pathHold?pathCheckStatus(x):x.labels?.stream_mismatch?'网盘取流大小与原件不符，已保留映射':x.damaged?'无法解码，请核对源文件后重新扫描':recognized==='manual'&&x.queue_status?x.labels.recognition.reason:subtitle;
     const pathActions=x.connector_id&&!x.labels?.primary_deleted?((x.available&&!pathHold?btn('移动源文件','resource-move',x.id):'')+btn('修复网盘路径','relocate',x.id)):'';
     return [...(selectable?[canImport?rowChoice(x.id,x.path.split('/').pop()):'']:[]),mediaCell(x.identity,resourceTitle(x.path)),bytes(x.size),state+(detail?'<br><small>'+esc(detail)+'</small>':''),
@@ -2022,7 +2031,9 @@ if(a==='resource-detail'){
   return modal('资源位置与识别结果',list([['源文件',x.path],['存储账号',x.account||'本地'],['SSD 媒体入口',l.library_path||'尚未入库'],['元数据目录',l.metadata_path||'尚未生成'],['Emby 媒体 / 版本',[x.emby_item_id,x.emby_source_id].filter(Boolean).join(' / ')||'待识别'],['文件识别',l.recognition?.reason||'等待识别结果'],
     ...(x.missing_since?[['首次发现缺失',date(x.missing_since)]]:[]),
     ...(x.missing_since||l.mapping_quarantine||l.primary_deleted?[['路径核对',pathCheckStatus(x)]]:[]),
-    ...(x.subtitle_enabled?[['外挂字幕',x.subtitle_error||subtitles.join('、')||(x.subtitle_state==='queued'?'等待检查':'暂无已导入字幕')]]:[]),
+    ...(x.subtitle_enabled?[['字幕状态',subtitleSummary(x)||'暂无已导入字幕'],
+      ...(subtitles.length?[['外挂文件',subtitles.join('、')]]:[]),
+      ...(x.subtitle_error?[['字幕检查说明',x.subtitle_error]]:[])]:[]),
     ['副盘到期',date(x.expires_at)],...Object.entries(art).map(([key,source])=>[({poster:'竖版海报',backdrop:'横版背景',season:'季海报',episode:'单集图'})[key]||key,source]) ]),
     x.subtitle_enabled?()=>api('resources/subtitles','POST',{ids:[x.id]}):undefined,
     {label:'重新检查外挂字幕',pending:'正在预约检查…'});
