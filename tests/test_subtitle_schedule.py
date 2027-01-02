@@ -119,6 +119,74 @@ def test_completed_multi_page_season_reconciles_beyond_first_128(isolated):
         assert c.execute("SELECT count(*) n FROM subtitle_jobs WHERE state='completed'").fetchone()['n']==185
 
 
+@pytest.mark.parametrize('method',['scan','rebind','quarantine','reimport','live_move','live_rebind'])
+def test_restored_source_syncs_late_indexed_subtitle_once(isolated,tmp_path,monkeypatch,method):
+    from orchestrator import path_repair,reconcile
+    from test_path_repair import fixture,SHA
+    rid,task,a,mapping=fixture(tmp_path)
+    live=method in ('live_move','live_rebind')
+    info={'size':100,'sha1':SHA}
+    if live:
+        info['id']='42'
+        with db.tx() as c:
+            c.execute("UPDATE resources SET available=true,missing_since=NULL,provider_file_id='42' WHERE id=%s",(rid,))
+    original=row(rid)
+    path=original['path'].replace('/old/','/new/') if live or method=='rebind' else original['path']
+    track=path.replace('/Series.','/Subs/Series.').replace('.mkv','.eng.srt')
+    with db.tx() as c:
+        c.execute("INSERT INTO subtitle_jobs(resource_id,state) VALUES(%s,'completed')",(rid,))
+        subtitles.observe(c,a,track,{'size':3})
+    assert job(rid)['state']=='completed'
+    if method in ('rebind','live_rebind'):
+        path_repair.rebind(task,original,a,path,info)
+    else:
+        if method in ('quarantine','reimport'):
+            monkeypatch.setattr(path_repair,'notify',lambda *_:method!='reimport')
+            path_repair.hide_mapping(task,original)
+        with db.tx() as c:
+            needs_import=reconcile.observed(c,a,path,info)
+            if live:assert not needs_import
+        if method in ('quarantine','reimport'):
+            assert not mapping.exists() and job(rid)['state']=='completed'
+            path_repair.restore_mapping(row(rid))
+            if method=='reimport':
+                assert not row(rid)['emby_item_id'] and job(rid)['state']=='completed'
+                return
+    current=row(rid)
+    assert current['path']==path and current['emby_item_id']==original['emby_item_id']
+    assert mapping.exists() and job(rid)['priority']==1 and job(rid)['state']=='queued'
+    reads=[]
+    monkeypatch.setattr(subtitles,'discover',lambda *_:pytest.fail('no directory listing needed'))
+    monkeypatch.setattr(subtitles,'read',lambda _,path,size:reads.append(path) or b'abc')
+    assert subtitles.one() and reads==[track]
+    entry=next(iter(row(rid)['labels']['subtitles'].values()))
+    assert Path(entry['local_path']).read_bytes()==b'abc'
+    done=job(rid)
+    assert done['state']=='completed'
+    with db.tx() as c:
+        reconcile.observed(c,a,path,info)
+        subtitles.observe(c,a,track,{'size':3})
+        c.execute('UPDATE resources SET available=false,missing_since=now() WHERE id=%s',(rid,))
+        reconcile.observed(c,a,path,info)
+    assert job(rid)==done and not subtitles.one() and reads==[track]
+
+
+@pytest.mark.parametrize('state,priority,leased',[
+    ('queued',2,False),('queued',1,True),('failed',1,False),('queued',-1,False),('completed',0,True)])
+def test_restoration_preserves_existing_subtitle_work(isolated,tmp_path,state,priority,leased):
+    from orchestrator import reconcile
+    from test_path_repair import fixture,SHA
+    rid,_,a,_=fixture(tmp_path)
+    path=row(rid)['path']
+    with db.tx() as c:
+        c.execute("""INSERT INTO subtitle_jobs(resource_id,state,priority,lease_until,error,attempts)
+            VALUES(%s,%s,%s,CASE WHEN %s THEN now()+interval '1 minute' END,'prior',2)""",(rid,state,priority,leased))
+        subtitles.observe(c,a,path.replace('.mkv','.srt'),{'size':3})
+    previous=job(rid)
+    with db.tx() as c:reconcile.observed(c,a,path,{'size':100,'sha1':SHA})
+    assert row(rid)['available'] and job(rid)==previous
+
+
 def test_manual_refresh_after_import_pages_share_quota_and_resume(isolated,monkeypatch):
     from orchestrator import scan_schedule
     a=account()

@@ -36,10 +36,16 @@ def release_year(text):
 def scope(text):
     from .naming import number
     text=normalize(text)
+    # Never mistake a date following the episode for a range end.
+    if '-' in text:
+        text=re.sub(r'(?i)(EP?\d{1,4})\s*-\s*(?=(?:19|20)\d\d(?:[-./]\d\d?[-./]\d\d?(?!\d)|[ ._-]+(?:\d{3,4}p|[48]k)\b))',r'\1 ',text)
+    # Treat 第289集至第290集 like 第289-290集, including enumerated badges.
+    if '集' in text:
+        text=re.sub(r'(?<!\d)(\d{1,4})\s*集\s*[-~至到]\s*第?\s*(\d{1,4})\s*集',r'\1-\2集',text)
     # Canonical webpage scopes can enumerate disjoint ranges. Preserve every
     # listed episode rather than widening gaps or stopping after the first run.
     segments=re.findall(r'(?:第\s*)?(?<!\d)(\d{1,4})(?:\s*[-~至到]\s*(\d{1,4}))?\s*集',text)
-    if len(segments)>1 and re.search(r'[/、,，;；]',text):
+    if len(segments)>1 and re.search(r'[/、,，;；|+]',text):
         seasons=re.findall(r'第\s*(\d{1,3})\s*季',text)
         if len(set(seasons))>1:return {'conflict':True}
         episodes=set()
@@ -48,16 +54,22 @@ def scope(text):
             if not 1<=lo<=hi<=10000:return {'conflict':True}
             episodes.update(range(lo,hi+1))
         return {'season':int(seasons[0]) if seasons else None,'start':min(episodes),'end':max(episodes),'episodes':sorted(episodes),'pack':True}
-    # Standard season + explicit episodes, including e01-e20 and e01e02.
-    m=re.search(r'(?i)(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?:(?:[ ._]*E(\d{1,4}))|(?:\s*[-~至到]\s*(?:S\d{1,3}[ ._-]*)?E?(\d{1,4})))?(?![A-Za-z0-9])',text)
+    # S01E289-E291 is a range. S01EP289+EP291 lists only two numbers.
+    m=re.search(r'(?i)(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*EP?(\d{1,4})'
+                r'(?:((?:[ ._+,&、]*EP?\d{1,4})+)|\s*[-~至到]\s*(?:S\d{1,3}[ ._-]*)?(?:EP?)?(\d{1,4}))?'
+                r'(?![A-Za-z0-9])',text)
     if m:
-        s,a,b=int(m[1]),int(m[2]),int(m[3] or m[4] or m[2])
+        s,a,b=int(m[1]),int(m[2]),int(m[4] or m[2])
+        if m[3]:
+            episodes=[a,*map(int,re.findall(r'\d+',m[3]))]
+            if episodes!=sorted(set(episodes)):return {'conflict':True}
+            b=episodes[-1]
         if not 0<=s<=999 or not 1<=a<=b<=10000:return {'conflict':True}
-        repeats={(int(season),int(episode)) for season,episode in re.findall(r'(?i)(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})',text)}
+        repeats={(int(season),int(episode)) for season,episode in re.findall(r'(?i)(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*EP?(\d{1,4})',text)}
         if any(season!=s or episode not in (a,b) for season,episode in repeats):
             return {'conflict':True}
-        result={'season':s,'start':a,'end':b,'pack':bool(m[3] or m[4])}
-        if m[3]:result['episodes']=[a,b]
+        result={'season':s,'start':a,'end':b,'pack':a!=b}
+        if m[3]:result['episodes']=episodes
         return result
     m=re.search(r'(?i)(?<!\d)(\d{1,3})x(\d{1,3})(?!\d)',text)
     if m:return {'season':int(m[1]),'start':int(m[2]),'end':int(m[2]),'pack':False}
@@ -65,10 +77,10 @@ def scope(text):
     seasons={int(a or c) if a or c else number(b) for a,b,c in season_matches}
     if len(seasons)>1:return {'conflict':True}
     season=next(iter(seasons),None)
-    m=re.search(r'(?i)(?:E(?:P(?:ISODE)?)?[ ._-]*|第\s*)?(?<!\d)(\d{1,4})\s*[-~至到]\s*(?:E(?:P)?[ ._-]*|第\s*)?(\d{1,4})\s*(?:集|話|话|eps?\b|END\b|完)|(?<![A-Za-z0-9])(?:EP?|Episodes?)[ ._-]*(\d{1,4})\s*[-~至到]\s*(?:EP?)?(\d{1,4})(?!\d)',text)
+    m=re.search(r'(?i)(?:E(?:P(?:ISODE)?)?[ ._-]*|第\s*)?(?<!\d)(\d{1,4})\s*[-~至到]\s*(?:E(?:P)?[ ._-]*|第\s*)?(\d{1,4})\s*(?:集|話|话|eps?\b|END\b|完)|(?<![A-Za-z0-9])(?:EP?|Episodes?)[ ._-]*(\d{1,4})\s*[-~至到]\s*(?:EP?)?(\d{1,4})(?![A-Za-z0-9])',text)
     if m:
         a,b=int(m[1] or m[3]),int(m[2] or m[4])
-        return {'season':season,'start':a,'end':b,'pack':True} if 1<=a<=b<=10000 else {'conflict':True}
+        return {'season':season,'start':a,'end':b,'pack':a!=b} if 1<=a<=b<=10000 else {'conflict':True}
     complete=re.search(r'全\s*(\d{1,4})\s*集',text)
     if complete:return {'season':season,'start':1,'end':int(complete[1]),'pack':True}
     m=re.search(r'(?:第\s*)?(['+CN+r'\d]+)\s*[集話话](?=$|[\s.\-_\]】()（）])|(?:제\s*)?(\d{1,4})\s*[화회](?:$|\W)|(?i:(?<![A-Za-z0-9])(?:EP?|Episode)[ ._-]*(\d{1,4})(?![A-Za-z0-9]))',text)

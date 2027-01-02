@@ -359,6 +359,8 @@ def restore_mapping(resource):
             raise UpstreamError('通知期间映射已变更，未解除隔离',permanent=True)
         reindex_restored(c,fresh,missing=notice is False)
         c.execute("UPDATE resources SET labels=labels-'mapping_quarantine'-'mapping_quarantine_sha256' WHERE id=%s",(resource['id'],))
+        from . import subtitles
+        subtitles.restored(c,resource['id'])
 
 
 def rebind(task,resource,account,path,info):
@@ -386,6 +388,9 @@ def rebind(task,resource,account,path,info):
         c.execute('DELETE FROM link_cache WHERE connector_id=%s',(account['id'],))
         context=task['context']|_observation(updated)|{'applied':True}
         _write_context(c,task,context)
+        if (fresh['path']!=path or fresh['missing_since'] or not fresh['available']) and not updated['labels'].get('mapping_quarantine'):
+            from . import subtitles
+            subtitles.restored(c,updated['id'])
         db.audit('path_restored','按稳定文件编号或强散列定向恢复路径，保留原STRM和原生媒体身份',resource['id'],conn=c)
     task['context']=context
     task['_stored']=context.copy()

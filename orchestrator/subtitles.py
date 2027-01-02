@@ -61,6 +61,25 @@ def indexed(c,r):
     return [f for f in files if matches(r,f['path'])][:24]
 
 
+def restored(c,rid):
+    """Revisit tracks seen before the video reached this path or its STRM returned."""
+    # The caller owns the resource lock. Read the final mapping, since a
+    # failed Emby restoration may require a new import before it is usable.
+    r=c.execute(f"""SELECT r.id,r.connector_id,r.path,r.identity,r.labels FROM resources r
+        WHERE r.id=%s AND r.connector_id IS NOT NULL AND {CHECKABLE}
+        AND NOT r.labels ?| array['invalid_media','library_detached','content_changed']""",(rid,)).fetchone()
+    if not r:return
+    saved=r['labels'].get('subtitles') or {}
+    if not any(saved.get(digest(f['path']),{}).get('fingerprint')!=f['fingerprint'] for f in indexed(c,r)):
+        return
+    # No directory request. A queued job will run on its own after recovery.
+    c.execute("""INSERT INTO subtitle_jobs(resource_id,priority) VALUES(%s,1)
+        ON CONFLICT(resource_id) DO UPDATE SET state='queued',priority=1,attempts=0,error='',
+            next_run=now(),updated_at=now(),revision=subtitle_jobs.revision+1
+        WHERE subtitle_jobs.state='completed' AND subtitle_jobs.priority<2
+          AND subtitle_jobs.lease_until IS NULL""",(rid,))
+
+
 def classify(c,r):
     if not r['connector_id']:return 0
     if indexed(c,r):return 1

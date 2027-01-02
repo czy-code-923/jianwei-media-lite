@@ -163,16 +163,15 @@ def content_search(body):
         page={'number':n,'count':pages,'seasons':season_numbers}
     candidates=sources.collect(identity,body.title,titles,policy,force_api=body.season_page==1,browse_only=True,season_numbers=season_numbers)
     receipts=[]
-    for candidate in candidates:
+    for candidate,target in ((x,t) for x in candidates for t in media.browse_targets(x,identity,titles)):
         source=catalog.get(str(candidate['source']))
         if not source:continue
         scope=search_scope(candidate)
         if body.scope=='collection' and not scope.get('pack') or body.scope=='episode' and scope.get('pack'):continue
-        if not media.matches(candidate,identity,titles):continue
         season=scope.get('season')
         if broad and season not in season_numbers:continue
         scope_error=''
-        try:use_identity=selected_identity(identity,scope)
+        try:use_identity=selected_identity(target,scope)
         except ValueError as error:
             use_identity=identity
             scope_error=str(error)
@@ -181,7 +180,11 @@ def content_search(body):
         payload={'candidate':candidate,'identity':use_identity,'title':body.title,'quality':body.quality,'source_policy':policy}
         blocked=scope_error or pt_accounting.blocked_reason(billed,candidate) or sources.reason(source) or sources.reason(billed)
         if not blocked and source['config'].get('download_site_id') and billed is source:blocked='RSS 关联的下载来源不可用'
-        results.append({'id':str(rid),'title':candidate['title'],'size':candidate['size'],'seeders':candidate['seeders'],
+        label=candidate['title']
+        if target!=identity:
+            a,b=target['episode_start'],target['episode_end']
+            label=(f'仅取第 {a} 集' if a==b else f'仅取第 {a}–{b} 集')+' · '+label
+        results.append({'id':str(rid),'title':label,'size':candidate['size'],'seeders':candidate['seeders'],
                         'quality':media.quality(candidate['title']),'site':source['name'],'accounting':pt_accounting.estimate(billed,candidate),
                         'download_blocked':blocked,'delivery_kind':candidate.get('kind','torrent'),
                         'storage_fallback':source['config'].get('torrent_storage_fallback') if source['kind']=='mteam' else None,
@@ -268,11 +271,13 @@ def install(app,admin):
                 'SELECT id::text AS id,name FROM connectors WHERE id::text=ANY(%s::text[])',(list(connector_ids),)).fetchall()}
             history=c.execute('SELECT category,message,created_at FROM audit WHERE entity=%s AND created_at>=%s ORDER BY id DESC LIMIT 12',
                               (str(jid),row['created_at'])).fetchall()
+            from . import episode_groups
+            row.update(_children=context.get('range_children'),range_status=context.get('range_status'))
+            episode_groups.present(c,[row])
         files=context.get('files') or []
         from .task_retry import interval
         row.update(awaiting_dispatch=bool(context.get('dispatch_hold')),waiting_sources=bool(context.get('_waiting_sources')),
                    subscription_scope_excluded=bool(context.get('subscription_scope_excluded')),
-                   range_status=context.get('range_status'),
                    retry_minutes=interval(row),retry_schedule=context.get('retry_schedule'),daily_unlock_retry=context.get('daily_unlock_retry'),
                    share_fallback=context.get('share_fallback',''),
                    emby_id=context.get('emby_id'),download_added=bool(context.get('downloader_seen')),

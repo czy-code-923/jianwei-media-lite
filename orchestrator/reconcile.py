@@ -85,7 +85,14 @@ def observed(c,row,path,entry):
                        OR resource_repairs.state NOT IN ('queued','review')""",(prior['id'],Jsonb(ctx)))
                 return
             source_replacement.reindex_restored(c,current)
+            from . import subtitles
+            subtitles.restored(c,current['id'])
             return True
+        if prior['path']!=path:
+            # A stable file ID can establish a move before the old folder is
+            # revisited. The new folder may already have indexed its tracks.
+            from . import subtitles
+            subtitles.restored(c,prior['id'])
         return not prior['emby_item_id'] and bool(sha and sha!=prior['provider_hash'])
     from .indexer import infer_identity
     ident=None if disc else infer_identity(path)

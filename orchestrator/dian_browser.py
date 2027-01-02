@@ -31,6 +31,28 @@ def signature(title,scope,size,author):return hashlib.sha256('\0'.join((title,sc
 
 class CandidateChanged(ValueError):pass
 
+class LoginRequired(ValueError):pass
+class PageNotReady(ValueError):pass
+
+async def session_ready(page, user_response, *, test=False, timeout=35):
+    """Do not rely solely on a localized account menu or on navigation cache."""
+    menu=asyncio.create_task(page.get_by_role('button',name='账户菜单',exact=True).first.wait_for(timeout=timeout*1000))
+    try:
+        done,_=await asyncio.wait({user_response,menu},timeout=timeout,return_when=asyncio.FIRST_COMPLETED)
+        if user_response not in done and (test or not menu.done() or menu.exception() is not None):
+            await asyncio.wait({user_response},timeout=5)
+        if user_response.done():
+            result=user_response.result()
+            if result=='login':raise LoginRequired('癫影登录已失效，请在下载来源重新授权')
+            if result=='challenge':raise LoginRequired('癫影需要站点验证，请在正常网页完成验证并检查登录')
+            if result is True:return
+            raise PageNotReady('癫影暂未确认登录状态，稍后重试')
+        if not test and menu.done() and menu.exception() is None:return
+        raise PageNotReady('癫影账户页面加载超时，稍后重试')
+    finally:
+        menu.cancel()
+        await asyncio.gather(menu,return_exceptions=True)
+
 
 def selected_card(values,candidate,*,read_unlocked=False):
     matches=[(i,value) for i,value in enumerate(values) if value['id']==candidate]
@@ -45,11 +67,21 @@ def card_scope(text):
     # The release title can contain the FIRST file's season/episode. Prefer
     # the site's standalone range, including labels wrapped over several lines.
     season=r'第\s*\d+\s*季'
-    episode=r'(?:第\s*)?\d+(?:\s*[-~至到–—]\s*(?:第\s*)?\d+)?'
-    parts=r'(?:'+episode+r'(?:\s*集)?\s*[/、,，;；·]\s*)*'+episode+r'\s*集'
+    episode=r'(?:第\s*)?\d+(?:\s*(?:集\s*)?[-~至到–—～－]\s*(?:第\s*)?\d+)?'
+    parts=r'(?:'+episode+r'(?:\s*集)?\s*[/、,，;；·|+]\s*)*'+episode+r'\s*集'
     for separator in (r'\s*[·•・:：|]\s*',r'\s+'):
         match=re.search(r'^[^\S\n]*'+season+separator+parts+r'[^\S\n]*$',text,re.M)
-        if match:return re.sub(r'\s*\n\s*',' ',match[0])
+        if not match:continue
+        label=re.sub(r'\s*\n\s*',' ',match[0])
+        # Some cards render separate badges on adjacent lines, without a
+        # separator. Preserve holes and retain contradictory season markers
+        # for the matching layer, never turn a count of files into coverage.
+        first=int(re.search(r'第\s*(\d+)\s*季',label)[1])
+        for line in text[match.end():].splitlines()[1:]:
+            badge=re.fullmatch(r'\s*(?:第\s*(\d+)\s*季[\s·•・:：|]*)?('+parts+r')\s*',line)
+            if not badge:break
+            label+=' / '+(line.strip() if badge[1] and int(badge[1])!=first else badge[2])
+        return label
     return next((s for s in text.splitlines() if re.search(season,s)),'')
 
 
@@ -92,6 +124,7 @@ def explicitly_empty(text):
 async def flat_cards(page):
     flat=page.get_by_role('button',name='逐条查看',exact=True)
     grouped=[]
+    if await flat.count()>1:flat=flat.first
     if await flat.count() and await flat.get_attribute('aria-pressed')!='true':
         grouped=await cards(page)
         await flat.click()
@@ -103,7 +136,7 @@ async def flat_cards(page):
         if (attempt>=4 or grouped!=values) and values==previous and any(row['size'] for row in values):return values
         previous=values
         await asyncio.sleep(.2)
-    raise ValueError('分享列表尚未加载完成，请稍后重新检索')
+    raise PageNotReady('分享列表尚未加载完成，请稍后重新检索')
 
 
 async def open_card(page,index,expected):
@@ -169,7 +202,9 @@ async def perform(q):
     async with display_for_browser(),async_playwright() as p:
         browser=await p.chromium.launch(executable_path='/usr/bin/chromium',headless=False,chromium_sandbox=True,
             env=os.environ|{'DISPLAY':':99'},args=[*BROWSER_ARGS,'--disable-background-networking','--disable-extensions'])
-        context=await browser.new_context(accept_downloads=False,viewport={'width':1280,'height':900})
+        # Ephemeral contexts never reuse a PWA's offline cache. Do not download
+        # the whole application in the background while reading one season.
+        context=await browser.new_context(accept_downloads=False,service_workers='block',viewport={'width':1280,'height':900})
         try:
             values=normalize_cookies(q.cookies);await context.add_cookies(values)
             profile=cached_login_identity(values)
@@ -182,18 +217,24 @@ async def perform(q):
             page=await context.new_page();page.set_default_timeout(20000)
             user_response=asyncio.get_running_loop().create_future()
             async def observe(response):
-                if urlsplit(response.url).path=='/api/portal/auth/browser-challenge' and response.status==403 and not user_response.done():user_response.set_result(False)
-                if urlsplit(response.url).path!='/api/portal/me' or user_response.done():return
+                url=urlsplit(response.url)
+                if url.hostname!='m.dian115.com' or user_response.done():return
+                if url.path=='/api/portal/auth/browser-challenge' and response.status==403:
+                    user_response.set_result('challenge');return
+                if url.path!='/api/portal/me':return
+                if response.status in (401,403):
+                    user_response.set_result('login' if response.status==401 else 'challenge');return
                 try:
                     data=await response.json();valid=response.status==200 and isinstance(data.get('user'),dict) and bool(data['user'].get('id'))
                 except Exception:valid=False
                 if not user_response.done():user_response.set_result(valid)
             page.on('response',observe)
-            await page.goto(ORIGIN+'/me' if q.action in ('test','signin') else route(q.media_type,q.media_id,q.season),wait_until='domcontentloaded',timeout=35000)
-            await page.get_by_role('button',name='账户菜单',exact=True).wait_for(timeout=25000)
+            landing=ORIGIN+'/me' if q.action in ('test','signin') else route(q.media_type,q.media_id,q.season)
+            try:await page.goto(landing,wait_until='commit',timeout=25000)
+            except Exception:raise PageNotReady('癫影页面响应超时，等待重新打开') from None
+            await session_ready(page,user_response,test=q.action=='test')
             if q.action=='test':
                 # A cached account button alone does not prove server auth.
-                if not await asyncio.wait_for(user_response,25):raise ValueError('站点未确认登录或拒绝此服务器浏览器校验，请在正常网页核对授权；未绕过验证')
                 return {'ok':True,'message':'网页登录有效；仅通过正常页面读取，不调用未获批OpenAPI'}
             if q.action=='signin':
                 await page.get_by_role('link',name='签到',exact=True).click();await page.get_by_role('main').wait_for()
@@ -203,16 +244,19 @@ async def perform(q):
                 if await button.count()!=1:raise ValueError('签到页面已变化，请手动检查；未尝试幸运签到')
                 await button.click();await page.get_by_text(re.compile('今日已签到|签到成功|今天已签到')).first.wait_for()
                 return {'ok':True}
-            await page.get_by_role('heading',level=1).wait_for()
-            try:await page.locator(VISIBLE_CARD).first.wait_for(timeout=10000)
+            heading=page.get_by_role('heading',level=1).first
+            try:await heading.wait_for(timeout=18000)
+            except Exception:raise PageNotReady('癫影作品标题未加载，稍后重试') from None
+            try:await page.locator(VISIBLE_CARD).first.wait_for(timeout=16000)
             except Exception:
-                text=await page.locator('main').inner_text()
+                text=await page.locator('body').inner_text(timeout=2500)
                 if explicitly_empty(text):
                     if q.action in ('probe','acquire'):raise CandidateChanged('页面已没有该分享，未获取或扣分') from None
-                    return {'items':[],'title':await page.get_by_role('heading',level=1).inner_text()}
-                raise ValueError('资源卡片未加载，请检查站点状态') from None
-            values=await flat_cards(page)
-            title=await page.get_by_role('heading',level=1).inner_text()
+                    return {'items':[],'title':await heading.inner_text()}
+                raise PageNotReady('癫影资源卡片未加载完成，稍后重试') from None
+            try:values=await flat_cards(page)
+            except Exception:raise PageNotReady('癫影逐条分享列表未加载完成，稍后重试') from None
+            title=await heading.inner_text()
             if q.action=='search':return {'items':values,'title':title}
             if q.action not in ('acquire','probe'):raise ValueError('不支持的操作')
             index,v=selected_card(values,q.candidate,read_unlocked=q.action=='probe' or not q.allow_unlock)
@@ -260,8 +304,14 @@ async def collect(request:Request):
                 return await asyncio.wait_for(perform(q),75)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
         except CandidateChanged as error:raise HTTPException(409,{'code':'candidate_changed','message':str(error)}) from None
-        except (ValueError,asyncio.TimeoutError) as e:raise HTTPException(409,str(e)[:180] or '页面等待超时，请检查登录或验证') from None
-        except Exception:raise HTTPException(409,'页面读取未完成，请检查登录、验证码或站点页面变化；未绕过验证') from None
+        except LoginRequired as e:raise HTTPException(401,str(e)) from None
+        except PageNotReady as e:raise HTTPException(504,str(e)) from None
+        except ValueError as e:raise HTTPException(409,str(e)[:180]) from None
+        except Exception as error:
+            # Playwright exceptions can contain URLs or fragments of private HTML.
+            if isinstance(error,asyncio.TimeoutError) or type(error).__name__=='TimeoutError':
+                raise HTTPException(504,'癫影页面响应超时，稍后重试') from None
+            raise HTTPException(502,'癫影浏览器读取失败，请检查站点或采集器状态') from None
 
 if __name__=='__main__':
     import uvicorn

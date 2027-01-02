@@ -263,6 +263,14 @@ def transition(job, state, progress, context=None, wait=1, *, note=None):
             from . import notifications
             notifications.enqueue(c,job)
             c.execute("UPDATE feed_entries SET state='completed',error='' WHERE job_id=%s",(job['id'],))
+            if job['identity'].get('episode') and (job.get('foreground') or job['context'].get('range_owner')):
+                # Recheck the parent's own inventory instead of counting a
+                # successful child as evidence of a playable file.
+                c.execute("""UPDATE jobs SET next_run=least(next_run,now()+interval '5 seconds') WHERE id IN (
+                    SELECT p.id FROM job_workset w JOIN jobs p ON p.id=w.id
+                    WHERE w.state='searching' AND NOT p.cancel_requested AND p.archived_at IS NULL
+                    AND p.context->'range_children' ? %s AND (p.lease_until IS NULL OR p.lease_until<now())
+                    FOR UPDATE OF p SKIP LOCKED)""",(str(job['id']),))
         details={'state':state,'progress':progress}
         if job.get('paced_intake') and (state!=fresh['state'] or progress>fresh['progress']):
             details['paced_intake']=job['paced_intake']
@@ -392,7 +400,7 @@ def advance_episode_range(job, chosen):
     identity,ctx,policy=(job[k] for k in ('identity','context','policy'))
     target=set(ctx['expected'])
     covered={ep[1] if identity.get('season') else ep[0]*100000+ep[1]
-             for entry in chosen if (ep:=media.episode_number(entry['name']))} & target
+             for entry in chosen if (ep:=media.episode_number(entry['name'])) and media.season_in_scope(identity,ep[0])} & target
     scope={k:v for k,v in identity.items() if k not in ('episode_start','episode_end')}
     children={}
     for number in sorted(target-covered)[:2000]:
@@ -400,25 +408,30 @@ def advance_episode_range(job, chosen):
         child_identity=media.season_identity(scope,season)|{'episode':episode}
         children[media.asset_key(child_identity)]=child_identity
     with db.tx() as c:
-        existing={x['asset_key']:x for x in c.execute("""SELECT DISTINCT ON (asset_key) asset_key,state,policy,context,archived_at,cancel_requested
+        existing={x['asset_key']:x for x in c.execute("""SELECT DISTINCT ON (asset_key) id,asset_key,state,policy,context,archived_at,cancel_requested
             FROM jobs WHERE asset_key=ANY(%s) ORDER BY asset_key,generation DESC""",(list(children),)).fetchall()}
     first_pass=ctx.get('recheck_children') and not (ctx.get('range_status') or ctx.get('range_children'))
     confirmed_request=bool(policy.get('_request_origin') and policy.get('execution_mode')=='auto')
     child_policy=policy|{'collection_only':False} if ctx.get('fallback_episode_children') else policy
     totals={'total':len(target),'verified':len(covered),'attention':0,'waiting_source':0}
+    refs={}
     for key,child_identity in children.items():
         child=existing.get(key)
         held=confirmed_request and child and child['state']=='blocked' and child['policy'].get('_subscription_id')
         reopen=(first_pass or job.get('manual_window_check')) and child and child['state'] in ('completed','failed','cancelled')
         if not child or held or reopen:
             flags={k:True for k in ('manual_run','prefer_single_episode','confirm_new_unlock','dian_existing_only') if ctx.get(k) or (k=='prefer_single_episode' and ctx.get('fallback_episode_children'))}
+            flags['range_owner']=str(job['id'])
+            if identity.get('season') and 1<len(children)<=100:flags['range_targets']=sorted(target-covered)
             if reopen:flags['recheck_parent_id']=str(job['id'])
             child=create_job(job['title'],child_identity,child_policy,recheck_completed=bool(reopen),context=flags,
                              adopt_held_follow=confirmed_request)
+        refs[str(child['id'])]=int(child_identity['season'])*100000+child_identity['episode']
         if child['state'] in ('blocked','failed','cancelled','completed') or child['archived_at'] or child['cancel_requested']:
             totals['attention']+=1
-        elif child['context'].get('_waiting_sources'):
+        elif child['context'].get('_waiting_sources') or child['context'].get('source_wait'):
             totals['waiting_source']+=1
+    ctx['range_children']=refs
     ctx['range_status']=totals
     progress=min(75,10+len(covered)*60//len(target))
     remaining=totals['total']-totals['verified']
@@ -633,7 +646,7 @@ def _step(job):
             ctx['files']=ctx['manual_files']
             transition(job,'uploading' if job['policy']['mode']=='upload_then_delete' else 'verifying',60,ctx)
             return
-        if (identity['media_type']=='tv' and not identity.get('episode') and (not identity.get('season') or len(ctx['expected'])>1)
+        if (identity['media_type']=='tv' and not identity.get('episode') and (not identity.get('season') or len(ctx['expected'])>1 or identity.get('episode_start'))
                 and not ctx.get('selected_candidate') and not ctx.get('dian_feed_id')
                 and (not job['policy'].get('collection_only') or ctx.get('fallback_episode_children'))):
             advance_episode_range(job,chosen)
@@ -662,6 +675,7 @@ def _step(job):
             # Refresh the affected season, never force unrelated PT/RSS polls.
             search_options['refresh_dian']=True
         source_policy=job['policy']|{'_dian_existing_only':True} if ctx.get('dian_existing_only') else job['policy']
+        if ctx.get('range_targets'):source_policy=source_policy|{'_range_targets':ctx['range_targets']}
         if identity.get('episode') and (ctx.get('share_fallback') or ctx.get('prefer_single_episode')):
             source_policy=source_policy|{'_prefer_single_episode':True}
         ctx.pop('_waiting_sources',None)
@@ -680,6 +694,16 @@ def _step(job):
             if search_options.get('refresh_dian'):ctx['refresh_stale_source']=True
             ctx['source_wait']=True
             raise
+        if (identity['media_type']=='tv' and not identity.get('episode') and identity.get('episode_start')
+                and job['policy'].get('collection_only') and job['policy'].get('_subscription_id')
+                and not ctx.get('selected_candidate') and not ctx.get('search_result_id')):
+            # An interval subscription may prefer a single complete pack. A
+            # lone episode returned by the search cannot satisfy that interval.
+            candidates=[x for x in candidates if media.candidate_scope(x).get('pack')]
+            if not candidates or chosen:
+                ctx['fallback_episode_children']=True
+                advance_episode_range(job,chosen)
+                return
         if not candidates:
             ctx['_waiting_sources']=True
             note=WAITING_VERIFIED_SHARE if ctx.get('dian_existing_only') else WAITING_SOURCE

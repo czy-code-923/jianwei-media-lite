@@ -416,7 +416,7 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
         rows=c.execute(f"""SELECT id,asset_key,title,identity,policy,state,progress,attempt,last_error,cancel_requested,created_at,updated_at,
             context->>'dispatch_hold'='true' AS awaiting_dispatch,context->>'_waiting_sources'='true' AS waiting_sources,
             context->>'subscription_scope_excluded'='true' AS subscription_scope_excluded,context->'range_status' AS range_status,next_run,
-            context->'retry_schedule' AS retry_schedule,
+            context->'retry_schedule' AS retry_schedule,context->'range_children' AS _children,
             coalesce(lease_until>now(),false) AS worker_active,
             context->>'emby_id' AS emby_id,coalesce(context->'candidate'->>'title',context->'selected_candidate'->>'title') AS release_title,
             CASE WHEN identity ? 'episode' AND jsonb_typeof(context->'files')='array'
@@ -426,6 +426,8 @@ def jobs(page:int=1,state:str='',archived:bool=False,q:str=''):
             source.name AS source_name,EXISTS(SELECT 1 FROM requests r WHERE r.job_id=jobs.id) AS request_linked FROM jobs
             LEFT JOIN LATERAL (SELECT name FROM connectors WHERE id::text=coalesce(jobs.context->'candidate'->>'source',jobs.context->'selected_candidate'->>'source') LIMIT 1) source ON true
             WHERE jobs.id=ANY(%s) ORDER BY created_at DESC,id DESC""",(ids,)).fetchall() if ids else []
+        from . import episode_groups
+        episode_groups.present(c,rows)
     return {'items':rows,'total':total,'page':page,'page_size':30}
 
 
@@ -492,6 +494,8 @@ def retry(jid:uuid.UUID):
             c.execute("UPDATE outbox SET sent_at=now() WHERE job_id=%s AND sent_at IS NULL AND payload->>'stage'='failed'",(jid,))
             c.execute("UPDATE requests SET status='accepted',updated_at=now() WHERE job_id=%s AND status='failed' AND archived_at IS NULL",(jid,))
         patch={'manual_run':True,'run_now':True,'run_now_requested_at':now}
+        from . import episode_groups
+        woken=episode_groups.retry(c,job)
         c.execute("UPDATE jobs SET state=%s,attempt=%s,last_error=%s,next_run=now(),context=(context-'codec_review')||%s,updated_at=now() WHERE id=%s",
                   (state,0 if resetting else job['attempt'],'' if resetting else job['last_error'],Jsonb(patch),jid))
         if job['context'].get('dian_feed_id'):
@@ -502,6 +506,7 @@ def retry(jid:uuid.UUID):
                 AND (lease_until IS NULL OR lease_until<now()) AND error IS DISTINCT FROM '已达到订阅日转存容量预算'""",(fid,))
         workflow.emit(c,job,state,job['progress'],'管理员已安排立即处理原任务，将等待播放空闲和下载来源可用')
         db.audit('manual_retry','已安排原任务立即处理，沿用原来源和传输记录',jid,conn=c)
+    if woken:return {'ok':True,'message':f'已安排复查 {woken} 集，仍遵守播放与来源限流'}
     return {'ok':True,'message':'已安排立即处理原任务，播放与来源限流优先'}
 
 

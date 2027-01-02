@@ -61,6 +61,7 @@ REQUEST_REVIEW_COLUMNS="""CASE WHEN j.state NOT IN ('blocked','failed','complete
     AND (j.last_error<>'' OR j.context ? 'range_status')
     THEN j.next_run END AS next_review_at, coalesce(j.lease_until>now(),false) AS worker_active,
     CASE WHEN j.state='searching' AND NOT j.cancel_requested THEN j.context->'range_status' END AS range_status,
+    CASE WHEN j.state='searching' AND NOT j.cancel_requested THEN j.context->'range_children' END AS _children,
     CASE WHEN j.state='searching' AND NOT j.cancel_requested THEN j.context->'retry_schedule'->>'kind' END AS retry_kind,
     coalesce(j.cancel_requested,false) AS cancelling,coalesce(j.last_error=%s,false) AS share_issue,
     coalesce(j.last_error=%s,false) AS source_issue"""
@@ -146,6 +147,9 @@ def create_request(body, username, allow_source_override=False, dispatch_mode=No
             raise HTTPException(400,'所选下载来源已移除，请重新选择')
     if body.episode and (body.episode_start or body.episode_end):
         raise HTTPException(400, '单集和合集范围只能选择一种')
+    if body.episode_start and (not body.episode_end or body.episode_end==body.episode_start):
+        ident.pop('episode_end',None)
+        ident['episode']=ident.pop('episode_start')
     key = str(uuid.uuid5(uuid.NAMESPACE_URL, username + ':' + str(body.idempotency_key)))
     with db.tx() as c:
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', ('lite-request:' + username,))
@@ -326,6 +330,8 @@ def install(app, admin):
                 {where} ORDER BY greatest(r.updated_at,j.updated_at) DESC,r.require_key LIMIT 30 OFFSET %s""",
                 REQUEST_REVIEW_ARGS+args+((page-1)*30,)).fetchall()
             total=c.execute('SELECT count(*) AS n FROM requests r'+where,args).fetchone()['n']
+            from . import episode_groups
+            episode_groups.present(c,items)
         request_review_fields(items,admin=info['role']=='admin')
         if info['role']!='admin':
             for item in items:
@@ -345,6 +351,8 @@ def install(app, admin):
                 {REQUEST_REVIEW_COLUMNS}
                 FROM requests r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.requester=%s AND r.archived_at IS NULL
                 ORDER BY greatest(r.updated_at,j.updated_at) DESC LIMIT 8""",(*REQUEST_REVIEW_ARGS,key)).fetchall()
+            from . import episode_groups
+            episode_groups.present(c,latest)
         request_review_fields(latest)
         return {'requests':latest,'counts':{x['status']:x['n'] for x in totals},'recent':recent(info),'library_total':library_total(info)}
 
@@ -416,7 +424,17 @@ def install(app, admin):
                 raise HTTPException(404, '求片不存在')
             c.execute("UPDATE requests SET status='cancelled',updated_at=now() WHERE require_key=%s", (str(key),))
             if row['job_id']:
-                c.execute("UPDATE jobs SET cancel_requested=true,next_run=least(next_run,now()) WHERE id=%s AND policy->>'_request_origin'='true' AND NOT(policy ? '_subscription_id') AND state NOT IN ('completed','failed','cancelled') AND NOT EXISTS(SELECT 1 FROM requests WHERE job_id=%s AND status IN ('accepted','downloading'))", (row['job_id'], row['job_id']))
+                stopped=c.execute("""UPDATE jobs SET cancel_requested=true,next_run=least(next_run,now())
+                    WHERE id=%s AND policy->>'_request_origin'='true' AND NOT(policy ? '_subscription_id')
+                    AND state NOT IN ('completed','failed','cancelled')
+                    AND NOT EXISTS(SELECT 1 FROM requests WHERE job_id=%s AND status IN ('accepted','downloading'))
+                    AND NOT EXISTS(SELECT 1 FROM job_workset w JOIN jobs p ON p.id=w.id
+                       WHERE w.state='searching' AND p.archived_at IS NULL AND NOT p.cancel_requested
+                       AND p.context->'range_children' ? jobs.id::text)
+                    RETURNING context->'range_children' AS refs""",(row['job_id'],row['job_id'])).fetchone()
+                if stopped and isinstance(stopped['refs'],dict):
+                    from . import episode_groups
+                    episode_groups.cancel_unshared(c,row['job_id'],stopped['refs'])
         return {'ok': True}
 
     @app.post('/api/lite/requests/{key}/archive')

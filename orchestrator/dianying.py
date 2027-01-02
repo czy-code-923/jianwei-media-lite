@@ -125,7 +125,9 @@ class Dianying(Adapter):
                 if '今日解锁次数已达上限' in message or '今日解锁额度已用完' in message:
                     raise DailyUnlockBudgetExceeded('癫影站点今日新增解锁次数已达上限',retry_after=600)
             except ValueError:message='页面读取失败，请检查登录或采集器'
-            raise UpstreamError(message,retry_after=3600,permanent=r.status_code in (401,403,409))
+            if r.status_code in (502,504) and action in ('search','probe','test'):
+                raise Deferred(message,status=r.status_code,retry_after=300)
+            raise UpstreamError(message,status=r.status_code,retry_after=3600,permanent=r.status_code in (401,403,409))
         return r.json()
 
     def test(self):return self.browser('test')

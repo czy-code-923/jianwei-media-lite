@@ -152,6 +152,11 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
         preferred_source=prefer if policy.get('source_mode')=='prefer' else 0
         unlocked_pack=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked') and scope.get('pack'))
         unlocked=bool(x.get('kind')=='cloud_share' and x.get('dian_unlocked'))
+        group=policy.get('_range_targets') or ()
+        reusable=int(bool(group and x.get('kind')=='cloud_share' and scope.get('start') and scope.get('pack')
+                 and not policy.get('_prefer_single_episode') and
+                 (set(group).issubset(scope['episodes']) if scope.get('episodes')
+                  else scope['start']<=min(group) and scope['end']>=max(group))))
         free=x.get('kind')=='cloud_share' and x.get('dian_cost')==0
         single=int(bool(policy.get('_prefer_single_episode') and not scope.get('pack')))
         # A bare season may be inspected without spending points, but a
@@ -159,9 +164,9 @@ def rank(candidates,policy,rows,rejected=(), *, browse_only=False):
         explicit=int(not (policy.get('_cloud_episode') and unlocked_pack and not scope.get('start')))
         exact=int(bool(policy.get('_subscription_id') and policy.get('_cloud_episode') and scope.get('start') and not scope.get('pack')))
         if policy.get('_prefer_large_release'):
-            return (preferred_source,explicit,quality==desired,media.resolution_rank(quality),unlocked,free,single,unlocked_pack,
+            return (preferred_source,explicit,quality==desired,media.resolution_rank(quality),unlocked,free,reusable,single,unlocked_pack,
                     exact,comparable_size(x),int(cfg.get('download_priority',50)),int(x['seeders']),fingerprint(x))
-        return (preferred_source,explicit,quality==desired,unlocked,free,single,unlocked_pack,media.resolution_rank(quality),
+        return (preferred_source,explicit,quality==desired,unlocked,free,reusable,single,unlocked_pack,media.resolution_rank(quality),
                 int(cfg.get('download_priority',50)),int(x['seeders']),-int(x['size']),fingerprint(x))
     return sorted(selected.values(),key=key,reverse=True)
 
@@ -192,6 +197,11 @@ def query(row,identity,title,policy,force=False):
         with db.tx() as c:
             cached=c.execute("SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now() AND fetched_at>now()-%s*interval '1 second'",(key,interval)).fetchone()
             if cached and not force:return unseal(cached['value'])
+            wait=c.execute("""SELECT owner,ceil(extract(epoch FROM expires_at-now())) AS seconds
+              FROM operation_leases WHERE key=%s AND expires_at>now()""",('dian-wait:'+key,)).fetchone()
+            if wait and (not force or wait['owner']=='login'):
+                reason='癫影需要站点验证或登录已失效' if wait['owner']=='login' else '癫影页面响应超时，同季检索合并等待'
+                raise Deferred(reason,retry_after=max(30,int(wait['seconds'])))
             won=c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,%s,now()+interval '3 minutes')
                 ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at
                 WHERE operation_leases.expires_at<now() RETURNING owner""",(key,owner)).fetchone()
@@ -199,8 +209,18 @@ def query(row,identity,title,policy,force=False):
             if cached:return unseal(cached['value'])
             raise Deferred('同一剧季的癫影检索已在进行',retry_after=30)
         try:
-            items=adapter(row).search(identity,title)
+            try:items=adapter(row).search(identity,title)
+            except UpstreamError as error:
+                # A failed page read is not an empty season. Suppress a fan-out
+                # of browsers for all the other episodes waiting on the same page.
+                if error.status in (401,403,502,504):
+                    with db.tx() as c:
+                        c.execute("""INSERT INTO operation_leases VALUES(%s,%s,now()+%s*interval '1 second')
+                            ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at""",
+                            ('dian-wait:'+key,'login' if error.status in (401,403) else 'page',min(3600,error.retry_after)))
+                raise
             with db.tx() as c:
+                c.execute("DELETE FROM operation_leases WHERE key=%s",('dian-wait:'+key,))
                 c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second')
                     ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at,fetched_at=now()""",(key,seal(items),interval))
             return items
@@ -226,8 +246,9 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         return rank([selected] if media.matches(selected,identity,titles) else [],scoped,rows,rejected)
     rejected=set(rejected)|set(known_empty_candidates(identity))
     scoped_identities=[media.season_identity(identity,n) for n in season_numbers] or [identity]
+    matches=media.browse_targets if browse_only else media.matches
     cached=[x for x in [*(x for scoped in scoped_identities for x in acquired_collections(scoped)),*rss_rules.candidates(identity)]
-            if media.matches(x,identity,titles)]
+            if matches(x,identity,titles)]
     single_auto=bool(identity.get('episode') and not force_api)
     candidates=rank([x for x in cached if not single_auto or x.get('kind')=='cloud_share' or not media.candidate_scope(x).get('pack')],policy,rows,rejected,browse_only=browse_only)
     # A suitable already-fetched release avoids extra PT search requests. If it
@@ -248,7 +269,7 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         for scoped in scoped_identities if row['kind']=='dianying' else (identity,):
             try:
                 candidates.extend(x for x in query(row,scoped,title,policy,force_api or (refresh_dian and row['kind']=='dianying'))
-                                  if media.matches(x,scoped,titles))
+                                  if matches(x,scoped,titles))
             except UpstreamError as e:
                 if not isinstance(e,Deferred):db.audit('source_error',redacted_error(e),row['id'])
                 unavailable.append(e)

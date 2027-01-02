@@ -111,11 +111,11 @@ def _dian_label(text):
     if label.get('start') and label.get('start')==label.get('end'):label['pack']=False
     field=re.search(r'第\s*\d{1,3}\s*季[\s·•・:|]*(.*)$',text)
     if not field:return label
-    parts=re.split(r'[,、/;·]',field[1].strip())
+    parts=re.split(r'[,、/;·|+]',field[1].strip())
     if len(parts)<2 or not field[1].rstrip().endswith('集'):return label
     episodes=set()
     for part in parts:
-        m=re.fullmatch(r'\s*第?\s*(\d{1,4})(?:\s*[-~至到]\s*第?\s*(\d{1,4}))?\s*集?\s*',part)
+        m=re.fullmatch(r'\s*第?\s*(\d{1,4})(?:\s*(?:集\s*)?[-~至到]\s*第?\s*(\d{1,4}))?\s*集?\s*',part)
         if not m:return label
         lo,hi=int(m[1]),int(m[2] or m[1])
         if not 1<=lo<=hi<=9999:return {'conflict':True}
@@ -221,6 +221,35 @@ def matches(candidate, identity, titles):
             if scope.get('pack'):return not scope.get('start') or scope['start']<=low and scope['end']>=high
             return bool(scope.get('start') and low<=scope['start']<=high)
     return True
+
+def browse_targets(candidate,identity,titles):
+    """A cloud share may fill part of a search. Never widen an execution receipt."""
+    if matches(candidate,identity,titles):return [identity]
+    if (candidate.get('kind')!='cloud_share' or identity.get('media_type')!='tv'
+            or not identity.get('season') or identity.get('episode')
+            or not (identity.get('episode_start') or identity.get('episode_end'))):
+        return []
+    scope=candidate_scope(candidate)
+    if not scope.get('pack') or not scope.get('start') or scope.get('conflict'):return []
+    low=int(identity.get('episode_start') or 1)
+    high=int(identity.get('episode_end') or low)
+    if not 1<=low<=high<=10000 or high-low>=2000:return []
+    first=max(low,scope['start']);last=min(high,scope['end'])
+    if first>last:return []
+    # Split sparse lists so each click authorizes only a contiguous, advertised
+    # interval. The ordinary strict matcher still checks season, title and ID.
+    episodes=scope.get('episodes')
+    if episodes:
+        numbers=sorted({n for n in episodes if first<=n<=last})
+        if not numbers:return []
+        runs=[]
+        for n in numbers:
+            if runs and n==runs[-1][1]+1:runs[-1][1]=n
+            elif len(runs)>=100:break
+            else:runs.append([n,n])
+    else:runs=[(first,last)]
+    targets=[identity|{'episode_start':a,'episode_end':b} for a,b in runs]
+    return targets if matches(candidate,targets[0],titles) else []
 
 def quality(name):
     n=name.lower()

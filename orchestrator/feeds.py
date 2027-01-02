@@ -237,7 +237,11 @@ def entry_identity(feed,title):
                for provider,mid in PROVIDER_TAG.findall(stem)):return {}
         scope=media.release_scope(stem)
         if scope.get('conflict') or scope.get('pack') and scope.get('start'):return {}
+        episode_token=r'(?i)(?<![a-z0-9])(?:S\d{1,3}[ ._-]*)?(?:EP?|Episode)[ ._-]*(\d{1,4})(?![a-z0-9])'
         explicit={int(n) for n in re.findall(r'第\s*(\d{1,4})\s*[话話集]',stem)}
+        explicit.update(int(n) for n in re.findall(episode_token,stem))
+        for season,other in re.findall(r'(?i)(?<![a-z0-9])S(\d{1,3})(?=E|\b)|第\s*(\d{1,3})\s*季',stem):
+            if int(season or other)!=int(identity['season']):return {}
         if scope.get('start'):explicit.add(scope['start'])
         number=media.bound_episode(leaf,names)
         if number:explicit.add(number)
@@ -245,7 +249,7 @@ def entry_identity(feed,title):
         if cfg.get('dian_candidate') and any(names):
             # A different CJK series with the same SxxExx cannot inherit
             # the share's TMDB binding. Keep numeric and original-language names.
-            prefix=re.split(r'(?i)S\d{1,3}[ ._-]*E\d|第\s*\d+\s*[季话話集]',stem,maxsplit=1)[0].strip(' ._-')
+            prefix=re.split(episode_token+r'|第\s*\d+\s*[季话話集]',stem,maxsplit=1)[0].strip(' ._-')
             prefix=re.sub(r'[\[【][^\]】]+[\]】]','',prefix).strip(' ._-')
             if prefix!=stem and re.search(r'[\u3400-\u9fff]',prefix) and not any(title_matches(prefix,t) for t in names if t):return {}
         if not ep and explicit:ep=(int(scope.get('season') or identity['season']),next(iter(explicit)))

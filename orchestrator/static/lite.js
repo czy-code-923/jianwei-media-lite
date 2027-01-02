@@ -260,10 +260,10 @@ function pathCheckStatus(x){
   if(x.labels?.mapping_quarantine)return x.available?'正在恢复媒体入口':'媒体入口已隔离';
   return ({queued:'等待核对原路径',review:'请核对网盘路径',missing:'原路径未找到文件'})[x.repair_state]||'请核对网盘路径';
 }
+const episodeStages={page:'来源页面读取失败',login:'来源需重新验证',budget:'等待解锁预算',waiting_source:'等待匹配来源',deferred:'等待来源重试',intake:'转存或入库中',checking:'待汇总核实',attention:'需要处理',searching:'检索中'};
 function rangeStatus(range){
   const parts=['已核实资源 '+range.verified+'/'+range.total+' 集'];
-  if(range.waiting_source)parts.push(range.waiting_source+' 集等待来源');
-  if(range.attention)parts.push(range.attention+' 集需要处理');
+  for(const [key,label] of Object.entries(episodeStages))if(range[key])parts.push(range[key]+' 集'+label);
   return parts.join(' · ');
 }
 const requestStatus=x=>['cancelled','failed','completed'].includes(x.status)?stateNames[x.status]:x.awaiting_dispatch?'等待管理员确认':x.retry_kind==='daily_rollover'?'每日预算不足 · 次日复查':x.range_status?rangeStatus(x.range_status):x.review_in_progress?'正在复查':x.awaiting_share?'等待可用分享 · 自动复查':x.waiting_source?'等待下载来源 · 自动复查':x.next_review_at?'等待重试':x.state==='blocked'?'等待管理员处理':stateNames[x.state]||stateNames[x.status]||'已接收';
@@ -1688,7 +1688,8 @@ if(a==='detail'){
   if(!x)throw Error('这条求片记录已变化，请刷新列表');
   return modal('求片详情',`<h3 class="record-title">${esc(x.payload.title)}</h3>`+
     list([['提交者',x.requester],['范围',mediaScope(x.payload.identity)],...(me.role==='admin'?[['存储方式',storageModes[x.storage_mode]]]:[]),['状态',requestStatus(x)],
-      ...(x.next_review_at?[['预计复查（北京时间）',date(x.next_review_at)]]:[]),...(x.completed_at?[['完成时间（北京时间）',date(x.completed_at)]]:[]),['最后更新',date(x.updated_at)]])+
+      ...(x.next_review_at?[['预计复查（北京时间）',date(x.next_review_at)]]:[]),...(x.completed_at?[['完成时间（北京时间）',date(x.completed_at)]]:[]),['最后更新',date(x.updated_at)],
+      ...(x.episodes||[]).map(ep=>['第 '+ep.season+' 季 · 第 '+ep.episode+' 集',episodeStages[ep.stage]||'等待核实'])])+
     `<div class="job-progress">${progress(x.progress)}</div>`+(x.last_error?`<p class="notice job-error">${esc(x.last_error)}</p>`:''),
     x.can_retry?()=>api('jobs/'+x.job_id+'/retry','POST',{}):undefined,{label:x.state==='failed'?'立即重试':'立即复查',pending:'正在提交原任务…'});
 }
