@@ -1,12 +1,12 @@
 """Isolated UI collector: no database, no media mounts, no public listener."""
-import asyncio,base64,hashlib,hmac,json,os,re
+import asyncio,base64,hashlib,hmac,json,os,re,unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
 from urllib.parse import urlsplit
 from fastapi import FastAPI,HTTPException,Request
 from pydantic import BaseModel,Field
-from .dian_codec import route,share_url
+from .dian_codec import share_url
 from .resource_budget import BROWSER_ARGS
 
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
@@ -17,6 +17,9 @@ class Query(BaseModel):
     media_type:str='tv'
     media_id:int=0
     season:int=0
+    lookup_title:str=Field(default='',max_length=400)
+    lookup_year:int=Field(default=0,ge=0,le=9999)
+    lookup_imdb:str=Field(default='',pattern=r'^(?:tt[0-9]{5,12})?$')
     cookies:list[dict]=Field(default_factory=list,max_length=50)
     candidate:str=''
     allow_unlock:bool=False
@@ -33,6 +36,64 @@ class CandidateChanged(ValueError):pass
 
 class LoginRequired(ValueError):pass
 class PageNotReady(ValueError):pass
+
+
+def title_key(text):
+    return ''.join(unicodedata.normalize('NFKC',text).casefold().split())
+
+
+def select_result(rows,q):
+    """Use the site's TMDB search results, never construct a detail link."""
+    kind={'tv':'剧集','movie':'电影'}.get(q.media_type)
+    wanted=title_key(q.lookup_title)
+    if not kind or not wanted or not q.media_id or not (q.lookup_year or q.lookup_imdb):
+        raise PageNotReady('缺少作品名称、年份或身份资料，暂不选择分享')
+    matches=[]
+    for index,row in enumerate(rows):
+        parts=[s.strip() for s in row.splitlines() if s.strip()]
+        if len(parts)<3 or parts[2]!=kind:continue
+        year=re.fullmatch(r'[（(]([0-9]{4})[）)]',parts[1])
+        if not year or q.lookup_year and int(year[1])!=q.lookup_year:continue
+        # The optional original title is shown below the score.
+        names={title_key(parts[0]),*(title_key(t.lstrip('· ')) for t in parts[3:] if t.startswith('· ') and len(t)>2)}
+        if wanted in names:matches.append((index,parts[0],int(year[1])))
+    if len(matches)!=1:raise PageNotReady('癫影未找到唯一同名、同年、同类型作品，等待复核')
+    return matches[0]
+
+
+def verify_work(q,name,year,heading,imdb_links):
+    if title_key(heading)!=title_key(f'{name} ({year})'):
+        raise PageNotReady('癫影详情与检索作品不一致，稍后复核')
+    refs={m[1] for link in imdb_links if (m:=re.fullmatch(r'https://(?:www\.)?imdb\.com/title/(tt\d+)/?(?:[?#].*)?',link or ''))}
+    if q.lookup_imdb and (refs and refs!={q.lookup_imdb} or not refs and not q.lookup_year):
+        raise PageNotReady('癫影详情资料编号不一致，暂不选择分享')
+
+
+async def find_work(page,q):
+    """A search result is the authority for the current opaque detail URL."""
+    try:
+        button=page.get_by_role('button',name=re.compile(r'^搜索[（(]')).first
+        if await button.is_visible():await button.click(timeout=4000)
+        else:await page.keyboard.press('Control+k')
+        box=page.get_by_role('textbox',name=re.compile('搜影视资源')).first
+        await box.fill(q.lookup_title,timeout=5000)
+        await box.press('Enter')
+        results=page.locator('ul:visible').filter(has_text='TMDB 资源').locator('li.cmd-row:visible')
+        await results.first.wait_for(timeout=12000)
+        rows=await results.all_inner_texts()
+        index,name,year=select_result(rows,q)
+        target=await results.nth(index).element_handle(timeout=2500)
+        if not target or await target.inner_text()!=rows[index]:raise PageNotReady('癫影检索结果已变化，稍后复查')
+        await target.click(timeout=4000)
+        await page.wait_for_url(ORIGIN+'/r/*',wait_until='commit',timeout=9000)
+        heading=page.get_by_role('heading',level=1).first
+        await heading.wait_for(timeout=13000)
+        text=await heading.inner_text()
+        links=await page.locator('main a[href*="imdb.com/title/"]').evaluate_all('es=>es.map(e=>e.href)')
+        verify_work(q,name,year,text,links)
+        return text
+    except PageNotReady:raise
+    except Exception:raise PageNotReady('癫影站内作品检索未加载完成，稍后重试') from None
 
 async def session_ready(page, user_response, *, test=False, timeout=35):
     """Do not rely solely on a localized account menu or on navigation cache."""
@@ -229,7 +290,7 @@ async def perform(q):
                 except Exception:valid=False
                 if not user_response.done():user_response.set_result(valid)
             page.on('response',observe)
-            landing=ORIGIN+'/me' if q.action in ('test','signin') else route(q.media_type,q.media_id,q.season)
+            landing=ORIGIN+'/me' if q.action in ('test','signin') else ORIGIN+'/'
             try:await page.goto(landing,wait_until='commit',timeout=25000)
             except Exception:raise PageNotReady('癫影页面响应超时，等待重新打开') from None
             await session_ready(page,user_response,test=q.action=='test')
@@ -244,19 +305,16 @@ async def perform(q):
                 if await button.count()!=1:raise ValueError('签到页面已变化，请手动检查；未尝试幸运签到')
                 await button.click();await page.get_by_text(re.compile('今日已签到|签到成功|今天已签到')).first.wait_for()
                 return {'ok':True}
-            heading=page.get_by_role('heading',level=1).first
-            try:await heading.wait_for(timeout=18000)
-            except Exception:raise PageNotReady('癫影作品标题未加载，稍后重试') from None
+            title=await find_work(page,q)
             try:await page.locator(VISIBLE_CARD).first.wait_for(timeout=16000)
             except Exception:
                 text=await page.locator('body').inner_text(timeout=2500)
                 if explicitly_empty(text):
                     if q.action in ('probe','acquire'):raise CandidateChanged('页面已没有该分享，未获取或扣分') from None
-                    return {'items':[],'title':await heading.inner_text()}
+                    return {'items':[],'title':title}
                 raise PageNotReady('癫影资源卡片未加载完成，稍后重试') from None
             try:values=await flat_cards(page)
             except Exception:raise PageNotReady('癫影逐条分享列表未加载完成，稍后重试') from None
-            title=await heading.inner_text()
             if q.action=='search':return {'items':values,'title':title}
             if q.action not in ('acquire','probe'):raise ValueError('不支持的操作')
             index,v=selected_card(values,q.candidate,read_unlocked=q.action=='probe' or not q.allow_unlock)

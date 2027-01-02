@@ -410,6 +410,18 @@ def advance_episode_range(job, chosen):
     with db.tx() as c:
         existing={x['asset_key']:x for x in c.execute("""SELECT DISTINCT ON (asset_key) id,asset_key,state,policy,context,archived_at,cancel_requested
             FROM jobs WHERE asset_key=ANY(%s) ORDER BY asset_key,generation DESC""",(list(children),)).fetchall()}
+        # Existing requests may have split before group hints were introduced.
+        # This only changes sorting among eligible sources, never ownership,
+        # payment, selection, limits, or the requested episodes.
+        legacy=[r['id'] for r in existing.values() if r['state']=='searching' and r['policy']==policy
+                and 'range_targets' not in r['context'] and r['context'].get('source_wait')]
+        if legacy and identity.get('season') and 1<len(children)<=100:
+            c.execute("""UPDATE jobs SET context=context||%s WHERE id IN (
+                SELECT id FROM jobs WHERE id=ANY(%s) AND state='searching'
+                AND NOT cancel_requested AND archived_at IS NULL AND (lease_until IS NULL OR lease_until<now())
+                AND NOT context ?| array['range_targets','candidate','selected_candidate','dian_feed_id','search_result_id']
+                AND NOT EXISTS (SELECT 1 FROM requests WHERE job_id=jobs.id AND status IN ('accepted','downloading'))
+                ORDER BY id FOR UPDATE SKIP LOCKED)""",(Jsonb({'range_targets':sorted(target-covered)}),legacy))
     first_pass=ctx.get('recheck_children') and not (ctx.get('range_status') or ctx.get('range_children'))
     confirmed_request=bool(policy.get('_request_origin') and policy.get('execution_mode')=='auto')
     child_policy=policy|{'collection_only':False} if ctx.get('fallback_episode_children') else policy
@@ -689,7 +701,7 @@ def _step(job):
             candidates=sources.resume_dian(pending,identity,titles,source_policy,ctx.get('rejected_candidates',[]))
         try:
             if not candidates:
-                candidates=sources.collect(identity,job['title'],titles,source_policy,ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
+                candidates=sources.collect(identity,job['title'],titles,sources.with_lookup(source_policy,identity,meta),ctx.get('selected_candidate'),ctx.get('rejected_candidates',[]),**search_options)
         except Deferred:
             if search_options.get('refresh_dian'):ctx['refresh_stale_source']=True
             ctx['source_wait']=True

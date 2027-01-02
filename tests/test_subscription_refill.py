@@ -61,7 +61,12 @@ def test_archived_torrent_is_reused_with_same_owner_and_directory():
 
 def test_unlocked_collection_acquired_once_for_different_episodes(monkeypatch):
     a=account()|{'kind':'dianying','secret':seal({'cookie':'fixture=1'}),'config':{'url':'https://m.dian115.com'}}
-    adapter=dianying.Dianying(a);calls=[]
+    # All provider calls are fixtures. An OS proxy's synthetic DNS range
+    # must not decide whether we test cross-episode receipt reuse.
+    with monkeypatch.context() as dns:
+        dns.setattr('socket.getaddrinfo',lambda host,port:[(2,1,6,'',('93.184.216.34',port))])
+        adapter=dianying.Dianying(a)
+    calls=[]
     monkeypatch.setattr(adapter,'browser',lambda action,*a,**kw: {'unlocked':True,'cost':0} if action=='probe' else calls.append(kw) or {'url':'https://115cdn.com/s/fixture123?password=abcd'})
     candidate={'id':'collection','dian_unlocked':True}
     assert adapter.acquire(candidate,TV|{'episode':161})==adapter.acquire(candidate,TV|{'episode':162})

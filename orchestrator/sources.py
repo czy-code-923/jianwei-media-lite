@@ -61,11 +61,24 @@ def delivery_mode(row,candidate,policy):
 def fingerprint(candidate):return digest(str(candidate['source'])+'\0'+str(candidate['id']))
 
 
+def with_lookup(policy,identity,meta):
+    # Keep the task identity/asset key and PT titles unchanged. Only the
+    # interactive page search needs the canonical TMDB title and date.
+    result={k:v for k,v in policy.items() if k!='_dian_lookup'}
+    if identity.get('source','tmdb')!='tmdb' or str(meta.get('id'))!=str(identity.get('media_id')):return result
+    date=str(meta.get('first_air_date' if identity.get('media_type')=='tv' else 'release_date') or '')
+    fields={'title':meta.get('name') or meta.get('title') or meta.get('_title') or ''}
+    if date[:4].isdecimal():fields['year']=int(date[:4])
+    imdb=(meta.get('external_ids') or {}).get('imdb_id') or meta.get('imdb_id')
+    if imdb:fields['imdb_id']=imdb
+    return result|{'_dian_lookup':fields}
+
+
 def search_key(row,identity,title):
     if row['kind']=='dianying':
         scope=':'.join(str(identity.get(k,'')) for k in ('source','media_type','media_id','season'))
         credential=digest((row.get('secret') or '')+str(bool(row['config'].get('allow_unlock'))))
-        return digest('dian-search-v2:'+str(row['id'])+':'+credential+':'+scope)
+        return digest('dian-search-v3:'+str(row['id'])+':'+credential+':'+scope)
     return digest('source-poll:'+str(row['id'])+':'+('rss' if row['kind']=='rss' else title))
 
 
@@ -209,7 +222,9 @@ def query(row,identity,title,policy,force=False):
             if cached:return unseal(cached['value'])
             raise Deferred('同一剧季的癫影检索已在进行',retry_after=30)
         try:
-            try:items=adapter(row).search(identity,title)
+            lookup=policy.get('_dian_lookup') or {}
+            scoped=identity|{k:lookup[k] for k in ('year','imdb_id') if lookup.get(k)}
+            try:items=adapter(row).search(scoped,lookup.get('title') or title)
             except UpstreamError as error:
                 # A failed page read is not an empty season. Suppress a fan-out
                 # of browsers for all the other episodes waiting on the same page.

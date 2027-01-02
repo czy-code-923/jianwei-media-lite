@@ -161,7 +161,7 @@ def content_search(body):
         n=min(body.season_page,pages)
         season_numbers=seasons[(n-1)*page_size:n*page_size]
         page={'number':n,'count':pages,'seasons':season_numbers}
-    candidates=sources.collect(identity,body.title,titles,policy,force_api=body.season_page==1,browse_only=True,season_numbers=season_numbers)
+    candidates=sources.collect(identity,body.title,titles,sources.with_lookup(policy,identity,meta),force_api=body.season_page==1,browse_only=True,season_numbers=season_numbers)
     receipts=[]
     for candidate,target in ((x,t) for x in candidates for t in media.browse_targets(x,identity,titles)):
         source=catalog.get(str(candidate['source']))

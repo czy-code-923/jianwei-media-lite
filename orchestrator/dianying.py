@@ -1,5 +1,5 @@
 """TMDB navigation and normal UI; never impersonate a restricted SDK."""
-import json,os,time
+import json,os,re,time
 from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -8,7 +8,6 @@ from pydantic import BaseModel,Field
 from . import db
 from .adapters import Adapter,UpstreamError,Deferred,account_slot
 from .security import unseal,seal
-from .dian_codec import route
 
 class CandidateChanged(UpstreamError):pass
 class BrowserWaiting(Deferred):
@@ -96,6 +95,26 @@ def prepare_browser():
         raise BrowserWaiting('播放优先，癫影检索稍后继续',retry_after=45)
 
 
+def lookup_identity(identity,title='',candidate=None):
+    """Carry a work's search identity through pacing and old persisted candidates."""
+    card=candidate or {}
+    # Older receipts contain the site's heading, or that heading plus its
+    # scope. Never search by a file name or by a saved opaque detail URL.
+    heading=card.get('dian_series_title') or ''
+    if not heading and card.get('alt_title'):
+        heading=card['alt_title'].removesuffix(card.get('dian_scope') or '').strip()
+    name=str(heading or title or identity.get('title') or '').strip()
+    suffix=re.search(r'\s*[(（]([0-9]{4})[)）]$',name)
+    if suffix:name=name[:suffix.start()].strip()
+    years={int(v) for v in (identity.get('year'),card.get('dian_year'),suffix and suffix[1])
+           if re.fullmatch(r'[1-9][0-9]{3}',str(v))}
+    refs={v for v in (identity.get('imdb_id'),identity.get('imdb'),card.get('dian_imdb_id'))
+          if isinstance(v,str) and re.fullmatch(r'tt[0-9]{5,12}',v)}
+    if len(years)>1 or len(refs)>1:
+        raise CandidateChanged('作品年份或资料编号不一致，未获取分享',status=409,permanent=True)
+    return identity|{'lookup_title':name,'lookup_year':next(iter(years),0),'lookup_imdb':next(iter(refs),'')}
+
+
 class Dianying(Adapter):
     def browser(self,action,identity=None,**kwargs):
         from .resource_budget import browser_enabled
@@ -106,6 +125,11 @@ class Dianying(Adapter):
         ident=identity or {'media_type':'tv','media_id':1}
         if ident.get('source','tmdb')!='tmdb':raise UpstreamError('癫影网页按TMDB身份定位，请使用已确认的TMDB资料身份',permanent=True)
         body={'action':action,'media_type':ident['media_type'],'media_id':int(ident['media_id']),'season':int(ident.get('season') or 0),'cookies':cookies(self.secret),**kwargs}
+        if action in ('search','probe','acquire'):
+            if 'lookup_title' not in ident:ident=lookup_identity(ident)
+            body.update({k:ident[k] for k in ('lookup_title','lookup_year','lookup_imdb')})
+            if not 1<=len(body['lookup_title'])<=400 or not (body['lookup_year'] or body['lookup_imdb']):
+                raise Deferred('癫影缺少准确片名、年份或资料编号，等待复核',retry_after=600)
         with browser_slot(self.row),httpx.Client(timeout=85,trust_env=False) as client:
             prepare_browser()
             try:r=client.post('http://collector:8087/collect',headers={'Authorization':'Bearer '+token},json=body)
@@ -133,14 +157,15 @@ class Dianying(Adapter):
     def test(self):return self.browser('test')
 
     def search(self,identity,title):
-        values=self.browser('search',identity);out=[]
+        lookup=lookup_identity(identity,title)
+        values=self.browser('search',lookup);out=[]
         for value in values.get('items',[])[:100]:
             if not value.get('size'):continue
             if not value.get('unlocked') and not self.cfg.get('allow_unlock'):continue
             out.append({'id':value['id'],'title':values['title']+' '+value['raw_title']+' '+value['scope']+' '+value['quality'],
                         'alt_title':values['title']+' '+value['scope'],'dian_scope':value['scope'],'dian_raw_title':value['raw_title'],'dian_series_title':values['title'],'size':value['size'],'seeders':1,'kind':'cloud_share',
                         'source':str(self.row['id']),'dian_unlocked':value['unlocked'],'dian_cost':value['cost'],
-                        'page_url':route(identity['media_type'],int(identity['media_id']),int(identity.get('season') or 0))})
+                        'dian_year':lookup['lookup_year'],'dian_imdb_id':lookup['lookup_imdb']})
         return out
 
     def checked_card(self,identity,key):
@@ -148,7 +173,8 @@ class Dianying(Adapter):
         from .security import digest
         site=self.row['id']
         receipt='dian-probe:'+digest(json.dumps([str(site),self.row.get('secret'),identity.get('media_type'),
-            identity.get('media_id'),identity.get('season'),key]))
+            identity.get('media_id'),identity.get('season'),key,identity.get('lookup_title'),
+            identity.get('lookup_year'),identity.get('lookup_imdb')]))
         def cooldown(c):
             row=c.execute("SELECT ceil(extract(epoch FROM next_allowed-now())) AS wait FROM connectors WHERE id=%s",(site,)).fetchone()
             return max(0,int(row['wait'])) if row else 0
@@ -203,7 +229,8 @@ class Dianying(Adapter):
         # say "locked" after the owner already unlocked it in the browser.
         # This probe never clicks a purchase button. A definite still-locked
         # result also proves an earlier interrupted attempt did not charge.
-        probe=self.checked_card(identity,key)
+        lookup=lookup_identity(identity,candidate=candidate)
+        probe=self.checked_card(lookup,key)
         if type(probe.get('unlocked')) is not bool or (not probe['unlocked'] and
                 (type(probe.get('cost')) is not int or probe['cost']<0)):
             raise Deferred('站点未返回明确的解锁状态，保留原预算凭证',retry_after=600)
@@ -238,7 +265,7 @@ class Dianying(Adapter):
                     c.execute("INSERT INTO dian_unlocks(connector_id,candidate,day,cost,state) VALUES(%s,%s,%s,%s,'intent') ON CONFLICT(connector_id,candidate) DO UPDATE SET day=excluded.day,cost=excluded.cost,state='intent'",(self.row['id'],key,day,cost));allowed=True
         # Uncertain prior attempts may only read, never blindly pay again.
         try:
-            value=self.browser('acquire',identity,candidate=key,allow_unlock=allowed,
+            value=self.browser('acquire',lookup,candidate=key,allow_unlock=allowed,
                                max_points=min(int(self.cfg.get('max_unlock_points',0)),int(candidate.get('dian_cost',0))) if allowed else 0)
         except (CandidateChanged,BrowserWaiting):
             if allowed:
@@ -277,8 +304,8 @@ def reconcile_one():
     for row in db.connectors('dianying'):
         if time.time()-float(db.setting('dian-review-gate:'+str(row['id']),0))<60:continue
         with db.tx() as c:
-            pending=c.execute("""SELECT u.*,j.identity FROM dian_unlocks u JOIN LATERAL (
-              SELECT identity FROM jobs WHERE context->'candidate'->>'source'=u.connector_id::text
+            pending=c.execute("""SELECT u.*,j.identity,j.title,j.card FROM dian_unlocks u JOIN LATERAL (
+              SELECT identity,title,context->'candidate' AS card FROM jobs WHERE context->'candidate'->>'source'=u.connector_id::text
               AND context->'candidate'->>'id'=u.candidate ORDER BY updated_at DESC LIMIT 1) j ON true
               WHERE u.connector_id=%s AND u.state='intent' ORDER BY u.day,u.candidate LIMIT 50""",(row['id'],)).fetchall()
         for item in pending:
@@ -289,10 +316,11 @@ def reconcile_one():
                 lease=c.execute("INSERT INTO operation_leases VALUES(%s,'dian-review',now()+interval '5 minutes') ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE operation_leases.expires_at<now() RETURNING expires_at",(leasekey,)).fetchone()
             if not lease:continue
             try:
-                obj=Dianying(row);proof=obj.checked_card(item['identity'],item['candidate'])
+                lookup=lookup_identity(item['identity'],item['title'],item['card'])
+                obj=Dianying(row);proof=obj.checked_card(lookup,item['candidate'])
                 if type(proof.get('unlocked')) is not bool:raise Deferred('站点解锁状态未确认，保留预算',retry_after=600)
                 if proof['unlocked']:
-                    value=obj.browser('acquire',item['identity'],candidate=item['candidate'],allow_unlock=False,max_points=0)
+                    value=obj.browser('acquire',lookup,candidate=item['candidate'],allow_unlock=False,max_points=0)
                     url,provider=normalize_link(value['url'])
                     if provider['provider']!='115':raise Deferred('详情链接类型尚未确认，保留预算',retry_after=600)
                     patch=('complete',seal({'url':url}))
