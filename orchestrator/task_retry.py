@@ -17,7 +17,7 @@ def interval(job):
 
 
 def schedule(job, error, attempt, *, now=None):
-    from .dianying import DailyUnlockBudgetExceeded
+    from .dianying import DailyUnlockBudgetExceeded,BrowserWaiting
     from .workflow import WAITING_SOURCE, WAITING_VERIFIED_SHARE
 
     current = now or datetime.now(BEIJING)
@@ -38,7 +38,7 @@ def schedule(job, error, attempt, *, now=None):
         else:
             delay = max(seconds, floor)
             kind = 'daily_budget'
-    elif isinstance(error, Deferred) and floor < 300 and error.safe_message not in (WAITING_SOURCE,WAITING_VERIFIED_SHARE):
+    elif isinstance(error,BrowserWaiting) or (isinstance(error, Deferred) and floor < 300 and error.safe_message not in (WAITING_SOURCE,WAITING_VERIFIED_SHARE)):
         # Playback activity, throttling and current transfer/probe readiness
         # have their own short provider/worker intervals.
         delay = floor

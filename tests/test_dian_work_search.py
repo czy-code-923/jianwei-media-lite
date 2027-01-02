@@ -54,6 +54,30 @@ def test_same_title_wrong_year_and_movie_cannot_be_selected():
     el.click.assert_awaited_once()
 
 
+def test_work_detail_hint_is_private_bounded_and_single_use(monkeypatch):
+    monkeypatch.setattr(reader,'_details',{})
+    now=[100]
+    monkeypatch.setattr(reader,'time',type('Clock',(),{'monotonic':lambda:now[0]}))
+    probe=TV.model_copy(update={'action':'probe'})
+    url=reader.ORIGIN+'/r/opaque_reference'
+    heading='完美世界 (2021)'
+    base=reader.ORIGIN+'/me'
+    for wrong in ['https://example.org/r/opaque_reference',url+'?query=value',reader.ORIGIN+'/r/../me']:
+        reader.remember_detail(TV,wrong,heading)
+    reader.remember_detail(TV,url,'完美世界 (2018)')
+    assert not reader._details
+    reader.remember_detail(TV,url,heading)
+    assert reader.landing_for(TV)==base
+    for changes in [{'cookies':[{'name':'sample','value':'other'}]},{'season':2},{'media_id':9},{'lookup_imdb':'tt1122334'}]:
+        assert reader.landing_for(probe.model_copy(update=changes))==base
+    assert reader.landing_for(probe)==url
+    assert reader.landing_for(probe)==base
+    reader.remember_detail(probe,url,heading)
+    now[0]+=901
+    assert reader.landing_for(probe.model_copy(update={'action':'acquire'}))==base
+    assert not reader._details
+
+
 def test_actual_two_episode_scope_does_not_admit_neighbors():
     raw={'text':'示例\n分享于 26/12/31\n21\n4\n文件列表\nS01E289等2个文件\n第1季 · 第 289-290 集\n115\n4K\nMP4\n3.49 GB\n获取',
          'titles':['已解锁次数','解锁积分','S01E289等2个文件','115 网盘分享',''],'cost':'4','unlocked':False}

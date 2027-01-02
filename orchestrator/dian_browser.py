@@ -1,5 +1,5 @@
 """Isolated UI collector: no database, no media mounts, no public listener."""
-import asyncio,base64,hashlib,hmac,json,os,re,unicodedata
+import asyncio,base64,hashlib,hmac,json,os,re,time,unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import which
@@ -38,6 +38,34 @@ class LoginRequired(ValueError):pass
 class PageNotReady(ValueError):pass
 
 
+# Private navigation hints only. Always reload the live detail and verify the
+# work, share, and quote. Never persist account data, pages or 115 links here.
+_details={}
+
+def work_key(q):
+    account=hashlib.sha256(json.dumps(q.cookies,sort_keys=True).encode()).digest()
+    return (account,q.media_type,q.media_id,q.season,title_key(q.lookup_title),q.lookup_year,q.lookup_imdb)
+
+def remember_detail(q,url,heading):
+    parts=urlsplit(url)
+    if (parts.scheme!='https' or parts.netloc!='m.dian115.com' or parts.query or parts.fragment
+            or not re.fullmatch(r'/r/[A-Za-z0-9_-]{8,240}',parts.path)):return
+    parsed=re.fullmatch(r'(.+?)\s*[(（](\d{4})[)）]',heading.strip())
+    if not parsed or not q.lookup_year or int(parsed[2])!=q.lookup_year or title_key(parsed[1])!=title_key(q.lookup_title):return
+    if len(_details)>=32:_details.pop(next(iter(_details)))
+    _details[work_key(q)]=(time.monotonic()+900,parts.path)
+
+def landing_for(q):
+    now=time.monotonic()
+    for k,(expiry,_) in list(_details.items()):
+        if expiry<=now:_details.pop(k,None)
+    if q.action in ('probe','acquire'):
+        entry=_details.pop(work_key(q),None)
+        if entry:return ORIGIN+entry[1]
+    # The home feed renders many cards and delays the search control on 1 CPU.
+    return ORIGIN+'/me'
+
+
 def title_key(text):
     return ''.join(unicodedata.normalize('NFKC',text).casefold().split())
 
@@ -69,14 +97,26 @@ def verify_work(q,name,year,heading,imdb_links):
         raise PageNotReady('癫影详情资料编号不一致，暂不选择分享')
 
 
+async def work_heading(page,q,name,year):
+    try:
+        heading=page.get_by_role('heading',level=1).first
+        await heading.wait_for(timeout=18000)
+        text=await heading.inner_text()
+        links=await page.locator('a[href*="imdb.com/title/"]').evaluate_all('es=>es.map(e=>e.href)')
+        verify_work(q,name,year,text,links)
+        return text
+    except PageNotReady:raise
+    except Exception:raise PageNotReady('癫影作品详情未加载，稍后重新检索') from None
+
+
 async def find_work(page,q):
     """A search result is the authority for the current opaque detail URL."""
     try:
         button=page.get_by_role('button',name=re.compile(r'^搜索[（(]')).first
-        if await button.is_visible():await button.click(timeout=4000)
+        if await button.is_visible():await button.click(timeout=11000)
         else:await page.keyboard.press('Control+k')
         box=page.get_by_role('textbox',name=re.compile('搜影视资源')).first
-        await box.fill(q.lookup_title,timeout=5000)
+        await box.fill(q.lookup_title,timeout=8500)
         await box.press('Enter')
         results=page.locator('ul:visible').filter(has_text='TMDB 资源').locator('li.cmd-row:visible')
         await results.first.wait_for(timeout=12000)
@@ -84,14 +124,9 @@ async def find_work(page,q):
         index,name,year=select_result(rows,q)
         target=await results.nth(index).element_handle(timeout=2500)
         if not target or await target.inner_text()!=rows[index]:raise PageNotReady('癫影检索结果已变化，稍后复查')
-        await target.click(timeout=4000)
+        await target.click(timeout=11000)
         await page.wait_for_url(ORIGIN+'/r/*',wait_until='commit',timeout=9000)
-        heading=page.get_by_role('heading',level=1).first
-        await heading.wait_for(timeout=13000)
-        text=await heading.inner_text()
-        links=await page.locator('main a[href*="imdb.com/title/"]').evaluate_all('es=>es.map(e=>e.href)')
-        verify_work(q,name,year,text,links)
-        return text
+        return await work_heading(page,q,name,year)
     except PageNotReady:raise
     except Exception:raise PageNotReady('癫影站内作品检索未加载完成，稍后重试') from None
 
@@ -290,7 +325,7 @@ async def perform(q):
                 except Exception:valid=False
                 if not user_response.done():user_response.set_result(valid)
             page.on('response',observe)
-            landing=ORIGIN+'/me' if q.action in ('test','signin') else ORIGIN+'/'
+            landing=landing_for(q)
             try:await page.goto(landing,wait_until='commit',timeout=25000)
             except Exception:raise PageNotReady('癫影页面响应超时，等待重新打开') from None
             await session_ready(page,user_response,test=q.action=='test')
@@ -305,7 +340,10 @@ async def perform(q):
                 if await button.count()!=1:raise ValueError('签到页面已变化，请手动检查；未尝试幸运签到')
                 await button.click();await page.get_by_text(re.compile('今日已签到|签到成功|今天已签到')).first.wait_for()
                 return {'ok':True}
-            title=await find_work(page,q)
+            if landing==ORIGIN+'/me':
+                title=await find_work(page,q)
+            else:
+                title=await work_heading(page,q,q.lookup_title,q.lookup_year)
             try:await page.locator(VISIBLE_CARD).first.wait_for(timeout=16000)
             except Exception:
                 text=await page.locator('body').inner_text(timeout=2500)
@@ -315,6 +353,7 @@ async def perform(q):
                 raise PageNotReady('癫影资源卡片未加载完成，稍后重试') from None
             try:values=await flat_cards(page)
             except Exception:raise PageNotReady('癫影逐条分享列表未加载完成，稍后重试') from None
+            if landing==ORIGIN+'/me' or q.action=='probe':remember_detail(q,page.url,title)
             if q.action=='search':return {'items':values,'title':title}
             if q.action not in ('acquire','probe'):raise ValueError('不支持的操作')
             index,v=selected_card(values,q.candidate,read_unlocked=q.action=='probe' or not q.allow_unlock)
@@ -359,7 +398,7 @@ async def collect(request:Request):
         if not browser_enabled():raise HTTPException(503,'癫影浏览器服务已关闭')
         try:
             with heavy_lane(416,reclaim_clean_cache=True,browser=True):
-                return await asyncio.wait_for(perform(q),75)
+                return await asyncio.wait_for(perform(q),90)
         except ResourceBusy as error:raise HTTPException(429,str(error),headers={'Retry-After':'60'}) from None
         except CandidateChanged as error:raise HTTPException(409,{'code':'candidate_changed','message':str(error)}) from None
         except LoginRequired as e:raise HTTPException(401,str(e)) from None
@@ -373,4 +412,4 @@ async def collect(request:Request):
 
 if __name__=='__main__':
     import uvicorn
-    uvicorn.run(app,host='0.0.0.0',port=8087,access_log=False,timeout_graceful_shutdown=78)
+    uvicorn.run(app,host='0.0.0.0',port=8087,access_log=False,timeout_graceful_shutdown=93)

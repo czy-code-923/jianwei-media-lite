@@ -214,7 +214,8 @@ def query(row,identity,title,policy,force=False):
               FROM operation_leases WHERE key=%s AND expires_at>now()""",('dian-wait:'+key,)).fetchone()
             if wait and (not force or wait['owner']=='login'):
                 reason='癫影需要站点验证或登录已失效' if wait['owner']=='login' else '癫影页面响应超时，同季检索合并等待'
-                raise Deferred(reason,retry_after=max(30,int(wait['seconds'])))
+                from .dianying import BrowserWaiting
+                raise BrowserWaiting(reason,retry_after=max(30,int(wait['seconds'])))
             won=c.execute("""INSERT INTO operation_leases(key,owner,expires_at) VALUES(%s,%s,now()+interval '3 minutes')
                 ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at
                 WHERE operation_leases.expires_at<now() RETURNING owner""",(key,owner)).fetchone()
@@ -295,5 +296,7 @@ def collect(identity,title,titles,policy,selected=None,rejected=(),force_api=Fal
         message='来源检索未完成，'+redacted_error(error)
         delay=max(30,int(error.retry_after))
         if browse_only:raise HTTPException(503,message,headers={'Retry-After':str(delay)})
+        from .dianying import BrowserWaiting
+        if isinstance(error,BrowserWaiting):raise BrowserWaiting(message,status=error.status,retry_after=delay)
         raise Deferred(message,retry_after=delay)
     return ranked

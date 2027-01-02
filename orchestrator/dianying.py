@@ -130,7 +130,7 @@ class Dianying(Adapter):
             body.update({k:ident[k] for k in ('lookup_title','lookup_year','lookup_imdb')})
             if not 1<=len(body['lookup_title'])<=400 or not (body['lookup_year'] or body['lookup_imdb']):
                 raise Deferred('癫影缺少准确片名、年份或资料编号，等待复核',retry_after=600)
-        with browser_slot(self.row),httpx.Client(timeout=85,trust_env=False) as client:
+        with browser_slot(self.row),httpx.Client(timeout=100,trust_env=False) as client:
             prepare_browser()
             try:r=client.post('http://collector:8087/collect',headers={'Authorization':'Bearer '+token},json=body)
             except httpx.HTTPError:raise Deferred('网页采集暂未完成；未重复解锁',retry_after=120) from None
@@ -150,7 +150,7 @@ class Dianying(Adapter):
                     raise DailyUnlockBudgetExceeded('癫影站点今日新增解锁次数已达上限',retry_after=600)
             except ValueError:message='页面读取失败，请检查登录或采集器'
             if r.status_code in (502,504) and action in ('search','probe','test'):
-                raise Deferred(message,status=r.status_code,retry_after=300)
+                raise BrowserWaiting(message,status=r.status_code,retry_after=300)
             raise UpstreamError(message,status=r.status_code,retry_after=3600,permanent=r.status_code in (401,403,409))
         return r.json()
 
@@ -182,7 +182,7 @@ class Dianying(Adapter):
             cached=c.execute("SELECT value FROM source_search_cache WHERE key=%s AND expires_at>now() FOR UPDATE",(receipt,)).fetchone()
             if cached:
                 wait=cooldown(c)
-                if wait:raise Deferred('已核实分享，等待癫影请求间隔后继续',retry_after=wait)
+                if wait:raise BrowserWaiting('已核实分享，等待癫影请求间隔后继续',retry_after=wait)
                 c.execute("DELETE FROM source_search_cache WHERE key=%s",(receipt,))
                 return unseal(cached['value'])
         proof=self.browser('probe',identity,candidate=key)
@@ -194,7 +194,7 @@ class Dianying(Adapter):
                 c.execute("""INSERT INTO source_search_cache(key,value,expires_at) VALUES(%s,%s,now()+%s*interval '1 second')
                     ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at,fetched_at=now()""",
                     (receipt,seal(proof),wait+600))
-        if wait:raise Deferred('已核实分享，等待癫影请求间隔后继续',retry_after=wait)
+        if wait:raise BrowserWaiting('已核实分享，等待癫影请求间隔后继续',retry_after=wait)
         return proof
 
     def acquire(self,candidate,identity):

@@ -205,7 +205,7 @@ def _account_slot(row, scope='api',waiter=None,*,probe_waiter=None):
             if scope=='link' and waiter:
                 first=c.execute('SELECT id FROM account_waiters WHERE connector_id=%s AND expires_at>now() ORDER BY expires_at,id LIMIT 1',(row['id'],)).fetchone()
                 if first and first['id']!=waiter:wait=max(wait,.15)
-            if wait>30:
+            if wait>30 or (row.get('kind')=='dianying' and wait>1):
                 raise Deferred('账号正在限速退避',retry_after=int(wait)+1)
             if wait<=0:
                 scopes=['upload'] if scope=='upload' else ['api','link']

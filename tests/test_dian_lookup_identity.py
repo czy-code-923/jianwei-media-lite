@@ -13,6 +13,16 @@ IMDB='tt14986786'
 HEADING='完美世界 (2021)'
 
 
+def test_browser_wait_is_not_extended_past_quote_by_global_retry():
+    from orchestrator.task_retry import schedule
+    job={'policy':{'retry_minutes':30},'context':{}}
+    for delay in [20,300,360,720]:
+        assert schedule(job,dianying.BrowserWaiting('等待报价',retry_after=delay),0)==delay
+        assert job['context']['retry_schedule']['kind']=='temporary'
+    assert schedule(job,Deferred('普通任务',retry_after=360),0)==1800
+    assert schedule(job,dianying.DailyUnlockBudgetExceeded('每日上限',retry_after=360),0)==1800
+
+
 @pytest.fixture
 def session(monkeypatch):
     seen=[]
